@@ -701,26 +701,25 @@ fn confirm_rotation(
         {
             return Err(Refusal::FlowInProgress.into());
         }
-        // Approval lists the app before it joins. The removal sends no rotation bundle
-        // to an app for which the service has never taken a record (wire 3.5, 7.4.12).
-        if rotation == Rotation::Removal && status.record_cert.is_none() {
+        // Approval lists the app before it joins: the service has never taken a record of it
+        // (wire 7.4.12). The rotation gives it its part like the others (spec 3.2, 12.2 step
+        // 2), but none once the certificate it would join with has expired.
+        if status.record_cert.is_none() {
             if status.record_at.is_some()
                 || status.last_seen.is_some()
                 || status.full_bundle_requested.is_some()
-                || !status.bundle_ranges.is_empty()
                 || status.keys_through.is_some_and(|held| held >= epoch)
-                || batches
-                    .iter()
-                    .flat_map(|b| &b.parts)
-                    .chain(&state.bundle_parts)
-                    .chain(&backup.bundle_parts)
-                    .any(|part| part.app_id == listed.app_id)
             {
                 return Err(Refusal::FlowInProgress.into());
             }
-            continue;
-        }
-        if status.record_cert != Some(listed.cert) {
+            if backup
+                .certs
+                .iter()
+                .any(|c| c.hash() == listed.cert && c.expires_at() <= answer.server_time)
+            {
+                continue;
+            }
+        } else if status.record_cert != Some(listed.cert) {
             return Err(Refusal::FlowInProgress.into());
         }
         let (held, mut parts) =

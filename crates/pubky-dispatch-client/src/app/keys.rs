@@ -36,7 +36,7 @@ use pubky_dispatch_core::records::{
 };
 
 use super::events::AppEvent;
-use super::state::key;
+use super::state::{JoinStep, key};
 use super::{App, AppBackup, AppEnv, AppError, ProtocolSet, Refusal};
 
 /// How often, at most, an app whose owed listing waits for a scope key asks for its full
@@ -159,20 +159,32 @@ impl App {
     /// `Unreadable` that the store doesn't show yet: the read reopens once they are
     /// committed.
     pub(crate) async fn fetch_key_parts(&mut self) -> Result<(), AppError> {
+        let parts = self.stored_key_parts().await?;
+        self.read_key_parts(parts).await
+    }
+
+    /// The app's key bundle parts at the service (Dispatch wire 7.4.11): none for a `404`.
+    async fn stored_key_parts(&mut self) -> Result<Vec<BundlePart>, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             // A full-bundle request is a write through the service (Dispatch spec 3.5).
             self.refuse_when_halted()?;
             let result = self.client.keys().await;
-            let answer = match self.take(result).await {
-                Ok(answer) => Some(answer),
-                Err(error) if error.code() == Some(ErrorCode::NotFound) => None,
-                Err(error) => return Err(error),
-            };
+            match self.take(result).await {
+                Ok(answer) => Ok(bundle_parts(answer)),
+                Err(error) if error.code() == Some(ErrorCode::NotFound) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+
+    /// Read and merge `parts`, then ask for a full bundle if a key is still missing.
+    async fn read_key_parts(&mut self, parts: Vec<BundlePart>) -> Result<(), AppError> {
+        Box::pin(async move {
             let mut tx = self.tx()?;
             let mut took = false;
-            if let Some(answer) = answer {
-                let parts = bundle_parts(answer);
+            if !parts.is_empty() {
                 let renewals = self.kept_renewal().map_or(&[][..], std::slice::from_ref);
                 let certs = reader_certs(&self.state.cert, renewals, &self.state.own_doc);
                 let secret = self.state.keys.bundle_secret();
@@ -314,12 +326,58 @@ impl App {
     /// Fetch the bundle when a key up to the current data epoch is missing and no full
     /// bundle is asked for yet (Dispatch spec 3.5: an app that doesn't hold the current key
     /// reads older data but writes no sealed data until it has it). A part stored later
-    /// shows in the feed, which fetches it.
+    /// shows in the feed, which fetches it, and those stored before the app's first
+    /// registration are taken here, once.
     pub(crate) async fn ensure_scope_keys(&mut self) -> Result<(), AppError> {
         self.update_keys_through();
+        if self.state.join == JoinStep::Registered {
+            // Boxed, as `App::receive_inner` says: every read awaits this step.
+            Box::pin(self.take_keys_after_join()).await?;
+        }
         if self.key_parts_owed() {
             self.fetch_key_bundle().await?;
         }
+        Ok(())
+    }
+
+    /// Once, before the app's cursor first moves: take the key bundle parts stored for it
+    /// before its first registration at a service. Its feed starts there, past them, and the
+    /// service drops them once the cursor moves (Dispatch spec 3.5, wire 6.2
+    /// `key_bundle.put`): asked for later, they are gone, and the app waits for the signer to
+    /// answer a full-bundle request.
+    ///
+    /// Every app asks: a rotation stores its parts before it delivers the version that makes
+    /// their epoch current (Dispatch spec 3.2, 12.2 steps 2 and 3), so until then nothing else
+    /// the service answers shows that there are any.
+    ///
+    /// Only what the feed can't bring is taken. A part for another certificate than the one
+    /// presented is left alone: the feed brings the renewal, then its parts (Dispatch wire 3.8).
+    async fn take_keys_after_join(&mut self) -> Result<(), AppError> {
+        let (identity, me) = (self.state.meta.identity, self.state.meta.app_id);
+        let cert = self.state.cert.hash();
+        let secret = self.state.keys.bundle_secret();
+        let mut parts = self.stored_key_parts().await?;
+        parts.retain(|part| {
+            let opened = part.bundle.open(&identity, &me, &secret);
+            opened.is_ok_and(|contents| contents.cert == cert)
+        });
+        // A part goes no further than the epoch after the document's it is read with (Dispatch
+        // wire 3.5), and the feed doesn't bring the versions delivered before the registration.
+        let next = self.state.own_doc.data_epoch().saturating_add(1);
+        if parts.iter().any(|part| part.last_epoch > next) {
+            let doc = self.read_own_directory().await?.directory.identity;
+            if doc.generation() == self.state.meta.generation && doc.listed_cert(&me) == Some(cert)
+            {
+                self.commit_own_copy(doc, None, false, |_| Ok(())).await?;
+            }
+        }
+        if !parts.is_empty() {
+            self.read_key_parts(parts).await?;
+        }
+        let mut tx = self.tx()?;
+        tx.put(key::JOIN, &JoinStep::Done)?;
+        self.commit(tx).await?;
+        self.state.join = JoinStep::Done;
         Ok(())
     }
 
@@ -330,8 +388,10 @@ impl App {
     pub(crate) fn key_parts_owed(&self) -> bool {
         let has_keys = |scope: &str| self.protocols.has_keys(scope);
         let epoch = self.state.own_doc.data_epoch();
-        self.state.bundle.full_requested_ms.is_none()
-            && !missing_keys(&self.state.scope_keys, &self.state.cert, &has_keys, epoch).is_empty()
+        self.state.join == JoinStep::Registered
+            || self.state.bundle.full_requested_ms.is_none()
+                && !missing_keys(&self.state.scope_keys, &self.state.cert, &has_keys, epoch)
+                    .is_empty()
     }
 }
 

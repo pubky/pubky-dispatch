@@ -5131,8 +5131,8 @@ impl App {
     }
 
     /// Take an own copy outside the feed, commit what it changed, with `also`, and say whether
-    /// the data epoch rose.
-    async fn commit_own_copy(
+    /// the data epoch rose, whose keys are the caller's to read.
+    pub(crate) async fn commit_own_copy(
         &mut self,
         doc: IdentityDoc,
         at: Option<(u64, u64)>,

@@ -1572,10 +1572,60 @@ async fn test_records_restore_removal_with_a_listed_app_that_never_joined() {
 }
 
 #[tokio::test]
+async fn test_records_restore_removal_with_a_lapsed_app_that_never_joined() {
+    // The certificate the app would join with expired before the removal, which sends the app
+    // no part (Dispatch wire 3.8): the removal is repaired without one.
+    check_pending_removal(PendingRemoval::LapsedUnjoined).await;
+}
+
+#[tokio::test]
 async fn test_records_restore_removal_whose_backup_revokes_an_app_id_held_apart() {
     // The records hold apart an App ID a recovery couldn't refuse, and the backup this install
     // wrote revokes it too: the backup is still the records' own, and the removal is repaired.
     check_pending_removal(PendingRemoval::HeldApart).await;
+}
+
+#[tokio::test]
+async fn test_records_restore_removal_refuses_a_missing_part_of_an_app_not_joined() {
+    // The one app that stays was approved and hasn't joined. The removal's batch holds its part
+    // (Dispatch spec 12.2 step 2), so a removal without it isn't the one signed and is refused;
+    // the one signed is repaired and stores the part.
+    let world = World::new();
+    let (mut signer, store) = world.enrolled().await;
+    let a = App::new(&["notes"], None, [9; 32]);
+    world.approve(&mut signer, &a).await;
+    let b = App::with_keys(
+        AppKeys::from_secrets([5; 32], [6; 32]),
+        &["notes"],
+        None,
+        [10; 32],
+    );
+    let b_id = b.keys.app_id_bytes();
+    let review = signer.review(&b.request, &b.auth).unwrap();
+    let claim = signer.approve(review).await.unwrap();
+    signer.claim_delivered(&claim.request).await.unwrap();
+    world.dispatch.leave(a.keys.app_id_bytes()).unwrap();
+    world.dispatch.fail_next(Fault::Unreachable {
+        path: "/ops".into(),
+        after: 0,
+    });
+    signer.run_due().await.unwrap_err();
+    drop(signer);
+    let damaged = change(&snapshot(&world, &store), b"state", |s| {
+        s["newest"]["account"] = Value::Null;
+    });
+    let no_part = change(&damaged, b"flow", |flow| {
+        flow["Renew"]["batches"] = serde_json::json!([]);
+    });
+    assert_confirmed_refusal(&world, &store, &no_part, Refusal::FlowInProgress.into()).await;
+    replace(&world, &store, &damaged);
+    let recovered = Box::pin(restore_records(&world, store)).await.unwrap();
+    let doc = recovered.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.data_epoch(), 2);
+    assert_eq!(world.dispatch.identity_doc().unwrap(), doc);
+    let parts = world.dispatch.bundle_parts_of(&b_id);
+    assert_eq!(parts.len(), 1);
+    assert_eq!((parts[0].first_epoch, parts[0].last_epoch), (2, 2));
 }
 
 #[derive(PartialEq)]
@@ -1583,6 +1633,8 @@ enum PendingRemoval {
     Departure,
     Revocation,
     UnjoinedSurvivor,
+    /// As [`Self::UnjoinedSurvivor`], its certificate expired before the removal.
+    LapsedUnjoined,
     /// A departure, the records holding an App ID apart that the backup revokes.
     HeldApart,
 }
@@ -1593,10 +1645,8 @@ async fn check_pending_removal(case: PendingRemoval) {
     let world = World::new();
     let (mut signer, store) = world.enrolled().await;
     let install = signer.install_id();
-    let (a, b) = approve_two_keyed_apps(&world, &mut signer).await;
-    let a_id = a.keys.app_id_bytes();
-    let b_id = b.keys.app_id_bytes();
-    let unjoined = if case == PendingRemoval::UnjoinedSurvivor {
+    let lapsed = case == PendingRemoval::LapsedUnjoined;
+    let unjoined = if lapsed || case == PendingRemoval::UnjoinedSurvivor {
         let app = App::with_keys(
             AppKeys::from_secrets([7; 32], [8; 32]),
             &["notes"],
@@ -1606,13 +1656,22 @@ async fn check_pending_removal(case: PendingRemoval) {
         let review = signer.review(&app.request, &app.auth).unwrap();
         let claim = signer.approve(review).await.unwrap();
         signer.claim_delivered(&claim.request).await.unwrap();
-        Some(app.keys.app_id_bytes())
+        Some(app)
     } else {
         None
     };
+    // A certificate lasts 365 days: the ones issued halfway outlast the first app's.
+    let step = if lapsed { 200 * DAY_MS } else { DAY_MS };
+    if lapsed {
+        world.clock.advance_ms(step);
+    }
+    let (a, b) = approve_two_keyed_apps(&world, &mut signer).await;
+    let a_id = a.keys.app_id_bytes();
+    let b_id = b.keys.app_id_bytes();
     let predecessor = world.dispatch.identity_doc().unwrap();
     let before = world.transport.requests().len();
-    world.clock.advance_ms(DAY_MS);
+    world.clock.advance_ms(step);
+    let left_at = START_MS + if lapsed { 2 * step } else { step };
     let cutoff = if revoked {
         let earlier = START_MS + 1;
         world.dispatch.fail_next(Fault::LoseAnswer {
@@ -1630,7 +1689,7 @@ async fn check_pending_removal(case: PendingRemoval) {
             after: 0,
         });
         signer.run_due().await.unwrap_err();
-        START_MS + DAY_MS
+        left_at
     };
     drop(signer);
     let flow: Value =
@@ -1731,12 +1790,22 @@ async fn check_pending_removal(case: PendingRemoval) {
         .unwrap();
     pubky_dispatch_core::records::check_bundle_keys(&opened, cert, &|s| s != "notes_tags").unwrap();
     if let Some(unjoined) = unjoined {
-        assert!(candidate.listed_cert(&unjoined).is_some());
-        assert_eq!(
-            candidate.listed_cert(&unjoined),
-            predecessor.listed_cert(&unjoined)
-        );
-        assert!(world.dispatch.bundle_parts_of(&unjoined).is_empty());
+        let id = unjoined.keys.app_id_bytes();
+        assert!(candidate.listed_cert(&id).is_some());
+        assert_eq!(candidate.listed_cert(&id), predecessor.listed_cert(&id));
+        // It gets its part like the app that joined, unless its certificate had expired.
+        let parts = world.dispatch.bundle_parts_of(&id);
+        if lapsed {
+            assert!(parts.is_empty());
+        } else {
+            assert_eq!(parts.len(), 1);
+            assert_eq!((parts[0].first_epoch, parts[0].last_epoch), (2, 2));
+            let opened = parts[0]
+                .bundle
+                .open(&world.key.public(), &id, &unjoined.keys.bundle_secret())
+                .unwrap();
+            assert_eq!(Some(opened.cert), candidate.listed_cert(&id));
+        }
     }
     drop(recovered);
     let mut reopened = Signer::open(world.env(store), world.keyring())
@@ -1765,6 +1834,16 @@ async fn check_interrupted_rotation(cut: RotationCut) {
     let (mut signer, store) = world.enrolled().await;
     let (a, b) = approve_two_keyed_apps(&world, &mut signer).await;
     let a_id = a.keys.app_id_bytes();
+    // Approved, and not joined yet: the epoch's completion gives it its part too.
+    let c = App::with_keys(
+        AppKeys::from_secrets([7; 32], [8; 32]),
+        &["notes"],
+        None,
+        [11; 32],
+    );
+    let review = signer.review(&c.request, &c.auth).unwrap();
+    let claim = signer.approve(review).await.unwrap();
+    signer.claim_delivered(&claim.request).await.unwrap();
     world.dispatch.fail_next(Fault::Error {
         path: "/ops".into(),
         code: pubky_dispatch_core::http::ErrorCode::Conflict,
@@ -1794,7 +1873,7 @@ async fn check_interrupted_rotation(cut: RotationCut) {
     assert_confirmed_refusal(&world, &store, &records, Refusal::FlowInProgress.into()).await;
 
     // The signer now receives the batch answer and commits its progress, then stops before
-    // it can start the identity delivery. Both wallets still have their original grants.
+    // it can start the identity delivery. The apps still have their original grants.
     use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore};
     replace(&world, &store, &original);
     let faulty = Arc::new(FaultStore::new(store.clone(), StoreFault::StopAfter(1)));
@@ -1814,7 +1893,7 @@ async fn check_interrupted_rotation(cut: RotationCut) {
     assert_eq!(predecessor.signed(), world.backup().identity_doc().signed());
     assert_eq!(predecessor.body().apps, candidate.body().apps);
     let damaged = change(&pending, b"state", |s| s["newest"]["account"] = Value::Null);
-    for app in [&a, &b] {
+    for app in [&a, &b, &c] {
         let id = app.keys.app_id_bytes();
         let parts = world.dispatch.bundle_parts_of(&id);
         assert!(!parts.is_empty());

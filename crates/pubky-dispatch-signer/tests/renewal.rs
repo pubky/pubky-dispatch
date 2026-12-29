@@ -628,13 +628,14 @@ async fn test_renewal_a_rotation_skips_an_app_whose_certificate_expired() {
 }
 
 #[tokio::test]
-async fn test_renewal_a_rotation_skips_apps_the_dispatch_doesnt_serve_and_catches_them_up() {
+async fn test_renewal_a_rotation_gives_apps_not_joined_yet_their_parts() {
     let world = World::new();
     let (mut signer, _) = world.enrolled().await;
     let (a, late) = two_apps(&["notes", "notes_sync"], &["notes"]);
+    let late_id = late.keys.app_id_bytes();
     world.approve(&mut signer, &a).await;
-    // `late` is approved but hasn't joined: the rotation doesn't send it a part, so its
-    // `403 not_current` can't block the reduction.
+    // `late` is approved but hasn't joined: the Dispatch takes a part for every app the
+    // document lists (Dispatch wire 6.2), so the reduction's rotation stores `late`'s too.
     let review = signer.review(&late.request, &late.auth).unwrap();
     let approved = signer.approve(review).await.unwrap();
     signer.claim_delivered(&approved.request).await.unwrap();
@@ -643,14 +644,17 @@ async fn test_renewal_a_rotation_skips_apps_the_dispatch_doesnt_serve_and_catche
         .await
         .unwrap();
     assert_eq!(renewing.data_epoch(), 2);
-    assert!(
+    let ranges = || {
         world
             .dispatch
-            .bundle_parts_of(&late.keys.app_id_bytes())
-            .is_empty()
-    );
-    // It joins, and the next rotation's bundle starts after what it holds: epochs 2 and 3.
-    world.join(&late, &approved);
+            .bundle_parts_of(&late_id)
+            .iter()
+            .map(|part| (part.first_epoch, part.last_epoch))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ranges(), [(2, 2)]);
+    // A second rotation before it joins adds its own epoch only: a part it never fetched is
+    // not replaced (Dispatch wire 3.5).
     let other = App::with_keys(
         AppKeys::from_secrets([7; 32], [8; 32]),
         &["notes", "notes_sync"],
@@ -662,8 +666,16 @@ async fn test_renewal_a_rotation_skips_apps_the_dispatch_doesnt_serve_and_catche
         .renew(other.keys.app_id_bytes(), reduce(&["notes_sync"]))
         .await
         .unwrap();
+    assert_eq!(ranges(), [(2, 2), (3, 3)]);
+    // It joins, and a third rotation goes on after them.
+    world.join(&late, &approved);
+    signer
+        .renew(a.keys.app_id_bytes(), reduce(&["notes_tags"]))
+        .await
+        .unwrap();
+    assert_eq!(ranges(), [(2, 2), (3, 3), (4, 4)]);
     let parts = opened(&world, &late);
-    assert!(holds(&world, &parts, 2, "notes") && holds(&world, &parts, 3, "notes"));
+    assert!((2..=4).all(|epoch| holds(&world, &parts, epoch, "notes")));
 }
 
 /// A second protocol, `chat`, with one keyed scope.

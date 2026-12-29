@@ -493,6 +493,10 @@ pub struct AppBackup {
     rotation: Rotation,
     device: Device,
     cursor: Cursor,
+    /// Whether the app still had to take the key bundle parts stored before its registration
+    /// (`join`): the restored app does, before its cursor moves (Dispatch spec 3.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parts_to_take: bool,
     chain: state::ChainRecord,
     chain_at: Vec<(u64, String)>,
     chain_batches: Vec<(String, u64)>,
@@ -1426,13 +1430,11 @@ impl App {
             held.registered = true;
             held.pending.clear();
         }
-        self.state.join = JoinStep::Done;
         let mut tx = self.tx()?;
         self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
         if let Some(held) = self.state.receive_keys.get(&0) {
             tx.put(&key::receive_key(0), held)?;
         }
-        tx.put(key::JOIN, &self.state.join)?;
         // The Dispatch holds the record now: an app that publishes owes it to the Homeserver
         // (Dispatch spec 12.1 step 2).
         let record = renewal::delivered_record(&batch)?;
@@ -1448,7 +1450,8 @@ impl App {
     /// of the registration that put the app's first key there: nothing before that batch is
     /// the app's, so both start just before it (Dispatch spec 8.3). Without one, a service
     /// before took a registration whose answer never came: both start with the sequence, so
-    /// everything up to `head` is read and checked (Dispatch spec 12.5 step 4).
+    /// everything up to `head` is read and checked (Dispatch spec 12.5 step 4). The key
+    /// bundle parts stored before that batch are taken first ([`App::ensure_scope_keys`]).
     fn start_feed(
         &mut self,
         first: Option<&TransitionProof>,
@@ -1485,7 +1488,9 @@ impl App {
             time_ms: 0,
             sent: 0,
         };
-        tx.put(key::CURSOR, &self.state.cursor)
+        tx.put(key::CURSOR, &self.state.cursor)?;
+        self.state.join = JoinStep::Registered;
+        tx.put(key::JOIN, &self.state.join)
     }
 
     /// Load an app from the store alone: nothing is sent. Work left by a crash (a
@@ -1845,6 +1850,7 @@ impl App {
             rotation: state.rotation,
             device: state.device,
             cursor: state.cursor,
+            parts_to_take: state.join == JoinStep::Registered,
             chain: record,
             chain_at: at
                 .into_iter()

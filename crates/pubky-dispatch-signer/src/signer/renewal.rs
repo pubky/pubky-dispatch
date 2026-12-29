@@ -377,11 +377,14 @@ impl Signer {
     /// App ID that is a tombstone or has a revocation asked for gets no part, whatever the
     /// Dispatch shows (Dispatch spec 12.2: a removed app reads nothing written later).
     ///
-    /// An app the Dispatch doesn't serve now, one not current, not joined or expired at
-    /// `dispatch_time`, the Dispatch's signed time of `statuses`, gets no
-    /// part, nor does one whose certificate holds a scope no registered protocol owns, with
-    /// [`Alert::RotationSkipped`]. Either gets the epochs it lacks from its next bundle, which
-    /// starts after `keys_through`.
+    /// An app that hasn't joined yet gets its part like any other: the approval it joins with
+    /// holds the epochs up to that approval only (Dispatch spec 12.2 step 2), and the Dispatch
+    /// takes a part for every app the newest version lists (Dispatch wire 6.2).
+    ///
+    /// An app not current, or expired at `dispatch_time`, the Dispatch's signed time of
+    /// `statuses`, gets no part, nor does one whose certificate holds a scope no registered
+    /// protocol owns, with [`Alert::RotationSkipped`]. Either gets the epochs it lacks from its
+    /// next bundle, which starts after `keys_through`.
     pub(super) fn catch_up(
         &self,
         key: &SigningKey,
@@ -403,13 +406,14 @@ impl Signer {
             let Some(status) = statuses.iter().find(|s| s.app_id == listed.app_id) else {
                 continue;
             };
-            let served = status.current
-                && status.record_cert.is_some()
-                && status.cert_expires_at.is_none_or(|at| at > now);
-            if !served {
+            let cert = certs.iter().find(|c| c.hash() == listed.cert);
+            // The Dispatch shows no expiry for an app without a record: the listed
+            // certificate, the one it will join with, says it (Dispatch wire 7.4.12).
+            let expires_at = status.cert_expires_at.or(cert.map(AppCert::expires_at));
+            if !status.current || expires_at.is_some_and(|at| at <= now) {
                 continue;
             }
-            let Some(cert) = certs.iter().find(|c| c.hash() == listed.cert) else {
+            let Some(cert) = cert else {
                 return Err(SignerError::Records(RecordsFault::Invariant(
                     "a listed certificate isn't held",
                 )));
