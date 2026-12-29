@@ -21,6 +21,7 @@
 //! `/pub/pubky-dispatch/v1/identity.json`) belongs to the host's Pubky integration and isn't
 //! part of this crate yet.
 
+use std::collections::BTreeMap;
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -30,7 +31,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::error::{Alarm, AppError, Refusal};
 use super::state::{CachedDoc, Floor, Reader, SourceReads, Tx, key};
-use super::{App, ClaimRead};
+use super::{App, AppEvent, ClaimRead};
 use crate::clock::Clock;
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
@@ -342,6 +343,214 @@ pub trait HomeserverReader: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>>;
 }
 
+/// What own identity copies contribute to the rest of a read.
+#[derive(Default)]
+pub(super) struct OwnCopies {
+    /// Fetch the bundle after the page if any copy raised the data epoch.
+    pub(super) epoch_rose: bool,
+    /// Earlier service keys needed to check subsequent items before this page commits.
+    pub(super) kept_keys: BTreeMap<u64, [u8; 32]>,
+}
+
+/// What a verified own copy changed (Dispatch spec 4.3).
+pub(super) enum IdentityUpdate {
+    Unchanged,
+    Current,
+    Stop,
+}
+
+/// Losing standing takes precedence even when the same document changes the
+/// provider (Dispatch wire 3.8, Dispatch spec 3.4, 12.5).
+fn stop_for_identity(doc: &IdentityDoc, me: &[u8; 16], generation: u64) -> Option<AppEvent> {
+    if App::own_unlisted_in(doc, me) {
+        return Some(AppEvent::Removed);
+    }
+    (doc.generation() != generation).then(|| AppEvent::ProviderChanged {
+        generation: doc.generation(),
+    })
+}
+
+impl App {
+    /// Stage the identity itself, including older service keys and any change in
+    /// standing (Dispatch spec 4.3). Even a silent read must check for equivocation.
+    async fn stage_own_copy(
+        &mut self,
+        doc: IdentityDoc,
+        tx: &mut Tx,
+        copies: &mut OwnCopies,
+    ) -> Result<IdentityUpdate, AppError> {
+        let held = self.state.own_doc.clone();
+        if held.compare(&doc) == VersionOrder::Newer
+            && let Err(alarm) = check_own_successor(&held, &doc)
+        {
+            return Err(self.raise(alarm).await);
+        }
+        let reader = self.reader();
+        let taken = take_copy(&reader, tx, &doc, Some(&held)).await?;
+        let doc = match taken {
+            Err(equivocation) => {
+                return Err(self
+                    .raise(Alarm::Equivocation {
+                        version: equivocation.version,
+                    })
+                    .await);
+            }
+            Ok(Taken::Newer) => doc,
+            Ok(Taken::Older) => {
+                // An earlier generation's own copy, of one the app holds no key for, such as
+                // one a key change in place passed while the app was away and that the newest
+                // copy no longer lists: the key it names is that generation's one service key,
+                // which verifies the generation's service items read after it (Dispatch wire
+                // 3.3, 6.6).
+                if doc.generation() < held.generation()
+                    && doc.inbox().url == self.state.meta.origin
+                    && !copies.kept_keys.contains_key(&doc.generation())
+                    && self.service_key_of(doc.generation()).await?.is_none()
+                {
+                    self.keep_generation(&doc, tx)?;
+                    copies
+                        .kept_keys
+                        .insert(doc.generation(), doc.inbox().service_key);
+                }
+                return Ok(IdentityUpdate::Unchanged);
+            }
+            Ok(Taken::Same) => return Ok(IdentityUpdate::Unchanged),
+        };
+        Box::pin(self.note_roster_removals(&doc, tx)).await?;
+        if doc.data_epoch() > held.data_epoch() {
+            copies.epoch_rose = true;
+        }
+        if doc.generation() != held.generation() {
+            // The last copy of the generation left, for its service key and the uploads of
+            // a recovery (`provider.rs`).
+            self.keep_generation(&held, tx)?;
+        }
+        self.state.own_doc = doc;
+        self.events.push(AppEvent::IdentityUpdated {
+            version: self.state.own_doc.version(),
+        });
+        if let Some(stop) = self.not_current_here() {
+            let removed = matches!(stop, AppEvent::Removed);
+            self.events.push_once(stop);
+            if removed {
+                self.read_short = true;
+            }
+            return Ok(IdentityUpdate::Stop);
+        }
+        Ok(IdentityUpdate::Current)
+    }
+
+    /// Only a new, current copy can trigger delivery. Commit the cursor and
+    /// protocol positions first, together with the listing position if known.
+    pub(super) async fn own_identity_copy(
+        &mut self,
+        doc: IdentityDoc,
+        at: Option<(u64, u64)>,
+        tx: &mut Tx,
+        copies: &mut OwnCopies,
+    ) -> Result<IdentityUpdate, AppError> {
+        let update = self.stage_own_copy(doc, tx, copies).await?;
+        if !matches!(update, IdentityUpdate::Current) {
+            return Ok(update);
+        }
+        let doc = &self.state.own_doc;
+        let me = self.state.meta.app_id;
+        let stopped = self.state.alarm.is_some();
+        if let Some(renewal) = self
+            .state
+            .renewal
+            .as_mut()
+            .filter(|renewal| !stopped && doc.listed_cert(&me) == Some(renewal.cert.hash()))
+        {
+            // If taking the certificate fails after the document is committed, a
+            // reopened app owes the widened listing at the same position.
+            if let Some(at) = at {
+                renewal.at = at;
+                renewal.keep(tx)?;
+            }
+            // Everything read so far first, so the delivery is in the store.
+            tx.put(key::CURSOR, &self.state.cursor)?;
+            self.order.positions.stage(tx)?;
+            let before = std::mem::replace(tx, self.tx()?);
+            self.commit(before).await?;
+            self.adopt_renewal(at).await?;
+        }
+        Ok(update)
+    }
+
+    /// Whether `doc` gives app `me` no current standing: it lists the app in `removed` or in
+    /// neither `apps` nor `removed` (standing "none", Dispatch wire 3.8, Dispatch spec 3.4).
+    pub(crate) fn own_unlisted_in(doc: &IdentityDoc, me: &[u8; 16]) -> bool {
+        doc.lists_removed(me) || doc.listed_cert(me).is_none()
+    }
+
+    /// Whether the newest own `identity.json` says the app isn't current at this service:
+    /// removed or unlisted (standing "none", Dispatch wire 3.8), or the identity moved to
+    /// another generation, which the provider-change flow follows.
+    pub(crate) fn not_current_here(&self) -> Option<AppEvent> {
+        stop_for_identity(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            self.state.meta.generation,
+        )
+    }
+
+    /// Take an own copy outside the feed and commit what it changed.
+    pub(crate) async fn take_own_copy(&mut self, doc: IdentityDoc) -> Result<bool, AppError> {
+        self.take_own_copy_with(doc, None, None, |_| Ok(())).await
+    }
+
+    /// [`App::take_own_copy`], with `also` in the final commit, even for
+    /// an unchanged copy. Any renewal is taken first (Dispatch spec 3.2).
+    pub(crate) async fn take_own_copy_with(
+        &mut self,
+        doc: IdentityDoc,
+        at: Option<(u64, u64)>,
+        serving_generation: Option<u64>,
+        also: impl FnOnce(&mut Tx) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
+        let version = self.state.own_doc.version();
+        // A published `identity.json`: the erasure wait starts over (Dispatch spec 12.7).
+        self.clear_erasing().await?;
+        let mut tx = self.tx()?;
+        let mut copies = OwnCopies::default();
+        let guard = self.guard_step();
+        let result = self
+            .own_identity_copy(doc, at, &mut tx, &mut copies)
+            .await
+            .and_then(|_| also(&mut tx));
+        guard.finish(result)?;
+        self.commit(tx).await?;
+        // Only a verified answer from a later generation precludes the ordinary key read.
+        // A published identity can change before the service followed has changed. A stopped
+        // app reads the keys where it goes on (Dispatch spec 10.1).
+        if copies.epoch_rose
+            && self.state.alarm.is_none()
+            && serving_generation.is_none_or(|g| g <= self.state.meta.generation)
+        {
+            self.fetch_key_bundle().await?;
+        }
+        Ok(self.state.own_doc.version() > version)
+    }
+
+    /// [`App::take_own_copy`] while the service doesn't answer. The keys of a later data epoch
+    /// and a listed renewal are left to the next read that has an answer, which asks for what
+    /// is missing ([`App::ensure_scope_keys`], [`App::adopt_renewal`]).
+    pub(crate) async fn take_own_copy_in_silence(
+        &mut self,
+        doc: IdentityDoc,
+    ) -> Result<(), AppError> {
+        self.clear_erasing().await?;
+        let mut tx = self.tx()?;
+        let guard = self.guard_step();
+        guard.finish(
+            self.stage_own_copy(doc, &mut tx, &mut OwnCopies::default())
+                .await,
+        )?;
+        self.commit(tx).await
+    }
+}
+
 /// What taking a copy did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Taken {
@@ -543,6 +752,39 @@ mod tests {
         body.version = version;
         change(&mut body);
         IdentityDoc::sign(&key, body).unwrap()
+    }
+
+    #[test]
+    fn test_identity_removal_precedes_a_provider_change() {
+        let listed = [1; 16];
+        let removed = [2; 16];
+        let absent = [3; 16];
+        let copy = doc(3, |body| {
+            body.generation = 2;
+            body.apps.push(ListedApp {
+                app_id: listed,
+                cert: [4; 32],
+            });
+            body.removed.push(RemovedApp {
+                app_id: removed,
+                distrust_from: 5,
+            });
+        });
+        for me in [removed, absent] {
+            for generation in [1, 2, 3] {
+                assert_eq!(
+                    stop_for_identity(&copy, &me, generation),
+                    Some(AppEvent::Removed)
+                );
+            }
+        }
+        assert_eq!(stop_for_identity(&copy, &listed, 2), None);
+        for generation in [1, 3] {
+            assert_eq!(
+                stop_for_identity(&copy, &listed, generation),
+                Some(AppEvent::ProviderChanged { generation: 2 })
+            );
+        }
     }
 
     fn reader() -> (Reader, StoreHandle) {

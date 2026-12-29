@@ -104,6 +104,34 @@ fn followed(events: &[AppEvent]) -> bool {
 }
 
 #[tokio::test]
+async fn test_silent_identity_update_precedes_the_stop_once() {
+    for removal in [true, false] {
+        let mut s = Setup::new().await;
+        s.app.take_events();
+        let (doc, stop) = if removal {
+            removed(&s.w, s.app.app_id());
+            (s.w.dispatch.identity_doc().unwrap(), AppEvent::Removed)
+        } else {
+            (
+                s.start_again().identity_doc().unwrap(),
+                AppEvent::ProviderChanged { generation: 2 },
+            )
+        };
+        let version = doc.version();
+        let sent = s.router.log().len();
+        s.app.take_own_copy_in_silence(doc.clone()).await.unwrap();
+        s.app.take_own_copy_in_silence(doc).await.unwrap();
+        assert_eq!(s.router.log().len(), sent);
+        assert_eq!(s.app.read_short, removal);
+        assert_eq!(s.app.not_current_here(), Some(stop.clone()));
+        assert_eq!(
+            s.app.take_events(),
+            [AppEvent::IdentityUpdated { version }, stop]
+        );
+    }
+}
+
+#[tokio::test]
 async fn test_silent_service_left_for_the_one_the_account_started_again_at() {
     for how in [
         Silence::Unreachable,
