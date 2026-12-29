@@ -709,6 +709,49 @@ fn due_again(stored: &ParkedEntry, gaps: &super::keys::KeyGaps, keys_held: u64) 
         })
 }
 
+/// One read's retry order, fixed before asking for any sender documents.
+/// Only ordinary retries advance the saved round (Dispatch spec 8.2).
+struct ParkedRetries {
+    waiting: Vec<u64>,
+    first: Vec<u64>,
+    regular: Vec<(u64, u64)>,
+}
+
+impl ParkedRetries {
+    fn new(mut due: Vec<(u64, u64)>, turn: impl Fn(u64) -> StoredTurn) -> Self {
+        let mut waiting = Vec::new();
+        let mut first = Vec::new();
+        due.retain(|&(id, _)| {
+            match turn(id) {
+                StoredTurn::Round | StoredTurn::Again => return true,
+                StoredTurn::First if first.len() < PARKED_RETRIES_PER_READ => first.push(id),
+                StoredTurn::First => {}
+                StoredTurn::Waits => waiting.push(id),
+            }
+            false
+        });
+        Self {
+            waiting,
+            first,
+            regular: due,
+        }
+    }
+
+    /// A shorter budget takes the same prefix. Recompute its position from the
+    /// original round, even if a retry has since removed or replaced an entry.
+    fn turn(&self, before: ParkedRound, limit: usize) -> (Vec<u64>, ParkedRound) {
+        if self.regular.is_empty() || self.first.len() >= limit {
+            return (self.first.iter().copied().take(limit).collect(), before);
+        }
+        let (ordinary, after) = before.turn(&self.regular, limit - self.first.len());
+        if self.first.is_empty() {
+            return (ordinary, after);
+        }
+        let ids = self.first.iter().copied().chain(ordinary).collect();
+        (ids, after)
+    }
+}
+
 impl App {
     /// Read the feed to its end and process it (Dispatch spec 8.2, 8.3), then delete the
     /// retired receive keys the cursor passed, rotate if due, and send a deferred cursor
@@ -3758,7 +3801,8 @@ impl App {
         // An entry that waits for a key may read the records a reopening still owes: it
         // waits for that too, its count of keys untouched, so it is due once it is done.
         let reopen_owed = self.reader().exists(super::records::REOPEN_DUE).await?;
-        let mut due: Vec<(u64, u64)> = self
+        // The parked map yields unique local IDs in ascending order.
+        let due: Vec<(u64, u64)> = self
             .state
             .parked
             .iter()
@@ -3769,31 +3813,14 @@ impl App {
             .map(|(id, stored)| (*id, stored.round))
             .collect();
         self.peer_requests
-            .keep_stored(|id| due.iter().any(|(due, _)| *due == id));
-        // One whose sender's document came goes first, while that copy is fresh. One whose
-        // sender's document didn't is left alone, so it takes no turn of another sender's.
-        let (mut ids, mut waiting) = (Vec::new(), Vec::new());
-        due.retain(|(id, _)| {
-            match self.peer_requests.turn_of(*id) {
-                StoredTurn::Round | StoredTurn::Again => return true,
-                StoredTurn::First => ids.push(*id),
-                StoredTurn::Waits => waiting.push(*id),
-            }
-            false
-        });
-        self.await_stored_senders(&waiting).await?;
-        if ids.is_empty() && due.is_empty() {
+            .keep_stored(|id| due.binary_search_by_key(&id, |&(due, _)| due).is_ok());
+        let retries = ParkedRetries::new(due, |id| self.peer_requests.turn_of(id));
+        self.await_stored_senders(&retries.waiting).await?;
+        if retries.first.is_empty() && retries.regular.is_empty() {
             return Ok(());
         }
-        ids.truncate(PARKED_RETRIES_PER_READ);
-        let first = ids.len();
         let before = self.state.parked_round;
-        let (others, round) = if due.is_empty() {
-            (Vec::new(), before)
-        } else {
-            before.turn(&due, PARKED_RETRIES_PER_READ - first)
-        };
-        ids.extend(others);
+        let (ids, round) = retries.turn(before, PARKED_RETRIES_PER_READ);
         // Committed before the retries, so an entry whose retry fails the read doesn't
         // hold the round at it.
         self.commit_parked_round(round).await?;
@@ -3801,9 +3828,7 @@ impl App {
         let reached = self.retry_stored(ids, budget, admission_declined).await?;
         self.peer_requests.stored_tried();
         if reached < given {
-            // A smaller turn takes the same first entries: the round stands past those
-            // reached, and the next read starts at the first one left.
-            self.commit_parked_round(before.turn(&due, reached.saturating_sub(first)).1)
+            self.commit_parked_round(retries.turn(before, reached).1)
                 .await?;
         }
         Ok(())
@@ -3838,7 +3863,9 @@ impl App {
         let ids: Vec<u64> = self
             .awaiting_due()
             .into_iter()
-            .filter(|id| !due_at_start.contains(id) && !admission_declined.contains(id))
+            .filter(|id| {
+                due_at_start.binary_search(id).is_err() && !admission_declined.contains(id)
+            })
             .take(PARKED_RETRIES_PER_READ)
             .collect();
         self.retry_stored(ids, budget, admission_declined)
@@ -5243,6 +5270,49 @@ mod tests {
     use crate::app::tests::World;
     use crate::testing::Fault;
     use pubky_dispatch_core::records::DAY_MS;
+
+    #[test]
+    fn test_parked_retries_resume_after_only_the_ordinary_entries_reached() {
+        let before = ParkedRound { next: 4, number: 2 };
+        let retries = ParkedRetries::new(
+            vec![(1, 1), (2, 1), (3, 1), (4, 1), (5, 2), (6, 1), (7, 1)],
+            |id| match id {
+                2 | 6 => StoredTurn::First,
+                3 => StoredTurn::Waits,
+                4 => StoredTurn::Again,
+                _ => StoredTurn::Round,
+            },
+        );
+        assert_eq!(retries.waiting, [3]);
+        // The fresh answers go first, then the current round ends and wraps.
+        let expected = [2, 6, 4, 7, 1, 5];
+        for (limit, after) in [
+            (0, before),
+            (1, before),
+            (2, before),
+            (3, ParkedRound { next: 5, number: 2 }),
+            (4, ParkedRound { next: 8, number: 2 }),
+            (5, ParkedRound { next: 2, number: 3 }),
+            (6, ParkedRound { next: 6, number: 3 }),
+        ] {
+            let (ids, round) = retries.turn(before, limit);
+            assert_eq!(ids, expected[..limit]);
+            assert_eq!(round, after);
+        }
+    }
+
+    #[test]
+    fn test_parked_retries_fresh_answers_alone_never_advance_the_round() {
+        let before = ParkedRound { next: 8, number: 3 };
+        let cap = PARKED_RETRIES_PER_READ as u64;
+        let due = (1..=cap + 4).map(|id| (id, 1)).collect();
+        let retries = ParkedRetries::new(due, |_| StoredTurn::First);
+        let (ids, round) = retries.turn(before, PARKED_RETRIES_PER_READ);
+        assert_eq!(ids, (1..=cap).collect::<Vec<_>>());
+        assert_eq!(round, before);
+        let one = ParkedRetries::new(vec![(1, 1)], |_| StoredTurn::First);
+        assert_eq!(one.turn(before, PARKED_RETRIES_PER_READ), (vec![1], before));
+    }
 
     #[test]
     fn test_feed_end_distinguishes_feed_backlog_from_other_pending_work() {
