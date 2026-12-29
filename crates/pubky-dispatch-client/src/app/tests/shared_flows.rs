@@ -1579,7 +1579,7 @@ async fn read_chained_record(
     reader: &mut App,
     seq: u64,
 ) -> Result<crate::app::records::WriteRead, AppError> {
-    let item =
+    let (op, envelope) =
         s.w.dispatch
             .lock()
             .items
@@ -1589,22 +1589,17 @@ async fn read_chained_record(
                     seq: at,
                     item,
                     stub,
-                    item_type,
                     ..
-                } if *at == seq => Some(crate::client::answers::ChainItem {
-                    seq,
-                    item: item.clone(),
-                    stub: stub.clone(),
-                    item_type: *item_type,
-                    proof: None,
-                }),
+                } if *at == seq => Some((
+                    SignedOp::peek(item).unwrap(),
+                    pubky_dispatch_core::chain::ChainEnvelope::parse(&stub.envelope).unwrap(),
+                )),
                 _ => None,
             })
             .unwrap();
-    let envelope = pubky_dispatch_core::chain::ChainEnvelope::parse(&item.stub.envelope).unwrap();
     let mut tx = reader.tx().unwrap();
     let read = reader
-        .feed_record_write(&item, &envelope, envelope.server_time, &mut tx)
+        .feed_record_write(&op, None, &envelope, envelope.server_time, &mut tx)
         .await?;
     reader.commit(tx).await?;
     Ok(read)
