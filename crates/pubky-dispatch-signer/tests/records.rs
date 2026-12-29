@@ -1579,6 +1579,26 @@ async fn test_records_restore_removal_with_a_lapsed_app_that_never_joined() {
 }
 
 #[tokio::test]
+async fn test_records_restore_removal_with_a_lapsed_app_that_joined() {
+    // As above for an app that joined: the removal sends an expired certificate's app no part,
+    // whether or not it holds a record.
+    check_pending_removal(PendingRemoval::LapsedJoined).await;
+}
+
+#[tokio::test]
+async fn test_records_restore_removal_with_a_skipped_app_that_never_joined() {
+    // The removal gives an app no part when no registered protocol owns one of its scopes
+    // (design note, decision 2): it is repaired without one, but not without the part of the
+    // app whose scopes are owned.
+    check_pending_removal(PendingRemoval::SkippedUnjoined).await;
+}
+
+#[tokio::test]
+async fn test_records_restore_removal_with_a_skipped_app_that_joined() {
+    check_pending_removal(PendingRemoval::SkippedJoined).await;
+}
+
+#[tokio::test]
 async fn test_records_restore_removal_whose_backup_revokes_an_app_id_held_apart() {
     // The records hold apart an App ID a recovery couldn't refuse, and the backup this install
     // wrote revokes it too: the backup is still the records' own, and the removal is repaired.
@@ -1635,6 +1655,12 @@ enum PendingRemoval {
     UnjoinedSurvivor,
     /// As [`Self::UnjoinedSurvivor`], its certificate expired before the removal.
     LapsedUnjoined,
+    /// As [`Self::LapsedUnjoined`], for an app that joined.
+    LapsedJoined,
+    /// As [`Self::UnjoinedSurvivor`], a scope of the app owned by no registered protocol.
+    SkippedUnjoined,
+    /// As [`Self::SkippedUnjoined`], for an app that joined.
+    SkippedJoined,
     /// A departure, the records holding an App ID apart that the backup revokes.
     HeldApart,
 }
@@ -1643,23 +1669,45 @@ async fn check_pending_removal(case: PendingRemoval) {
     let revoked = case == PendingRemoval::Revocation;
     const DAY_MS: u64 = 86_400_000;
     let world = World::new();
-    let (mut signer, store) = world.enrolled().await;
+    let lapsed = matches!(
+        case,
+        PendingRemoval::LapsedUnjoined | PendingRemoval::LapsedJoined
+    );
+    let skipped = matches!(
+        case,
+        PendingRemoval::SkippedUnjoined | PendingRemoval::SkippedJoined
+    );
+    let joined = matches!(
+        case,
+        PendingRemoval::LapsedJoined | PendingRemoval::SkippedJoined
+    );
+    let store = Arc::new(MemoryStore::new());
+    let mut signer = notes_and_chat(&world, store.clone()).await;
     let install = signer.install_id();
-    let lapsed = case == PendingRemoval::LapsedUnjoined;
-    let unjoined = if lapsed || case == PendingRemoval::UnjoinedSurvivor {
+    // A third app, which stays too.
+    let third = if lapsed || skipped || case == PendingRemoval::UnjoinedSurvivor {
         let app = App::with_keys(
             AppKeys::from_secrets([7; 32], [8; 32]),
-            &["notes"],
+            if skipped { &["chat"] } else { &["notes"] },
             None,
             [11; 32],
         );
-        let review = signer.review(&app.request, &app.auth).unwrap();
-        let claim = signer.approve(review).await.unwrap();
-        signer.claim_delivered(&claim.request).await.unwrap();
+        if joined {
+            world.approve(&mut signer, &app).await;
+        } else {
+            let review = signer.review(&app.request, &app.auth).unwrap();
+            let claim = signer.approve(review).await.unwrap();
+            signer.claim_delivered(&claim.request).await.unwrap();
+        }
         Some(app)
     } else {
         None
     };
+    // From here on, and in the repair, no protocol owns `chat`.
+    drop(signer);
+    let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+        .await
+        .unwrap();
     // A certificate lasts 365 days: the ones issued halfway outlast the first app's.
     let step = if lapsed { 200 * DAY_MS } else { DAY_MS };
     if lapsed {
@@ -1789,20 +1837,20 @@ async fn check_pending_removal(case: PendingRemoval) {
         .find(|cert| cert.hash() == opened.cert)
         .unwrap();
     pubky_dispatch_core::records::check_bundle_keys(&opened, cert, &|s| s != "notes_tags").unwrap();
-    if let Some(unjoined) = unjoined {
-        let id = unjoined.keys.app_id_bytes();
+    if let Some(third) = third {
+        let id = third.keys.app_id_bytes();
         assert!(candidate.listed_cert(&id).is_some());
         assert_eq!(candidate.listed_cert(&id), predecessor.listed_cert(&id));
-        // It gets its part like the app that joined, unless its certificate had expired.
+        // It gets its part like `b`, unless the removal left it out.
         let parts = world.dispatch.bundle_parts_of(&id);
-        if lapsed {
+        if lapsed || skipped {
             assert!(parts.is_empty());
         } else {
             assert_eq!(parts.len(), 1);
             assert_eq!((parts[0].first_epoch, parts[0].last_epoch), (2, 2));
             let opened = parts[0]
                 .bundle
-                .open(&world.key.public(), &id, &unjoined.keys.bundle_secret())
+                .open(&world.key.public(), &id, &third.keys.bundle_secret())
                 .unwrap();
             assert_eq!(Some(opened.cert), candidate.listed_cert(&id));
         }

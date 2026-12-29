@@ -395,7 +395,6 @@ impl Signer {
         last: u64,
     ) -> Result<(Vec<Op>, Vec<Alert>)> {
         let certs = self.held_certs()?;
-        let now = dispatch_time;
         let keyed = keyed(&self.env.protocols);
         let mut ops = Vec::new();
         let mut alerts = Vec::new();
@@ -406,26 +405,26 @@ impl Signer {
             let Some(status) = statuses.iter().find(|s| s.app_id == listed.app_id) else {
                 continue;
             };
-            let cert = certs.iter().find(|c| c.hash() == listed.cert);
-            // The Dispatch shows no expiry for an app without a record: the listed
-            // certificate, the one it will join with, says it (Dispatch wire 7.4.12).
-            let expires_at = status.cert_expires_at.or(cert.map(AppCert::expires_at));
-            if !status.current || expires_at.is_some_and(|at| at <= now) {
+            if !status.current {
                 continue;
+            }
+            let cert = certs.iter().find(|c| c.hash() == listed.cert);
+            match no_part(&self.env.protocols, cert, status, dispatch_time) {
+                Some(NoPart::Expired) => continue,
+                Some(NoPart::Unowned(scopes)) => {
+                    alerts.push(Alert::RotationSkipped {
+                        app_id: listed.app_id,
+                        scopes,
+                    });
+                    continue;
+                }
+                None => {}
             }
             let Some(cert) = cert else {
                 return Err(SignerError::Records(RecordsFault::Invariant(
                     "a listed certificate isn't held",
                 )));
             };
-            let unowned = self.env.protocols.unowned(cert.scopes());
-            if !unowned.is_empty() {
-                alerts.push(Alert::RotationSkipped {
-                    app_id: listed.app_id,
-                    scopes: unowned,
-                });
-                continue;
-            }
             let (held, stored) = listed_bundle_ranges(&self.state.bundle_parts, listed, status);
             let first =
                 incremental_first_epoch(held, &stored, status.full_bundle_requested.is_some());
@@ -1375,6 +1374,34 @@ pub(super) struct Answering<'a> {
 
 /// A batch operation, with the key bundle part it stores, if any.
 pub(super) type Op = (OpKind, Option<StoredPart>);
+
+/// Why a rotation gives a current app no part, on purpose.
+pub(super) enum NoPart {
+    /// The app's certificate has expired.
+    Expired,
+    /// These scopes of its certificate have no registered protocol, so their keys can't be
+    /// judged (design note, decision 2).
+    Unowned(Vec<String>),
+}
+
+/// Whether a rotation gives the app of `status` no part, `cert` being the certificate the
+/// newest version lists for it and `now` the Dispatch's signed time of `status`. The repair of
+/// an interrupted rotation asks the same, so that it wants no part the rotation left out.
+pub(super) fn no_part(
+    protocols: &Protocols,
+    cert: Option<&AppCert>,
+    status: &AppStatus,
+    now: u64,
+) -> Option<NoPart> {
+    // The Dispatch shows no expiry for an app without a record: the listed certificate, the
+    // one it will join with, says it (Dispatch wire 7.4.12).
+    let expires_at = status.cert_expires_at.or(cert.map(AppCert::expires_at));
+    if expires_at.is_some_and(|at| at <= now) {
+        return Some(NoPart::Expired);
+    }
+    let unowned = protocols.unowned(cert?.scopes());
+    (!unowned.is_empty()).then_some(NoPart::Unowned(unowned))
+}
 
 /// Match the signer's parts for the listed certificate with the ranges still at the
 /// service. If it stored parts for another certificate of this app, the cursor cannot

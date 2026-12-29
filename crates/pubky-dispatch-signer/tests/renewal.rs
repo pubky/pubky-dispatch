@@ -16,7 +16,7 @@ use pubky_dispatch_client::clock::Clock;
 
 use common::*;
 use pubky_dispatch_client::store::{Fault, FaultStore, MemoryStore, StateStore, WriteBatch};
-use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
+use pubky_dispatch_client::testing::Fault as DispatchFault;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::ops::OpKind;
@@ -676,38 +676,6 @@ async fn test_renewal_a_rotation_gives_apps_not_joined_yet_their_parts() {
     assert_eq!(ranges(), [(2, 2), (3, 3), (4, 4)]);
     let parts = opened(&world, &late);
     assert!((2..=4).all(|epoch| holds(&world, &parts, epoch, "notes")));
-}
-
-/// A second protocol, `chat`, with one keyed scope.
-struct Chat;
-
-impl Protocol for Chat {
-    fn name(&self) -> &str {
-        "chat"
-    }
-    fn scopes(&self) -> Vec<ScopeDef> {
-        vec![ScopeDef::keyed("chat")]
-    }
-    fn check_scopes(&self, _: &[&str]) -> Result<(), String> {
-        Ok(())
-    }
-    fn permissions(&self, _: &[&str]) -> Vec<Permission> {
-        Vec::new()
-    }
-}
-
-/// A signer for `world` on `store` whose protocols own `notes` and `chat`, enrolled.
-async fn notes_and_chat(world: &World, store: Arc<MemoryStore>) -> Signer {
-    let both = Protocols::new(vec![Arc::new(Notes), Arc::new(Chat)]).unwrap();
-    let mut signer = Signer::create(
-        world.env_with(store, both),
-        world.keyring(),
-        DISPATCH_ORIGIN,
-    )
-    .await
-    .unwrap();
-    signer.resume().await.unwrap();
-    signer
 }
 
 #[tokio::test]

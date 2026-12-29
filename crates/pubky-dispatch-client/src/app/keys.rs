@@ -350,21 +350,26 @@ impl App {
     /// their epoch current (Dispatch spec 3.2, 12.2 steps 2 and 3), so until then nothing else
     /// the service answers shows that there are any.
     ///
-    /// Only what the feed can't bring is taken. A part for another certificate than the one
-    /// presented is left alone: the feed brings the renewal, then its parts (Dispatch wire 3.8).
+    /// The parts are read as at any fetch, all of them, so an answer the app refuses as a whole
+    /// is refused here too. A part for a renewal is skipped: the feed brings the renewal, then
+    /// its parts (Dispatch wire 3.5 "Reading", 3.8).
     async fn take_keys_after_join(&mut self) -> Result<(), AppError> {
         let (identity, me) = (self.state.meta.identity, self.state.meta.app_id);
         let cert = self.state.cert.hash();
         let secret = self.state.keys.bundle_secret();
-        let mut parts = self.stored_key_parts().await?;
-        parts.retain(|part| {
-            let opened = part.bundle.open(&identity, &me, &secret);
-            opened.is_ok_and(|contents| contents.cert == cert)
-        });
+        let parts = self.stored_key_parts().await?;
         // A part goes no further than the epoch after the document's it is read with (Dispatch
         // wire 3.5), and the feed doesn't bring the versions delivered before the registration.
+        // It does bring a renewal's version, so only a part for the certificate presented has
+        // the document read here.
         let next = self.state.own_doc.data_epoch().saturating_add(1);
-        if parts.iter().any(|part| part.last_epoch > next) {
+        let ahead = parts.iter().any(|part| {
+            part.last_epoch > next && {
+                let opened = part.bundle.open(&identity, &me, &secret);
+                opened.is_ok_and(|contents| contents.cert == cert)
+            }
+        });
+        if ahead {
             let doc = self.read_own_directory().await?.directory.identity;
             if doc.generation() == self.state.meta.generation && doc.listed_cert(&me) == Some(cert)
             {

@@ -54,6 +54,7 @@ use super::{Signer, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
 use crate::key::{BackupView, IdentityKeyring};
+use crate::protocol::Protocols;
 use crate::state::{
     self, BackedUp, DeliverStep, Flow, Newest, RenewBatch, Revoking, Service, SignerState, TakenAt,
 };
@@ -540,6 +541,7 @@ impl Rotation {
 /// A correction sends no keys, so only its document is checked (Dispatch spec 3.2, 3.5, 12.2,
 /// 12.3, wire 7.4.12).
 fn confirm_rotation(
+    protocols: &Protocols,
     state: &SignerState,
     backup: &BackupView,
     successor: &IdentityDoc,
@@ -703,7 +705,7 @@ fn confirm_rotation(
         }
         // Approval lists the app before it joins: the service has never taken a record of it
         // (wire 7.4.12). The rotation gives it its part like the others (spec 3.2, 12.2 step
-        // 2), but none once the certificate it would join with has expired.
+        // 2).
         if status.record_cert.is_none() {
             if status.record_at.is_some()
                 || status.last_seen.is_some()
@@ -712,15 +714,12 @@ fn confirm_rotation(
             {
                 return Err(Refusal::FlowInProgress.into());
             }
-            if backup
-                .certs
-                .iter()
-                .any(|c| c.hash() == listed.cert && c.expires_at() <= answer.server_time)
-            {
-                continue;
-            }
         } else if status.record_cert != Some(listed.cert) {
             return Err(Refusal::FlowInProgress.into());
+        }
+        let cert = backup.certs.iter().find(|c| c.hash() == listed.cert);
+        if super::renewal::no_part(protocols, cert, status, answer.server_time).is_some() {
+            continue;
         }
         let (held, mut parts) =
             super::renewal::listed_bundle_ranges(&state.bundle_parts, listed, status);
@@ -1089,7 +1088,8 @@ impl Signer {
             if newest.prev != view.prev || !epoch_kept {
                 return Err(Refusal::FlowInProgress.into());
             }
-            confirm_rotation(state, &view, &successor, batches, *sent, &answer)?;
+            let protocols = &self.env.protocols;
+            confirm_rotation(protocols, state, &view, &successor, batches, *sent, &answer)?;
         }
         let (_, verified) = self
             .check_restore(&view, answer.identity.as_ref(), Some(&local), None)

@@ -1350,11 +1350,12 @@ async fn test_join_during_a_rotation_reads_its_part_before_the_version() {
     }
 }
 
-/// The signer renews the certificate of an app that registered and hasn't read yet, and the
-/// data epoch rose since its approval: with a rotation before it joined, or with the renewal,
-/// as when that takes a scope away (Dispatch spec 3.2, 12.2). The parts stored are for the
-/// renewed certificate then. The app leaves them and its feed goes on, which brings the
-/// renewal and its parts; one its protocols refuse costs the later reads nothing.
+/// The signer renews the certificate of an app that registered and hasn't read yet. The data
+/// epoch rose since its approval, with a rotation before it joined and once more with a
+/// renewal that changes its scopes (Dispatch spec 3.2, 12.2). The parts stored are for the
+/// renewed certificate then. The app leaves them, however far they go, and its feed goes on,
+/// which brings the renewal and its parts; one its protocols refuse costs the later reads
+/// nothing.
 #[tokio::test]
 async fn test_join_before_a_renewal_leaves_its_parts_to_the_feed() {
     let (same, reduced) = (["sample-a", "sample-b"], ["sample-a"]);
@@ -1383,10 +1384,8 @@ async fn test_join_before_a_renewal_leaves_its_parts_to_the_feed() {
         let request = w.approve(&app_keys("wallet"), &same);
         let cert = approved_cert(&request);
         let me = cert.app_id();
-        if scopes == same {
-            store_parts(&w, me, &cert, 2, 2);
-            w.next_doc(|body| body.data_epoch = 2);
-        }
+        store_parts(&w, me, &cert, 2, 2);
+        w.next_doc(|body| body.data_epoch = 2);
         let mut app = App::join(env, protocol, World::config(), request)
             .await
             .unwrap();
@@ -1398,9 +1397,10 @@ async fn test_join_before_a_renewal_leaves_its_parts_to_the_feed() {
                 cert: renewed.signed().clone(),
             })
             .unwrap();
-        store_parts(&w, me, &renewed, 1, 2);
+        let epoch = if scopes == same { 2 } else { 3 };
+        store_parts(&w, me, &renewed, 1, epoch);
         w.next_doc(|body| {
-            body.data_epoch = 2;
+            body.data_epoch = epoch;
             list_renewal(body, &cert, &renewed, None);
         });
         let from = transport.requests().len();
@@ -1415,16 +1415,88 @@ async fn test_join_before_a_renewal_leaves_its_parts_to_the_feed() {
             continue;
         }
         assert_eq!(app.cert().hash(), renewed.hash(), "{case}");
-        assert_eq!(app.keys_through(), 2, "{case}");
-        assert!(app.scope_key(2, "sample-a").is_some(), "{case}");
+        assert_eq!(app.keys_through(), epoch, "{case}");
+        assert!(app.scope_key(epoch, "sample-a").is_some(), "{case}");
         if !collections {
             let pages = first.iter().filter(|line| line.ends_with("/feed")).count();
             assert_eq!(pages, 1, "{case}: {first:?}");
             assert_eq!(key_requests(&first, "POST"), 0, "{case}: {first:?}");
+            let directory = first.iter().any(|line| line.ends_with("/directory"));
+            assert!(!directory, "{case}: {first:?}");
         }
         let (seq, _) = w.note(me, "after the renewal");
         app.receive_known(None).await.unwrap();
         assert!(app.cursor().seq >= seq, "{case}");
+    }
+}
+
+/// The first read's answer holds a part for a renewal beside the one for the certificate
+/// presented, as when the renewal's delivery was cut short. The app judges the whole answer
+/// (Dispatch wire 3.5 "Reading"): it takes none of it when any two parts overlap or are out of
+/// order, alerts the user of another naming key, and otherwise takes its own part.
+#[tokio::test]
+async fn test_join_judges_every_part_of_the_first_answer() {
+    use pubky_dispatch_core::ident::NamingKey;
+    use pubky_dispatch_core::records::{KeyBundle, KeyBundleContents};
+    // The parts in the answer's order, each for the renewal or not, with its epochs; whether
+    // the renewal's names another naming key; and whether the app takes its own part.
+    for (case, parts, other_naming, takes) in [
+        ("in order", [(true, 1, 1), (false, 2, 3)], false, true),
+        ("naming key", [(true, 1, 1), (false, 2, 3)], true, true),
+        ("overlapping", [(true, 1, 2), (false, 2, 3)], false, false),
+        ("out of order", [(false, 3, 3), (true, 2, 2)], false, false),
+    ] {
+        let w = World::new();
+        let transport = w.dispatch.transport();
+        let env = w.signer.env_with(
+            Arc::new(MemoryStore::new()),
+            Arc::clone(&transport) as Arc<dyn crate::transport::Transport>,
+        );
+        let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+        let cert = approved_cert(&request);
+        let me = cert.app_id();
+        for epoch in [2, 3] {
+            store_parts(&w, me, &cert, epoch, epoch);
+            w.next_doc(|body| body.data_epoch = epoch);
+        }
+        let protocol: ProtocolSet = Arc::new(SampleProtocol::default()).into();
+        let mut app = App::join(env, protocol, World::config(), request)
+            .await
+            .unwrap();
+        let now = w.clock.now_ms() + 1_000;
+        let renewed = cert_for(&w.alice, &app_keys("wallet"), now, &["sample-a"]);
+        let has_keys = |scope: &str| SampleProtocol::default().has_keys(scope);
+        let bundles: Vec<_> = parts
+            .iter()
+            .map(|(renewal, first, last)| {
+                let cert = if *renewal { &renewed } else { &cert };
+                let mut contents =
+                    KeyBundleContents::derive(&w.alice, cert, *first, *last, &has_keys).unwrap();
+                if *renewal && other_naming {
+                    contents.naming_key = NamingKey::from_bytes([9; 32]);
+                }
+                let bundle = KeyBundle::seal(&w.alice, cert, &contents).unwrap();
+                serde_json::json!({
+                    "bundle": bundle, "seq": 1, "first_epoch": first, "last_epoch": last,
+                })
+            })
+            .collect();
+        w.dispatch.fail_next(crate::testing::Fault::Replace {
+            path: "/keys".into(),
+            member: "bundles".into(),
+            value: bundles.into(),
+        });
+        let from = transport.requests().len();
+        let report = app.receive_known(None).await.unwrap();
+        let sent = requests_since(&transport, from);
+        assert_eq!(key_requests(&sent, "GET"), 1, "{case}: {sent:?}");
+        assert_eq!(app.scope_key(3, "sample-a").is_some(), takes, "{case}");
+        let alerts =
+            |event: &AppEvent| matches!(event, AppEvent::BundlePartSkipped { alert, .. } if *alert);
+        assert_eq!(has(&report.events, alerts), other_naming, "{case}");
+        // Without the keys it asks the signer for all of them.
+        let asked = key_requests(&sent, "POST");
+        assert_eq!(asked, usize::from(!takes), "{case}: {sent:?}");
     }
 }
 
