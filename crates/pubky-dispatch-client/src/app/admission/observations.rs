@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::super::list_settlement::{EFFECT_CUTOFF, order_key};
 use super::super::state::{Reader, SCHEMA_VERSION, Tx};
-use super::super::{AppError, AppState, FeedPosition, feed};
+use super::super::{AppError, AppState, FeedPosition};
 use super::LIST_POSITION;
 use crate::error::StoreError;
 
@@ -274,7 +274,9 @@ impl SavedPeers {
                 .await?
                 .into_iter()
                 .filter(|(_, pos)| {
-                    feed::received_order(state, cursor, *pos).is_none_or(|order| order.is_lt())
+                    state
+                        .received_order(cursor, *pos)
+                        .is_none_or(|order| order.is_lt())
                 })
                 .collect(),
             left_out: crate::app::ListsLeftOut::Nothing,
