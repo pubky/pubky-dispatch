@@ -351,7 +351,7 @@ impl OpBatch {
     ///
     /// Call it once for each key when a batch does several things that the protocol tracks
     /// apart: the ID is saved at all of them or at none. With one key in use, the batch is
-    /// refused and nothing is saved. A key named twice is a usage error.
+    /// refused and nothing is saved. A vacant key named twice is a usage error.
     ///
     /// The protocol owns the markers. It can remove them with applied-only
     /// [`Self::local`] writes and inspect them after an interrupted submission.

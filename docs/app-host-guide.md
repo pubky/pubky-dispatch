@@ -636,7 +636,7 @@ If a resend or missed-entries callback fails, its owner waits while other protoc
 
 ### Queued sends
 
-Use `queued_messages(protocol)` to inspect outstanding copies, including messages in saved batches. A message hold, a recipient hold or the owning protocol's `may_send` can delay delivery. Decide in `may_send` using the signed bytes, origin, resend flag, committed local state and current certificate. Returning an error leaves the message queued for another try. To find the messages to a recipient or of a kind, use `owed_messages(protocol)`: it lists the same messages in the same order, without their holds and without asking `may_send`, and its cost doesn't grow by a read for each message.
+Use `queued_messages(protocol)` to inspect outstanding copies, including messages in saved batches. A message hold, a recipient hold or the owning protocol's `may_send` can delay delivery. Decide in `may_send` using the signed bytes, origin, resend flag, committed local state and current certificate. Returning an error leaves the message queued for another try. To find the messages to a recipient or of a kind, use `owed_messages(protocol)`: it lists the same messages in the same order, without their holds and without asking `may_send`. It reads the outbox as a whole, with every body, and only the messages that saved batches hold on their own.
 
 ### Local state and duties
 

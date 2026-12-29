@@ -2437,8 +2437,9 @@ impl App {
 
     /// The messages [`App::queued_messages`] lists, in the same order, each only as what it is
     /// addressed as: for a caller that looks for the messages to a recipient or of a kind.
-    /// For a message in the outbox nothing is read on its own, neither its holds nor its sent
-    /// copy, and no protocol is asked, so with many of them this costs far less. The
+    /// The outbox is read as a whole, with every body, but for a message in it neither its holds
+    /// nor its sent copy is read, and no protocol is asked, so with many of them this costs far
+    /// less. A message that a saved batch holds is still read on its own, as there. The
     /// per-message calls check a message's sent copy before they act on it.
     ///
     /// This reads local state only, as there.
