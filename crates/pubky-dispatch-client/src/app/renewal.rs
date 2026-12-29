@@ -26,7 +26,7 @@ use serde_json::{Map, Value};
 
 use super::events::{AppEvent, Duty, RecordBaseCause};
 use super::next_body::{CertBody, NextBody};
-use super::own_record::{RecordExpiries, RecordExpiry};
+use super::own_record::{RecordExpiries, RecordExpiry, RenewalBase};
 use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
 use super::state::{PendingRecord, Tx, UnreadEntry, key};
 use super::{App, AppError, Publication, Refusal};
@@ -154,26 +154,13 @@ impl App {
             self.refuse_cert(&renewal, refusal).await?;
             return Ok(false);
         }
-        // After a restore nothing is built for it before the read's check. On a base a read
-        // left unread nothing is built either, but for a record under a renewal the app
-        // refused: what it holds is read, only its certificate isn't one the app can
-        // present, so the record for this renewal is built over it, which settles the
-        // base at the next read. Any other cause waits for the read that settles it.
-        if self.restore_read_due() {
-            return Ok(false);
-        }
-        // Nor after a load before its base is resolved: the next record builds on the record
-        // the Dispatch holds, which isn't read yet (Dispatch spec 4.2, "The base after a
-        // load"); it is taken once that answer is ([`App::base_after_load_taken`]).
-        if self.load_read_due() {
-            return Ok(false);
-        }
-        let over = match self.base_unread_now() {
-            None => None,
+        let over = match self.record_base().renewal() {
+            RenewalBase::Wait => return Ok(false),
+            RenewalBase::Held => None,
             // A record under a renewal of the certificate presented, with its keys, holds
             // the app's own content: one its protocols refuse, or one they accept now and
             // no longer listed. This renewal's record is built over it.
-            Some(RecordBaseCause::CertificateRefused | RecordBaseCause::OtherCertificate) => {
+            RenewalBase::CheckShown => {
                 // Boxed, as in `App::take_directory_cert`.
                 match Box::pin(self.shown_record()).await? {
                     Some(shown) if builds_over(&self.state.cert, &shown, &renewal) => {
@@ -182,7 +169,6 @@ impl App {
                     _ => return Ok(false),
                 }
             }
-            Some(RecordBaseCause::EntryUnverified) => return Ok(false),
         };
         // Another device may have taken it first: its record is built on, not over.
         let later = match self.state.device.multi_device {
@@ -268,8 +254,7 @@ impl App {
         // Built on the record held only on a base known; over a later record, that record
         // is the base.
         if over.is_none() {
-            self.record_base_known()?;
-            self.load_base_known()?;
+            self.record_base().for_signature()?;
         }
         let asks = self.record_expiries().await?;
         let edits = self.record_members().await?;
@@ -1388,29 +1373,6 @@ impl App {
         Ok(())
     }
 
-    /// Whether the base a record of the app builds on is still to be read, after a restore
-    /// or a load, or was left unread: each directory answer then settles it again
-    /// ([`App::settle_base`]).
-    pub(crate) fn base_unsettled(&self) -> bool {
-        self.restore_base_unsettled() || self.load_read_due()
-    }
-
-    /// [`App::base_unsettled`] for a restore's first read or a cause a read left: each read
-    /// reads the entry again while it holds.
-    pub(crate) fn restore_base_unsettled(&self) -> bool {
-        self.state
-            .restore
-            .as_ref()
-            .is_some_and(|restore| !restore.key_checked)
-            || self.state.base_unread.is_some()
-    }
-
-    /// Whether a restore's first read is still to come. One that read an entry that doesn't
-    /// verify is over, though it compares the receive key only once that verifies.
-    pub(super) fn restore_read_due(&self) -> bool {
-        self.state.base_unread.is_none() && self.restore_base_unsettled()
-    }
-
     /// Whether the backup of a restore may hold an earlier certificate than the own
     /// `identity.json` lists. The app presents none to a counterparty until it knows (Dispatch
     /// spec 12.4 "Certificate"): from the restore's first read, which takes the listed one, or
@@ -1422,13 +1384,6 @@ impl App {
             read.version == self.state.own_doc.version() && self.holds_listed_cert()
         };
         self.restore_read_due() && !self.identity_confirmed.as_ref().is_some_and(confirmed)
-    }
-
-    /// Whether the base after a load is still to be read: no directory answer this run took
-    /// the app's entry, and no restore's own first read is due, whose rule holds instead
-    /// ([`App::record_base_known`]).
-    pub(crate) fn load_read_due(&self) -> bool {
-        !self.base_read && !self.restore_read_due()
     }
 
     /// After a restore, settle from a directory answer whether the record the Dispatch holds
