@@ -211,7 +211,6 @@ impl ChainView {
     fn observe_head(&mut self, head: SignedHead, at: Option<u64>) -> Result<(), AppError> {
         self.verifier.head(head).map_err(rollback)?;
         let newest = self.newest.map(|newest| newest.seq);
-        self.answered_behind |= newest.is_some_and(|newest| newest > head.seq);
         let after_newest = self
             .newest_at
             .filter(|_| newest.is_some_and(|newest| newest < head.seq));
@@ -264,8 +263,7 @@ impl ChainView {
     /// for one; at [`HELD_MARKS`] the earliest may have gone, so that counts too. A proof the
     /// chain covers counts whatever hash it names, since not every position has one to compare:
     /// a write made since the page came lies past it, and one from before, sent again, costs
-    /// one more page. So does a head older than the newest one seen, which no service shows
-    /// that kept its chain, except in an answer that was overtaken.
+    /// one more page.
     pub(crate) fn may_contradict(&self, through: u64) -> bool {
         self.answered_behind
             || self.held.len() >= HELD_MARKS
@@ -774,22 +772,6 @@ mod tests {
         view.observe_head(head(&tips[bound as usize + 2]), None)
             .unwrap();
         assert!(view.may_contradict(2));
-    }
-
-    #[test]
-    fn test_chain_view_older_head_may_contradict_a_page_it_lies_past() {
-        let (stubs, tips) = chain(6);
-        let mut view = ChainView::from_start(1);
-        let first = page(&stubs[..2], 0, head(&tips[5]), true);
-        view.feed_page(&first, 0, false).unwrap();
-        view.observe_head(head(&tips[6]), None).unwrap();
-        assert!(!view.may_contradict(2));
-        view.observe_head(head(&tips[4]), None).unwrap();
-        assert!(view.may_contradict(2));
-        // The next page is checked against every head, so nothing is left to ask for.
-        let second = page(&stubs[2..], 2, head(&tips[6]), false);
-        view.feed_page(&second, 2, false).unwrap();
-        assert!(!view.may_contradict(6));
     }
 
     #[test]

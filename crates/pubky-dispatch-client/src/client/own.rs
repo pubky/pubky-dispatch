@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::NoticeReason;
 use serde::{Deserialize, Serialize};
 
-use super::OwnAnswer;
+use super::{CallError, CheckedResponse, OwnAnswer};
 
 /// A recovery notice verified by this app (Dispatch spec 12.6, Dispatch wire 7.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,10 @@ struct Ordered {
     notice: Option<(u64, RecoveryNotice)>,
     rollback: bool,
     pending: VecDeque<Decision>,
+    /// The `seq` and chain hash of the newest head an answer carried.
+    newest: Option<(u64, [u8; 32])>,
+    /// See [`OwnReads::heads_back`].
+    heads_back: u64,
 }
 
 impl OwnReads {
@@ -62,6 +67,8 @@ impl OwnReads {
                 notice: notice.map(|notice| (0, notice)),
                 rollback: false,
                 pending: VecDeque::new(),
+                newest: None,
+                heads_back: 0,
             }),
         }
     }
@@ -136,6 +143,34 @@ impl OwnReads {
     /// Only the state owner consumes changes, after its commit has been confirmed.
     pub(crate) fn committed(&self) {
         self.state().pending.pop_front();
+    }
+
+    /// Note the head a `checked` answer carried, a refusal too.
+    pub(crate) fn note_answer_head(&self, checked: &Result<CheckedResponse, CallError>) {
+        let head = match checked {
+            Ok(answer) => answer.head.as_ref(),
+            Err(refused) => refused.head.as_deref(),
+        };
+        if let Some(head) = head.filter(|head| head.generation == self.generation) {
+            self.note_head(head);
+        }
+    }
+
+    fn note_head(&self, head: &SignedHead) {
+        let mut s = self.state();
+        let head = (head.seq, head.chain_hash);
+        match s.newest {
+            Some(newest) if head.0 < newest.0 || (head.0 == newest.0 && head != newest) => {
+                s.heads_back += 1;
+            }
+            _ => s.newest = Some(head),
+        }
+    }
+
+    /// How many answers so far carried a head older than the newest one, or another one at its
+    /// `seq`. No service that kept its chain shows one, except in an answer that was overtaken.
+    pub(crate) fn heads_back(&self) -> u64 {
+        self.state().heads_back
     }
 
     pub(crate) fn observe(&self, order: u64, answer: OwnAnswer, observed_ms: u64) {
@@ -307,5 +342,23 @@ mod tests {
         assert!(!reads.rollback());
         assert!(reads.notice().is_none());
         assert!(decisions(&reads).is_empty());
+    }
+
+    /// A later one counts from the newest seen, also after one that went back.
+    #[test]
+    fn test_own_reads_count_each_head_that_isnt_the_newest_seen_or_a_later_one() {
+        let reads = OwnReads::new(1, None);
+        let mut back = Vec::new();
+        for (seq, chain_hash) in [(5, 0), (5, 0), (7, 0), (6, 0), (7, 0), (7, 1), (8, 1)] {
+            reads.note_head(&SignedHead {
+                chain_version: 1,
+                generation: 1,
+                seq,
+                chain_hash: [chain_hash; 32],
+                sig: [0; 64],
+            });
+            back.push(reads.heads_back());
+        }
+        assert_eq!(back, [0, 0, 0, 1, 1, 2, 2]);
     }
 }

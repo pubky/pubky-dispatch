@@ -338,8 +338,16 @@ async fn test_rest_of_a_page_an_own_write_contradicts_is_a_rollback_before_its_n
 async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_rollback() {
     // The page ends with a chain item and brings a checkpoint there: the app keeps no chain hash
     // to compare before it. The service goes back, and the app sees it at its own write, which
-    // gets a position between two items of the page, or only at the head of what it reads.
-    for writes in [true, false] {
+    // gets a position between two items of the page, or only at the head of another answer: a
+    // refusal, a list, or one to a read beside the app's own.
+    for seen_at in [
+        "write",
+        "missing record",
+        "connect requests",
+        "peek",
+        "wait",
+        "display read",
+    ] {
         let s = Setup::new(false);
         let mut app = joined(&s).await;
         let notes = [s.note(app.app_id()), s.note(app.app_id())];
@@ -353,18 +361,36 @@ async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_roll
         assert_eq!(received(&cut(&mut app).await.events), notes[..1]);
         s.w.dispatch.roll_back_to(notes[0]);
         s.w.dispatch.lock().checkpoint = None;
-        if writes {
-            let batch = OpBatch::new().op(OpKind::DenyPut { pubky: [9; 32] });
-            app.submit_batch(batch).await.unwrap();
-        } else {
-            let target = RecordTarget::new(items(), b"none");
-            let _ = app.read_record(&target).await.unwrap();
+        match seen_at {
+            "write" => {
+                let batch = OpBatch::new().op(OpKind::DenyPut { pubky: [9; 32] });
+                app.submit_batch(batch).await.unwrap();
+            }
+            "missing record" => {
+                let target = RecordTarget::new(items(), b"none");
+                assert!(app.read_record(&target).await.unwrap().is_none());
+            }
+            "connect requests" => {
+                app.connect_requests().await.unwrap();
+            }
+            "peek" => {
+                let _ = app.peek().await;
+            }
+            "wait" => {
+                app.feed_wait(1).wait().await;
+            }
+            _ => {
+                let read = app.begin_display_read().await.unwrap();
+                let response = s.w.env().transport.send(read.request()).await.unwrap();
+                let receipt = read.receipt(Some(response), s.w.clock.now_ms());
+                assert!(app.finish_display_read(&receipt).await.unwrap());
+            }
         }
         assert!(app.alarm().is_none());
         let error = app.receive(None).await.unwrap_err();
         let rollback = matches!(error, AppError::Alarm(Alarm::Rollback { .. }));
-        assert!(rollback, "writes {writes}: {error:?}");
-        assert_eq!(handed(&s), notes[..1], "writes {writes}");
+        assert!(rollback, "{seen_at}: {error:?}");
+        assert_eq!(handed(&s), notes[..1], "{seen_at}");
     }
 }
 

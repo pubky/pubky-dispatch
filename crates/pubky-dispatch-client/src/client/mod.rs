@@ -377,7 +377,8 @@ pub fn check_response(
     check_response_with_head(service_key, account, sent, response).map_err(ClientError::from)
 }
 
-fn check_response_with_head(
+/// [`check_response`], with the head a refusal carried.
+pub(crate) fn check_response_with_head(
     service_key: &[u8; 32],
     account: &[u8; 32],
     sent: &SentRequest,
@@ -1619,8 +1620,11 @@ impl DispatchClient {
                 times.own = observation;
                 times.refused_at = refused_at;
             }
-            if let (Some((reads, order)), Some(answer)) = (ordered, observation) {
-                reads.observe(order.order, answer, self.clock.now_ms());
+            if let Some((reads, order)) = ordered {
+                reads.note_answer_head(&checked);
+                if let Some(answer) = observation {
+                    reads.observe(order.order, answer, self.clock.now_ms());
+                }
             }
         }
         self.note_server_time(
