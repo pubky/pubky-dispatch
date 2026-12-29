@@ -466,72 +466,144 @@ async fn test_http_1_request_at_its_limit_leaves_the_unused_connections() {
     assert_eq!(server.connections(), 4);
 }
 
-/// Sends one request to a server that reads it, ends it with the HTTP/2 frame `with`, and is gone.
-async fn ended_with(with: &'static [u8]) -> TransportError {
+const REFUSED_STREAM: &[u8] = &[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7];
+const GOAWAY_BEFORE_IT: &[u8] = &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+/// `:status: 204` with the end of the stream.
+const ANSWERED: &[u8] = &[0, 0, 1, 1, 5, 0, 0, 0, 1, 0x89];
+
+/// Sends one request, a `POST` with a body or another `method` without one, to a server that reads
+/// it on one connection after another, ends each with the next of `frames` after `pause`, and is
+/// gone. Returns the answer and how often the server read the request.
+async fn ended_with(
+    method: &str,
+    frames: &[&[u8]],
+    pause: Duration,
+    limit_ms: u64,
+) -> (Result<Response, TransportError>, usize) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
+    let sent = if method == "POST" {
+        b"signed bytes".to_vec()
+    } else {
+        Vec::new()
+    };
     let request = Request {
-        method: "POST".into(),
+        method: method.into(),
         origin: format!("https://localhost:{port}"),
         path_and_query: "/v1/x/ops".into(),
         headers: Vec::new(),
-        body: b"signed bytes".to_vec(),
-        timeout: TimeoutClass::Bulk,
+        body: sent.clone(),
+        timeout: TimeoutClass::Ordinary,
     };
-    let serve = async move {
-        let (socket, _) = listener.accept().await.unwrap();
-        let mut tls = tls_server(BOTH).accept(socket).await.unwrap();
-        // The client's preface, then its frames: nine bytes with the length first and the type
-        // fourth, and the payload. Type 0 is the body.
-        let mut read = vec![0; 24];
-        tls.read_exact(&mut read).await.unwrap();
-        tls.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
-        let mut frame = [0; 9];
-        loop {
-            tls.read_exact(&mut frame).await.unwrap();
-            let length = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]);
-            read.resize(length as usize, 0);
+    let mut listener = Some(listener);
+    let reads = std::cell::Cell::new(0);
+    let serve = async {
+        for (at, with) in frames.iter().enumerate() {
+            let (socket, _) = listener.as_ref().unwrap().accept().await.unwrap();
+            let mut tls = tls_server(BOTH).accept(socket).await.unwrap();
+            // The client's preface, then its frames: nine bytes with the length first, the type
+            // fourth and the flags fifth, and the payload. Type 0 is the body, 1 the head, and the
+            // last of them has flag 1.
+            let mut read = vec![0; 24];
+            let mut body = Vec::new();
             tls.read_exact(&mut read).await.unwrap();
-            if frame[3] == 0 {
-                break;
+            tls.write_all(&[0, 0, 0, 4, 0, 0, 0, 0, 0]).await.unwrap();
+            let mut frame = [0; 9];
+            loop {
+                tls.read_exact(&mut frame).await.unwrap();
+                let length = u32::from_be_bytes([0, frame[0], frame[1], frame[2]]);
+                read.resize(length as usize, 0);
+                tls.read_exact(&mut read).await.unwrap();
+                if frame[3] == 0 {
+                    body.extend_from_slice(&read);
+                }
+                if frame[3] <= 1 && frame[4] & 1 == 1 {
+                    break;
+                }
             }
+            assert_eq!(body, sent);
+            reads.set(reads.get() + 1);
+            if at + 1 == frames.len() {
+                // Sent once more, the request would find no server.
+                listener = None;
+            }
+            tokio::time::sleep(pause).await;
+            tls.write_all(with).await.unwrap();
+            let _ = tls.shutdown().await;
+            let _ = tls.read(&mut frame).await;
         }
-        assert_eq!(read, b"signed bytes");
-        // Sent a second time, the request would find no server.
-        drop(listener);
-        tls.write_all(with).await.unwrap();
-        let _ = tls.shutdown().await;
-        let _ = tls.read(&mut frame).await;
+        std::future::pending().await
     };
-    let http = transport(HttpConfig::default());
-    let (answer, ()) = tokio::join!(http.send(request), serve);
-    answer.unwrap_err()
+    let http = transport(HttpConfig {
+        request_timeout_ms: limit_ms,
+        ..HttpConfig::default()
+    });
+    let answer = tokio::select! {
+        answer = http.send(request) => answer,
+        () = serve => unreachable!(),
+    };
+    (answer, reads.get())
 }
 
-/// The server had the request, so none of these may read as never sent, whatever the server says
-/// it did with it. A batch would be signed anew then and could apply twice (Dispatch wire 2.1).
+/// A request whose stream the server refused is sent again with the same bytes, and so is a read
+/// that met the server's end of the connection. At most twice, and within one limit.
 #[tokio::test]
-async fn test_http_2_request_the_server_read_is_never_reported_as_unsent() {
-    let mut unsent = Vec::new();
-    for (what, with) in [
-        ("the connection ends", [].as_slice()),
+async fn test_http_2_request_the_server_did_not_read_is_sent_again() {
+    for (method, frames) in [
+        ("POST", [REFUSED_STREAM, ANSWERED].as_slice()),
+        ("GET", &[GOAWAY_BEFORE_IT, GOAWAY_BEFORE_IT, ANSWERED]),
+    ] {
+        let (answer, reads) = ended_with(method, frames, Duration::ZERO, 10_000).await;
+        assert_eq!(answer.unwrap().status, 204);
+        assert_eq!(reads, frames.len());
+    }
+    let refused = [REFUSED_STREAM; 4];
+    let (answer, reads) = ended_with("POST", &refused, Duration::ZERO, 10_000).await;
+    assert!(
+        matches!(answer, Err(TransportError::Other(_))),
+        "{answer:?}"
+    );
+    assert_eq!(reads, 3);
+    // The second answer comes within a limit of its own, but not within the one of both.
+    let slow = Duration::from_secs(1);
+    let (answer, reads) = ended_with("POST", &[REFUSED_STREAM, ANSWERED], slow, 1_500).await;
+    assert!(matches!(answer, Err(TransportError::Timeout)), "{answer:?}");
+    assert_eq!(reads, 2);
+}
+
+/// After any other end the server may have carried the request out, and a second one could apply
+/// again. For a write that includes the end of the connection without an error, which hyper can
+/// report for a request that was read, above all for one without a body: it arrives whole at once.
+#[tokio::test]
+async fn test_http_2_request_the_server_may_have_read_is_sent_once() {
+    for (what, method, with) in [
+        ("the connection ends", "POST", [].as_slice()),
+        ("GOAWAY before a write", "DELETE", GOAWAY_BEFORE_IT),
         (
-            "RST_STREAM with REFUSED_STREAM",
-            &[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 7],
-        ),
-        (
-            "GOAWAY before the request, without an error",
-            &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-        ),
-        (
-            "GOAWAY after the request, without an error",
-            &[0, 0, 8, 7, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+            "RST_STREAM with INTERNAL_ERROR",
+            "POST",
+            &[0, 0, 4, 3, 0, 0, 0, 0, 1, 0, 0, 0, 2],
         ),
     ] {
-        let error = ended_with(with).await;
-        if !matches!(error, TransportError::Other(_)) {
-            unsent.push(format!("{what}: {error:?}"));
-        }
+        let (answer, reads) = ended_with(method, &[with, ANSWERED], Duration::ZERO, 10_000).await;
+        assert!(
+            matches!(answer, Err(TransportError::Other(_))),
+            "{what}: {answer:?}"
+        );
+        assert_eq!(reads, 1, "{what}");
     }
-    assert_eq!(unsent, Vec::<String>::new());
+}
+
+/// The server had the request, so neither of these may read as never sent when no second connection
+/// can be made, whatever the server says it did with it. A batch would be signed anew then and could
+/// apply twice (Dispatch wire 2.1).
+#[tokio::test]
+async fn test_http_2_request_the_server_read_is_never_reported_as_unsent() {
+    for (method, with) in [("POST", REFUSED_STREAM), ("GET", GOAWAY_BEFORE_IT)] {
+        let (answer, _) = ended_with(method, &[with], Duration::ZERO, 10_000).await;
+        assert!(
+            matches!(answer, Err(TransportError::Other(_))),
+            "{answer:?}"
+        );
+    }
 }

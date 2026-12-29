@@ -214,10 +214,12 @@ pub trait Transport: Send + Sync {
     /// Send one request and return its response, whatever its status.
     ///
     /// Dropping the future gives the request up: nothing waits for its answer any more, and its
-    /// connection or its part of one is freed. It doesn't take the request back, which may have
-    /// arrived or arrive later, as after [`TransportError::Timeout`]. The app gives up a request to
-    /// one person's server that way for others that wait, and asks these at once. A transport that
-    /// hands its requests to a task or a component of the host passes the end on.
+    /// connection or its part of one is freed; a request that still waits for an HTTP/2 server to
+    /// allow it a stream is kept until it does or the connection ends. It doesn't take the request
+    /// back, which may have arrived or arrive later, as after [`TransportError::Timeout`]. The app
+    /// gives up a request to one person's server that way for others that wait, and asks these at
+    /// once. A transport that hands its requests to a task or a component of the host passes the
+    /// end on.
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>>;
 
     /// [`Transport::send`] for a request to the account of another person than the one who asks,

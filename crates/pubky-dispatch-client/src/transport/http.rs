@@ -77,6 +77,9 @@ impl Default for HttpConfig {
     }
 }
 
+/// How often a request is sent again ([`can_repeat`]).
+const REPEATS: usize = 2;
+
 /// An address that the resolver refused, named in the error it returns.
 #[derive(Debug)]
 struct NotPublic(String);
@@ -139,7 +142,13 @@ fn public(
 /// The HTTPS transport.
 ///
 /// It asks the own Dispatch over HTTP/2 where the server offers that, and other people's over
-/// HTTP/1.1. No request is sent a second time by itself.
+/// HTTP/1.1. The vendor's push relay is asked as the own Dispatch is
+/// ([`HttpPushRelay`](crate::app::HttpPushRelay)): at worst, one that doesn't answer costs the own
+/// Dispatch a new connection.
+///
+/// A request whose HTTP/2 stream the server refused is sent again, and a `GET` also after the
+/// server ended the connection without an error: at most twice, all within the request's one
+/// timeout. No other request is sent a second time by itself.
 pub struct HttpTransport {
     /// For the own Dispatch.
     own: Own,
@@ -200,8 +209,9 @@ fn builder(config: &HttpConfig) -> reqwest::ClientBuilder {
         .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        // By default a request that an HTTP/2 server didn't take is sent again. If no connection
-        // could be made then, the error would say that nothing was sent.
+        // `send_with_repeats` does this. reqwest's own would also repeat a write that the server may
+        // have read, and after a repeat that can't connect the error would say that nothing was
+        // sent.
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
         .tcp_nodelay(true)
@@ -335,7 +345,8 @@ impl HttpTransport {
             .await
             .map_err(|_| TransportError::Timeout)?;
         }
-        let response = call.send().await.map_err(map_error)?;
+        let native = call.build().map_err(map_error)?;
+        let response = send_with_repeats(client, native, timeout).await?;
         self.read_response(response, &request.method, &request.path_and_query)
             .await
     }
@@ -370,6 +381,59 @@ impl HttpTransport {
             body,
         })
     }
+}
+
+/// Sends `request`, and again where that is safe ([`can_repeat`]). All within `timeout`.
+async fn send_with_repeats(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    timeout: Duration,
+) -> Result<reqwest::Response, TransportError> {
+    let begun = std::time::Instant::now();
+    let mut repeats = 0;
+    loop {
+        *request.timeout_mut() = Some(timeout.saturating_sub(begun.elapsed()));
+        let again = request.try_clone();
+        let error = match client.execute(request).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        match again {
+            Some(again) if repeats < REPEATS && can_repeat(&error, again.method()) => {
+                request = again
+            }
+            _ => {
+                return Err(match map_error(error) {
+                    // It was sent before, whatever the server said it did with it.
+                    TransportError::Connect(why) | TransportError::Refused(why) if repeats > 0 => {
+                        TransportError::Other(why)
+                    }
+                    error => error,
+                });
+            }
+        }
+        repeats += 1;
+    }
+}
+
+/// Whether a request that failed with `error` can be sent again. After an HTTP/2 server refused the
+/// request's own stream, any can: the server did nothing with it (RFC 9113, 8.7). After it ended the
+/// connection without an error, as it does after a number of requests or when it is reloaded, only a
+/// `GET` can: hyper reports that end also for a request that the server read before it.
+fn can_repeat(error: &reqwest::Error, method: &reqwest::Method) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        if let Some(error) = current.downcast_ref::<h2::Error>() {
+            let reason = error.reason();
+            return error.is_remote()
+                && ((error.is_reset() && reason == Some(h2::Reason::REFUSED_STREAM))
+                    || (error.is_go_away()
+                        && reason == Some(h2::Reason::NO_ERROR)
+                        && method == reqwest::Method::GET));
+        }
+        source = current.source();
+    }
+    false
 }
 
 /// The one conversion of an answer's HTTP header map into the transport's headers (Dispatch
