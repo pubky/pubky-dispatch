@@ -111,7 +111,7 @@ The flows send every call the service serves, each at both Dispatches. What they
   refused past the limit at one relay host, and frees the registration with its app. The
   scripted Dispatch models registration only (`FAKES.md`). A separate service test delivers
   a connect wake-up to a local relay and checks its signature and contents.
-- **Calls the service doesn't serve yet**, seven of the thirty-three of Dispatch wire 7.4:
+- **Calls the service doesn't serve yet**, seven of the calls listed in Dispatch wire 7.4:
   `POST /freeze` and `/unfreeze`, `GET /export` and its chunks, and `POST /import` with
   its chunks and activation. So no flow moves an account or changes its key in place, and
   no upload is sent in a cooperative move. `flows::flow_of` lists them, and the test fails
@@ -231,8 +231,8 @@ in a flow uses its own test database and drops it even if the test panics.
 Each backend run for a comparison has its own thread with 16 MiB of stack
 (`FLOW_STACK_BYTES`, `on_flow_stack`). In a debug build the deepest flow used
 1.9 MiB, close to the 2 MiB of a test's thread, and a test binary aborted when the thread
-that ran the flows had less left. A debug run of 88 flows took about three minutes.
-If that grows too long, the service's halves could share one service and one
+that ran the flows had less left.
+If the all-flows run grows too long, the service's halves could share one service and one
 database, with identities of their own per flow: a later option, not needed yet.
 
 The test server is shared with whatever else uses it, and the service answers every failure

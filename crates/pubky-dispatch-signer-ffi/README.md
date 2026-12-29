@@ -210,6 +210,7 @@ crates/pubky-dispatch-signer-ffi/generate-bindings.sh \
   target/release/pubky-dispatch-signer-bindgen target/release/libpubky_dispatch_signer_ffi.dylib OUT
 ```
 
+On Linux, pass `target/release/libpubky_dispatch_signer_ffi.so` in place of the `.dylib`.
 Add `sqlite-store` to `--features` (`--features bindgen,sqlite-store`) to include the built-in
 SQLite store entry points in the generated bindings.
 
