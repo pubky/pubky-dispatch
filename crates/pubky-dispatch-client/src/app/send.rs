@@ -1221,6 +1221,25 @@ impl OutboxItem {
         !self.envelope_sent || self.replay_until_ms.is_some()
     }
 
+    /// Check this row alone. A lane compares the other copies when it takes the message.
+    fn check_row(
+        &self,
+        msg_id: &str,
+        meta: &super::state::Meta,
+        cert: &AppCert,
+    ) -> Result<(), AppError> {
+        if msg_id != self.msg_id || !self.is_own(meta, cert) || !self.has_valid_deadline() {
+            return Err(store_corrupt());
+        }
+        Ok(())
+    }
+
+    /// A retry may leave the stored row alone only when every other field agrees.
+    fn same_except_tries(mut self, retry: &Self) -> bool {
+        self.tries = retry.tries;
+        self == *retry
+    }
+
     /// Count an answer at `now` that keeps the delivery queued for a bounded time, for
     /// `reason`: the first starts the wait, a later one counts once [`UNDELIVERABLE_TRY_SPACING_MS`]
     /// passed since the last counted. A clock gone back starts the count over, and the wait goes
@@ -1769,9 +1788,7 @@ fn check_queued_copy(
     cert: &pubky_dispatch_core::records::AppCert,
     copies: &mut BTreeMap<String, DeliveryCopy>,
 ) -> Result<(), AppError> {
-    if msg_id != item.msg_id || !item.is_own(meta, cert) || !item.has_valid_deadline() {
-        return Err(store_corrupt());
-    }
+    item.check_row(&msg_id, meta, cert)?;
     DeliveryCopy::of(item).remember(msg_id, copies)
 }
 
@@ -3396,8 +3413,7 @@ impl App {
         // other copies, once it is its turn.
         let mut items = Vec::new();
         for (msg_id, item) in self.reader().scan::<OutboxItem>(OUT_PREFIX).await? {
-            let (meta, cert) = (&self.state.meta, &self.state.cert);
-            check_queued_copy(msg_id, &item, meta, cert, &mut BTreeMap::new())?;
+            item.check_row(&msg_id, &self.state.meta, &self.state.cert)?;
             items.push(item);
         }
         items.sort_by_cached_key(OutboxItem::place);
@@ -3794,12 +3810,8 @@ impl App {
     /// finds the recipient still out of reach then writes nothing and isn't counted: there
     /// may be many of both.
     async fn differs_in_tries_alone(&self, item: &OutboxItem) -> Result<bool, AppError> {
-        let row = self.reader().get(&out_key(&item.msg_id)).await?;
-        let Some(mut row): Option<OutboxItem> = row else {
-            return Ok(false);
-        };
-        row.tries = item.tries;
-        Ok(super::state::encode(&row)? == super::state::encode(item)?)
+        let row: Option<OutboxItem> = self.reader().get(&out_key(&item.msg_id)).await?;
+        Ok(row.is_some_and(|stored| stored.same_except_tries(item)))
     }
 
     async fn put_item(&mut self, item: &OutboxItem) -> Result<(), AppError> {
@@ -5130,6 +5142,34 @@ mod tests {
             replay_until_ms: Some(1_000 + SENT_RETENTION_MS),
             envelope_sent: true,
             unreached: false,
+        }
+    }
+
+    #[test]
+    fn test_outbox_retry_ignores_only_tries_in_the_stored_row() {
+        use crate::app::state::{decode, encode};
+
+        let mut retry = resend_item();
+        retry.unreached = true;
+        let bytes = encode(&retry).unwrap();
+        let stored = || decode::<OutboxItem>(&bytes).unwrap();
+        assert!(stored().same_except_tries(&retry));
+        retry.tries += 1;
+        assert!(stored().same_except_tries(&retry));
+
+        let changes: [fn(&mut OutboxItem); 7] = [
+            |item| item.plaintext.push(1),
+            |item| item.sealed.as_mut().unwrap().generation += 1,
+            |item| item.last_error = Some("unavailable".into()),
+            |item| item.unreached = false,
+            |item| item.resend_queued = false,
+            |item| item.undeliverable_reason = Some(UndeliverableReason::NotHosted),
+            |item| item.replay_until_ms = None,
+        ];
+        for change in changes {
+            let mut changed = retry.clone();
+            change(&mut changed);
+            assert!(!stored().same_except_tries(&changed));
         }
     }
 
