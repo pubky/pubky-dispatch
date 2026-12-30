@@ -2165,33 +2165,58 @@ struct StateVersion {
 }
 
 /// Whose state it is, read before the rest of a state of this version.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct StateIdentity {
     identity: [u8; 32],
 }
 
+/// Whether `bytes` starts with a JSON object (`{` after optional JSON whitespace).
+///
+/// `serde_json` accepts positional JSON arrays for structs, while the single-member
+/// [`StateVersion`] header check rejects multi-element arrays before decoding the full state.
+/// Restricting the single-pass fast path to inputs beginning with `{` keeps valid objects on
+/// the fast path while preserving the exact header-check rejection and error precedence for
+/// non-object inputs.
+fn starts_with_json_object(bytes: &[u8]) -> bool {
+    bytes
+        .iter()
+        .copied()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+        == Some(b'{')
+}
+
+fn check_state_header(bytes: &[u8], identity: &[u8; 32]) -> Result<()> {
+    let StateVersion { v } = decode(bytes, SignerRecord::State)?;
+    if v != SCHEMA_VERSION {
+        return Err(RecordsFault::InvalidHeader.into());
+    }
+    let owner: StateIdentity = decode(bytes, SignerRecord::State)?;
+    if &owner.identity != identity {
+        return Err(RecordsFault::OtherIdentity.into());
+    }
+    Ok(())
+}
+
 fn decode_state(bytes: &[u8], identity: &[u8; 32]) -> Result<SignerState> {
-    let state = match decode::<SignerState>(bytes, SignerRecord::State) {
-        Ok(state) => {
-            if state.v != SCHEMA_VERSION {
-                return Err(RecordsFault::InvalidHeader.into());
+    let state = if starts_with_json_object(bytes) {
+        match decode::<SignerState>(bytes, SignerRecord::State) {
+            Ok(state) => {
+                if state.v != SCHEMA_VERSION {
+                    return Err(RecordsFault::InvalidHeader.into());
+                }
+                if &state.identity != identity {
+                    return Err(RecordsFault::OtherIdentity.into());
+                }
+                state
             }
-            if &state.identity != identity {
-                return Err(RecordsFault::OtherIdentity.into());
+            Err(full_err) => {
+                check_state_header(bytes, identity)?;
+                return Err(full_err);
             }
-            state
         }
-        Err(full_err) => {
-            let StateVersion { v } = decode(bytes, SignerRecord::State)?;
-            if v != SCHEMA_VERSION {
-                return Err(RecordsFault::InvalidHeader.into());
-            }
-            let owner: StateIdentity = decode(bytes, SignerRecord::State)?;
-            if &owner.identity != identity {
-                return Err(RecordsFault::OtherIdentity.into());
-            }
-            return Err(full_err);
-        }
+    } else {
+        check_state_header(bytes, identity)?;
+        decode(bytes, SignerRecord::State)?
     };
     if !state.alerts_numbered() {
         return Err(RecordsFault::Invariant("the stored alerts aren't numbered").into());
@@ -2690,6 +2715,84 @@ mod tests {
             decode_state(dup_v, &identity).unwrap_err(),
             decode::<StateVersion>(dup_v, SignerRecord::State).unwrap_err()
         );
+
+        // Leading JSON whitespace before a valid object stays on the normal fast path.
+        let mut padded_valid = b" \t\r\n".to_vec();
+        padded_valid.extend_from_slice(&valid_bytes);
+        assert_eq!(decode_state(&padded_valid, &identity).unwrap(), state);
+
+        // Complete positional JSON array (which serde_json accepts for SignerState directly)
+        // must still be rejected by the single-member StateVersion header check.
+        struct ObjectValuesInOrder(Vec<serde_json::Value>);
+        impl<'de> serde::Deserialize<'de> for ObjectValuesInOrder {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct Visitor;
+                impl<'de> serde::de::Visitor<'de> for Visitor {
+                    type Value = ObjectValuesInOrder;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a JSON object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> std::result::Result<Self::Value, A::Error> {
+                        let mut values = Vec::new();
+                        while let Some((_k, v)) =
+                            map.next_entry::<serde::de::IgnoredAny, serde_json::Value>()?
+                        {
+                            values.push(v);
+                        }
+                        Ok(ObjectValuesInOrder(values))
+                    }
+                }
+                deserializer.deserialize_map(Visitor)
+            }
+        }
+        let values = serde_json::from_slice::<ObjectValuesInOrder>(&valid_bytes)
+            .unwrap()
+            .0;
+        let positional_array = serde_json::to_vec(&values).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<SignerState>(&positional_array).unwrap(),
+            state
+        );
+        let expected_array_err =
+            decode::<StateVersion>(&positional_array, SignerRecord::State).unwrap_err();
+        assert_eq!(
+            decode_state(&positional_array, &identity).unwrap_err(),
+            expected_array_err
+        );
+        assert!(matches!(
+            expected_array_err,
+            SignerError::Records(RecordsFault::Undecodable {
+                record: SignerRecord::State,
+                ..
+            })
+        ));
+        let mut padded_array = b" \n\t".to_vec();
+        padded_array.extend_from_slice(&positional_array);
+        assert_eq!(
+            decode_state(&padded_array, &identity).unwrap_err(),
+            decode::<StateVersion>(&padded_array, SignerRecord::State).unwrap_err()
+        );
+
+        // Single-element arrays and other non-object inputs preserve header-check precedence.
+        assert!(matches!(
+            decode_state(b"[99]", &identity),
+            Err(SignerError::Records(RecordsFault::InvalidHeader))
+        ));
+        assert_eq!(
+            decode_state(b"[1]", &identity).unwrap_err(),
+            decode::<StateIdentity>(b"[1]", SignerRecord::State).unwrap_err()
+        );
+        for non_object in [b"null".as_slice(), b"123", b"\"str\"", b"[]"] {
+            assert_eq!(
+                decode_state(non_object, &identity).unwrap_err(),
+                decode::<StateVersion>(non_object, SignerRecord::State).unwrap_err()
+            );
+        }
     }
 
     #[test]
