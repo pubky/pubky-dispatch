@@ -691,13 +691,18 @@ impl App {
     ///
     /// # Errors
     ///
-    /// `403 not_admitted` where the identity takes no connect requests; `429` when its list
-    /// is full; a failed call.
+    /// [`Refusal::Usage`] for the app's own identity; `403 not_admitted` where the identity
+    /// takes no connect requests; `429` when its list is full; a failed call.
     pub async fn ask_to_connect(&mut self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         Box::pin(async move {
             let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
+            if *pubky == self.state.meta.identity {
+                return Err(
+                    Refusal::Usage("the app's own identity needs no invitation".into()).into(),
+                );
+            }
             self.check_own_key().await?;
             let mut delivered = false;
             loop {
