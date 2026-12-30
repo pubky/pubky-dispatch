@@ -177,10 +177,18 @@ impl OwnReads {
         s.newest = Some(head);
     }
 
-    /// Note that the feed was read through `seq` by an answer whose head is noted: every chain
-    /// item there is at or before that head.
-    pub(crate) fn read_through(&self, seq: u64) {
-        self.state().read_through = seq;
+    /// Note that the feed was read through `seq` by the answer that carried `head`: every chain
+    /// item there is at or before that head. If another answer showed a later head by now, a
+    /// chain item may lie between the two, so that counts as a contradiction as well.
+    pub(crate) fn read_through(&self, seq: u64, head: &SignedHead) {
+        if head.generation != self.generation {
+            return;
+        }
+        let mut s = self.state();
+        s.read_through = seq;
+        if head.seq < seq && s.newest.is_some_and(|newest| newest.0 > head.seq) {
+            s.contradictions += 1;
+        }
     }
 
     /// How many answers so far carried a head older than the newest one, another one at its
@@ -362,16 +370,20 @@ mod tests {
         assert!(decisions(&reads).is_empty());
     }
 
+    fn head(seq: u64, chain_hash: u8) -> SignedHead {
+        SignedHead {
+            chain_version: 1,
+            generation: 1,
+            seq,
+            chain_hash: [chain_hash; 32],
+            sig: [0; 64],
+        }
+    }
+
     /// What `reads` counted after each of `heads`, by `seq` and chain hash.
     fn counted<const N: usize>(reads: &OwnReads, heads: [(u64, u8); N]) -> [u64; N] {
         heads.map(|(seq, chain_hash)| {
-            reads.note_head(&SignedHead {
-                chain_version: 1,
-                generation: 1,
-                seq,
-                chain_hash: [chain_hash; 32],
-                sig: [0; 64],
-            });
+            reads.note_head(&head(seq, chain_hash));
             reads.contradictions()
         })
     }
@@ -395,8 +407,20 @@ mod tests {
         ] {
             let reads = OwnReads::new(1, None);
             counted(&reads, [(5, 0)]);
-            reads.read_through(7);
+            reads.read_through(7, &head(5, 0));
             assert_eq!(counted(&reads, heads), contradictions, "{heads:?}");
+        }
+    }
+
+    /// Another answer shows a later head after the page's own and before the page is noted.
+    /// Past the page it may have skipped one inside, unless the page ends at its head.
+    #[test]
+    fn test_own_reads_count_a_later_head_seen_before_the_feed_read_is_noted() {
+        for (newest, through, contradictions) in [(5, 7, 0), (7, 7, 1), (8, 7, 1), (8, 5, 0)] {
+            let reads = OwnReads::new(1, None);
+            assert_eq!(counted(&reads, [(5, 0), (newest, 0)]), [0, 0]);
+            reads.read_through(through, &head(5, 0));
+            assert_eq!(reads.contradictions(), contradictions, "{newest} {through}");
         }
     }
 }

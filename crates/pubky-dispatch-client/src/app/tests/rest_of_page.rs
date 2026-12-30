@@ -417,26 +417,34 @@ async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_roll
     }
 }
 
-/// The service goes back and puts a chain item where the page showed a note. The head of the signed
-/// lists is all the app sees of it, read alone or in a group.
+/// The service puts a chain item where the page showed a note, and the head of the signed lists
+/// is all the app sees of it, read alone or in a group. The item the read stopped behind had
+/// the app write nothing, so that head is the newest one it saw.
 #[tokio::test]
-async fn test_rest_of_a_page_a_later_head_contradicts_is_a_rollback() {
+async fn test_rest_of_a_page_a_later_head_contradicts_is_asked_for_anew() {
     for at_once in [false, true] {
-        let (s, mut app, notes) = stopped(2).await;
-        s.w.dispatch.roll_back_to(notes[0]);
-        s.w.next_doc(|_| {});
-        assert_eq!(s.w.dispatch.lock().tip.seq, notes[1]);
+        let s = Setup::new(false);
+        let phone = s.w.other_app("phone", &Permission::ALL);
+        let mut app = joined(&s).await;
+        let deny = |pubky| {
+            let op = OpKind::DenyPut { pubky: [pubky; 32] };
+            s.w.dispatch.app_op(&phone, op).unwrap()
+        };
+        let first = deny(8);
+        let note = s.note(app.app_id());
+        cut(&mut app).await;
+        assert_eq!(app.cursor().seq, first);
+        assert!(handed(&s).is_empty());
+        s.w.dispatch.roll_back_to(first);
+        assert_eq!(deny(9), note);
         if at_once {
             let (_, lists) = app.read_at_once(&[], true).await.unwrap();
             lists.unwrap().unwrap();
         } else {
             app.allow_list().await.unwrap();
         }
-        assert!(app.alarm().is_none());
-        let error = app.receive(None).await.unwrap_err();
-        let rollback = matches!(error, AppError::Alarm(Alarm::Rollback { .. }));
-        assert!(rollback, "{at_once}: {error:?}");
-        assert_eq!(handed(&s), notes[..1], "{at_once}");
+        while app.receive_known(None).await.unwrap().more {}
+        assert!(handed(&s).is_empty(), "{at_once}");
     }
 }
 

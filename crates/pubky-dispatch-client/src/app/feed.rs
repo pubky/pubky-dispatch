@@ -1137,7 +1137,7 @@ impl App {
                         let page = self.take(result).await?;
                         source.time = self.time_fresh_at.clone();
                         if let Some(reads) = &self.client.own_reads {
-                            reads.read_through(page.scanned_through);
+                            reads.read_through(page.scanned_through, &page.head);
                         }
                         (page, source, None)
                     }
