@@ -6,7 +6,7 @@
 use std::sync::{Arc, Mutex};
 
 use pubky_dispatch_core::claims::{Basis, ClaimStatus, EntryKind, Outcome as AttemptOutcome};
-use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::http::{ErrorCode, not_hosted_current};
 use pubky_dispatch_core::ops::{Condition, KeyBundlePut, OpKind, RecordVersion, SignedOp};
 use pubky_dispatch_core::records::{AppCert, AppRecord, IdentityDoc, seal_bundle_parts};
 use pubky_dispatch_core::scopes::Permission;
@@ -498,24 +498,30 @@ async fn test_receive_need_unknown_code_is_handed_over_or_waits_by_its_status() 
 
 #[tokio::test]
 async fn test_receive_need_failing_for_now_holds_the_entry() {
-    let w = World::new();
-    let protocol = ReadsProtocol::new(Mode::Settle);
-    let mut wallet = join(&w, protocol.clone(), "wallet").await;
-    let mut phone = join(&w, protocol.clone(), "phone").await;
-    let claim_key = attempt_elsewhere(&mut phone).await;
-    let (seq, _) = w.note(wallet.app_id(), "receipt");
-    w.dispatch.fail_next(Fault::Error {
-        path: "claims/".into(),
-        code: ErrorCode::Unavailable,
-        current: json!(null),
-    });
-    wallet.receive_known(None).await.unwrap();
-    assert!(wallet.cursor().seq < seq, "the entry waits");
-    assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 1);
-    // Read again at the next read of the feed, and settled then.
-    wallet.receive_known(None).await.unwrap();
-    assert_eq!(wallet.cursor().seq, seq);
-    assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 2);
+    for (code, current) in [
+        (ErrorCode::Unavailable, json!(null)),
+        // The service doesn't host the account for now.
+        (ErrorCode::NotFound, not_hosted_current()),
+    ] {
+        let w = World::new();
+        let protocol = ReadsProtocol::new(Mode::Settle);
+        let mut wallet = join(&w, protocol.clone(), "wallet").await;
+        let mut phone = join(&w, protocol.clone(), "phone").await;
+        let claim_key = attempt_elsewhere(&mut phone).await;
+        let (seq, _) = w.note(wallet.app_id(), "receipt");
+        w.dispatch.fail_next(Fault::Error {
+            path: "claims/".into(),
+            code,
+            current,
+        });
+        wallet.receive_known(None).await.unwrap();
+        assert!(wallet.cursor().seq < seq, "{code:?}: the entry waits");
+        assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 1, "{code:?}");
+        // Read again at the next read of the feed, and settled then.
+        wallet.receive_known(None).await.unwrap();
+        assert_eq!(wallet.cursor().seq, seq, "{code:?}");
+        assert_eq!(w.dispatch.claim(&claim_key).unwrap().step, 2, "{code:?}");
+    }
 }
 
 #[tokio::test]

@@ -68,6 +68,11 @@ fn identity(claim: &Claimed) -> Option<&Result<IdentityRefresh, AppError>> {
     claim.as_ref().ok()?.1.as_ref()
 }
 
+/// Whether the claim's read ended on the answer of a Dispatch that doesn't host the account.
+fn is_not_hosted(claim: &Claimed) -> bool {
+    matches!(claim, Err(AppError::Dispatch(answer)) if answer.is_not_hosted())
+}
+
 /// Each was asked once, and the service for nothing else.
 fn assert_asked_once(arrivals: &Arrivals, case: &str) {
     assert_eq!(EACH.map(|side| arrivals.asked(side)), [1; 3], "{case}");
@@ -301,9 +306,6 @@ impl HomeserverReader for OneAtATime {
 async fn test_record_beside_claim_second_identity_read_waits_for_no_stopped_one() {
     for path in ["/records/", "/claims/"] {
         let (w, mut app, arrivals) = setup(true).await;
-        // The claim may be gone by now, so its absence is no rollback.
-        w.clock
-            .set_ms(START + 30 * DAY_MS + RECONCILIATION_MS + 1_000);
         w.dispatch.fail_next(Fault::Error {
             path: path.to_owned(),
             code: ErrorCode::NotFound,
@@ -315,8 +317,14 @@ async fn test_record_beside_claim_second_identity_read_waits_for_no_stopped_one(
         });
         arrivals.arm_all(&EACH);
         let reads = tokio::time::timeout(Duration::from_secs(5), read(&mut app)).await;
-        let (_, claim) = reads.expect("both reads of the file end");
-        assert!(identity(&claim).unwrap().is_ok(), "{path}: {claim:?}");
+        let (record, claim) = reads.expect("both reads of the file end");
+        if path == "/claims/" {
+            assert!(is_fresh(&record), "{record:?}");
+            assert!(is_not_hosted(&claim), "{claim:?}");
+        } else {
+            assert!(!is_fresh(&record), "{record:?}");
+            assert!(identity(&claim).unwrap().is_ok(), "{claim:?}");
+        }
         assert_eq!(arrivals.asked(Side::Identity), 2, "{path}");
     }
 }
@@ -520,8 +528,8 @@ impl Gone {
 }
 
 /// A claim that is gone is judged by the time of its own answer: 1 ms before the Dispatch may have
-/// deleted it is a rollback, though the record's answer is stamped after that time. Only an answer
-/// whose time counts in no comparison is judged by the highest one.
+/// deleted it is a rollback, though the record's answer is stamped after that time. The answer of a
+/// Dispatch that doesn't host the account is none about the claim, whatever the time.
 #[tokio::test]
 async fn test_record_beside_claim_missing_claim_is_judged_by_its_own_time() {
     let deletable = START + 30 * DAY_MS + RECONCILIATION_MS;
@@ -539,7 +547,10 @@ async fn test_record_beside_claim_missing_claim_is_judged_by_its_own_time() {
                 let (record, claim) = read(&mut app).await;
                 assert!(is_fresh(&record), "{case}: {record:?}");
                 assert_eq!(app.highest_service_time(), Some(deletable + 1), "{case}");
-                if at < deletable && gone != Gone::NotHosted {
+                if gone == Gone::NotHosted {
+                    assert!(is_not_hosted(&claim), "{case}: {claim:?}");
+                    assert_eq!(app.alarm(), None, "{case}");
+                } else if at < deletable {
                     assert!(
                         matches!(claim, Err(AppError::Alarm(Alarm::Rollback { .. }))),
                         "{case}: {claim:?}"
