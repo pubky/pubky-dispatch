@@ -1,6 +1,6 @@
 //! Complete recovery evidence in the account's independent mark (account binding 3).
 
-use super::{AccountMark, MAX_MARK_FILE, MarkRead, MarkStoreError};
+use super::{AccountMark, MAX_MARK_FILE, MarkRead, MarkStoreError, StoreId};
 use crate::keys::hex_bytes;
 use crate::store::KeptAppId;
 use pubky_dispatch_core::{
@@ -46,8 +46,8 @@ impl RecoverySource {
     // Even the shortest entry needs the 32 hex digits of an App ID.
     pub(crate) const MAX_ROWS: usize = MAX_MARK_FILE as usize / 32;
 
-    pub(super) fn belongs_to(&self, identity: &str, store_id: &str) -> bool {
-        pubky_id(&self.identity) == identity && hex::encode(self.store_id) == store_id
+    pub(super) fn belongs_to(&self, identity: &str, store_id: &StoreId) -> bool {
+        pubky_id(&self.identity) == identity && self.store_id == store_id.0
     }
 
     fn is_valid(&self) -> bool {
@@ -146,7 +146,7 @@ impl Observed {
         }
     }
 
-    pub(super) fn checked(self, identity: &str, store_id: &str) -> Self {
+    pub(super) fn checked(self, identity: &str, store_id: &StoreId) -> Self {
         if self
             .recovery
             .as_ref()

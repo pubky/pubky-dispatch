@@ -437,6 +437,53 @@ impl std::fmt::Debug for MarkStore {
     }
 }
 
+/// Validated 16-byte mark store identity (32 lowercase hex characters on disk).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct StoreId(pub(super) [u8; 16]);
+
+impl std::fmt::Debug for StoreId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(&hex::encode(self.0), f)
+    }
+}
+
+/// Per-identity records read after confirming the store's erasure and attempt records.
+pub(crate) struct ConfirmedIdentityInputs {
+    pub(crate) mark: Result<MarkRead, MarkStoreError>,
+    pub(crate) erasure_at_ms: Option<u64>,
+    pub(crate) attempt: Option<ErasureAttempt>,
+}
+
+/// Atomic pre-SQL snapshot of the readable store identity plus per-identity verdict inputs.
+/// Keeping `store_id` separate from per-identity record confirmation preserves `MarkStore::identity()`
+/// semantics when the store itself is readable but one identity's erasure/attempt file is corrupt.
+pub(crate) struct IdentityInputs {
+    pub(crate) store_id: [u8; 16],
+    pub(crate) records: Result<ConfirmedIdentityInputs, MarkStoreError>,
+}
+
+/// Per-identity confirmation read after verifying erasure and attempt records.
+pub(crate) struct ConfirmedVerdictCheck {
+    pub(crate) attempt: Option<ErasureAttempt>,
+    pub(crate) retired: Option<Result<bool, MarkStoreError>>,
+}
+
+/// Atomic post-SQL confirmation of the readable store identity, pending erasure attempt,
+/// and selected generation retirement read under a single mark-store lock.
+pub(crate) struct VerdictCheck {
+    pub(crate) store_id: [u8; 16],
+    pub(crate) records: Result<ConfirmedVerdictCheck, MarkStoreError>,
+}
+
+/// One of the four record subdirectories under `accounts/`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecordDir {
+    Marks,
+    Retired,
+    Erasures,
+    Attempts,
+}
+
 /// Routine calls read only the identity's records. Enumeration and maintenance validate
 /// the complete store (Dispatch wire 7.3, Table 1).
 #[derive(Clone, Copy)]
@@ -445,29 +492,35 @@ enum RecordScope<'a> {
     All,
 }
 
-struct Inner {
-    /// The key store's directory.
-    root: PathBuf,
+/// In-memory durable observations and pending-sync changes, guarded by one mutex so every
+/// read-check-write sees a single consistent snapshot and no lock-order inversion is possible.
+#[derive(Default)]
+struct StoreState {
     /// The last readable store identity. Loss within that store preserves observations;
     /// a rebuilt store invalidates them together before any record is used.
-    store_id: Mutex<Option<String>>,
+    store_id: Option<StoreId>,
     /// What the store last held durably for each identity read. Reads compare the live
     /// file, and only a successful directory sync publishes a changed mark.
-    marks: Mutex<HashMap<String, Observed>>,
+    marks: HashMap<String, Observed>,
     /// Retirements last read or written durably, checked against their live files.
-    retired: Mutex<HashMap<String, BTreeSet<u64>>>,
+    retired: HashMap<String, BTreeSet<u64>>,
     /// Erasure records last read or written durably, checked against their live files.
-    erasures: Mutex<HashMap<String, u64>>,
+    erasures: HashMap<String, u64>,
     /// Authenticated erasures whose deletion outcome is not yet published.
-    attempts: Mutex<HashMap<String, ErasureAttempt>>,
+    attempts: HashMap<String, ErasureAttempt>,
     /// Renames and removals that landed but whose directory sync has not succeeded. Only
     /// these exact bytes may differ from the last durable value without being a lost or
     /// changed record. A successful sync publishes all changes it covers.
-    pending: Mutex<HashMap<PathBuf, Option<Vec<u8>>>>,
-    /// Held around every read-check-write, inside the blocking task that does it, and
-    /// before locking individual store fields. A caller that stops waiting can't release
-    /// it early: the task runs to its end, so writes land in the order they were checked.
-    writes: Mutex<()>,
+    pending: HashMap<PathBuf, Option<Vec<u8>>>,
+}
+
+struct Inner {
+    /// The key store's directory.
+    root: PathBuf,
+    /// Serializes every read-check-write and protects all cached durable state inside the
+    /// blocking task that runs it. A caller that stops waiting can't release it early: the
+    /// task runs to its end, so writes land in the order they were checked.
+    state: Mutex<StoreState>,
     /// A test waiting until a write reaches the serialized boundary.
     #[cfg(test)]
     write_waiting: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -510,9 +563,9 @@ impl MarkStore {
             Err(_) => {}
         }
         {
-            let _writes = inner.writes.lock();
+            let mut state = inner.state.lock();
             // A store that can't be read yet stays so; each call tries again.
-            let _ = inner.readable_locked();
+            let _ = inner.readable_locked(&mut state);
         }
         Ok(Self {
             inner: Arc::new(inner),
@@ -562,11 +615,11 @@ impl MarkStore {
     pub(crate) async fn set_up_empty(&self) -> Result<bool, MarkStoreError> {
         let inner = self.inner.clone();
         self.write(move |gate| {
-            let _writes = inner.writes.lock();
+            let mut state = inner.state.lock();
             if gate.is_some_and(|gate| !gate.is_fresh()) {
                 return Err(MarkStoreError::LockStale);
             }
-            inner.set_up_empty()
+            inner.set_up_empty(&mut state)
         })
         .await
     }
@@ -581,12 +634,82 @@ impl MarkStore {
     pub async fn identity(&self) -> Result<[u8; 16], MarkStoreError> {
         let inner = self.inner.clone();
         blocking(move || {
-            let _writes = inner.writes.lock();
-            let id = inner.readable_locked()?;
-            hex::decode(id)
-                .ok()
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or_else(|| MarkStoreError::StoreUnreadable("invalid store identity".into()))
+            let mut state = inner.state.lock();
+            Ok(inner.readable_locked(&mut state)?.0)
+        })
+        .await
+    }
+
+    /// Read `identity`'s store identity, mark, erasure record, and pending erasure attempt
+    /// under a single store lock so pre-SQL verdict inputs come from one consistent snapshot.
+    ///
+    /// # Errors
+    ///
+    /// [`MarkStoreError::InvalidIdentity`] before touching disk for an unnameable identity;
+    /// [`MarkStoreError::StoreUnreadable`] if the store itself cannot be confirmed.
+    pub(crate) async fn read_identity_inputs(
+        &self,
+        identity: &str,
+    ) -> Result<IdentityInputs, MarkStoreError> {
+        let inner = self.inner.clone();
+        let identity = valid_identity(identity)?;
+        blocking(move || {
+            let mut state = inner.state.lock();
+            let id = inner.readable_locked(&mut state)?;
+            let records = match inner.confirm_records(&mut state, RecordScope::Identity(&identity))
+            {
+                Ok(()) => Ok(ConfirmedIdentityInputs {
+                    mark: inner.load_mark(&mut state, &identity, id),
+                    erasure_at_ms: state.erasures.get(&identity).copied(),
+                    attempt: state.attempts.get(&identity).cloned(),
+                }),
+                Err(error) => Err(error),
+            };
+            Ok(IdentityInputs {
+                store_id: id.0,
+                records,
+            })
+        })
+        .await
+    }
+
+    /// Confirm post-SQL verdict inputs under a single store lock: store identity, pending
+    /// erasure attempt, and (when `attempt` matches `expected_attempt` and a generation is
+    /// selected) whether that generation is retired.
+    ///
+    /// # Errors
+    ///
+    /// [`MarkStoreError::InvalidIdentity`] before touching disk for an unnameable identity;
+    /// [`MarkStoreError::StoreUnreadable`] if the store itself cannot be confirmed.
+    pub(crate) async fn confirm_verdict(
+        &self,
+        identity: &str,
+        expected_attempt: Option<Option<ErasureAttempt>>,
+        retirement_generation: Option<u64>,
+    ) -> Result<VerdictCheck, MarkStoreError> {
+        let inner = self.inner.clone();
+        let identity = valid_identity(identity)?;
+        blocking(move || {
+            let mut state = inner.state.lock();
+            let id = inner.readable_locked(&mut state)?;
+            let records = match inner.confirm_records(&mut state, RecordScope::Identity(&identity))
+            {
+                Ok(()) => {
+                    let attempt = state.attempts.get(&identity).cloned();
+                    let attempt_ok = expected_attempt.as_ref().is_some_and(|exp| exp == &attempt);
+                    let retired = if attempt_ok && let Some(generation) = retirement_generation {
+                        Some(inner.retirement(&state, &identity, generation))
+                    } else {
+                        None
+                    };
+                    Ok(ConfirmedVerdictCheck { attempt, retired })
+                }
+                Err(error) => Err(error),
+            };
+            Ok(VerdictCheck {
+                store_id: id.0,
+                records,
+            })
         })
         .await
     }
@@ -612,8 +735,8 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         blocking(move || {
-            inner.reading(RecordScope::Identity(&identity), |id| {
-                let MarkRead::Mark(current) = inner.load_mark(&identity, id)? else {
+            inner.reading(RecordScope::Identity(&identity), |state, id| {
+                let MarkRead::Mark(current) = inner.load_mark(state, &identity, id)? else {
                     return Ok(None);
                 };
                 if current.time_floor_ms < judged.time_floor_ms
@@ -622,22 +745,18 @@ impl MarkStore {
                             time_floor_ms: current.time_floor_ms,
                             ..judged
                         })
-                    || inner.erased_after(&identity, current.created_at_ms)
+                    || state.erased_after(&identity, current.created_at_ms)
                 {
                     return Ok(None);
                 }
-                let store_id = hex::decode(id)
-                    .ok()
-                    .and_then(|raw| raw.try_into().ok())
-                    .ok_or_else(|| {
-                        MarkStoreError::StoreUnreadable("invalid store identity".into())
-                    })?;
-                Ok(inner
+                Ok(state
                     .marks
-                    .lock()
                     .get(&identity)
                     .cloned()
-                    .map(|before| RecoveryPosition { store_id, before }))
+                    .map(|before| RecoveryPosition {
+                        store_id: id.0,
+                        before,
+                    }))
             })
         })
         .await
@@ -660,7 +779,7 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.write_sync(gate.as_ref(), &identity, |held| match held {
+            inner.write_sync(gate.as_ref(), &identity, |held, _| match held {
                 MarkRead::Missing | MarkRead::NotAMark => {
                     Some(AccountMark::zero(key, created_at_ms))
                 }
@@ -687,16 +806,22 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.write_sync_in_store(gate.as_ref(), &identity, Some(store_id), recovery, |held| {
-                (held == MarkRead::Missing).then_some(AccountMark {
-                    creation_anchor: CreationAnchor::Bound {
-                        created_at_ms,
-                        digest: anchor,
-                        confirmed: false,
-                    },
-                    ..AccountMark::zero(key, created_at_ms)
-                })
-            })
+            inner.write_sync_in_store(
+                gate.as_ref(),
+                &identity,
+                Some(store_id),
+                recovery,
+                |held, _| {
+                    (held == MarkRead::Missing).then_some(AccountMark {
+                        creation_anchor: CreationAnchor::Bound {
+                            created_at_ms,
+                            digest: anchor,
+                            confirmed: false,
+                        },
+                        ..AccountMark::zero(key, created_at_ms)
+                    })
+                },
+            )
         })
         .await
     }
@@ -740,8 +865,8 @@ impl MarkStore {
                 &identity,
                 Some(store_id),
                 None,
-                |held| {
-                    (held == MarkRead::Mark(read) && !inner.erased_after(&identity, created_at_ms))
+                |held, state| {
+                    (held == MarkRead::Mark(read) && !state.erased_after(&identity, created_at_ms))
                         .then_some(sealed)
                 },
             )?;
@@ -771,7 +896,7 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.write_sync(gate.as_ref(), &identity, |held| match held {
+            inner.write_sync(gate.as_ref(), &identity, |held, _| match held {
                 MarkRead::Mark(mark) if mark == read && !mark.records_head() => Some(AccountMark {
                     time_floor_ms: mark.time_floor_ms,
                     creation_anchor: mark.creation_anchor,
@@ -815,7 +940,7 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.write_sync_in_store(gate.as_ref(), &identity, Some(store_id), None, |held| {
+            inner.write_sync_in_store(gate.as_ref(), &identity, Some(store_id), None, |held, _| {
                 (held == MarkRead::Mark(read)).then_some(AccountMark {
                     creation_anchor: read.creation_anchor,
                     ..target.mark(key, created_at_ms, read.time_floor_ms)
@@ -846,7 +971,7 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.write_sync(gate.as_ref(), &identity, |held| match held {
+            inner.write_sync(gate.as_ref(), &identity, |held, _| match held {
                 MarkRead::Mark(mark)
                     if mark.key != key
                         && mark.created_at_ms == read.created_at_ms
@@ -885,7 +1010,7 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.write_sync(gate.as_ref(), &identity, |held| match held {
+            inner.write_sync(gate.as_ref(), &identity, |held, _| match held {
                 MarkRead::Mark(mark)
                     if mark.created_at_ms == created_at_ms && mark.time_floor_ms < floor_ms =>
                 {
@@ -981,10 +1106,10 @@ impl MarkStore {
             return Err(MarkStoreError::InvalidHead);
         }
         self.write(move |gate| {
-            inner.write_sync(gate.as_ref(), &identity, |held| match held {
-                // Read under the writes' lock, as the record is written.
+            inner.write_sync(gate.as_ref(), &identity, |held, state| match held {
+                // Read under the store lock, as the record is written.
                 MarkRead::Missing | MarkRead::NotAMark
-                    if inner.erased_after(&identity, created_at_ms) =>
+                    if state.erased_after(&identity, created_at_ms) =>
                 {
                     None
                 }
@@ -1066,8 +1191,8 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         blocking(move || {
-            inner.reading(RecordScope::Identity(&identity), |_| {
-                inner.retirement(&identity, generation)
+            inner.reading(RecordScope::Identity(&identity), |state, _| {
+                inner.retirement(state, &identity, generation)
             })
         })
         .await
@@ -1083,10 +1208,9 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         blocking(move || {
-            inner.reading(RecordScope::All, |_| {
-                Ok(inner
+            inner.reading(RecordScope::All, |state, _| {
+                Ok(state
                     .retired
-                    .lock()
                     .get(&identity)
                     .map(|generations| generations.iter().copied().collect())
                     .unwrap_or_default())
@@ -1104,7 +1228,8 @@ impl MarkStore {
     /// identity.
     pub async fn list(&self) -> Result<Vec<String>, MarkStoreError> {
         let inner = self.inner.clone();
-        blocking(move || inner.reading(RecordScope::All, |_| list_marks(&inner.marks_dir()))).await
+        blocking(move || inner.reading(RecordScope::All, |_, _| list_marks(&inner.marks_dir())))
+            .await
     }
 
     /// Record, durably, that `identity`'s account is erased at `erased_at_ms` (Dispatch wire
@@ -1160,8 +1285,8 @@ impl MarkStore {
         };
         let inner = self.inner.clone();
         blocking(move || {
-            inner.reading(RecordScope::Identity(&identity), |_| {
-                Ok(inner.erasures.lock().get(&identity).copied())
+            inner.reading(RecordScope::Identity(&identity), |state, _| {
+                Ok(state.erasures.get(&identity).copied())
             })
         })
         .await
@@ -1176,10 +1301,9 @@ impl MarkStore {
     pub async fn erasures(&self) -> Result<Vec<(String, u64)>, MarkStoreError> {
         let inner = self.inner.clone();
         blocking(move || {
-            inner.reading(RecordScope::All, |_| {
-                let mut all: Vec<(String, u64)> = inner
+            inner.reading(RecordScope::All, |state, _| {
+                let mut all: Vec<(String, u64)> = state
                     .erasures
-                    .lock()
                     .iter()
                     .map(|(identity, at)| (identity.clone(), *at))
                     .collect();
@@ -1208,17 +1332,22 @@ impl MarkStore {
     }
 }
 
+impl StoreState {
+    /// Whether an erasure's record covers an account of `identity` created at
+    /// `created_at_ms`: one dated at or after it, every record being dated no earlier than
+    /// the creation it erases (Dispatch wire 7.3, Table 3).
+    fn erased_after(&self, identity: &str, created_at_ms: u64) -> bool {
+        self.erasures
+            .get(identity)
+            .is_some_and(|at_ms| created_at_ms <= *at_ms)
+    }
+}
+
 impl Inner {
     fn new(root: PathBuf) -> Self {
         Self {
             root,
-            store_id: Mutex::new(None),
-            marks: Mutex::new(HashMap::new()),
-            retired: Mutex::new(HashMap::new()),
-            erasures: Mutex::new(HashMap::new()),
-            attempts: Mutex::new(HashMap::new()),
-            pending: Mutex::new(HashMap::new()),
-            writes: Mutex::new(()),
+            state: Mutex::new(StoreState::default()),
             #[cfg(test)]
             write_waiting: Mutex::default(),
             #[cfg(test)]
@@ -1242,6 +1371,20 @@ impl Inner {
         self.accounts().join("erasures")
     }
 
+    fn classify_dir(&self, dir: &Path) -> Option<RecordDir> {
+        if dir == self.marks_dir() {
+            Some(RecordDir::Marks)
+        } else if dir == self.retired_dir() {
+            Some(RecordDir::Retired)
+        } else if dir == self.erasures_dir() {
+            Some(RecordDir::Erasures)
+        } else if dir == self.attempts_dir() {
+            Some(RecordDir::Attempts)
+        } else {
+            None
+        }
+    }
+
     fn mark_path(&self, identity: &str) -> PathBuf {
         self.marks_dir().join(identity)
     }
@@ -1250,8 +1393,9 @@ impl Inner {
         self.retired_dir().join(format!("{identity}.{generation}"))
     }
 
-    /// Sync `dir`, so a rename or a removal in it is durable.
-    fn sync_dir(&self, dir: &Path) -> Result<(), MarkStoreError> {
+    /// Sync `dir` without publishing pending entries (used only while creating a brand-new
+    /// store before any records exist).
+    fn sync_dir_bare(&self, dir: &Path) -> Result<(), MarkStoreError> {
         #[cfg(test)]
         if self.faults.lock().fails(dir) {
             return Err(std::io::Error::other("injected directory sync failure").into());
@@ -1259,8 +1403,15 @@ impl Inner {
         sync_dir(dir)?;
         #[cfg(test)]
         self.faults.lock().synced(dir);
-        let mut pending = self.pending.lock();
-        let covered: Vec<_> = pending
+        Ok(())
+    }
+
+    /// Sync `dir`, so a rename or a removal in it is durable, then publish every pending
+    /// record in `dir` into `state`.
+    fn sync_dir(&self, state: &mut StoreState, dir: &Path) -> Result<(), MarkStoreError> {
+        self.sync_dir_bare(dir)?;
+        let covered: Vec<_> = state
+            .pending
             .iter()
             .filter(|(path, _)| path.parent() == Some(dir))
             .map(|(path, bytes)| (path.clone(), bytes.clone()))
@@ -1272,52 +1423,57 @@ impl Inner {
                 ));
             }
         }
+        let kind = self.classify_dir(dir);
         for (path, bytes) in covered {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or(MarkStoreError::InvalidIdentity)?;
-            if dir == self.marks_dir() {
-                self.marks
-                    .lock()
-                    .insert(name.to_string(), Observed::read(bytes.as_deref()));
-            } else if dir == self.retired_dir() {
-                let (identity, generation) = retirement_name(name)?;
-                self.retired
-                    .lock()
-                    .entry(identity)
-                    .or_default()
-                    .insert(generation);
-            } else if dir == self.erasures_dir() {
-                let mut erasures = self.erasures.lock();
-                match erasure_from_bytes(bytes.as_deref())? {
+            match kind {
+                Some(RecordDir::Marks) => {
+                    state
+                        .marks
+                        .insert(name.to_string(), Observed::read(bytes.as_deref()));
+                }
+                Some(RecordDir::Retired) => {
+                    let (identity, generation) = retirement_name(name)?;
+                    state
+                        .retired
+                        .entry(identity)
+                        .or_default()
+                        .insert(generation);
+                }
+                Some(RecordDir::Erasures) => match erasure_from_bytes(bytes.as_deref())? {
                     Some(at) => {
-                        erasures.insert(name.to_string(), at);
+                        state.erasures.insert(name.to_string(), at);
                     }
                     None => {
-                        erasures.remove(name);
+                        state.erasures.remove(name);
                     }
-                }
-            }
-            if dir == self.attempts_dir() {
-                let mut attempts = self.attempts.lock();
-                match attempt_from_bytes(bytes.as_deref())? {
+                },
+                Some(RecordDir::Attempts) => match attempt_from_bytes(bytes.as_deref())? {
                     Some(attempt) => {
-                        attempts.insert(name.to_string(), attempt);
+                        state.attempts.insert(name.to_string(), attempt);
                     }
                     None => {
-                        attempts.remove(name);
+                        state.attempts.remove(name);
                     }
-                }
+                },
+                None => {}
             }
-            pending.remove(&path);
+            state.pending.remove(&path);
         }
         Ok(())
     }
 
     /// Write `bytes` to `path` atomically and durably: a temporary file, synced, renamed
     /// into place, then the directory synced.
-    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), MarkStoreError> {
+    fn write_atomic(
+        &self,
+        state: &mut StoreState,
+        path: &Path,
+        bytes: &[u8],
+    ) -> Result<(), MarkStoreError> {
         let dir = path
             .parent()
             .ok_or_else(|| MarkStoreError::Io(std::io::Error::other("path without a directory")))?;
@@ -1326,15 +1482,15 @@ impl Inner {
         rename_into_place(dir, path, bytes, false)?;
         #[cfg(test)]
         self.faults.lock().changed(path, before);
-        self.pending
-            .lock()
+        state
+            .pending
             .insert(path.to_path_buf(), Some(bytes.to_vec()));
-        self.sync_dir(dir)
+        self.sync_dir(state, dir)
     }
 
     /// Remove the file at `path` if it is there, then sync its directory, also when it was
     /// already gone: an earlier removal may have landed without its sync.
-    fn remove_durably(&self, path: &Path) -> Result<(), MarkStoreError> {
+    fn remove_durably(&self, state: &mut StoreState, path: &Path) -> Result<(), MarkStoreError> {
         #[cfg(test)]
         let before = fs::read(path).ok();
         match fs::remove_file(path) {
@@ -1348,8 +1504,8 @@ impl Inner {
         let dir = path
             .parent()
             .ok_or_else(|| MarkStoreError::Io(std::io::Error::other("path without a directory")))?;
-        self.pending.lock().insert(path.to_path_buf(), None);
-        self.sync_dir(dir)
+        state.pending.insert(path.to_path_buf(), None);
+        self.sync_dir(state, dir)
     }
 
     /// Temporary directories of a store creation a crash cut short.
@@ -1386,10 +1542,10 @@ impl Inner {
             create_private_dir(&temp)?;
             for dir in STORE_DIRS {
                 create_private_dir(&temp.join(dir))?;
-                self.sync_dir(&temp.join(dir))?;
+                self.sync_dir_bare(&temp.join(dir))?;
             }
             rename_into_place(&temp, &temp.join("store-id"), id.as_bytes(), false)?;
-            self.sync_dir(&temp)?;
+            self.sync_dir_bare(&temp)?;
             fs::rename(&temp, self.accounts())?;
             Ok(())
         })();
@@ -1397,15 +1553,15 @@ impl Inner {
             let _ = fs::remove_dir_all(&temp);
         }
         result?;
-        self.sync_dir(&self.root)
+        self.sync_dir_bare(&self.root)
     }
 
     /// [`MarkStore::set_up_empty`]. The directory is the operator's mount, so it keeps its
     /// permissions, and the identity record is written last: until then the store can't
     /// be read.
-    fn set_up_empty(&self) -> Result<bool, MarkStoreError> {
+    fn set_up_empty(&self, state: &mut StoreState) -> Result<bool, MarkStoreError> {
         // A store read once in this process went away since: it isn't missing, but unmounted.
-        if self.store_id.lock().is_some() {
+        if state.store_id.is_some() {
             return Ok(false);
         }
         let accounts = self.accounts();
@@ -1429,23 +1585,27 @@ impl Inner {
         getrandom::fill(&mut raw).map_err(|_| MarkStoreError::Random)?;
         for dir in STORE_DIRS {
             create_private_dir(&accounts.join(dir))?;
-            self.sync_dir(&accounts.join(dir))?;
+            self.sync_dir(state, &accounts.join(dir))?;
         }
         let id = hex::encode(raw);
         rename_into_place(&accounts, &accounts.join("store-id"), id.as_bytes(), true)?;
-        self.sync_dir(&accounts)?;
-        self.sync_dir(&self.root)?;
+        self.sync_dir(state, &accounts)?;
+        self.sync_dir(state, &self.root)?;
         Ok(true)
     }
 
     /// Cached records belong only to this readable store. Loss of its identity or any
     /// directory is unknown, even where the requested mark is already in memory.
-    fn confirm_store(&self, expected: &str) -> Result<(), MarkStoreError> {
+    fn confirm_store(
+        &self,
+        state: &mut StoreState,
+        expected: StoreId,
+    ) -> Result<(), MarkStoreError> {
         if read_store_id(&self.accounts())? != expected {
             // A different identity names a rebuilt store. Loss within the same store
             // keeps the old observations, so a retry cannot adopt a rollback.
-            *self.store_id.lock() = None;
-            self.pending.lock().clear();
+            state.store_id = None;
+            state.pending.clear();
             return Err(MarkStoreError::StoreUnreadable(
                 "the store's identity changed".into(),
             ));
@@ -1463,11 +1623,10 @@ impl Inner {
     }
 
     /// The store's identity, reading the store first where it couldn't be read. The caller
-    /// holds `writes`.
-    fn readable_locked(&self) -> Result<String, MarkStoreError> {
-        let known = self.store_id.lock().clone();
-        if let Some(id) = known {
-            self.confirm_store(&id)?;
+    /// holds `state`.
+    fn readable_locked(&self, state: &mut StoreState) -> Result<StoreId, MarkStoreError> {
+        if let Some(id) = state.store_id {
+            self.confirm_store(state, id)?;
             return Ok(id);
         }
         // An earlier process, or an earlier call, may have landed a rename or a removal
@@ -1480,65 +1639,70 @@ impl Inner {
             self.attempts_dir(),
             accounts.clone(),
         ] {
-            self.sync_dir(&dir).map_err(|error| {
+            self.sync_dir(state, &dir).map_err(|error| {
                 MarkStoreError::StoreUnreadable(format!("{}: {error}", dir.display()))
             })?;
         }
-        self.sync_dir(&self.root)?;
+        self.sync_dir(state, &self.root)?;
         let id = read_store_id(&accounts)?;
         let retired = read_retired(&self.retired_dir())?;
         let erasures = read_erasures(&self.erasures_dir())?;
-        *self.retired.lock() = retired;
-        *self.erasures.lock() = erasures;
-        *self.attempts.lock() = read_attempts(&self.attempts_dir())?;
-        self.marks.lock().clear();
-        *self.store_id.lock() = Some(id.clone());
+        let attempts = read_attempts(&self.attempts_dir())?;
+        state.retired = retired;
+        state.erasures = erasures;
+        state.attempts = attempts;
+        state.marks.clear();
+        state.store_id = Some(id);
         Ok(id)
     }
 
     /// Compare live ledgers with the durable values and exact writes still awaiting a
     /// sync. Missing, malformed or replaced records make this store unknown (wire 7.3).
-    fn confirm_all_records(&self) -> Result<(), MarkStoreError> {
-        let mut expected_retired = self.retired.lock().clone();
-        let mut expected_erasures = self.erasures.lock().clone();
-        let pending = self.pending.lock();
+    fn confirm_all_records(&self, state: &mut StoreState) -> Result<(), MarkStoreError> {
+        let mut expected_retired = state.retired.clone();
+        let mut expected_erasures = state.erasures.clone();
+        let mut expected_attempts = state.attempts.clone();
         let mut pending_erasure = false;
-        let mut expected_attempts = self.attempts.lock().clone();
         let mut pending_attempt = false;
-        for (path, bytes) in pending.iter() {
+        for (path, bytes) in &state.pending {
             let name = path
                 .file_name()
                 .and_then(|name| name.to_str())
                 .ok_or(MarkStoreError::InvalidIdentity)?;
-            if path.parent() == Some(self.retired_dir().as_path()) {
-                let (identity, generation) = retirement_name(name)?;
-                expected_retired
-                    .entry(identity)
-                    .or_default()
-                    .insert(generation);
-            } else if path.parent() == Some(self.attempts_dir().as_path()) {
-                pending_attempt = true;
-                match attempt_from_bytes(bytes.as_deref())? {
-                    Some(attempt) => {
-                        expected_attempts.insert(name.to_string(), attempt);
-                    }
-                    None => {
-                        expected_attempts.remove(name);
+            let kind = path.parent().and_then(|dir| self.classify_dir(dir));
+            match kind {
+                Some(RecordDir::Retired) => {
+                    let (identity, generation) = retirement_name(name)?;
+                    expected_retired
+                        .entry(identity)
+                        .or_default()
+                        .insert(generation);
+                }
+                Some(RecordDir::Attempts) => {
+                    pending_attempt = true;
+                    match attempt_from_bytes(bytes.as_deref())? {
+                        Some(attempt) => {
+                            expected_attempts.insert(name.to_string(), attempt);
+                        }
+                        None => {
+                            expected_attempts.remove(name);
+                        }
                     }
                 }
-            } else if path.parent() == Some(self.erasures_dir().as_path()) {
-                pending_erasure = true;
-                match erasure_from_bytes(bytes.as_deref())? {
-                    Some(at) => {
-                        expected_erasures.insert(name.to_string(), at);
-                    }
-                    None => {
-                        expected_erasures.remove(name);
+                Some(RecordDir::Erasures) => {
+                    pending_erasure = true;
+                    match erasure_from_bytes(bytes.as_deref())? {
+                        Some(at) => {
+                            expected_erasures.insert(name.to_string(), at);
+                        }
+                        None => {
+                            expected_erasures.remove(name);
+                        }
                     }
                 }
+                Some(RecordDir::Marks) | None => {}
             }
         }
-        drop(pending);
         if read_retired(&self.retired_dir())? != expected_retired
             || read_erasures(&self.erasures_dir())? != expected_erasures
             || read_attempts(&self.attempts_dir())? != expected_attempts
@@ -1548,30 +1712,33 @@ impl Inner {
             ));
         }
         if pending_attempt {
-            self.sync_dir(&self.attempts_dir())?;
+            self.sync_dir(state, &self.attempts_dir())?;
         }
         if pending_erasure {
             // An uncertain erasure intent is taken up only once this barrier succeeds.
-            self.sync_dir(&self.erasures_dir())?;
+            self.sync_dir(state, &self.erasures_dir())?;
         }
         Ok(())
     }
 
     /// Check the record this identity's verdict uses, without walking other identities.
     /// A directory sync still covers all known pending changes in that directory.
-    fn confirm_records(&self, scope: RecordScope<'_>) -> Result<(), MarkStoreError> {
+    fn confirm_records(
+        &self,
+        state: &mut StoreState,
+        scope: RecordScope<'_>,
+    ) -> Result<(), MarkStoreError> {
         let RecordScope::Identity(identity) = scope else {
-            return self.confirm_all_records();
+            return self.confirm_all_records(state);
         };
-        self.confirm_attempt(identity)?;
+        self.confirm_attempt(state, identity)?;
         let path = self.erasures_dir().join(identity);
         let bytes = read_record_file(&path, MAX_ERASURE_FILE)?;
-        let pending = self.pending.lock().get(&path).cloned();
+        let pending = state.pending.get(&path).cloned();
         let expected = match &pending {
             Some(bytes) => bytes.clone(),
-            None => self
+            None => state
                 .erasures
-                .lock()
                 .get(identity)
                 .map(|at| at.to_string().into_bytes()),
         };
@@ -1582,24 +1749,27 @@ impl Inner {
         }
         if pending.is_some() {
             // An uncertain erasure intent counts only after its durability barrier.
-            self.sync_dir(&self.erasures_dir())?;
+            self.sync_dir(state, &self.erasures_dir())?;
         }
         Ok(())
     }
 
     /// Table 1 consults the mark's generation, or the account's when its mark is lost.
     /// Never replace an observed one-way retirement with absence or an unexpected file.
-    fn retirement(&self, identity: &str, generation: u64) -> Result<bool, MarkStoreError> {
+    fn retirement(
+        &self,
+        state: &StoreState,
+        identity: &str,
+        generation: u64,
+    ) -> Result<bool, MarkStoreError> {
         let path = self.retired_path(identity, generation);
         let bytes = read_record_file(&path, 0)?;
-        let retired = self
+        let retired = state
             .retired
-            .lock()
             .get(identity)
             .is_some_and(|held| held.contains(&generation));
-        let expected = self
+        let expected = state
             .pending
-            .lock()
             .get(&path)
             .cloned()
             .unwrap_or_else(|| retired.then(Vec::new));
@@ -1615,39 +1785,44 @@ impl Inner {
     fn reading<T>(
         &self,
         scope: RecordScope<'_>,
-        read: impl FnOnce(&str) -> Result<T, MarkStoreError>,
+        read: impl FnOnce(&mut StoreState, StoreId) -> Result<T, MarkStoreError>,
     ) -> Result<T, MarkStoreError> {
-        let _writes = self.writes.lock();
-        let id = self.readable_locked()?;
-        self.confirm_records(scope)?;
-        read(&id)
+        let mut state = self.state.lock();
+        let id = self.readable_locked(&mut state)?;
+        self.confirm_records(&mut state, scope)?;
+        read(&mut state, id)
     }
 
-    /// Run `write` under `writes`, once the store can be read and the instance lock is
+    /// Run `write` under `state`, once the store can be read and the instance lock is
     /// still fresh after any wait for the blocking pool or this lock (Dispatch spec 6.5).
     fn writing<T>(
         &self,
         gate: Option<&LockFreshness>,
         scope: RecordScope<'_>,
-        write: impl FnOnce(&str) -> Result<T, MarkStoreError>,
+        write: impl FnOnce(&mut StoreState, StoreId) -> Result<T, MarkStoreError>,
     ) -> Result<T, MarkStoreError> {
         #[cfg(test)]
         if let Some(waiting) = self.write_waiting.lock().take() {
             let _ = waiting.send(());
         }
-        let _writes = self.writes.lock();
-        let id = self.readable_locked()?;
-        self.confirm_records(scope)?;
+        let mut state = self.state.lock();
+        let id = self.readable_locked(&mut state)?;
+        self.confirm_records(&mut state, scope)?;
         if gate.is_some_and(|freshness| !freshness.is_fresh()) {
             return Err(MarkStoreError::LockStale);
         }
-        write(&id)
+        write(&mut state, id)
     }
 
     /// Validate the live mark before using cached authority. A known unsuccessful sync
     /// may leave exactly its pending bytes; any other changed valid mark has lost the
     /// authority of the one held, just as a malformed mark has (wire 7.3, Table 1).
-    fn load_mark(&self, identity: &str, store_id: &str) -> Result<MarkRead, MarkStoreError> {
+    fn load_mark(
+        &self,
+        state: &mut StoreState,
+        identity: &str,
+        store_id: StoreId,
+    ) -> Result<MarkRead, MarkStoreError> {
         if read_store_id(&self.accounts())? != store_id {
             return Err(MarkStoreError::StoreUnreadable(
                 "the store's identity changed".into(),
@@ -1655,12 +1830,10 @@ impl Inner {
         }
         let path = self.mark_path(identity);
         let bytes = read_record_file(&path, MAX_MARK_FILE)?;
-        let observed = Observed::read(bytes.as_deref()).checked(identity, store_id);
-        let mut marks = self.marks.lock();
-        let read = if let Some(held) = marks.get(identity) {
-            if self
+        let observed = Observed::read(bytes.as_deref()).checked(identity, &store_id);
+        let read = if let Some(held) = state.marks.get(identity) {
+            if state
                 .pending
-                .lock()
                 .get(&path)
                 .is_some_and(|pending| *pending == bytes)
             {
@@ -1674,29 +1847,19 @@ impl Inner {
             // An absent file for an arbitrary identity is no durable authority to retain.
             let position = observed.position;
             if position != MarkRead::Missing {
-                marks.insert(identity.to_string(), observed);
+                state.marks.insert(identity.to_string(), observed);
             }
             position
         };
         if let MarkRead::Mark(mark) = read {
-            self.retirement(identity, mark.generation)?;
+            self.retirement(state, identity, mark.generation)?;
         }
         Ok(read)
     }
 
-    /// Whether an erasure's record covers an account of `identity` created at
-    /// `created_at_ms`: one dated at or after it, every record being dated no earlier than
-    /// the creation it erases (Dispatch wire 7.3, Table 3).
-    fn erased_after(&self, identity: &str, created_at_ms: u64) -> bool {
-        self.erasures
-            .lock()
-            .get(identity)
-            .is_some_and(|at_ms| created_at_ms <= *at_ms)
-    }
-
     fn read_sync(&self, identity: &str) -> Result<MarkRead, MarkStoreError> {
-        self.reading(RecordScope::Identity(identity), |id| {
-            self.load_mark(identity, id)
+        self.reading(RecordScope::Identity(identity), |state, id| {
+            self.load_mark(state, identity, id)
         })
     }
 
@@ -1705,7 +1868,7 @@ impl Inner {
         &self,
         gate: Option<&LockFreshness>,
         identity: &str,
-        next: impl FnOnce(MarkRead) -> Option<AccountMark>,
+        next: impl FnOnce(MarkRead, &StoreState) -> Option<AccountMark>,
     ) -> Result<MarkWrite, MarkStoreError> {
         self.write_sync_in_store(gate, identity, None, None, next)
     }
@@ -1716,24 +1879,24 @@ impl Inner {
         identity: &str,
         expected_store: Option<[u8; 16]>,
         recovery: Option<RecoverySource>,
-        next: impl FnOnce(MarkRead) -> Option<AccountMark>,
+        next: impl FnOnce(MarkRead, &StoreState) -> Option<AccountMark>,
     ) -> Result<MarkWrite, MarkStoreError> {
-        self.writing(gate, RecordScope::Identity(identity), |id| {
-            if expected_store.is_some_and(|expected| hex::encode(expected) != id) {
+        self.writing(gate, RecordScope::Identity(identity), |state, id| {
+            if expected_store.is_some_and(|expected| expected != id.0) {
                 return Err(MarkStoreError::StoreUnreadable(
                     "the store's identity changed".into(),
                 ));
             }
-            let held = self.load_mark(identity, id)?;
-            match next(held) {
+            let held = self.load_mark(state, identity, id)?;
+            match next(held, state) {
                 Some(mark) => {
-                    self.retirement(identity, mark.generation)?;
+                    self.retirement(state, identity, mark.generation)?;
                     // A real write retains its prior durable absence until directory sync.
-                    self.marks
-                        .lock()
+                    state
+                        .marks
                         .entry(identity.to_string())
                         .or_insert_with(|| held.into());
-                    self.put_mark(identity, held, mark, recovery.as_ref())?;
+                    self.put_mark(state, identity, held, mark, recovery.as_ref())?;
                     Ok(MarkWrite::Written(mark))
                 }
                 None => Ok(MarkWrite::Unchanged(held)),
@@ -1741,10 +1904,11 @@ impl Inner {
         })
     }
 
-    /// Write `mark` durably, then hold it in memory. The caller holds `writes` and loaded
+    /// Write `mark` durably, then hold it in memory. The caller holds `state` and loaded
     /// the identity's mark first.
     fn put_mark(
         &self,
+        state: &mut StoreState,
         identity: &str,
         read: MarkRead,
         mark: AccountMark,
@@ -1754,7 +1918,7 @@ impl Inner {
         // the current key, [`MarkStore::set_key`]) preserve the material at the same position:
         // the evidence is of the account's lifetime and position, not of its key. Across a
         // change of lifetime or count, only newly established evidence applies.
-        let previous = self.marks.lock().get(identity).and_then(|held| {
+        let previous = state.marks.get(identity).and_then(|held| {
             let MarkRead::Mark(before) = read else {
                 return None;
             };
@@ -1769,7 +1933,7 @@ impl Inner {
             }
         });
         let bytes = Observed::encode(mark, recovery.or(previous.as_deref()))?;
-        self.write_atomic(&self.mark_path(identity), &bytes)
+        self.write_atomic(state, &self.mark_path(identity), &bytes)
     }
 
     fn advance_sync(
@@ -1781,13 +1945,13 @@ impl Inner {
         created_at_ms: u64,
         source: Option<&RecoveryUpdate>,
     ) -> Result<Advance, MarkStoreError> {
-        self.writing(gate, RecordScope::Identity(identity), |id| {
-            if source.is_some_and(|update| !update.source.belongs_to(identity, id)) {
+        self.writing(gate, RecordScope::Identity(identity), |state, id| {
+            if source.is_some_and(|update| !update.source.belongs_to(identity, &id)) {
                 return Err(MarkStoreError::StoreUnreadable(
                     "the recovery source belongs to another store or identity".into(),
                 ));
             }
-            let mark = match self.load_mark(identity, id)? {
+            let mark = match self.load_mark(state, identity, id)? {
                 MarkRead::Mark(mark) => mark,
                 held => return Ok(Advance::NoMark(held)),
             };
@@ -1796,12 +1960,18 @@ impl Inner {
             }
             match (order(&mark, &target, key), source) {
                 (Advance::Moved(moved), source) => {
-                    self.retirement(identity, moved.generation)?;
+                    self.retirement(state, identity, moved.generation)?;
                     let matched = source.filter(|update| {
-                        self.marks.lock().get(identity) == Some(&update.before)
-                            && !self.erased_after(identity, created_at_ms)
+                        state.marks.get(identity) == Some(&update.before)
+                            && !state.erased_after(identity, created_at_ms)
                     });
-                    self.put_mark(identity, MarkRead::Mark(mark), moved, matched.map(|u| u.source.as_ref()))?;
+                    self.put_mark(
+                        state,
+                        identity,
+                        MarkRead::Mark(mark),
+                        moved,
+                        matched.map(|u| u.source.as_ref()),
+                    )?;
                     Ok(Advance::Moved(moved))
                 }
                 (Advance::Unchanged(current), Some(update)) => {
@@ -1812,13 +1982,20 @@ impl Inner {
                             Advance::Moved(result) | Advance::Unchanged(result) if result == current && result.key == key),
                         _ => false,
                     };
-                    if expected && !self.erased_after(identity, created_at_ms) && self
-                        .marks
-                        .lock()
-                        .get(identity)
-                        .is_some_and(|held| held.recovery.is_none())
+                    if expected
+                        && !state.erased_after(identity, created_at_ms)
+                        && state
+                            .marks
+                            .get(identity)
+                            .is_some_and(|held| held.recovery.is_none())
                     {
-                        self.put_mark(identity, MarkRead::Mark(current), current, Some(&update.source))?;
+                        self.put_mark(
+                            state,
+                            identity,
+                            MarkRead::Mark(current),
+                            current,
+                            Some(&update.source),
+                        )?;
                     }
                     Ok(Advance::Unchanged(current))
                 }
@@ -1833,8 +2010,8 @@ impl Inner {
         identity: &str,
         created_by: Option<u64>,
     ) -> Result<bool, MarkStoreError> {
-        self.writing(gate, RecordScope::Identity(identity), |id| {
-            let held = self.load_mark(identity, id)?;
+        self.writing(gate, RecordScope::Identity(identity), |state, id| {
+            let held = self.load_mark(state, identity, id)?;
             if let Some(at_ms) = created_by {
                 match held {
                     MarkRead::Mark(mark) if mark.created_at_ms <= at_ms => {}
@@ -1845,7 +2022,7 @@ impl Inner {
             }
             // Removed and synced also when memory holds it missing: the barrier costs a
             // sync, and an earlier removal may have landed without one.
-            self.remove_durably(&self.mark_path(identity))?;
+            self.remove_durably(state, &self.mark_path(identity))?;
             Ok(!matches!(held, MarkRead::Missing))
         })
     }
@@ -1856,13 +2033,13 @@ impl Inner {
         identity: &str,
         generation: u64,
     ) -> Result<(), MarkStoreError> {
-        self.writing(gate, RecordScope::Identity(identity), |_| {
-            let held = self.retirement(identity, generation)?;
+        self.writing(gate, RecordScope::Identity(identity), |state, _| {
+            let held = self.retirement(state, identity, generation)?;
             if held {
                 // Memory holds only a retirement whose file is durable.
                 return Ok(());
             }
-            self.write_atomic(&self.retired_path(identity, generation), b"")
+            self.write_atomic(state, &self.retired_path(identity, generation), b"")
         })
     }
 
@@ -1874,14 +2051,14 @@ impl Inner {
         identity: &str,
         erased_at_ms: u64,
     ) -> Result<Option<u64>, MarkStoreError> {
-        self.writing(gate, RecordScope::Identity(identity), |_| {
+        self.writing(gate, RecordScope::Identity(identity), |state, _| {
             let path = self.erasures_dir().join(identity);
             let recorded = read_erasure_file(&path)?;
             let written = if recorded.is_some_and(|recorded| recorded >= erased_at_ms) {
                 // A prior rename may have landed without its directory sync.
-                self.sync_dir(&self.erasures_dir())
+                self.sync_dir(state, &self.erasures_dir())
             } else {
-                self.write_atomic(&path, erased_at_ms.to_string().as_bytes())
+                self.write_atomic(state, &path, erased_at_ms.to_string().as_bytes())
             };
             // Only a landed change is pending. The next read checks its exact bytes
             // and syncs it; a failed rename authorizes no deletion.
@@ -1899,18 +2076,18 @@ impl Inner {
         erased_at_ms: u64,
         previous: Option<u64>,
     ) -> Result<(), MarkStoreError> {
-        self.writing(gate, RecordScope::Identity(identity), |_| {
+        self.writing(gate, RecordScope::Identity(identity), |state, _| {
             let path = self.erasures_dir().join(identity);
             // Memory holds what the files hold, and a record whose file's removal landed
             // without its directory sync: the retry syncs it.
-            let held = self.erasures.lock().get(identity).copied();
+            let held = state.erasures.get(identity).copied();
             if held != Some(erased_at_ms) || previous == Some(erased_at_ms) {
                 // A later record took its place, or the record was there before: it stays.
                 return Ok(());
             }
             match previous {
-                Some(at) => self.write_atomic(&path, at.to_string().as_bytes())?,
-                None => self.remove_durably(&path)?,
+                Some(at) => self.write_atomic(state, &path, at.to_string().as_bytes())?,
+                None => self.remove_durably(state, &path)?,
             }
             Ok(())
         })
@@ -1923,10 +2100,9 @@ impl Inner {
         gate: Option<&LockFreshness>,
         before_ms: u64,
     ) -> Result<usize, MarkStoreError> {
-        self.writing(gate, RecordScope::All, |id| {
-            let aged: Vec<(String, u64)> = self
+        self.writing(gate, RecordScope::All, |state, id| {
+            let aged: Vec<(String, u64)> = state
                 .erasures
-                .lock()
                 .iter()
                 .filter(|(_, at)| **at < before_ms)
                 .map(|(identity, at)| (identity.clone(), *at))
@@ -1934,7 +2110,7 @@ impl Inner {
             let mut old = Vec::with_capacity(aged.len());
             for (identity, at_ms) in aged {
                 let covers_a_mark = matches!(
-                    self.load_mark(&identity, id)?,
+                    self.load_mark(state, &identity, id)?,
                     MarkRead::Mark(mark) if mark.created_at_ms <= at_ms
                 );
                 if !covers_a_mark {
@@ -1953,10 +2129,10 @@ impl Inner {
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => return Err(error.into()),
                 }
-                self.pending.lock().insert(dir.join(identity), None);
+                state.pending.insert(dir.join(identity), None);
             }
             if !old.is_empty() {
-                self.sync_dir(&dir)?;
+                self.sync_dir(state, &dir)?;
             }
             Ok(old.len())
         })
@@ -1969,7 +2145,7 @@ impl Inner {
 #[derive(Debug)]
 pub struct MarkView {
     accounts: PathBuf,
-    store_id: String,
+    store_id: StoreId,
     /// Retirement is one-way within this store, including records observed after open.
     retired: Mutex<HashMap<String, BTreeSet<u64>>>,
 }
@@ -2101,7 +2277,7 @@ fn valid_identity(identity: &str) -> Result<String, MarkStoreError> {
 }
 
 /// The store's identity record in `accounts`: 32 lowercase hex characters.
-fn read_store_id(accounts: &Path) -> Result<String, MarkStoreError> {
+fn read_store_id(accounts: &Path) -> Result<StoreId, MarkStoreError> {
     let bytes = fs::read(accounts.join("store-id"))
         .map_err(|error| MarkStoreError::StoreUnreadable(format!("store-id: {error}")))?;
     let text = String::from_utf8(bytes)
@@ -2110,8 +2286,10 @@ fn read_store_id(accounts: &Path) -> Result<String, MarkStoreError> {
         && text
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && let Ok(decoded) = hex::decode(&text)
+        && let Ok(raw) = <[u8; 16]>::try_from(decoded)
     {
-        Ok(text)
+        Ok(StoreId(raw))
     } else {
         Err(MarkStoreError::StoreUnreadable(
             "store-id isn't 16 bytes in hex".into(),
@@ -3541,16 +3719,21 @@ mod tests {
     #[tokio::test]
     async fn test_marks_write_runs_to_its_end_when_the_caller_stops_waiting() {
         let (dir, store) = open();
+        let wait_bound = std::time::Duration::from_secs(5);
+        let occupant_bound = std::time::Duration::from_secs(30);
         // Hold the write lock, so the write can't finish before its caller stops waiting.
         let (held, holding) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel::<()>();
         let inner = store.inner.clone();
         let occupant = tokio::task::spawn_blocking(move || {
-            let _guard = inner.writes.lock();
+            let _guard = inner.state.lock();
             let _ = held.send(());
-            let _ = wait.recv();
+            wait.recv_timeout(occupant_bound).is_ok()
         });
-        holding.await.expect("lock held");
+        tokio::time::timeout(wait_bound, holding)
+            .await
+            .expect("timed out waiting for occupant to acquire state lock")
+            .expect("lock held");
         let (waiting, at_lock) = tokio::sync::oneshot::channel();
         *store.inner.write_waiting.lock() = Some(waiting);
         let mut write = Box::pin(store.create_zero(ALICE, KEY, 1));
@@ -3558,11 +3741,21 @@ mod tests {
         let first =
             std::future::poll_fn(|cx| std::task::Poll::Ready(write.as_mut().poll(cx))).await;
         assert!(first.is_pending(), "the write finished under the held lock");
-        at_lock.await.expect("the write reached the lock");
+        tokio::time::timeout(wait_bound, at_lock)
+            .await
+            .expect("timed out waiting for write to reach held state lock")
+            .expect("the write reached the lock");
         // The caller stops waiting while the write is blocked, then the lock frees.
         drop(write);
         release.send(()).expect("release");
-        occupant.await.expect("occupant");
+        let released_in_time = tokio::time::timeout(wait_bound, occupant)
+            .await
+            .expect("timed out waiting for occupant task to release state lock")
+            .expect("occupant");
+        assert!(
+            released_in_time,
+            "occupant timed out waiting for test to release state lock"
+        );
         // Nothing returns the dropped write's end: wait for its mark, up to 5 seconds.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut held = store.read(ALICE).await.expect("read");
@@ -3964,15 +4157,20 @@ mod tests {
                 .begin_erasure(ALICE, attempt.clone())
                 .await
                 .expect("pending");
+            let wait_bound = std::time::Duration::from_secs(5);
+            let occupant_bound = std::time::Duration::from_secs(30);
             let (started, reached) = tokio::sync::oneshot::channel();
             let (release, wait) = std::sync::mpsc::channel();
             let inner = open_store.inner.clone();
             let occupied = tokio::task::spawn_blocking(move || {
-                let _guard = wait_on_mutex.then(|| inner.writes.lock());
+                let _guard = wait_on_mutex.then(|| inner.state.lock());
                 let _ = started.send(());
-                let _ = wait.recv();
+                wait.recv_timeout(occupant_bound).is_ok()
             });
-            reached.await.expect("write blocked");
+            tokio::time::timeout(wait_bound, reached)
+                .await
+                .expect("timed out waiting for occupant to block queued write")
+                .expect("write blocked");
             let freshness = LockFreshness::confirmed_ago(
                 std::time::Duration::ZERO,
                 LockTiming::checking_every(std::time::Duration::from_millis(250)),
@@ -4018,9 +4216,12 @@ mod tests {
             })
             .await;
             if wait_on_mutex {
-                at_mutex.await.expect("write reached the held mutex");
+                tokio::time::timeout(wait_bound, at_mutex)
+                    .await
+                    .expect("timed out waiting for queued write to reach held state mutex")
+                    .expect("write reached the held mutex");
             }
-            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(wait_bound, async {
                 while freshness.is_fresh() {
                     tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
@@ -4028,8 +4229,17 @@ mod tests {
             .await
             .expect("freshness expired");
             release.send(()).expect("release write");
-            occupied.await.expect("blocking task");
-            let result = write.await;
+            let released_in_time = tokio::time::timeout(wait_bound, occupied)
+                .await
+                .expect("timed out waiting for blocking occupant task to finish")
+                .expect("blocking task");
+            assert!(
+                released_in_time,
+                "occupant timed out waiting for test to release blocking state lock"
+            );
+            let result = tokio::time::timeout(wait_bound, write)
+                .await
+                .expect("timed out waiting for queued write refusal");
             if !matches!(result, Err(MarkStoreError::LockStale)) {
                 failures.push(format!("{action}: {result:?}"));
                 continue;
@@ -4630,7 +4840,7 @@ mod tests {
             Limits::default(),
         );
         let known = with_mark(&marks, ALICE, head(1, 1, 1)).await;
-        let before = marks.inner.marks.lock().len();
+        let before = marks.inner.state.lock().marks.len();
         for number in 0_u64..2048 {
             let mut identity_key = [0_u8; 32];
             identity_key[..8].copy_from_slice(&number.to_be_bytes());
@@ -4655,7 +4865,7 @@ mod tests {
             marks.read(ALICE).await.expect("positive control"),
             MarkRead::Mark(known)
         );
-        let after = marks.inner.marks.lock().len();
+        let after = marks.inner.state.lock().marks.len();
         assert!(
             after <= before + 16,
             "2048 unsigned never-hosted identity reads grew retained mark observations from {before} to {after}"
@@ -4671,14 +4881,15 @@ mod tests {
                 MarkRead::Missing
             );
         }
-        assert_eq!(store.inner.marks.lock().len(), 1);
+        assert_eq!(store.inner.state.lock().marks.len(), 1);
         fs::remove_file(marks_dir(&dir).join(ALICE)).expect("lose known mark");
         assert_eq!(store.read(ALICE).await.expect("lost"), MarkRead::Missing);
         assert_eq!(
             store
                 .inner
-                .marks
+                .state
                 .lock()
+                .marks
                 .get(ALICE)
                 .map(|held| held.position),
             Some(MarkRead::Mark(held))
@@ -4780,5 +4991,168 @@ mod tests {
                 MarkRead::Missing
             );
         }
+    }
+
+    #[tokio::test]
+    async fn test_marks_batched_reads_match_single_field_semantics() {
+        let (dir, store) = open();
+        let store_id = store.identity().await.expect("store id");
+        let held = with_mark(&store, ALICE, head(2, 5, 1)).await;
+        store.record_erasure(ALICE, 150).await.expect("erasure");
+        store.retire(ALICE, 2).await.expect("retire");
+
+        let inputs = store
+            .read_identity_inputs(ALICE)
+            .await
+            .expect("batched inputs");
+        assert_eq!(inputs.store_id, store_id);
+        let confirmed = inputs.records.expect("confirmed inputs");
+        let single_mark = store.read(ALICE).await.expect("single read");
+        let single_erasure = store.erasure(ALICE).await.expect("single erasure");
+        let single_attempt = store.erasure_attempt(ALICE).await.expect("single attempt");
+        assert_eq!(confirmed.mark.expect("mark"), single_mark);
+        assert_eq!(single_mark, MarkRead::Mark(held));
+        assert_eq!(confirmed.erasure_at_ms, single_erasure);
+        assert_eq!(single_erasure, Some(150));
+        assert_eq!(confirmed.attempt, single_attempt);
+        assert_eq!(single_attempt, None);
+
+        let check = store
+            .confirm_verdict(ALICE, Some(None), Some(2))
+            .await
+            .expect("confirm verdict");
+        assert_eq!(check.store_id, store_id);
+        let confirmed = check.records.expect("confirmed verdict");
+        assert_eq!(confirmed.attempt, single_attempt);
+        let single_retired_2 = store.is_retired(ALICE, 2).await.expect("single retired 2");
+        assert_eq!(
+            confirmed.retired.expect("checked").expect("retired"),
+            single_retired_2
+        );
+        assert!(single_retired_2);
+
+        let unretired = store
+            .confirm_verdict(ALICE, Some(None), Some(3))
+            .await
+            .expect("confirm unretired");
+        let single_retired_3 = store.is_retired(ALICE, 3).await.expect("single retired 3");
+        assert_eq!(
+            unretired
+                .records
+                .expect("confirmed")
+                .retired
+                .expect("checked")
+                .expect("ok"),
+            single_retired_3
+        );
+        assert!(!single_retired_3);
+
+        // An invalid identity fails immediately before touching disk, matching single-field calls.
+        assert!(matches!(
+            store.read("../bad").await,
+            Err(MarkStoreError::InvalidIdentity)
+        ));
+        assert!(matches!(
+            store.read_identity_inputs("../bad").await,
+            Err(MarkStoreError::InvalidIdentity)
+        ));
+        assert!(matches!(
+            store.confirm_verdict("../bad", Some(None), Some(1)).await,
+            Err(MarkStoreError::InvalidIdentity)
+        ));
+
+        // Attempt mismatch or pending (`expected_attempt = None`) skips retirement check
+        // even if a retirement file is corrupt.
+        let attempt = ErasureAttempt::new(100, 200, None).expect("attempt");
+        store
+            .begin_erasure(ALICE, attempt.clone())
+            .await
+            .expect("begin erasure");
+        fs::write(
+            dir.path()
+                .join("accounts/retired")
+                .join(format!("{ALICE}.3")),
+            b"corrupt",
+        )
+        .expect("corrupt retirement");
+        let single_attempt = store.erasure_attempt(ALICE).await.expect("single attempt");
+        let mismatch = store
+            .confirm_verdict(ALICE, Some(None), Some(3))
+            .await
+            .expect("mismatch")
+            .records
+            .expect("confirmed");
+        assert_eq!(mismatch.attempt, single_attempt);
+        assert_eq!(mismatch.attempt, Some(attempt.clone()));
+        assert!(mismatch.retired.is_none());
+
+        let pending = store
+            .confirm_verdict(ALICE, None, Some(3))
+            .await
+            .expect("pending")
+            .records
+            .expect("confirmed");
+        assert_eq!(pending.attempt, Some(attempt.clone()));
+        assert!(pending.retired.is_none());
+
+        // Matching retry attempt runs the retirement check and surfaces the corrupt file,
+        // matching single-field `is_retired`.
+        assert!(store.is_retired(ALICE, 3).await.is_err());
+        let matched = store
+            .confirm_verdict(ALICE, Some(Some(attempt.clone())), Some(3))
+            .await
+            .expect("matched retry")
+            .records
+            .expect("confirmed");
+        assert!(matched.retired.expect("checked").is_err());
+
+        // Unreadable mark retirement still confirms erasure record and attempt state,
+        // matching single-field `read` / `erasure` / `erasure_attempt`.
+        fs::write(
+            dir.path()
+                .join("accounts/retired")
+                .join(format!("{ALICE}.2")),
+            b"corrupt",
+        )
+        .expect("corrupt held retirement");
+        assert!(store.read(ALICE).await.is_err());
+        let partial = store
+            .read_identity_inputs(ALICE)
+            .await
+            .expect("partial inputs");
+        assert_eq!(partial.store_id, store_id);
+        let partial_records = partial.records.expect("confirmed records");
+        assert!(partial_records.mark.is_err());
+        assert_eq!(
+            partial_records.erasure_at_ms,
+            store.erasure(ALICE).await.expect("single erasure")
+        );
+        assert_eq!(partial_records.erasure_at_ms, Some(150));
+        assert_eq!(
+            partial_records.attempt,
+            store.erasure_attempt(ALICE).await.expect("single attempt")
+        );
+        assert_eq!(partial_records.attempt, Some(attempt));
+
+        // Corrupt per-identity attempt record still returns store_id (matching identity()).
+        fs::write(
+            dir.path().join("accounts/erasure-attempts").join(ALICE),
+            b"corrupt",
+        )
+        .expect("corrupt attempt");
+        assert_eq!(store.identity().await.expect("store id"), store_id);
+        assert!(store.erasure_attempt(ALICE).await.is_err());
+        let corrupt_inputs = store
+            .read_identity_inputs(ALICE)
+            .await
+            .expect("store readable");
+        assert_eq!(corrupt_inputs.store_id, store_id);
+        assert!(corrupt_inputs.records.is_err());
+        let corrupt_check = store
+            .confirm_verdict(ALICE, Some(None), Some(2))
+            .await
+            .expect("store readable");
+        assert_eq!(corrupt_check.store_id, store_id);
+        assert!(corrupt_check.records.is_err());
     }
 }

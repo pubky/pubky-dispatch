@@ -42,8 +42,8 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         blocking(move || {
-            inner.reading(RecordScope::Identity(&identity), |_| {
-                Ok(inner.attempts.lock().get(&identity).cloned())
+            inner.reading(RecordScope::Identity(&identity), |state, _| {
+                Ok(state.attempts.get(&identity).cloned())
             })
         })
         .await
@@ -58,9 +58,17 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.writing(gate.as_ref(), RecordScope::Identity(&identity), |_| {
-                inner.write_atomic(&inner.attempts_dir().join(&identity), &attempt.bytes()?)
-            })
+            inner.writing(
+                gate.as_ref(),
+                RecordScope::Identity(&identity),
+                |state, _| {
+                    inner.write_atomic(
+                        state,
+                        &inner.attempts_dir().join(&identity),
+                        &attempt.bytes()?,
+                    )
+                },
+            )
         })
         .await
     }
@@ -75,14 +83,18 @@ impl MarkStore {
         let inner = self.inner.clone();
         let identity = valid_identity(identity)?;
         self.write(move |gate| {
-            inner.writing(gate.as_ref(), RecordScope::Identity(&identity), |_| {
-                if inner.attempts.lock().get(&identity) != Some(&attempt) {
-                    return Err(MarkStoreError::StoreUnreadable(
-                        "the erasure attempt changed".into(),
-                    ));
-                }
-                inner.remove_durably(&inner.attempts_dir().join(&identity))
-            })
+            inner.writing(
+                gate.as_ref(),
+                RecordScope::Identity(&identity),
+                |state, _| {
+                    if state.attempts.get(&identity) != Some(&attempt) {
+                        return Err(MarkStoreError::StoreUnreadable(
+                            "the erasure attempt changed".into(),
+                        ));
+                    }
+                    inner.remove_durably(state, &inner.attempts_dir().join(&identity))
+                },
+            )
         })
         .await
     }
@@ -93,15 +105,18 @@ impl Inner {
         self.accounts().join("erasure-attempts")
     }
 
-    pub(super) fn confirm_attempt(&self, identity: &str) -> Result<(), MarkStoreError> {
+    pub(super) fn confirm_attempt(
+        &self,
+        state: &mut StoreState,
+        identity: &str,
+    ) -> Result<(), MarkStoreError> {
         let path = self.attempts_dir().join(identity);
         let bytes = read_record_file(&path, MAX_MARK_FILE)?;
-        let pending = self.pending.lock().get(&path).cloned();
+        let pending = state.pending.get(&path).cloned();
         let expected = match &pending {
             Some(bytes) => bytes.clone(),
-            None => self
+            None => state
                 .attempts
-                .lock()
                 .get(identity)
                 .map(ErasureAttempt::bytes)
                 .transpose()?,
@@ -112,7 +127,7 @@ impl Inner {
             ));
         }
         if pending.is_some() {
-            self.sync_dir(&self.attempts_dir())?;
+            self.sync_dir(state, &self.attempts_dir())?;
         }
         Ok(())
     }
