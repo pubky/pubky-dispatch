@@ -2814,13 +2814,16 @@ impl App {
     /// The plaintext must be signed with this app's key, the one its certificate names, with
     /// the App ID and `from` of this app and identity; the recipient, the kind and the
     /// `msg_id` are the message's. It is queued as [`App::queue_signed`] queues one. The copy
-    /// carries no invite code and notifies the recipient: a first message that needed an invite
-    /// code is for the host to send again with one.
+    /// carries no invite code: a first message that needed one is for the host to send again
+    /// with one.
     ///
     /// `reply_grant` is the protocol's choice for the reply grant the message's signed content
     /// calls for ([`ReplyGrantOnRelease`]). [`ReplyGrantOnRelease::Withheld`] is in the commit
     /// that queues the message, so no later step of its delivery writes the grant; a grant
     /// kept in a batch of its own before the call still goes.
+    ///
+    /// `notify` says whether the Dispatch pushes the copy, as [`OutgoingMessage::notify`] did
+    /// for the message: its signed plaintext doesn't tell.
     ///
     /// The call queues the message once however often it is made, while the outbox holds
     /// it or the app keeps it as sent; it then returns the `msg_id` and changes nothing, but
@@ -2855,11 +2858,12 @@ impl App {
         &mut self,
         plaintext: &MessagePlaintext,
         reply_grant: ReplyGrantOnRelease,
+        notify: bool,
     ) -> Result<String, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            let mut item = self.stored_item(plaintext)?;
+            let mut item = self.stored_item(plaintext, notify)?;
             let kept = super::batch::kept_queued(&self.reader()).await?;
             let mut copies = self
                 .copies_of(&BTreeSet::from([item.msg_id.as_str()]), &kept)
@@ -2905,7 +2909,11 @@ impl App {
 
     /// The outbox item of a message this app signed, read from its signed plaintext
     /// ([`App::queue_stored`]).
-    fn stored_item(&self, plaintext: &MessagePlaintext) -> Result<OutboxItem, AppError> {
+    fn stored_item(
+        &self,
+        plaintext: &MessagePlaintext,
+        notify: bool,
+    ) -> Result<OutboxItem, AppError> {
         let not_ours = || AppError::from(Refusal::Usage("a message this app didn't sign".into()));
         let me = self.state.meta.identity;
         let app_id = self.state.meta.app_id;
@@ -2931,7 +2939,7 @@ impl App {
             kind: message.kind,
             msg_id: message.msg_id,
             plaintext: plaintext.encode(),
-            notify: true,
+            notify,
             invite_code: None,
             sealed: None,
             failed: None,
