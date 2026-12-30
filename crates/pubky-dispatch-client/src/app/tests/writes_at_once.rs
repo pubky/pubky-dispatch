@@ -7,7 +7,8 @@ use futures_util::FutureExt;
 use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::ErrorCode;
 
-use super::reads_at_once::{ORDERS, STEP_MS, Setup};
+use super::moves::{Router, import_at_next, publish_generation_two};
+use super::reads_at_once::{ORDERS, STEP_MS, Setup, target};
 use super::*;
 use crate::app::batch::{PENDING_PREFIX, PendingBatch};
 use crate::app::{Alarm, AppError, KeptBatchesLeft, OpBatch, Refusal, WaitingCalls};
@@ -262,15 +263,11 @@ fn refuse(code: ErrorCode) -> Fault {
 async fn test_writes_at_once_refused_one_leaves_the_others() {
     for of in 1..=3 {
         let place = usize::from(of) - 1;
-        let (mut s, answers) = one_fails(of, refuse(ErrorCode::PermissionMissing)).await;
+        let (s, answers) = one_fails(of, refuse(ErrorCode::PermissionMissing)).await;
         let refused = answers[place].as_ref().unwrap_err();
         assert_eq!(refused.code(), Some(ErrorCode::PermissionMissing));
         assert_eq!(refused.kept_batch(), None, "{refused:?}");
         ends_with(&s, &mut reopen(&s).await, &others(of), "refused").await;
-        // Those sent in the next call are the only ones the app remembers.
-        assert_eq!(s.app.refused_batches.len(), 1);
-        s.app.submit_at_once(vec![keep(4)]).await.unwrap();
-        assert!(s.app.refused_batches.is_empty());
 
         let (mut s, answers) = one_fails(of, refuse(ErrorCode::RateLimited)).await;
         let limited = answers[place].as_ref().unwrap_err();
@@ -353,6 +350,7 @@ async fn test_writes_at_once_go_on_after_a_crash_at_each_commit() {
         let case = format!("{crash:?}");
         let (mut s, store) = on(crash).await;
         assert_eq!(store.commits(), before);
+        arm(&s, [0, 1, 2]);
         s.app.submit_at_once(three()).await.unwrap();
         assert!(store.stopped(), "{case}");
         let mut app = reopen(&s).await;
@@ -365,12 +363,17 @@ async fn test_writes_at_once_go_on_after_a_crash_at_each_commit() {
     }
 }
 
-/// [`three`] sent, with the first `answered` of `order` answered and the rest never: what the call
-/// returns, or `None` where it still waits, and is dropped.
+/// [`three`] sent, with the first `answered` of `order` answered: [`dropped_call`].
 async fn dropped(s: &mut Setup, order: [usize; 3], answered: usize) -> Option<Answers> {
     arm(s, order);
+    dropped_call(s, three(), answered).await
+}
+
+/// `batches` sent, with the first `answered` of the armed order answered and the rest never: what
+/// the call returns, or `None` where it still waits, and is dropped.
+async fn dropped_call(s: &mut Setup, batches: Vec<OpBatch>, answered: usize) -> Option<Answers> {
     *s.arrivals.until.lock().unwrap() = answered;
-    let mut call = std::pin::pin!(s.app.submit_at_once(three()));
+    let mut call = std::pin::pin!(s.app.submit_at_once(batches));
     for _ in 0..50 {
         if let Some(answers) = call.as_mut().now_or_never() {
             return Some(answers.unwrap());
@@ -389,48 +392,100 @@ async fn goes_on(s: &mut Setup, asked: usize, batches: &[u8], case: &str) {
     ends_with(s, &mut reopen(s).await, batches, case).await;
 }
 
-/// A call dropped with some of the answers there settled none, and all three stay kept. They go
-/// again, by the same app or by one opened again, and each counts once.
+/// A call dropped with some of the answers there settled those, and only the others stay kept. They
+/// go again, by the same app or by one opened again, and each counts once.
 #[tokio::test]
-async fn test_writes_at_once_dropped_stay_kept() {
+async fn test_writes_at_once_dropped_stay_kept_without_an_answer() {
+    let order = [2, 0, 1];
     for answered in 0..3 {
         for reopened in [false, true] {
             let case = format!("{answered} answered, {reopened}");
             let mut s = Setup::new(&Permission::ALL).await;
-            assert!(dropped(&mut s, [2, 0, 1], answered).await.is_none());
+            assert!(dropped(&mut s, order, answered).await.is_none());
             assert_eq!(*s.arrivals.answered.lock().unwrap(), answered);
             assert_eq!(applied(&s).len(), answered * usize::from(ENTRIES));
-            assert_eq!(kept(&s.app).await, [(1, true), (2, true), (3, true)]);
-            assert!(admitted(&s.app).await.is_empty(), "{case}");
+            let of_places = |places: &[usize]| {
+                let mut batches: Vec<_> = places.iter().map(|place| [1, 2, 3][*place]).collect();
+                batches.sort_unstable();
+                batches
+            };
+            let waiting = of_places(&order[answered..]).into_iter();
+            let waiting: Vec<_> = waiting.map(|of| (of, true)).collect();
+            assert_eq!(kept(&s.app).await, waiting, "{case}");
+            let settled = of_places(&order[..answered]);
+            assert_eq!(admitted(&s.app).await, settled, "{case}");
             if reopened {
                 ends_with(&s, &mut reopen(&s).await, &[1, 2, 3], &case).await;
             } else {
-                goes_on(&mut s, 3, &[1, 2, 3], &case).await;
+                goes_on(&mut s, 3 - answered, &[1, 2, 3], &case).await;
             }
         }
     }
 }
 
-/// A refusal for good that came before the call was dropped stands, although another batch of the
-/// call may have made room since. After any other error the batch goes again.
+/// What may come between a call that was dropped and the next one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum After {
+    Nothing,
+    Crash,
+    Move,
+}
+
+/// A contact is refused for good on a full list, and the call is dropped before the removal beside
+/// it is answered. The removal then makes room, and the contact still isn't put on the list: it was
+/// refused, also for an app that was opened again or followed the account to another service.
 #[tokio::test]
-async fn test_writes_at_once_dropped_keep_the_refusal_that_came() {
-    for (fault, asked, batches) in [
-        (refuse(ErrorCode::QuotaExceeded), 2, &[2, 3][..]),
-        (refuse(ErrorCode::NotCurrent), 3, &[1, 2, 3]),
-        (Fault::LoseAnswer { path: ops_path() }, 3, &[1, 2, 3]),
-    ] {
-        let case = format!("{fault:?}");
-        let mut s = Setup::new(&Permission::ALL).await;
-        s.w.dispatch.fail_next(fault);
-        assert!(dropped(&mut s, first(1), 1).await.is_none(), "{case}");
-        goes_on(&mut s, asked, batches, &case).await;
+async fn test_writes_at_once_refusal_that_came_stands_once_there_is_room() {
+    for after in [After::Nothing, After::Crash, After::Move] {
+        let w = World::new();
+        let router = Router::of(&w);
+        let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
+        let mut s = Setup::through(w, store, router.transport(), &Permission::ALL).await;
+        s.app.submit_batch(keep(1)).await.unwrap();
+        s.w.dispatch
+            .set_ops_limits(pubky_dispatch_core::ops::Limits {
+                max_kept_peers: u64::from(ENTRIES),
+                ..Default::default()
+            });
+        let (leaving, coming) = (peer(1, 0), peer(4, 0));
+        let removal = OpBatch::new().op(OpKind::AllowDelete {
+            pubky: leaving,
+            reason: PeerReason::Kept,
+        });
+        let addition = OpBatch::new().op(put(coming));
+        s.arrivals.arm(&["/ops/4", "/ops/1"]);
+        let answers = dropped_call(&mut s, vec![removal, addition], 1).await;
+        assert!(answers.is_none(), "{after:?}: {answers:?}");
+        assert_eq!(s.app.kept_batches().await.unwrap().len(), 1, "{after:?}");
+
+        s.arrivals.arm(&[]);
+        let mut dispatch = Arc::clone(&s.w.dispatch);
+        match after {
+            After::Nothing => {}
+            After::Crash => s.app = reopen(&s).await,
+            After::Move => {
+                let (key, next) = import_at_next(&s.w, &router);
+                publish_generation_two(&s.w, &next, &key);
+                dispatch = next;
+                s.app.receive(None).await.unwrap();
+                s.app.receive(None).await.unwrap();
+                assert_eq!(s.app.cursor().generation, 2);
+            }
+        }
+        let left = s.app.send_kept_batches().await.unwrap();
+        assert_eq!(left, KeptBatchesLeft::Nothing, "{after:?}");
+        let written = dispatch.applied();
+        let written = |kind: &OpKind| written.iter().any(|op| op.body().kind == *kind);
+        assert!(!written(&put(coming)), "{after:?}");
+        assert!(!s.app.admits(&coming).await.unwrap(), "{after:?}");
+        assert!(!s.app.admits(&leaving).await.unwrap(), "{after:?}");
+        assert!(s.app.admits(&peer(1, 1)).await.unwrap(), "{after:?}");
     }
 }
 
 /// Two batches are refused for now, each with a wait of its own: none goes before the longer one is
-/// over, whichever answer is settled last. A wait begun before the device clock was set back is no
-/// longer one.
+/// over, whichever answer is settled last, and also where the call was dropped before all were
+/// answered. A wait begun before the device clock was set back is no longer one.
 #[tokio::test]
 async fn test_writes_at_once_wait_as_long_as_the_longest_asked() {
     let wait = |seconds| Fault::UnknownCode {
@@ -458,6 +513,16 @@ async fn test_writes_at_once_wait_as_long_as_the_longest_asked() {
 
     let mut s = Setup::new(&Permission::ALL).await;
     s.w.dispatch.fail_next(wait(60));
+    assert!(dropped(&mut s, first(1), 1).await.is_none());
+    s.arrivals.arm(&[]);
+    let left = s.app.send_kept_batches().await.unwrap();
+    assert_eq!(left, KeptBatchesLeft::Unsent);
+    assert_eq!(written_to(&s.arrivals.asked()), 0);
+    s.w.clock.advance_ms(61_000);
+    goes_on(&mut s, 3, &[1, 2, 3], "dropped").await;
+
+    let mut s = Setup::new(&Permission::ALL).await;
+    s.w.dispatch.fail_next(wait(60));
     s.app.submit_at_once(vec![keep(1)]).await.unwrap();
     let (from, until, _) = s.app.kept_wait.as_mut().unwrap();
     (*from, *until) = (*from + 3_600_000, *until + 3_600_000);
@@ -471,8 +536,7 @@ async fn test_writes_at_once_wait_as_long_as_the_longest_asked() {
 }
 
 /// Each answer is the alarm, and says that its batch is kept.
-fn assert_alarmed(answers: &Answers, case: &str) {
-    assert_eq!(answers.len(), 3, "{case}");
+fn assert_alarmed(answers: &[Result<Submitted, AppError>], case: &str) {
     for answer in answers {
         let error = answer.as_ref().unwrap_err();
         assert!(error.kept_batch().is_some(), "{case}: {error:?}");
@@ -499,38 +563,42 @@ async fn test_writes_at_once_contradiction_ends_the_others() {
             value,
         });
         let answers = dropped(&mut s, first(2), 1).await.expect(member);
+        assert_eq!(answers.len(), 3, "{member}");
         assert_alarmed(&answers, member);
         assert_eq!(kept(&s.app).await, [(1, true), (2, true), (3, true)]);
         assert_stopped(&mut s).await;
     }
 }
 
-/// Two answers of the call name another chain hash for the same place in the feed. The app stops
-/// also where the commit that settles the first of them would fail, and leave it without what that
-/// answer showed.
+/// Two answers name another chain hash for the same place in the feed, both of one call, or the
+/// second to a read made after the call was dropped with the first one there: the app stops.
 #[tokio::test]
 async fn test_writes_at_once_fork_between_two_answers_stops_the_app() {
-    let before = {
-        let (_, store) = on(StoreFault::None).await;
-        store.commits()
-    };
-    for fault in [StoreFault::FailBefore(before + 3), StoreFault::None] {
-        let case = format!("{fault:?}");
-        let (mut s, _) = on(fault).await;
-        // The second batch is applied first, and its head tells of what the first, applied last,
-        // gets another hash for.
-        arm(&s, first(2));
-        s.w.dispatch.fail_next(Fault::Replace {
-            path: ops_path(),
-            member: "head".into(),
-            value: head_of_another_chain(&s, 3 * u64::from(ENTRIES)),
-        });
-        let answers = s.app.submit_at_once(three()).await.unwrap();
-        assert_eq!(applied(&s).len(), 3 * usize::from(ENTRIES), "{case}");
-        assert_alarmed(&answers, &case);
-        assert_eq!(kept(&s.app).await, [(1, true), (2, true), (3, true)]);
-        assert!(s.app.alarm().is_some(), "{case}");
-    }
+    // The second batch is applied first, and its head tells of what the first, applied last, gets
+    // another hash for.
+    let mut s = Setup::new(&Permission::ALL).await;
+    arm(&s, first(2));
+    s.w.dispatch.fail_next(Fault::Replace {
+        path: ops_path(),
+        member: "head".into(),
+        value: head_of_another_chain(&s, 3 * u64::from(ENTRIES)),
+    });
+    let answers = s.app.submit_at_once(three()).await.unwrap();
+    assert!(answers[1].is_ok() && answers[2].is_ok(), "{answers:?}");
+    assert_alarmed(&answers[..1], "one call");
+    assert_eq!(kept(&s.app).await, [(1, true)]);
+    assert_stopped(&mut s).await;
+
+    let mut s = Setup::new(&Permission::ALL).await;
+    assert!(dropped(&mut s, first(2), 1).await.is_none());
+    let shown = s.w.dispatch.lock().tips.last().unwrap().seq;
+    s.fork(0, shown);
+    let error = s.app.read_record_fresh(&target("a")).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Alarm(Alarm::Rollback { .. })),
+        "{error:?}"
+    );
+    assert_stopped(&mut s).await;
 }
 
 /// A batch kept from an earlier call goes alone and first: the call may write what that one wrote.
@@ -713,34 +781,6 @@ async fn test_writes_at_once_failed_settlement_leaves_the_next_the_stored_state(
         assert_eq!(kept(&s.app).await, [(of, true)]);
         assert_eq!(admitted(&s.app).await, others(of));
         ends_with(&s, &mut reopen(&s).await, &[1, 2, 3], "failed settlement").await;
-    }
-}
-
-/// The store fails while a refusal for good is taken, or while it is settled. The next call ends the
-/// batch without sending it again.
-#[tokio::test]
-async fn test_writes_at_once_refusal_a_failing_store_left_is_settled_later() {
-    let before = {
-        let (_, store) = on(StoreFault::None).await;
-        store.commits()
-    };
-    for commit in [3, 4] {
-        let case = format!("commit {commit}");
-        let (mut s, _store) = on(StoreFault::FailBefore(before + commit)).await;
-        arm(&s, first(1));
-        s.w.dispatch.fail_next(refuse(ErrorCode::QuotaExceeded));
-        let answers = s.app.submit_at_once(three()).await.unwrap();
-        let error = answers[0].as_ref().unwrap_err();
-        assert!(
-            matches!(error.unkept(), AppError::Store(_)),
-            "{case}: {error:?}"
-        );
-        assert!(
-            answers[1..].iter().all(Result::is_ok),
-            "{case}: {answers:?}"
-        );
-        assert_eq!(kept(&s.app).await, [(1, true)], "{case}");
-        goes_on(&mut s, 0, &[2, 3], &case).await;
     }
 }
 

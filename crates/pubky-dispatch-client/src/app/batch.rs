@@ -112,11 +112,6 @@ pub(crate) fn refuse_lifecycle_ops<'a>(
     Ok(())
 }
 
-/// Whether `error` says that a batch was never applied and never will be ([`RefusalPlace`]).
-pub(super) fn is_refused(error: &AppError) -> bool {
-    refused_at(error) == Some(RefusalPlace::AfterLookup)
-}
-
 /// Whether `error` refuses a batch for good before the service's batch ID lookup, about the
 /// caller or about these bytes ([`RefusalPlace`]).
 fn refused_before_lookup(error: &AppError) -> bool {
@@ -1787,10 +1782,7 @@ impl App {
                 pending.first_send.is_some() || !super::provider::attempts_in(batch).is_empty();
             let _to_its_end = runs_on.then(|| self.client.to_its_end());
             match &pending.first_send {
-                None => match self.refused_before(batch) {
-                    Some(error) => Err(error),
-                    None => self.submit(batch).await,
-                },
+                None => self.submit(batch).await,
                 Some(first) => self.submit_guarded(id, pending, batch, first).await,
             }
         })

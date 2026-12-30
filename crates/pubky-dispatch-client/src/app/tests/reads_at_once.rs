@@ -128,7 +128,7 @@ impl Transport for Arrivals {
     }
 }
 
-fn target(name: &str) -> RecordTarget {
+pub(super) fn target(name: &str) -> RecordTarget {
     RecordTarget::new(items(), name.as_bytes())
 }
 
@@ -153,9 +153,20 @@ impl Setup {
         store: Arc<dyn StateStore>,
         permissions: &[Permission],
     ) -> Self {
+        let inner = w.dispatch.transport();
+        Self::through(w, store, inner, permissions).await
+    }
+
+    /// As [`Self::with_store`], with every request sent on through `inner`.
+    pub(super) async fn through(
+        w: World,
+        store: Arc<dyn StateStore>,
+        inner: Arc<dyn Transport>,
+        permissions: &[Permission],
+    ) -> Self {
         w.protocol.collections.lock().unwrap().push(items());
         let arrivals = Arc::new(Arrivals {
-            inner: w.dispatch.transport(),
+            inner,
             clock: Arc::clone(&w.clock),
             order: Mutex::default(),
             asked: Mutex::default(),
@@ -196,7 +207,7 @@ impl Setup {
     }
 
     /// Sign the next answer at this place with a head at `seq` of another chain.
-    fn fork(&self, place: usize, seq: u64) {
+    pub(super) fn fork(&self, place: usize, seq: u64) {
         self.w.dispatch.fail_next(Fault::Head {
             path: self.paths[place].clone(),
             at: Some(seq),

@@ -2,10 +2,9 @@
 //! batches that write entries of the admission lists (Dispatch wire 6.4).
 //!
 //! Each request goes through a client of its own, so what one answer shows of the service
-//! doesn't take the place of what another showed. While they are under way the app keeps only the
-//! service times of the answers that came, and what an answer to a batch says for good
-//! ([`App::judge_answer`]). Once all of them have ended, the answers are taken one after the other,
-//! each through every check of a request made alone.
+//! doesn't take the place of what another showed. The answers are taken one after the other, each
+//! through every check of a request made alone: those to batches as they come, those to reads once
+//! all of them have ended. Until then the app keeps only the service times of a read's answer.
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -15,24 +14,18 @@ use std::task::Poll;
 use futures_util::future::maybe_done;
 use pubky_dispatch_core::scopes::Permission;
 
-use super::batch::{New, is_refused};
+use super::batch::New;
 use super::records::RecordAsked;
-use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget};
+use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget, Refusal};
 use crate::client::answers::AllowList;
-use crate::client::{Batch, CallError, DispatchClient, Submitted, Together};
+use crate::client::{DispatchClient, Submitted, Together};
 
-/// One of the requests, with the client it goes through.
+/// One of the requests under way: its place among them, the client it goes through, and itself.
 type Asked<'a, T> = (
+    usize,
     &'a DispatchClient,
     Pin<&'a mut (dyn Future<Output = T> + Send + 'a)>,
 );
-
-/// The refusal for good of one of several batches sent at the same time.
-pub(super) struct Refused {
-    /// The bytes refused.
-    body: Vec<u8>,
-    error: AppError,
-}
 
 impl App {
     /// Read each of `targets` ([`App::read_record_fresh_with_head`]) and, with `lists`, the
@@ -94,13 +87,13 @@ impl App {
                 .collect();
             let mut all: Vec<Asked<'_, ()>> = Vec::with_capacity(targets.len() + 1);
             if let (Some(client), Some(read)) = (lists_client, &mut list) {
-                all.push((client, read.as_mut()));
+                all.push((targets.len(), client, read.as_mut()));
             }
-            for (one, read) in asked.iter().zip(&mut records) {
-                all.push((&one.client, read.as_mut()));
+            for (place, (one, read)) in asked.iter().zip(&mut records).enumerate() {
+                all.push((place, &one.client, read.as_mut()));
             }
             let ahead_of_the_store = self.guard_step();
-            self.end_all(&mut all, |_, _, ()| ()).await;
+            while self.next_ended(&mut all).await.is_some() {}
             drop(all);
             ahead_of_the_store.done();
             if let Some(alarm) = self.alarm().cloned() {
@@ -147,8 +140,8 @@ impl App {
     /// before it. The call returns once every request has ended. An alarm ends them all: the
     /// batches whose answers weren't taken by then stay kept.
     ///
-    /// A call dropped before it returns leaves the batches it didn't settle kept. A refusal for good
-    /// that came by then ends its batch at the next try, which doesn't send it, while the app lives.
+    /// Each answer is settled, in a commit of its own, as it comes. So a call dropped before it
+    /// returns leaves kept only the batches that had no answer yet.
     ///
     /// [`OpBatch::may_wait`] counts where each batch has it.
     ///
@@ -195,8 +188,8 @@ impl App {
         .await
     }
 
-    /// Send the kept batches `new` at the same time, each for the first time, and settle their
-    /// answers one after the other. An error says that no answer was taken.
+    /// Send the kept batches `new` at the same time, each for the first time, and settle each answer
+    /// as it comes, before the next is looked at. An error says that none was sent.
     async fn send_at_once(
         &mut self,
         new: &[New],
@@ -218,90 +211,43 @@ impl App {
             .zip(&asked)
             .map(|(one, (client, key))| Box::pin(client.submit_before(&one.signed, key, None)))
             .collect();
-        let mut all: Vec<Asked<'_, _>> = Vec::with_capacity(new.len());
-        for ((client, _), call) in asked.iter().zip(&mut calls) {
-            all.push((client, call.as_mut()));
+        let mut under_way: Vec<Asked<'_, _>> = Vec::with_capacity(new.len());
+        for (place, ((client, _), call)) in asked.iter().zip(&mut calls).enumerate() {
+            under_way.push((place, client, call.as_mut()));
         }
-        // No batch of an earlier call is kept any more.
-        self.refused_batches.clear();
-        let mut answers: Vec<_> = new.iter().map(|_| None).collect();
-        let ahead_of_the_store = self.guard_step();
-        self.end_all(&mut all, |app, place, answer| {
-            app.judge_answer(&new[place].signed, &asked[place].0, &answer);
-            answers[place] = Some(answer);
-        })
-        .await;
-        drop(all);
-        ahead_of_the_store.done();
-        if let Some(alarm) = self.alarm().cloned() {
-            return Err(self.raise(alarm).await);
-        }
-        let mut results = Vec::with_capacity(new.len());
-        for (((one, pending), (client, _)), answer) in new
-            .iter()
-            .zip(&stamped)
-            .zip(&asked)
-            .zip(answers.into_iter().flatten())
-        {
-            let settled = match self.next_answer_of(client).await {
+        // For a batch whose answer isn't taken, as an answer before it stopped the app.
+        let stopped = |_| Err(AppError::Refused(Refusal::Stopped));
+        let mut results: Vec<_> = new.iter().map(stopped).collect();
+        while let Some((place, answer)) = self.next_ended(&mut under_way).await {
+            let (one, (client, _)) = (&new[place], &asked[place]);
+            results[place] = match self.next_answer_of(client).await {
                 Ok(()) => {
                     let answer = self.take_submitted(&one.signed, answer).await;
-                    let unsent = Some(&one.pending);
+                    let (unsent, pending) = (Some(&one.pending), &stamped[place]);
                     self.settle_answer(&one.id, unsent, pending, &one.signed, false, answer)
                         .await
                 }
-                // An answer before it stopped the app, or left it without its stored state.
-                Err(error) => Err(self.alarm().cloned().map_or(error, AppError::Alarm)),
+                Err(error) => Err(error),
             };
-            results.push(match settled {
-                Ok(submitted) => Ok(submitted),
-                Err(error) => Err(self.kept_or_dropped(one.id, error).await),
-            });
+        }
+        if let Some(alarm) = self.alarm().cloned() {
+            let alarm = self.raise(alarm).await;
+            for result in &mut results {
+                if matches!(result, Err(AppError::Refused(Refusal::Stopped))) {
+                    *result = Err(alarm.clone());
+                }
+            }
+        }
+        for (one, result) in new.iter().zip(&mut results) {
+            if let Err(error) = result {
+                *error = self.kept_or_dropped(one.id, error.clone()).await;
+            }
         }
         Ok(results)
     }
 
-    /// Keep what the `answer` to `batch`, which came through `client`, says for good, before anything
-    /// else is done: a failing store or a dropped call can't lose it then.
-    /// - One that contradicts itself or the chain stops the app (Dispatch spec 10.1).
-    /// - A batch refused for good is over, but its bytes could be applied later, once another batch
-    ///   of the call made room for them ([`App::refused_before`]).
-    fn judge_answer(
-        &mut self,
-        batch: &Batch,
-        client: &DispatchClient,
-        answer: &Result<Submitted, CallError>,
-    ) {
-        let alarm = match answer {
-            Ok(submitted) => {
-                let at = client.last_server_time();
-                self.note_head_at(submitted.head, &submitted.proofs, at)
-                    .err()
-            }
-            Err(failure) => {
-                let error = AppError::from(failure.error.clone());
-                if is_refused(&error) {
-                    let body = batch.body().to_vec();
-                    self.refused_batches.push(Refused { body, error });
-                }
-                Self::contradicts_itself(&failure.error)
-            }
-        };
-        if let Some(alarm) = alarm {
-            self.hold_alarm(&alarm);
-        }
-    }
-
-    /// The refusal for good of `batch` that came in an earlier call, dropped or left without its
-    /// store before it settled it.
-    pub(super) fn refused_before(&self, batch: &Batch) -> Option<AppError> {
-        let mut refused = self.refused_batches.iter();
-        let refused = refused.find(|one| one.body == batch.body());
-        refused.map(|one| one.error.clone())
-    }
-
-    /// Make the requests of `all` until each has ended or an answer stopped the app. `ended` takes
-    /// what each came to, with its place in `all`, before anything else is polled.
+    /// Wait for the next of the requests `under_way` to end, and take it out: its place, and what it
+    /// came to. `None` once none is left or an answer stopped the app, which ends the others.
     ///
     /// Each starts at its first poll, so over a network all are under way before any ends. All of
     /// them are polled at every wake, as one task: the reads give way by one waker
@@ -309,31 +255,27 @@ impl App {
     /// before anything else is polled, also where its request goes on with another try. So a call
     /// dropped meanwhile loses none, the next one stores them, and once one of them stopped the app
     /// no other request goes out.
-    async fn end_all<T>(
-        &mut self,
-        all: &mut [Asked<'_, T>],
-        mut ended: impl FnMut(&mut Self, usize, T),
-    ) {
-        let mut under_way = vec![true; all.len()];
+    async fn next_ended<T>(&mut self, under_way: &mut Vec<Asked<'_, T>>) -> Option<(usize, T)> {
         poll_fn(|cx| {
-            let requests = all.iter_mut().zip(&mut under_way).enumerate();
-            for (place, ((client, request), under_way)) in requests.filter(|(_, one)| *one.1) {
-                let answer = request.as_mut().poll(cx);
+            let mut at = 0;
+            while self.alarm().is_none() {
+                let Some((place, client, request)) = under_way.get_mut(at) else {
+                    return match under_way.is_empty() {
+                        true => Poll::Ready(None),
+                        false => Poll::Pending,
+                    };
+                };
+                let answer = request.as_mut().poll(cx).map(|answer| (*place, answer));
                 self.note_times_beside(client);
-                if let Poll::Ready(answer) = answer {
-                    *under_way = false;
-                    ended(self, place, answer);
+                if answer.is_ready() {
+                    under_way.remove(at);
+                    return answer.map(Some);
                 }
-                if self.alarm().is_some() {
-                    return Poll::Ready(());
-                }
+                at += 1;
             }
-            match under_way.contains(&true) {
-                true => Poll::Pending,
-                false => Poll::Ready(()),
-            }
+            Poll::Ready(None)
         })
-        .await;
+        .await
     }
 
     /// A client for one of several requests made at the same time to the own Dispatch, which share

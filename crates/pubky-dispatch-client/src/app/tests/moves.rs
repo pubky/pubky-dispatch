@@ -78,10 +78,11 @@ impl Router {
     }
 
     pub(crate) fn env(&self, w: &World, store: Arc<dyn StateStore>) -> AppEnv {
-        w.signer.env_with(
-            store,
-            Arc::clone(&self.0) as Arc<dyn crate::transport::Transport>,
-        )
+        w.signer.env_with(store, self.transport())
+    }
+
+    pub(super) fn transport(&self) -> Arc<dyn crate::transport::Transport> {
+        Arc::clone(&self.0) as Arc<dyn crate::transport::Transport>
     }
 }
 
@@ -256,7 +257,7 @@ async fn join_with_fresh_store() -> (World, Router, App) {
 }
 
 #[track_caller]
-fn import_at_next(w: &World, router: &Router) -> (SigningKey, Arc<ScriptedDispatch>) {
+pub(super) fn import_at_next(w: &World, router: &Router) -> (SigningKey, Arc<ScriptedDispatch>) {
     let n_key = next_key();
     w.dispatch.freeze(&freeze_for(w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
@@ -304,7 +305,7 @@ pub(crate) fn publish_at(
     doc
 }
 
-fn publish_generation_two(w: &World, next: &ScriptedDispatch, key: &SigningKey) {
+pub(super) fn publish_generation_two(w: &World, next: &ScriptedDispatch, key: &SigningKey) {
     publish_at(
         w,
         next,
