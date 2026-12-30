@@ -959,9 +959,8 @@ pub struct App {
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
     /// them at its first read.
     kept_wait: Option<(u64, u64, String)>,
-    /// The end of the wait the answer to a recovery upload asked, device clock: no upload of a
-    /// provider loss's steps goes before it. In memory only.
-    loss_upload_wait: Option<u64>,
+    /// Device-clock wait deadline for provider-loss recovery uploads (in memory only).
+    recovery_upload_wait: recovery::UploadWait,
     /// When an answer of each recipient's Dispatch that didn't verify last had its
     /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock; for the own
     /// identity, when a newer version that a counterparty's Dispatch named wasn't found. Kept in
@@ -1174,7 +1173,7 @@ impl App {
             time_fresh_at: None,
             histories: history::Histories::default(),
             kept_wait: None,
-            loss_upload_wait: None,
+            recovery_upload_wait: recovery::UploadWait::default(),
             published_check: None,
             bundle_asked_ms: None,
             renewal_looked_ms: None,

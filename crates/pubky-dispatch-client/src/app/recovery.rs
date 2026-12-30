@@ -31,7 +31,9 @@ pub(super) mod answers;
 mod evidence;
 pub(super) mod inventory;
 pub(super) mod lists;
+mod plan;
 mod roster;
+pub(super) use plan::UploadWait;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -39,8 +41,8 @@ use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::chain::{
     ItemType, ServiceTransition, SignedHead, TransitionProof, Verifier,
 };
-use pubky_dispatch_core::enc::{b64, hash, pubky_id, pubky_key, serde_b64_vec};
-use pubky_dispatch_core::http::{ErrorCode, Retry};
+use pubky_dispatch_core::enc::{b64, hash, pubky_id, serde_b64_vec};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::ReceiveKey;
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind, Position, SignedOp};
 use pubky_dispatch_core::records::{
@@ -65,6 +67,7 @@ use crate::client::answers::{
     EntryPart, FeedItem, FeedPage, FeedQuery, RecoveryUpload, UploadedOp,
 };
 use crate::error::{ClientError, StoreError};
+use plan::{ListCursorSelection, ListPagePlan, UploadErrorDisposition};
 
 /// How long after a declared loss an attempt at the old service may be dated, by that
 /// service's own time: 35 minutes from the declaration (Dispatch spec 12.6, "Residual
@@ -300,7 +303,7 @@ impl LossRecord {
     }
 }
 
-fn corrupt() -> AppError {
+pub(super) fn corrupt() -> AppError {
     AppError::Store(StoreError::Corrupt)
 }
 
@@ -1354,21 +1357,12 @@ impl App {
         // settlement leaves the entry out of the upload, which may not go before it (Dispatch
         // spec 12.6 step 3). A kept batch or a receive's effect alike; a read sends both before
         // its list step.
-        for batch in self.outstanding_list_batches(None).await? {
-            if batch.ops().iter().any(|op| {
-                matches!(
-                    op.body().kind,
-                    OpKind::AllowDelete {
-                        reason: PeerReason::Kept,
-                        ..
-                    } | OpKind::DenyDelete { .. }
-                )
-            }) {
-                return Err(Refusal::NotNow(
-                    "a removal of a kept peer or deny entry is answered first".into(),
-                )
-                .into());
-            }
+        let outstanding = self.outstanding_list_batches(None).await?;
+        if plan::has_blocking_list_removal(&outstanding) {
+            return Err(Refusal::NotNow(
+                "a removal of a kept peer or deny entry is answered first".into(),
+            )
+            .into());
         }
         let manage = self.state.cert.has_permission(Permission::ListsManage);
         let read = self.state.cert.has_permission(Permission::ListsRead);
@@ -1377,38 +1371,28 @@ impl App {
             .get::<lists::ListCursor>(lists::PENDING)
             .await?;
         let input = self.original_list_input(loss).await?;
-        if pending.is_none() && !manage && !(read && input.has_denies()) {
-            return Ok(lists::ListStep::Nothing);
-        }
-        let cursor = pending.unwrap_or_else(|| lists::ListCursor::new(manage));
-        if (cursor.owes_kept_peers() && !manage) || !(manage || read) {
-            return Err(Refusal::NotNow(
-                "the current certificate cannot submit the pending recovery lists".into(),
-            )
-            .into());
-        }
+        let cursor = match plan::select_list_cursor(manage, read, pending, input.has_denies()) {
+            ListCursorSelection::Nothing => return Ok(lists::ListStep::Nothing),
+            ListCursorSelection::NotNow(reason) => {
+                return Err(Refusal::NotNow(reason.into()).into());
+            }
+            ListCursorSelection::Cursor(cursor) => cursor,
+        };
         // An upload carrying more deny entries than any list holds can only be refused: the
         // user leaves some out first ([`App::undeny`]), with no call to the service
         // (Dispatch wire 7.4.14 "Lists").
         let left = self.left_out().await?;
-        let denies = input
-            .denied()?
-            .into_iter()
-            .filter(|peer| !left.deny.contains(peer))
-            .count();
-        let over = u64::try_from(denies)
-            .unwrap_or(u64::MAX)
-            .saturating_sub(pubky_dispatch_core::ops::MAX_DENY);
-        if over > 0 {
-            self.events.push(AppEvent::RecoveryDenyListFull {
-                generation: loss.generation,
-                over,
-            });
-            self.list_upload_waits().await?;
-            return Err(Refusal::DenyListFull { over }.into());
-        }
-        let cap = upload_cap()?;
-        let (body, step) = cursor.page(&input, cap, &left)?;
+        let (body, step, cap) = match plan::plan_list_page(&cursor, &input, &left, upload_cap)? {
+            ListPagePlan::DenyListFull { over } => {
+                self.events.push(AppEvent::RecoveryDenyListFull {
+                    generation: loss.generation,
+                    over,
+                });
+                self.list_upload_waits().await?;
+                return Err(Refusal::DenyListFull { over }.into());
+            }
+            ListPagePlan::Page { body, step, cap } => (body, step, cap),
+        };
         let sent = self.recovery_generation(loss)?;
         match self.upload_here(body).await? {
             inventory::UploadReply::Answered(answer)
@@ -1467,20 +1451,14 @@ impl App {
     /// such as the one that ends staged admission (Dispatch wire 7.6, 7.4.14). So does a refusal
     /// whose code this client doesn't know, final for no bytes. Any other refusal is final: reported, and the recovery goes on.
     async fn upload_here(&mut self, body: Vec<u8>) -> Result<inventory::UploadReply, AppError> {
-        let now = self.now();
-        if let Some(until) = self.loss_upload_wait.filter(|until| now < *until) {
-            return Err(AppError::Refused(Refusal::NotNow(format!(
-                "Dispatch wire 7.6: a recovery upload waits {} s more",
-                (until - now).div_ceil(1000)
-            ))));
-        }
+        self.recovery_upload_wait.check_due(self.now())?;
         self.check_own_key().await?;
         let result = self.client.recovery_upload_body(body, false).await;
         let answer = self.take(result).await;
         // A wait counts from the answer, however long that took.
         let now = self.now();
         if let Some(wait) = answer.as_ref().err().and_then(|e| e.asked_wait(now)) {
-            self.loss_upload_wait = Some(wait.end);
+            self.recovery_upload_wait.note_until(wait.end);
         }
         match answer {
             Ok(answer) => {
@@ -1497,48 +1475,28 @@ impl App {
                 self.uploaded(Ok((heads, proofs)))?;
                 Ok(inventory::UploadReply::Answered(Box::new(answer)))
             }
-            Err(AppError::Dispatch(
-                error @ (ClientError::Dispatch { retry_after, .. }
-                | ClientError::UnknownCode { retry_after, .. }),
-            )) if matches!(error.retry(), Some(Retry::Yes | Retry::AfterRetryAfter)) => {
-                // One that names no time to wait for has a minute.
-                if error.retry() == Some(Retry::AfterRetryAfter) && retry_after.is_none() {
-                    self.loss_upload_wait = Some(now.saturating_add(60_000));
+            Err(AppError::Dispatch(error)) => match plan::classify_upload_dispatch_error(&error) {
+                UploadErrorDisposition::Retryable { default_wait } => {
+                    if default_wait {
+                        self.recovery_upload_wait.note_default(now);
+                    }
+                    Err(AppError::Dispatch(error))
                 }
-                Err(AppError::Dispatch(error))
-            }
-            Err(AppError::Dispatch(
-                error @ ClientError::BodyUnread {
-                    code: ErrorCode::RateLimited,
-                    retry_after: None,
-                    ..
-                },
-            )) => {
-                self.loss_upload_wait = Some(now.saturating_add(60_000));
-                Err(AppError::Dispatch(error))
-            }
-            Err(AppError::Dispatch(error)) => {
-                let deny_over = match &error {
-                    ClientError::Dispatch {
-                        code: ErrorCode::QuotaExceeded,
-                        current,
-                        ..
-                    } => pubky_dispatch_core::recovery::deny_over(current),
-                    _ => None,
-                };
                 // A list page refused for room has its own event, not the evidence one: the
                 // step waits for the user and goes on, nothing is given up.
-                if let Some(over) = deny_over {
-                    return Ok(inventory::UploadReply::DenyListFull(over));
+                UploadErrorDisposition::DenyListFull(over) => {
+                    Ok(inventory::UploadReply::DenyListFull(over))
                 }
-                let reply = match &error {
-                    ClientError::Dispatch { code, .. } => inventory::UploadReply::Refused(*code),
-                    ClientError::BodyOverCap { .. } => inventory::UploadReply::TooLarge,
-                    _ => return Err(error.into()),
-                };
-                self.uploaded(Err(error))?;
-                Ok(reply)
-            }
+                UploadErrorDisposition::Refused(code) => {
+                    self.uploaded(Err(error))?;
+                    Ok(inventory::UploadReply::Refused(code))
+                }
+                UploadErrorDisposition::TooLarge => {
+                    self.uploaded(Err(error))?;
+                    Ok(inventory::UploadReply::TooLarge)
+                }
+                UploadErrorDisposition::Propagate => Err(error.into()),
+            },
             Err(error) => Err(error),
         }
     }
@@ -1594,10 +1552,8 @@ impl App {
         // A waiting upload is tried again after a while too: an app that can't read the lists
         // sees no room another device makes.
         let now = self.now();
-        if let Some(since) = self.reader().get::<u64>(lists::WAITS).await?
-            && since <= now
-            && now < since.saturating_add(lists::WAIT_RETRY_MS)
-        {
+        let since = self.reader().get::<u64>(lists::WAITS).await?;
+        if plan::list_wait_active(since, now) {
             return Ok(false);
         }
         let error = match self.run_loss(loss, ListUpload::Now).await {
@@ -1640,28 +1596,10 @@ impl App {
                 // signed is sent as it is, and the deny entry wins over its grant.
                 let denied: BTreeSet<String> =
                     self.loss_denied().await?.iter().map(pubky_id).collect();
-                loss.reply_peers.retain(|who| !denied.contains(who));
-                if loss.reply_peers.is_empty() {
+                let ops = plan::plan_reply_peer_chunk(&mut loss.reply_peers, &denied)?;
+                if ops.is_empty() {
                     return Ok(());
                 }
-                let take = loss.reply_peers.len().min(MAX_BATCH_ENTRIES);
-                let ops = loss
-                    .reply_peers
-                    .iter()
-                    .take(take)
-                    .map(|who| {
-                        pubky_key(who).map(|pubky| {
-                            (
-                                Vec::<Condition>::new(),
-                                OpKind::AllowPut {
-                                    pubky,
-                                    reason: PeerReason::Reply,
-                                },
-                            )
-                        })
-                    })
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|_| corrupt())?;
                 let batch = self.sign_ops(ops, None)?;
                 loss.batch = batch.body().to_vec();
                 let mut tx = self.tx()?;
