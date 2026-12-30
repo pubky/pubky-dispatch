@@ -1,10 +1,11 @@
 //! Which certificate the service used to filter a collection (Dispatch wire 3.8, 7.4.9).
 
-use pubky_dispatch_core::chain::{ChainTip, ItemType, SignedHead};
+use pubky_dispatch_core::chain::{ItemType, SignedHead};
 use pubky_dispatch_core::ops::{OpKind, Position, SignedOp};
 use serde::{Deserialize, Serialize};
 
 use super::{FeedPosition, ListProgress, position, serde_b64};
+use crate::app::chain::LookedTo;
 use crate::app::renewal::{Listed, Look};
 use crate::app::{App, AppError, CallBudget};
 use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory, OwnEntry};
@@ -33,36 +34,7 @@ struct RenewalSearch {
     from_start: bool,
     /// The last chain item verified on its pages, which the next page goes on from. A search
     /// kept without it begins again.
-    verified: Option<Verified>,
-}
-
-/// A [`ChainTip`] as kept.
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct Verified {
-    generation: u64,
-    seq: u64,
-    #[serde(with = "serde_b64")]
-    chain_hash: [u8; 32],
-}
-
-impl From<Verified> for ChainTip {
-    fn from(kept: Verified) -> Self {
-        Self {
-            generation: kept.generation,
-            seq: kept.seq,
-            chain_hash: kept.chain_hash,
-        }
-    }
-}
-
-impl From<ChainTip> for Verified {
-    fn from(tip: ChainTip) -> Self {
-        Self {
-            generation: tip.generation,
-            seq: tip.seq,
-            chain_hash: tip.chain_hash,
-        }
-    }
+    verified: Option<LookedTo>,
 }
 
 impl App {
@@ -207,7 +179,8 @@ impl App {
     /// Look at one more page of the feed for the certificate the newest own `identity.json`
     /// lists for the app, and take it when it is there. The page passes the checks of the walk's
     /// ([`App::check_page`]), and nothing else of it is acted on: the walk hands over each item
-    /// later, in its order. `None` when there is more to look at.
+    /// later, in its order. `None` when there is more to look at, and [`Look::More`] when the
+    /// next read has to begin anew first.
     pub(in crate::app) async fn look_at_next_page(&mut self) -> Result<Option<Look>, AppError> {
         let me = self.app_id();
         let Some(cert) = self.state.other_listed_cert() else {
@@ -249,17 +222,23 @@ impl App {
         let page = self.take(result).await?;
         let (checked, verified) = self
             .check_page(&page, after, |chain, multi| {
-                chain.look_page(&page, after, verified.map(ChainTip::from), multi)
+                chain.look_page(&page, after, verified, multi)
             })
             .await?;
         let mut tx = self.tx()?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
+        if let Some(freeze) = &page.freeze {
+            // Noted as the walk notes it, which can't come to this page while the listing waits.
+            // The next read follows the move.
+            self.commit(tx).await?;
+            self.note_freeze(freeze).await?;
+            return Ok(Some(Look::More));
+        }
         if page.service_key != service
             || page.head.generation != generation
             || page.next.generation != generation
-            || page.freeze.is_some()
         {
             self.commit(tx).await?;
             return Ok(Some(Look::NotThere));
@@ -308,7 +287,7 @@ impl App {
                     0
                 },
                 from_start: from_start || !ahead,
-                verified: Some(verified.into()),
+                verified: Some(verified),
             };
             tx.put(READER_RENEWAL, &search)?;
             self.commit(tx).await?;

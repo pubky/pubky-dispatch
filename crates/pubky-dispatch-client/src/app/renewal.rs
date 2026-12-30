@@ -1153,14 +1153,34 @@ impl App {
     /// (Dispatch wire 3.8 step 3). A look that ended without it, as for a renewal the
     /// protocols refuse, is made again after [`super::DOC_CACHE_MS`]; one with more to look
     /// through or that failed, at the next read.
+    ///
+    /// With `unknown_parts` the service holds parts for a certificate or a data epoch that the
+    /// `identity.json` held doesn't name. The feed that brings a newer one waits as well, so the
+    /// directory is read for it, as often ([`Look::More`] when it shows one).
     pub(super) async fn take_listed_cert_to_list(
         &mut self,
+        unknown_parts: bool,
         budget: &CallBudget,
     ) -> Result<Look, AppError> {
-        if self.state.other_listed_cert().is_none() {
-            return Ok(Look::NotThere);
-        }
         let now = self.now();
+        if self.state.other_listed_cert().is_none() {
+            let looked = self
+                .renewal_looked_ms
+                .is_some_and(|at| now >= at && now - at < super::DOC_CACHE_MS);
+            if !unknown_parts || looked {
+                return Ok(Look::NotThere);
+            }
+            let held = self.state.own_doc.version();
+            if matches!(self.take_listed_cert().await?, Listed::NotCurrentHere) {
+                return Ok(Look::NotCurrent);
+            }
+            self.renewal_looked_ms = Some(now);
+            return Ok(if self.state.own_doc.version() > held {
+                Look::More
+            } else {
+                Look::NotThere
+            });
+        }
         if self
             .renewal_sought_ms
             .is_some_and(|at| now >= at && now - at < super::DOC_CACHE_MS)
@@ -1571,7 +1591,7 @@ pub(crate) enum Look {
     Taken,
     /// The feed shows none that the app can take.
     NotThere,
-    /// There is more to look through, at the next read.
+    /// The next read has more to look through, or begins anew with what this one was shown.
     More,
     /// The newest own `identity.json` removes the app or names another generation.
     NotCurrent,

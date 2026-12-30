@@ -16,7 +16,7 @@ use crate::transport::MockTransport;
 const DENIED: [u8; 32] = [7; 32];
 
 /// What the signer does while the app is closed: the data epoch rises to 2, and the app's
-/// certificate is renewed.
+/// certificate is renewed, unless a variant says otherwise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Signer {
     RisesThenRenews,
@@ -25,6 +25,11 @@ enum Signer {
     Reduces,
     /// As [`Self::RisesThenRenews`], for an app without `lists.read`, which the renewal adds.
     AddsLists,
+    /// The renewal alone: the listing waits for the certificate, which the service lists by.
+    Renews,
+    /// The app reads the document that rises the epoch, but not its keys in time: the renewal's
+    /// parts replace them, and the signer stops before it delivers the document that lists it.
+    StopsRenewing,
 }
 
 /// An app of `tasks` and `chat` that was closed for a while.
@@ -74,6 +79,21 @@ fn listing_pair(chat_lists: bool) -> Pair {
     )
 }
 
+/// The signer stores the keys of `cert`'s app for a range of data epochs.
+fn store_parts(p: &Pair, cert: &AppCert, first: u64, last: u64) {
+    let keyed = |scope: &str| ["tasks", "chat"].contains(&scope);
+    for part in seal_bundle_parts(&p.w.alice, cert, first, last, &keyed).unwrap() {
+        p.w.dispatch
+            .signer_op(OpKind::KeyBundlePut(KeyBundlePut {
+                target_app_id: cert.app_id(),
+                bundle: part.bundle,
+                first_epoch: part.first_epoch,
+                last_epoch: part.last_epoch,
+            }))
+            .unwrap();
+    }
+}
+
 impl Closed {
     /// The app read once and closed. A `missed` item owes a listing when `missed`. The signer's
     /// first step comes after `waiting` messages with a block among them, and the second after
@@ -100,19 +120,7 @@ impl Closed {
         let wait = |told: &mut Vec<u64>| {
             told.extend((0..waiting).map(|_| p.send(me, "tasks.item")));
         };
-        let store = |cert: &AppCert, first: u64, last: u64| {
-            let keyed = |scope: &str| ["tasks", "chat"].contains(&scope);
-            for part in seal_bundle_parts(&p.w.alice, cert, first, last, &keyed).unwrap() {
-                p.w.dispatch
-                    .signer_op(OpKind::KeyBundlePut(KeyBundlePut {
-                        target_app_id: me,
-                        bundle: part.bundle,
-                        first_epoch: part.first_epoch,
-                        last_epoch: part.last_epoch,
-                    }))
-                    .unwrap();
-            }
-        };
+        let store = |cert: &AppCert, first: u64, last: u64| store_parts(&p, cert, first, last);
         let rise = |cert: &AppCert| {
             store(cert, 2, 2);
             p.w.next_doc(|body| body.data_epoch = 2);
@@ -133,10 +141,12 @@ impl Closed {
                 })
                 .unwrap();
             store(&renewed, 1, epoch);
-            p.w.next_doc(|body| {
-                body.data_epoch = epoch;
-                list_renewal(body, &cert, &renewed, None);
-            });
+            if signer != Signer::StopsRenewing {
+                p.w.next_doc(|body| {
+                    body.data_epoch = epoch;
+                    list_renewal(body, &cert, &renewed, None);
+                });
+            }
             renewed
         };
         wait(&mut told);
@@ -158,6 +168,18 @@ impl Closed {
                 renewed
             }
             Signer::Reduces => renew(&["tasks"], 2),
+            Signer::Renews => renew(&both, 1),
+            Signer::StopsRenewing => {
+                rise(&cert);
+                p.w.dispatch.fail_next(Fault::Unreachable {
+                    path: "/keys".into(),
+                    after: 0,
+                });
+                let app = App::load(p.env(), p.set(), config(), me).await;
+                app.unwrap().refresh_identity().await.unwrap_err();
+                wait(&mut told);
+                renew(&both, 2)
+            }
         };
         let transport = p.w.dispatch.transport();
         Self {
@@ -348,6 +370,64 @@ async fn test_waiting_listing_looks_for_a_refused_renewal_at_intervals() {
         let mut app = c.load(config).await;
         c.check_current(&mut app, &case).await;
     }
+}
+
+/// The parts are for a renewal that the app's `identity.json` doesn't list, or go past the epoch
+/// after its own, and nothing the app reads brings a newer one while the listing waits. It asks
+/// for one once in [`DOC_CACHE_MS`], and goes on from there (Dispatch wire 3.5 "Reading").
+#[tokio::test]
+async fn test_waiting_listing_asks_for_the_document_its_key_parts_are_made_for() {
+    for renews in [true, false] {
+        let case = format!("renews {renews}");
+        let c = Closed::new(listing_pair(true), Signer::StopsRenewing, true, 5).await;
+        let mut app = c.load(config()).await;
+        // This read reaches the `missed` item, which owes the listing from then on.
+        app.receive_known(None).await.unwrap();
+        let former = app.cert().clone();
+        let mut asked = Vec::new();
+        for wait in [1_000, 1_000, DOC_CACHE_MS, 1_000] {
+            c.p.w.clock.advance_ms(wait);
+            let from = c.sent();
+            let report = app.receive_known(None).await.unwrap();
+            assert!(waits(&report) && !report.more, "{case}: {report:?}");
+            let requests = c.transport.requests();
+            let directory = |path: &str| path.split('?').next().unwrap().ends_with("/directory");
+            let requests = requests[from..].iter();
+            asked.push(requests.filter(|r| directory(&r.path_and_query)).count());
+        }
+        assert_eq!(asked, [1, 0, 1, 0], "{case}");
+        c.p.w.clock.advance_ms(DOC_CACHE_MS);
+        if renews {
+            c.p.w
+                .next_doc(|body| list_renewal(body, &former, &c.renewed, None));
+            c.settle(&mut app, &case).await;
+            c.check_current(&mut app, &case).await;
+        } else {
+            // The full bundle the app asked for, two epochs later.
+            store_parts(&c.p, &former, 1, 4);
+            c.p.w.next_doc(|body| body.data_epoch = 4);
+            read(&mut app, 4).await;
+            assert_eq!(app.keys_through(), 4, "{case}");
+            assert_eq!(*c.p.tasks.taken.lock().unwrap(), c.told, "{case}");
+        }
+    }
+}
+
+/// The signer prepares a move while the listing waits. The walk doesn't come to the page that
+/// shows the freeze, and an app that writes nothing meanwhile gets no `410 moved`: the look notes
+/// it (Dispatch spec 12.5 step 2).
+#[tokio::test]
+async fn test_waiting_listing_notes_a_freeze_the_look_shows() {
+    use super::super::moves::{freeze_for, next_key};
+    let c = Closed::new(listing_pair(true), Signer::Renews, true, 9).await;
+    let mut app = c.load(short()).await;
+    read(&mut app, 2).await;
+    assert_ne!(app.cert().hash(), c.renewed.hash());
+    let freeze = freeze_for(&c.p.w, &next_key(), 2);
+    c.p.w.dispatch.freeze(&freeze).unwrap();
+    let report = app.receive_known(None).await.unwrap();
+    assert!(report.events.contains(&AppEvent::Moved), "{report:?}");
+    assert!(report.more, "{report:?}");
 }
 
 /// The look goes on where a read's time or a failed request stopped it, page by page, and

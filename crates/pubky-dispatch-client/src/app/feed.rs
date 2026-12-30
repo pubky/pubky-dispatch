@@ -1354,7 +1354,7 @@ impl App {
             // A prerequisite can hold the feed even while another protocol's listing is
             // ready. Fetch the key parts once here, then try the listing again: acquiring
             // its key never depends on handing over an item past that prerequisite.
-            self.fetch_key_parts().await?;
+            let unknown_parts = self.fetch_key_parts().await?;
             listing = self
                 .list_collections_if_due(&mut pages, Some(budget))
                 .await?;
@@ -1363,7 +1363,7 @@ impl App {
             // listing depends on the certificate too, such as the deny list gap owed when it
             // adds `lists.read` (Dispatch spec 8.3).
             if listing == Listing::WaitsForKey || listing.one_waits() {
-                match Box::pin(self.take_listed_cert_to_list(budget)).await? {
+                match Box::pin(self.take_listed_cert_to_list(unknown_parts, budget)).await? {
                     Look::NotThere => {}
                     Look::Taken | Look::More => {
                         return Ok(ControlFlow::Break(self.begins_again()));

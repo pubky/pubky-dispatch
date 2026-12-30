@@ -1014,8 +1014,9 @@ pub struct App {
     /// [`keys::KEY_REQUEST_RETRY_MS`]). In memory only.
     bundle_asked_ms: Option<u64>,
     /// When a read last looked in the directory for a renewal the own `identity.json` lists
-    /// and the app holds no `cert.put` for, without finding it, device clock
-    /// ([`App::take_renewal_listed_elsewhere`]). In memory only.
+    /// and the app holds no `cert.put` for, without finding it, or for a newer `identity.json`
+    /// while a listing waits for a key, device clock ([`App::take_renewal_listed_elsewhere`],
+    /// [`App::take_listed_cert_to_list`]). In memory only.
     renewal_looked_ms: Option<u64>,
     /// When a waiting listing last looked for the listed certificate in the feed without taking
     /// it, device clock ([`App::take_listed_cert_to_list`]). In memory only.

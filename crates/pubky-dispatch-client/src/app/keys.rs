@@ -157,8 +157,9 @@ impl App {
     /// marks the records held `Unreadable` as owed one ([`super::records::REOPEN_DUE`]). For
     /// a fetch made while a page's writes are open, which may hold a record taken
     /// `Unreadable` that the store doesn't show yet: the read reopens once they are
-    /// committed.
-    pub(crate) async fn fetch_key_parts(&mut self) -> Result<(), AppError> {
+    /// committed. Returns whether it skipped a part that a newer own `identity.json` than the
+    /// one held may explain ([`App::read_key_parts`]).
+    pub(crate) async fn fetch_key_parts(&mut self) -> Result<bool, AppError> {
         let parts = self.stored_key_parts().await?;
         self.read_key_parts(parts).await
     }
@@ -179,11 +180,14 @@ impl App {
         .await
     }
 
-    /// Read and merge `parts`, then ask for a full bundle if a key is still missing.
-    async fn read_key_parts(&mut self, parts: Vec<BundlePart>) -> Result<(), AppError> {
+    /// Read and merge `parts`, then ask for a full bundle if a key is still missing. Returns
+    /// whether a part was skipped for a certificate or a data epoch the app doesn't know: a
+    /// newer own `identity.json` than the one held may name it (Dispatch wire 3.5 "Reading").
+    async fn read_key_parts(&mut self, parts: Vec<BundlePart>) -> Result<bool, AppError> {
         Box::pin(async move {
             let mut tx = self.tx()?;
             let mut took = false;
+            let mut unknown = false;
             if !parts.is_empty() {
                 let renewals = self.kept_renewal().map_or(&[][..], std::slice::from_ref);
                 let certs = reader_certs(&self.state.cert, renewals, &self.state.own_doc);
@@ -206,6 +210,10 @@ impl App {
                     }),
                     Ok(reading) => {
                         for skipped in &reading.skipped {
+                            unknown |= matches!(
+                                skipped.reason,
+                                SkipReason::UnknownCert | SkipReason::AfterNextEpoch
+                            );
                             self.events.push(AppEvent::BundlePartSkipped {
                                 range: skipped.range,
                                 reason: skip_text(&skipped.reason),
@@ -241,7 +249,7 @@ impl App {
             if missing && self.state.bundle.full_requested_ms.is_none() {
                 self.request_full_bundle().await?;
             }
-            Ok(())
+            Ok(unknown)
         })
         .await
     }
