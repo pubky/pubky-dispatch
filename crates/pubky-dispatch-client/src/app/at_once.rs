@@ -165,53 +165,59 @@ impl App {
             let claim_client = self.client_beside(&together)?;
             let mut record = Box::pin(maybe_done(asked.client.record_with_head(&asked.key)));
             let mut claim = Box::pin(maybe_done(claim_client.claim(claim_key)));
-            let mut identity = pin!(self.ask_own_identity());
-            let mut all: Vec<Asked<'_, ()>> = vec![
-                (0, &asked.client, record.as_mut()),
-                (1, &claim_client, claim.as_mut()),
-            ];
-            let ahead_of_the_store = self.guard_step();
-            let early = {
-                let own = pin!(async { while self.next_ended(&mut all).await.is_some() {} });
-                match select(own, identity.as_mut()).await {
-                    Either::Left(_) => None,
+            let (record, claim, answer) = {
+                let identity = pin!(self.ask_own_identity());
+                // The Homeserver's request goes on while the answers are taken: that can read the
+                // same file once more, and a host may read one at a time for an identity.
+                let own = pin!(async {
+                    let mut all: Vec<Asked<'_, ()>> = vec![
+                        (0, &asked.client, record.as_mut()),
+                        (1, &claim_client, claim.as_mut()),
+                    ];
+                    let ahead_of_the_store = self.guard_step();
+                    while self.next_ended(&mut all).await.is_some() {}
+                    drop(all);
+                    ahead_of_the_store.done();
+                    let record = match (self.alarm().cloned(), record.as_mut().take_output()) {
+                        (None, Some(answer)) => self
+                            .take_record_beside(target, &asked, answer)
+                            .await
+                            .map(|(read, _)| read),
+                        (None, None) => Err(Refusal::Stopped.into()),
+                        (Some(alarm), _) => Err(self.raise(alarm).await),
+                    };
+                    // Before the app's client takes the answer over, which leaves this time behind.
+                    let claim_time = claim_client.latest_compared_time();
+                    let claim = match (
+                        self.next_answer_of(&claim_client).await,
+                        claim.as_mut().take_output(),
+                    ) {
+                        (Ok(()), Some(answer)) => self
+                            .take_claim_answer(claim_key, answer, claim_time)
+                            .await
+                            .map(ClaimLookup::into_read),
+                        (Ok(()), None) => Err(Refusal::Stopped.into()),
+                        (Err(error), _) => Err(error),
+                    };
+                    (record, claim)
+                });
+                match select(own, identity).await {
+                    Either::Left(((record, Ok(claim)), identity)) => {
+                        (record, Ok(claim), identity.await)
+                    }
+                    Either::Left(((record, Err(error)), identity)) => {
+                        match identity.now_or_never() {
+                            Some(answer) => (record, Err(error), answer),
+                            None => return Ok((record, Err(error))),
+                        }
+                    }
                     Either::Right((answer, own)) => {
-                        own.await;
-                        Some(answer)
+                        let (record, claim) = own.await;
+                        (record, claim, answer)
                     }
                 }
             };
-            drop(all);
-            ahead_of_the_store.done();
-            let record = match (self.alarm().cloned(), record.as_mut().take_output()) {
-                (None, Some(answer)) => self
-                    .take_record_beside(target, &asked, answer)
-                    .await
-                    .map(|(read, _)| read),
-                (None, None) => Err(Refusal::Stopped.into()),
-                (Some(alarm), _) => Err(self.raise(alarm).await),
-            };
-            // Before the app's client takes the answer over, which leaves this time behind.
-            let claim_time = claim_client.latest_compared_time();
-            let claim = match (
-                self.next_answer_of(&claim_client).await,
-                claim.as_mut().take_output(),
-            ) {
-                (Ok(()), Some(answer)) => self
-                    .take_claim_answer(claim_key, answer, claim_time)
-                    .await
-                    .map(ClaimLookup::into_read),
-                (Ok(()), None) => Err(Refusal::Stopped.into()),
-                (Err(error), _) => Err(error),
-            };
-            let claim = match (claim, early) {
-                (claim, Some(answer)) => self.take_identity_beside(claim, answer).await,
-                (Ok(claim), None) => self.take_identity_beside(Ok(claim), identity.await).await,
-                (Err(error), None) => match identity.now_or_never() {
-                    Some(answer) => self.take_identity_beside(Err(error), answer).await,
-                    None => Err(error),
-                },
-            };
+            let claim = self.take_identity_beside(claim, answer).await;
             Ok((record, claim))
         })
         .await

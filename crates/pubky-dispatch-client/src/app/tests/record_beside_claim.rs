@@ -18,12 +18,13 @@ use super::reads_at_once::{ORDERS, target};
 use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
-    Alarm, AppError, ClaimOp, ClaimRead, IdentityRefresh, KeptReason, RecordContent, RecordRead,
-    Refusal, WaitingCalls,
+    Alarm, AppError, ClaimOp, ClaimRead, HomeserverReader, IdentityRefresh, KeptReason,
+    RecordContent, RecordRead, Refusal, WaitingCalls,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore, KeyValue, StoreHandle};
 use crate::testing::Fault;
+use crate::transport::BoxFuture;
 
 const EACH: [Side; 3] = [Side::Record, Side::Claim, Side::Identity];
 
@@ -194,6 +195,53 @@ async fn test_record_beside_claim_only_a_claim_that_is_read_waits_for_the_homese
         } else {
             assert!(reads.is_err(), "{reads:?}");
         }
+    }
+}
+
+/// A host that reads one file at a time for an identity.
+struct OneAtATime {
+    inner: Arc<dyn HomeserverReader>,
+    slot: tokio::sync::Mutex<()>,
+}
+
+impl HomeserverReader for OneAtATime {
+    fn get(
+        &self,
+        identity: [u8; 32],
+        path: String,
+        limit_ms: Option<u64>,
+    ) -> BoxFuture<'_, Result<Option<Vec<u8>>, TransportError>> {
+        Box::pin(async move {
+            let _slot = self.slot.lock().await;
+            self.inner.get(identity, path, limit_ms).await
+        })
+    }
+}
+
+/// A Dispatch that answers that it doesn't host the account has the app read its `identity.json`
+/// once more, while the read made beside may still be out. That one goes on, so the second gets
+/// its turn also where the host reads one file at a time.
+#[tokio::test]
+async fn test_record_beside_claim_second_identity_read_waits_for_no_stopped_one() {
+    for path in ["/records/", "/claims/"] {
+        let (w, mut app, arrivals) = setup(true).await;
+        // The claim may be gone by now, so its absence is no rollback.
+        w.clock
+            .set_ms(START + 30 * DAY_MS + RECONCILIATION_MS + 1_000);
+        w.dispatch.fail_next(Fault::Error {
+            path: path.to_owned(),
+            code: ErrorCode::NotFound,
+            current: not_hosted_current(),
+        });
+        app.env.homeserver = Arc::new(OneAtATime {
+            inner: Arc::clone(&app.env.homeserver),
+            slot: tokio::sync::Mutex::default(),
+        });
+        arrivals.arm_all(&EACH);
+        let reads = tokio::time::timeout(Duration::from_secs(5), read(&mut app)).await;
+        let (_, claim) = reads.expect("both reads of the file end");
+        assert!(identity(&claim).unwrap().is_ok(), "{path}: {claim:?}");
+        assert_eq!(arrivals.asked(Side::Identity), 2, "{path}");
     }
 }
 
