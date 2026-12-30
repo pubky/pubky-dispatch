@@ -91,13 +91,14 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::batch::PendingBatch;
+use super::chain::PageCheck;
 use super::claims::ObligationDeadline;
 use super::context::{ClaimFetch, ContextWrites, ReceiveContext};
 use super::error::{Alarm, Refusal, RefusalPlace, refused_at, refused_for_good};
 use super::events::{AppEvent, DropReason, Duty, KeptRefusal, ParkReason};
 use super::identity::{self, Taken};
 use super::order::{Handover, Kept, KeptAhead};
-use super::peer::StoredTurn;
+use super::peer::{KeptPage, StoredTurn};
 use super::protocol::{
     DeferCustody, DenyListChange, Effect, EntryReceipt, FeedPosition, LocalWrite, MAX_CLAIM_READS,
     MAX_REGRESSION_REASON_BYTES, MAX_SEEN_MARK_BYTES, MAX_STEP_LOCAL_BYTES, Need, OpaqueRule,
@@ -191,11 +192,11 @@ pub struct ReceiveReport {
     /// all others go on. Nothing of them is lost or dropped before the bounds of Dispatch
     /// spec 8.2, also when nobody asks.
     pub senders_awaited: usize,
-    /// The read judged again the page the read before it got, once a sender's `identity.json`
-    /// came, and asked for no new one: it shows nothing the feed got since, and no newer
-    /// service time. [`App::receive`] then says `more`. A call of
-    /// [`App::receive_and_look_up`] that got the page itself isn't one, though its second read
-    /// judged that page again.
+    /// The read asked for no new page: it judged again the one the read before it got, once a
+    /// sender's `identity.json` came, or went on with the rest of one that read stopped inside.
+    /// It shows nothing the feed got since, and no newer service time. [`App::receive`] then
+    /// says `more`. A call of [`App::receive_and_look_up`] that got the page itself isn't one,
+    /// though its second read judged that page again.
     pub page_kept: bool,
 }
 
@@ -675,8 +676,10 @@ impl App {
     ///
     /// So a read ends after its budget, the first unit of each looping step and the
     /// requests of the item it stopped on and of those other steps, each request within its
-    /// timeout. Once the budget is spent, the rest of a page already downloaded is dropped,
-    /// past the items processed, and the next read downloads that page again.
+    /// timeout. Once the budget is spent, the rest of a page already downloaded is kept in
+    /// memory, past the items processed, and the next read goes on with it if nothing else
+    /// changed (Dispatch wire 7.4.4), else downloads it again. Either way the feed counts as read
+    /// to its end only by a page the service gives after that.
     ///
     /// **Senders.** A read asks the own Dispatch and the own Homeserver only, never another
     /// person's server. An entry whose sender the app holds no fresh `identity.json` of is
@@ -1106,11 +1109,22 @@ impl App {
                 feed_pages += 1;
                 let generation = self.state.cursor.generation;
                 let first = feed_pages == 1 && progress.after == self.state.cursor.seq;
-                let kept = if first { self.take_page() } else { None };
+                let kept = if feed_pages == 1 {
+                    self.take_page(progress.after).await?
+                } else {
+                    None
+                };
                 report.page_kept = kept.is_some();
-                let page = match kept {
-                    Some(page) => page,
+                let (page, source, mut checked) = match kept {
+                    Some(KeptPage {
+                        page, source, rest, ..
+                    }) => {
+                        // The read has something to show: no page after this one waits.
+                        wait = None;
+                        (page, source, rest)
+                    }
                     None => {
+                        let mut source = self.page_source();
                         let query = FeedQuery {
                             after: Some(Position {
                                 generation,
@@ -1120,13 +1134,19 @@ impl App {
                             wait: wait.take(),
                         };
                         let result = self.client.feed(query).await;
-                        self.take(result).await?
+                        let page = self.take(result).await?;
+                        source.time = self.time_fresh_at.clone();
+                        if let Some(reads) = &self.client.own_reads {
+                            reads.read_through(page.scanned_through, &page.head);
+                        }
+                        (page, source, None)
                     }
                 };
                 let scanned = page.scanned_through;
                 let ended = self
                     .process_page(
                         &page,
+                        &mut checked,
                         listing_turn.take_for_page(),
                         &mut progress,
                         Some(budget),
@@ -1153,7 +1173,7 @@ impl App {
                         if !report.page_kept {
                             self.feed_read_to_end().await?;
                             if first {
-                                self.keep_page(page);
+                                self.keep_page(page, source);
                             }
                         }
                         break end;
@@ -1161,6 +1181,9 @@ impl App {
                     Some(PageEnd::Budget(through)) => {
                         progress.advance(through.max(self.state.cursor.seq));
                         self.feed_goes_on(&progress).await?;
+                        if let Some(checked) = checked {
+                            self.keep_rest(page, source, checked, progress.after);
+                        }
                         report.more = true;
                         break FeedEnd::Incomplete;
                     }
@@ -1419,21 +1442,27 @@ impl App {
 
     /// Process a page after any preceding listing. A freeze, unresolved gap or pause
     /// returns `None`. A walk stopped before an item reports `PageEnd::StoppedBefore`.
+    ///
+    /// `checked` is what the checks of the whole page found when it came, for the rest of a page
+    /// an earlier read stopped inside: they aren't made again, since the app's own writes may
+    /// have moved the head past the page's since. For any other page it is `None`, and set here.
     fn process_page<'a>(
         &'a mut self,
         page: &'a FeedPage,
+        checked: &'a mut Option<PageCheck>,
         listed: Option<ListedBefore>,
         progress: &'a mut PageProgress,
         budget: Option<&'a super::CallBudget>,
         attempt: &'a mut FeedAttempt,
     ) -> crate::transport::BoxFuture<'a, Result<Option<PageEnd>, AppError>> {
         // Boxed, as `receive_inner` says.
-        Box::pin(self.process_page_body(page, listed, progress, budget, attempt))
+        Box::pin(self.process_page_body(page, checked, listed, progress, budget, attempt))
     }
 
     async fn process_page_body(
         &mut self,
         page: &FeedPage,
+        checks: &mut Option<PageCheck>,
         listed: Option<ListedBefore>,
         progress: &mut PageProgress,
         budget: Option<&super::CallBudget>,
@@ -1443,10 +1472,13 @@ impl App {
         let Some(chain) = self.state.chain.as_mut() else {
             return Err(Refusal::NotNow("the app isn't registered".into()).into());
         };
-        let checked = match chain.feed_page(page, progress.after, multi) {
-            Ok(checked) => checked,
-            Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
-            Err(error) => return Err(error),
+        let checked = match checks.take() {
+            Some(checked) => checked,
+            None => match chain.feed_page(page, progress.after, multi) {
+                Ok(checked) => checked,
+                Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
+                Err(error) => return Err(error),
+            },
         };
         // Two signed pages that contradict each other at a `seq` tell two histories: a
         // rollback or fork. Nothing of the page is kept but its service time, as of every
@@ -1882,6 +1914,7 @@ impl App {
         // A key a fetch took on the page opens what the page's committed writes hold
         // `Unreadable` (Dispatch spec 3.5).
         self.reopen_if_due().await?;
+        *checks = Some(checked);
         Ok(Some(end))
     }
 

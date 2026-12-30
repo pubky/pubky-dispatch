@@ -1338,7 +1338,10 @@ impl App {
     /// The read starts at the verified chain position and pages by each page's `next`,
     /// kept apart from that position (Dispatch wire 7.4.4): inbox entries aren't chain items
     /// (Dispatch spec 8.3), so a page of entries alone moves the read but not the chain.
+    /// What it reads is held against the chain alone, never against the rest of a page kept
+    /// from before, which goes: a move that is cancelled reads on from the cursor.
     async fn read_old_feed_to_end(&mut self) -> Result<(), AppError> {
+        self.peer_requests.forget_rest();
         let multi = self.state.device.multi_device;
         let Some(start) = self.state.chain.as_ref().map(|c| c.verified_seq()) else {
             return Ok(());

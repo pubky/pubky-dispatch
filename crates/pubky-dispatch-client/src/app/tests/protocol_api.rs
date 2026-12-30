@@ -3248,6 +3248,12 @@ async fn test_scripted_inbox_connect_requests_follow_the_policy() {
     let (p, _protocol, mut wallet, _shop) = wallet_and_shop().await;
     let bob = p.bob.identity().public();
     let alice = p.alice.identity().public();
+    // An app asks others only.
+    let error = wallet.ask_to_connect(&alice).await.unwrap_err();
+    assert!(
+        matches!(error, AppError::Refused(Refusal::Usage(_))),
+        "{error:?}"
+    );
     // Off by default: a stranger can't ask.
     let error = wallet.ask_to_connect(&bob).await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::NotAdmitted));

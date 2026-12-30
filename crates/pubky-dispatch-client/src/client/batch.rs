@@ -8,9 +8,7 @@ use pubky_dispatch_core::ops::{
 };
 
 use super::read::{self, Obj};
-use super::{
-    Auth, Body, CallError, CheckedResponse, Credentials, DispatchClient, DynSigner, verify_head,
-};
+use super::{Auth, Body, CallError, CheckedResponse, Credentials, DispatchClient, DynSigner};
 use crate::error::ClientError;
 use crate::transport::TimeoutClass;
 
@@ -274,7 +272,7 @@ impl DispatchClient {
         let o = Obj::of(&value, what)?;
         let key = self.pinned_key().ok_or(ClientError::Unpinned)?;
         let head = o.head("head")?;
-        verify_head(&head, &key, &self.account())?;
+        self.answer_head(&head, &key)?;
         let docs = o.required_each("proofs", read::doc)?;
         let proofs = bind_answer(&batch.ops, &docs, proof_key, &self.account())?;
         Ok(Submitted { proofs, head })

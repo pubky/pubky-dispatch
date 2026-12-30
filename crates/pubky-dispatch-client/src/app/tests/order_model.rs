@@ -1069,6 +1069,11 @@ struct Bench {
     /// A record each protocol's collection held when it began to fail a call another
     /// protocol went past: the `seq` of the call, and the records as held then.
     frozen: BTreeMap<String, (u64, String)>,
+    /// Whether the next read ends after its first item for a call that waits, decided anew for
+    /// each read; `None` for reads that are never cut short.
+    cuts: Option<Rng>,
+    /// How many reads went on with the rest of a page an earlier one stopped inside.
+    went_on: usize,
     /// Whether a renewal was shown: its listing is owed outside the feed when the app
     /// takes it from its own record, so the records of a protocol behind may change.
     renewed: bool,
@@ -1209,6 +1214,8 @@ impl Bench {
             written: 0,
             denied: 0,
             frozen: BTreeMap::new(),
+            cuts: None,
+            went_on: 0,
             renewed: false,
         };
         bench.settle().await;
@@ -1414,7 +1421,14 @@ impl Bench {
     }
 
     async fn read(&mut self) -> crate::app::ReceiveReport {
-        let report = self.app.receive_known(None).await.unwrap();
+        let stops = |page: &crate::app::peer::KeptPage| page.rest.is_some();
+        let left = self.app.peer_requests.page.as_ref().is_some_and(stops);
+        let report = if self.cuts.as_mut().is_some_and(|rng| !rng.chance(4)) {
+            self.app.receive_known_and_stop().await.unwrap()
+        } else {
+            self.app.receive_known(None).await.unwrap()
+        };
+        self.went_on += usize::from(left && report.page_kept);
         self.check().await;
         report
     }
@@ -1754,18 +1768,32 @@ impl Bench {
 }
 
 /// One generated run: `steps` steps from `seed`, then every protocol takes its calls.
-async fn run(seed: u64, protocols: usize, page_size: u32, steps: usize) {
+/// With `cut`, three reads of four end after their first item, for a call that waits. Returns how
+/// many reads went on with the rest of a page.
+async fn run(seed: u64, protocols: usize, page_size: u32, steps: usize, cut: bool) -> usize {
     let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
     let mut bench = Bench::new(protocols, page_size).await;
+    bench.cuts = cut.then(|| Rng(seed.wrapping_mul(0xd1b5_4a32_d192_ed03) | 1));
     for _ in 0..steps {
         let step = pick(&mut rng);
         bench.step(step, &mut rng).await;
     }
     bench.finish().await;
+    bench.went_on
 }
 
 /// The seeds of one test, each run on a thread of its own stack, and named when it fails.
 fn run_seeds(seeds: impl IntoIterator<Item = u64>, protocols: usize, steps: usize) {
+    run_seeds_cut(seeds, protocols, steps, false);
+}
+
+fn run_seeds_cut(
+    seeds: impl IntoIterator<Item = u64>,
+    protocols: usize,
+    steps: usize,
+    cut: bool,
+) -> usize {
+    let mut went_on = 0;
     for seed in seeds {
         // Pages of one item for a third of the seeds, of a few for another, of many else.
         let page_size = match seed % 3 {
@@ -1780,15 +1808,15 @@ fn run_seeds(seeds: impl IntoIterator<Item = u64>, protocols: usize, steps: usiz
                     .enable_all()
                     .build()
                     .unwrap()
-                    .block_on(run(seed, protocols, page_size, steps));
+                    .block_on(run(seed, protocols, page_size, steps, cut))
             })
             .unwrap()
             .join();
-        assert!(
-            outcome.is_ok(),
-            "seed {seed} with {protocols} protocols and pages of {page_size} failed"
-        );
+        went_on += outcome.unwrap_or_else(|_| {
+            panic!("seed {seed} with {protocols} protocols and pages of {page_size} failed")
+        });
     }
+    went_on
 }
 
 #[test]
@@ -1799,6 +1827,56 @@ fn test_order_model_two_protocols_take_the_feed_in_order_in_any_run() {
 #[test]
 fn test_order_model_three_protocols_take_the_feed_in_order_in_any_run() {
     run_seeds(100..130, 3, 70);
+}
+
+/// As the runs above, with three reads of four cut short by a call that waits: the next read goes
+/// on with the rest of the page where it may, and what each protocol takes is the same.
+#[test]
+fn test_order_model_reads_cut_short_take_the_feed_in_order_in_any_run() {
+    let went_on = run_seeds_cut(1..31, 2, 70, true) + run_seeds_cut(100..120, 3, 70, true);
+    assert!(
+        went_on > 100,
+        "{went_on} reads went on with the rest of a page"
+    );
+}
+
+#[test]
+fn test_order_model_rest_of_a_page_isnt_used_while_a_listing_is_owed() {
+    // The key of `tasks`'s scope is missing, and its listing owed, once a read of `chat`'s
+    // entries stopped inside their page. The next read asks for the feed anew: the entry the
+    // service lost meanwhile doesn't come.
+    on_a_thread(async {
+        let mut b = Bench::new(2, 100).await;
+        let chat: Vec<u64> = (0..4).map(|_| b.entry("chat", "item")).collect();
+        assert!(b.app.receive_known_and_stop().await.unwrap().more);
+        assert_eq!(b.taken("chat").0, chat[..1]);
+        let held = b.app.state.scope_keys.keys.clone();
+        b.app
+            .state
+            .scope_keys
+            .keys
+            .retain(|key| key.scope != "tasks");
+        let mut tx = b.app.tx().unwrap();
+        for key in held.iter().filter(|key| key.scope == "tasks") {
+            tx.delete(&crate::app::state::key::scope(key.data_epoch, &key.scope))
+                .unwrap();
+        }
+        let due = crate::app::records::ListDue {
+            to: vec![("tasks".into(), None)],
+            upload: None,
+        };
+        tx.put(crate::app::records::LIST_DUE, &due).unwrap();
+        b.app.commit(tx).await.unwrap();
+        b.w.dispatch.lose_entry(chat[2]);
+        b.app.receive_known(None).await.unwrap();
+        assert!(b.app.listing_owed().await.unwrap());
+        assert!(
+            !b.taken("chat").0.contains(&chat[2]),
+            "{:?}",
+            b.taken("chat")
+        );
+        assert!(b.taken("chat").0.starts_with(&[chat[0], chat[1], chat[3]]));
+    });
 }
 
 #[test]

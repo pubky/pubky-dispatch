@@ -28,6 +28,7 @@ fn futures_are_send(
     assert_send(&app.follow_provider());
     assert_send(&app.refresh_identity());
     assert_send(&app.read_claim_and_identity(&[0; 32]));
+    assert_send(&app.read_at_once(&[], true));
     assert_send(&app.fetch_key_bundle());
     assert_send(&app.list_collections());
     assert_send(&app.flush_cursor());

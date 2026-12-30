@@ -3,10 +3,11 @@
 use std::collections::VecDeque;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::NoticeReason;
 use serde::{Deserialize, Serialize};
 
-use super::OwnAnswer;
+use super::{CallError, CheckedResponse, OwnAnswer};
 
 /// A recovery notice verified by this app (Dispatch spec 12.6, Dispatch wire 7.6).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -47,6 +48,12 @@ struct Ordered {
     notice: Option<(u64, RecoveryNotice)>,
     rollback: bool,
     pending: VecDeque<Decision>,
+    /// The `seq` and chain hash of the newest head an answer carried.
+    newest: Option<(u64, [u8; 32])>,
+    /// See [`OwnReads::read_through`].
+    read_through: u64,
+    /// See [`OwnReads::contradictions`].
+    contradictions: u64,
 }
 
 impl OwnReads {
@@ -62,6 +69,9 @@ impl OwnReads {
                 notice: notice.map(|notice| (0, notice)),
                 rollback: false,
                 pending: VecDeque::new(),
+                newest: None,
+                read_through: 0,
+                contradictions: 0,
             }),
         }
     }
@@ -136,6 +146,57 @@ impl OwnReads {
     /// Only the state owner consumes changes, after its commit has been confirmed.
     pub(crate) fn committed(&self) {
         self.state().pending.pop_front();
+    }
+
+    /// Note the head a `checked` answer carried, a refusal too.
+    pub(crate) fn note_answer_head(&self, checked: &Result<CheckedResponse, CallError>) {
+        let head = match checked {
+            Ok(answer) => answer.head.as_ref(),
+            Err(refused) => refused.head.as_deref(),
+        };
+        if let Some(head) = head {
+            self.note_head(head);
+        }
+    }
+
+    /// Note a verified head an answer carried in its header or its body.
+    pub(crate) fn note_head(&self, head: &SignedHead) {
+        if head.generation != self.generation {
+            return;
+        }
+        let mut s = self.state();
+        let head = (head.seq, head.chain_hash);
+        let newest = s.newest.unwrap_or_default();
+        if head.0 < newest.0 || (head.0 == newest.0 && s.newest.is_some_and(|held| held != head)) {
+            s.contradictions += 1;
+            return;
+        }
+        if head.0 > newest.0 && head.0 <= s.read_through {
+            s.contradictions += 1;
+        }
+        s.newest = Some(head);
+    }
+
+    /// Note that the feed was read through `seq` by the answer that carried `head`: every chain
+    /// item there is at or before that head. If another answer showed a later head by now, a
+    /// chain item may lie between the two, so that counts as a contradiction as well.
+    pub(crate) fn read_through(&self, seq: u64, head: &SignedHead) {
+        if head.generation != self.generation {
+            return;
+        }
+        let mut s = self.state();
+        s.read_through = seq;
+        if head.seq < seq && s.newest.is_some_and(|newest| newest.0 > head.seq) {
+            s.contradictions += 1;
+        }
+    }
+
+    /// How many answers so far carried a head older than the newest one, another one at its
+    /// `seq`, or a later one where the last feed page showed no chain item
+    /// ([`Self::read_through`]). No service that kept its feed shows one, except in an answer that
+    /// was overtaken. Each is counted as its answer comes, whatever becomes of the call.
+    pub(crate) fn contradictions(&self) -> u64 {
+        self.state().contradictions
     }
 
     pub(crate) fn observe(&self, order: u64, answer: OwnAnswer, observed_ms: u64) {
@@ -307,5 +368,59 @@ mod tests {
         assert!(!reads.rollback());
         assert!(reads.notice().is_none());
         assert!(decisions(&reads).is_empty());
+    }
+
+    fn head(seq: u64, chain_hash: u8) -> SignedHead {
+        SignedHead {
+            chain_version: 1,
+            generation: 1,
+            seq,
+            chain_hash: [chain_hash; 32],
+            sig: [0; 64],
+        }
+    }
+
+    /// What `reads` counted after each of `heads`, by `seq` and chain hash.
+    fn counted<const N: usize>(reads: &OwnReads, heads: [(u64, u8); N]) -> [u64; N] {
+        heads.map(|(seq, chain_hash)| {
+            reads.note_head(&head(seq, chain_hash));
+            reads.contradictions()
+        })
+    }
+
+    /// A later one counts from the newest seen, also after one that went back.
+    #[test]
+    fn test_own_reads_count_each_head_that_isnt_the_newest_seen_or_a_later_one() {
+        let reads = OwnReads::new(1, None);
+        let heads = [(5, 0), (5, 0), (7, 0), (6, 0), (7, 0), (7, 1), (8, 1)];
+        assert_eq!(counted(&reads, heads), [0, 0, 0, 1, 1, 2, 2]);
+    }
+
+    /// The feed was read through 7 with the head at 5: no chain item is at 6 or 7. Two answers
+    /// under way at the same time show a head there in either order.
+    #[test]
+    fn test_own_reads_count_a_later_head_inside_the_feed_read() {
+        for (heads, contradictions) in [
+            ([(5, 0), (8, 0)], [0, 0]),
+            ([(7, 0), (8, 0)], [1, 1]),
+            ([(8, 0), (7, 0)], [0, 1]),
+        ] {
+            let reads = OwnReads::new(1, None);
+            counted(&reads, [(5, 0)]);
+            reads.read_through(7, &head(5, 0));
+            assert_eq!(counted(&reads, heads), contradictions, "{heads:?}");
+        }
+    }
+
+    /// Another answer shows a later head after the page's own and before the page is noted.
+    /// Past the page it may have skipped one inside, unless the page ends at its head.
+    #[test]
+    fn test_own_reads_count_a_later_head_seen_before_the_feed_read_is_noted() {
+        for (newest, through, contradictions) in [(5, 7, 0), (7, 7, 1), (8, 7, 1), (8, 5, 0)] {
+            let reads = OwnReads::new(1, None);
+            assert_eq!(counted(&reads, [(5, 0), (newest, 0)]), [0, 0]);
+            reads.read_through(through, &head(5, 0));
+            assert_eq!(reads.contradictions(), contradictions, "{newest} {through}");
+        }
     }
 }
