@@ -1287,13 +1287,15 @@ impl App {
         Ok(PushTurn::Done(None))
     }
 
-    /// `PUT /push` with `setting`, a start or a set (Dispatch wire 8.1).
+    /// `PUT /push` with `setting`, a start or a set (Dispatch wire 8.1). A set keeps the push key
+    /// it names, and a start that names one to replace gets another.
     async fn put_push(&mut self, setting: &PushSetting) -> Result<PushReply, AppError> {
         let answer = self.client.put_push(setting).await;
         match self.take(answer).await {
             Ok(answer)
                 if answer.relay_url == setting.relay_url
-                    && setting.push_key.is_none_or(|key| key == answer.push_key) =>
+                    && setting.push_key.is_none_or(|key| key == answer.push_key)
+                    && setting.replaces.is_none_or(|old| old != answer.push_key) =>
             {
                 Ok(PushReply::Kept(answer))
             }

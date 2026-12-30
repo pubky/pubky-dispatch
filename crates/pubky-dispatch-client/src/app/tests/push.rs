@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::{ErrorCode, sign_webhook, verify_webhook, webhook_body};
 
 use super::gives_way::Holding;
@@ -965,6 +966,53 @@ async fn test_push_handles_conflict_starts_again() {
     let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
     assert_eq!(registration.push_key, key);
     assert_eq!(handles, vec![relay.last().3]);
+}
+
+/// A replacement that the service answers with the push key it should have replaced replaced
+/// nothing: neither a rotation nor a removal takes it as done (Dispatch wire 8.1).
+#[tokio::test]
+async fn test_push_replacement_answered_with_the_replaced_key_is_refused() {
+    for removes in [false, true] {
+        let (w, router, mut app) = join_with_world_store().await;
+        let relay = FakeRelay::default();
+        let first = app.register_push(&relay, RELAY, "device-1").await.unwrap();
+        let mut removal = PushCall::unregister();
+        if removes {
+            // The registration is still for the relay that an interrupted call was to leave: the
+            // removal replaces it once the service refused to clear it for the other one.
+            w.dispatch.fail_next(Fault::Unreachable {
+                path: "push".into(),
+                after: 0,
+            });
+            let moved = app.register_push(&relay, OTHER_RELAY, "device-1").await;
+            moved.unwrap_err();
+            let writes = || router.log().iter().filter(|r| r.ends_with("/push")).count();
+            let before = writes();
+            while writes() == before {
+                let PushTurn::Next(next) = app.push_turn(removal).await.unwrap() else {
+                    panic!("the removal didn't go on");
+                };
+                removal = next;
+            }
+        }
+        app.take_events();
+        w.dispatch.fail_next(Fault::Replace {
+            path: "push".into(),
+            member: "push_key".into(),
+            value: json!(b64(&first.push_key)),
+        });
+        let result = if removes {
+            last_turns(&mut app, removal).await
+        } else {
+            app.rotate_push_key(&relay).await.map(Some)
+        };
+        assert!(
+            matches!(result, Err(AppError::InvalidData(_))),
+            "{result:?}"
+        );
+        assert!(app.push_record().await.unwrap().is_some());
+        assert!(app.take_events().is_empty());
+    }
 }
 
 #[tokio::test]
