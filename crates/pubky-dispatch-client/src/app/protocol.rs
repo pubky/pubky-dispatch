@@ -744,7 +744,8 @@ pub enum Outcome {
     /// at most [`MAX_CLAIM_READS`] claims, and a `Need` that names nothing new or goes past
     /// the bound stores the entry locally and passes it
     /// ([`super::ParkReason::TooManyReads`]). A read that fails for now (the network, `429`,
-    /// `503`) leaves the entry waiting for the next read of the feed.
+    /// `503`, a service that doesn't host the account) leaves the entry waiting for the next read
+    /// of the feed.
     Need(Vec<Need>),
     /// The step couldn't finish because the protocol's store or the host failed, such as a
     /// read of its own state: never for a message the protocol can't handle, which is an

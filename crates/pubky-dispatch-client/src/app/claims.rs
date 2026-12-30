@@ -1224,8 +1224,8 @@ impl App {
     /// [`crate::client::DispatchClient::latest_compared_time`] of the client that asked.
     ///
     /// The claim is judged by that time, not by the highest one: an answer to a request made at
-    /// the same time may be stamped later. Only an answer whose time counts in no comparison, such
-    /// as that of a service that doesn't host the account, is judged by the highest.
+    /// the same time may be stamped later. Only an answer whose time counts in no comparison is
+    /// judged by the highest.
     pub(super) async fn take_claim_answer(
         &mut self,
         claim_key: &[u8; 32],
@@ -1236,7 +1236,12 @@ impl App {
         let at = time.unwrap_or_else(|| self.service_now());
         let answer = match taken {
             Ok(answer) => answer,
-            Err(error) if error.code() == Some(ErrorCode::NotFound) => {
+            // Without the account the service says nothing of the claim: it is unreachable
+            // (Dispatch spec 12.7 step 5).
+            Err(error)
+                if error.code() == Some(ErrorCode::NotFound)
+                    && !matches!(&error, AppError::Dispatch(answer) if answer.is_not_hosted()) =>
+            {
                 let deleted = self.check_missing_claim(claim_key, at).await?;
                 // Nothing more to read of it: a mark to read it again goes.
                 if self.reader().exists(&reread_key(claim_key)).await? {
