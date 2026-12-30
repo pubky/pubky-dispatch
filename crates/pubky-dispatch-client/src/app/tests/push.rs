@@ -994,9 +994,9 @@ async fn test_push_refuses_a_relay_url_or_handle_it_doesnt_keep() {
     assert!(app.push_registration().await.unwrap().is_none());
 }
 
-/// `app` follows a move of the account to another service. That service, and what the app's reads
-/// reported.
-async fn follow_a_move(
+/// Move the account of `app` to another service, which the app follows at its next read. That
+/// service, and what the app's read of the earlier one reported.
+async fn move_away(
     w: &World,
     router: &Router,
     app: &mut App,
@@ -1005,9 +1005,20 @@ async fn follow_a_move(
     w.dispatch.freeze(&freeze_for(w, &key, 2)).unwrap();
     let next = w.dispatch.import_into(key.to_bytes());
     router.add(NEXT, &next);
-    let mut events = app.receive(None).await.unwrap().events;
+    let events = app.receive(None).await.unwrap().events;
     let inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
     publish_at(w, &next, inbox, 2, None);
+    (next, events)
+}
+
+/// `app` follows a move of the account to another service. That service, and what the app's reads
+/// reported.
+async fn follow_a_move(
+    w: &World,
+    router: &Router,
+    app: &mut App,
+) -> (Arc<ScriptedDispatch>, Vec<AppEvent>) {
+    let (next, mut events) = move_away(w, router, app).await;
     events.extend(app.receive(None).await.unwrap().events);
     (next, events)
 }
@@ -1054,6 +1065,39 @@ async fn test_push_rotation_overtaken_by_a_move_reports_the_removal() {
         assert_ne!(set.push_key, now);
         assert_eq!(removals(&app.take_events()), 0);
     }
+}
+
+/// A removal while the app is still going over to the next service reports, once, the registration
+/// that an interrupted rotation was to replace.
+#[tokio::test]
+async fn test_push_removal_during_a_move_reports_an_interrupted_rotation() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
+    let lists = [Permission::ListsRead];
+    let mut app = join_on(&w, &router, store, w.protocol.clone(), &lists).await;
+    let relay = FakeRelay::default();
+    app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "push".into(),
+        after: 0,
+    });
+    app.rotate_push_key(&relay).await.unwrap_err();
+    let (next, _) = move_away(&w, &router, &mut app).await;
+    // The app follows the next service, but its comparison of the lists there fails.
+    next.fail_next(Fault::Unreachable {
+        path: "allow".into(),
+        after: 0,
+    });
+    app.receive(None).await.unwrap_err();
+    let kept = app.push_record().await.unwrap().unwrap();
+    assert!(kept.push_key.is_none() && kept.replacing.is_some());
+
+    app.take_events();
+    app.unregister_push().await.unwrap();
+    assert_eq!(removals(&app.take_events()), 1);
+    let events = app.receive(None).await.unwrap().events;
+    assert_eq!(removals(&events), 0);
 }
 
 #[tokio::test]

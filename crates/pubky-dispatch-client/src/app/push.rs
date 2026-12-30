@@ -1020,7 +1020,7 @@ impl App {
                 match known {
                     Some(key) => self.clear_push(record, key).await,
                     None if here => self.learn_push_key(record).await,
-                    None => self.end_removal(record.push_key.is_some()).await,
+                    None => self.end_removal(record.known_key().is_some()).await,
                 }
             }
             Step::Removing(record, Removing::Clear(key)) => self.clear_push(record, key).await,
