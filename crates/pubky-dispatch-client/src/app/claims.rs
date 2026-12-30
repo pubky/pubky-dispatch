@@ -1214,8 +1214,18 @@ impl App {
     ) -> Result<ClaimLookup, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
-        let result = self.client.claim(claim_key).await;
-        let answer = match self.take(result).await {
+        let answer = self.client.claim(claim_key).await;
+        self.take_claim_answer(claim_key, answer).await
+    }
+
+    /// Take `answer`, the Dispatch's to `GET /claims/{claim_key}`
+    /// ([`Self::read_claim_with_evidence`]).
+    pub(super) async fn take_claim_answer(
+        &mut self,
+        claim_key: &[u8; 32],
+        answer: Result<ClaimAnswer, ClientError>,
+    ) -> Result<ClaimLookup, AppError> {
+        let answer = match self.take(answer).await {
             Ok(answer) => answer,
             Err(error) if error.code() == Some(ErrorCode::NotFound) => {
                 let deleted = self.check_missing_claim(claim_key).await?;
