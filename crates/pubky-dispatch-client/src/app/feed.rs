@@ -1440,6 +1440,66 @@ impl App {
         Ok(())
     }
 
+    /// Check a page read after `after` against the chain and what earlier pages showed, before
+    /// anything of it is used. `checked` is what the chain's checks found when the page came,
+    /// for one taken again.
+    async fn check_page(
+        &mut self,
+        page: &FeedPage,
+        after: u64,
+        checked: Option<PageCheck>,
+    ) -> Result<PageCheck, AppError> {
+        let multi = self.state.device.multi_device;
+        let Some(chain) = self.state.chain.as_mut() else {
+            return Err(Refusal::NotNow("the app isn't registered".into()).into());
+        };
+        let checked = match checked {
+            Some(checked) => checked,
+            None => match chain.feed_page(page, after, multi) {
+                Ok(checked) => checked,
+                Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
+                Err(error) => return Err(error),
+            },
+        };
+        // Two signed pages that contradict each other at a `seq` tell two histories: a
+        // rollback or fork. Nothing of the page is kept but its service time, as of every
+        // verified answer: the cursor and the observation stay as they were, the chain view
+        // is read again from the store at the next call, and the alarm stops the app until
+        // the user resolves it (Dispatch spec 10.1, wire 7.4.4).
+        if let Some(seq) = self.contradicted_observation(page) {
+            return Err(self
+                .raise(Alarm::Rollback {
+                    reason: format!(
+                        "Dispatch wire 7.4.4: a page contradicts the entry an earlier page showed at seq {seq}"
+                    ),
+                })
+                .await);
+        }
+        if page.scanned_through < after || (page.more && page.scanned_through == after) {
+            return Err(AppError::InvalidData(
+                "Dispatch wire 7.4.4: a page that doesn't move past the position asked".into(),
+            ));
+        }
+        Ok(checked)
+    }
+
+    /// Check a chain item against its stub.
+    async fn check_chain_item(
+        &mut self,
+        item: &ChainItem,
+        envelope: &ChainEnvelope,
+    ) -> Result<(), AppError> {
+        let bytes = item.item.doc_bytes()?;
+        if let Err(error) = Verifier::check_item(envelope, item.item_type, &bytes) {
+            return Err(self
+                .raise(Alarm::Rollback {
+                    reason: error.to_string(),
+                })
+                .await);
+        }
+        Ok(())
+    }
+
     /// Process a page after any preceding listing. A freeze, unresolved gap or pause
     /// returns `None`. A walk stopped before an item reports `PageEnd::StoppedBefore`.
     ///
@@ -1468,38 +1528,8 @@ impl App {
         budget: Option<&super::CallBudget>,
         attempt: &mut FeedAttempt,
     ) -> Result<Option<PageEnd>, AppError> {
-        let multi = self.state.device.multi_device;
-        let Some(chain) = self.state.chain.as_mut() else {
-            return Err(Refusal::NotNow("the app isn't registered".into()).into());
-        };
-        let checked = match checks.take() {
-            Some(checked) => checked,
-            None => match chain.feed_page(page, progress.after, multi) {
-                Ok(checked) => checked,
-                Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
-                Err(error) => return Err(error),
-            },
-        };
-        // Two signed pages that contradict each other at a `seq` tell two histories: a
-        // rollback or fork. Nothing of the page is kept but its service time, as of every
-        // verified answer: the cursor and the observation stay as they were, the chain view
-        // is read again from the store at the next call, and the alarm stops the app until
-        // the user resolves it (Dispatch spec 10.1, wire 7.4.4).
-        if let Some(seq) = self.contradicted_observation(page) {
-            return Err(self
-                .raise(Alarm::Rollback {
-                    reason: format!(
-                        "Dispatch wire 7.4.4: a page contradicts the entry an earlier page showed at seq {seq}"
-                    ),
-                })
-                .await);
-        }
         let start = progress.after;
-        if page.scanned_through < start || (page.more && page.scanned_through == start) {
-            return Err(AppError::InvalidData(
-                "Dispatch wire 7.4.4: a page that doesn't move past the position asked".into(),
-            ));
-        }
+        let checked = self.check_page(page, start, checks.take()).await?;
         // Held entries lie after the cursor, so each read meets each again before any later
         // item, and blocks the cursor there if it is still held; later pages of the read
         // carry the block on.
@@ -4770,14 +4800,7 @@ impl App {
         read: &mut Read,
         directory_answer: &mut Option<bool>,
     ) -> Result<Step, AppError> {
-        let bytes = item.item.doc_bytes()?;
-        if let Err(error) = Verifier::check_item(envelope, item.item_type, &bytes) {
-            return Err(self
-                .raise(Alarm::Rollback {
-                    reason: error.to_string(),
-                })
-                .await);
-        }
+        self.check_chain_item(item, envelope).await?;
         let identity = self.state.meta.identity;
         let me = self.state.meta.app_id;
         match item.item_type {
