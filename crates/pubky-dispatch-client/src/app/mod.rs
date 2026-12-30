@@ -79,6 +79,7 @@ mod wait;
 mod writer_certs;
 
 mod admission;
+mod at_once;
 mod batch;
 mod calls;
 mod claims;
@@ -174,10 +175,10 @@ pub use records::{
 };
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
-    MAX_CARRIED_OUTBOX_BYTES, OutboxDelivery, OutboxReport, OutgoingMessage, QueuedMessage,
-    ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage, UNDELIVERABLE_MAX_MS,
-    UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES,
-    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    MAX_CARRIED_OUTBOX_BYTES, OutboxDelivery, OutboxReport, OutgoingMessage, OwedMessage,
+    QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage,
+    UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS,
+    UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -493,6 +494,10 @@ pub struct AppBackup {
     rotation: Rotation,
     device: Device,
     cursor: Cursor,
+    /// Whether the app still had to take the key bundle parts stored before its registration
+    /// (`join`): the restored app does, before its cursor moves (Dispatch spec 3.5).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    parts_to_take: bool,
     chain: state::ChainRecord,
     chain_at: Vec<(u64, String)>,
     chain_batches: Vec<(String, u64)>,
@@ -1426,13 +1431,11 @@ impl App {
             held.registered = true;
             held.pending.clear();
         }
-        self.state.join = JoinStep::Done;
         let mut tx = self.tx()?;
         self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
         if let Some(held) = self.state.receive_keys.get(&0) {
             tx.put(&key::receive_key(0), held)?;
         }
-        tx.put(key::JOIN, &self.state.join)?;
         // The Dispatch holds the record now: an app that publishes owes it to the Homeserver
         // (Dispatch spec 12.1 step 2).
         let record = renewal::delivered_record(&batch)?;
@@ -1448,7 +1451,8 @@ impl App {
     /// of the registration that put the app's first key there: nothing before that batch is
     /// the app's, so both start just before it (Dispatch spec 8.3). Without one, a service
     /// before took a registration whose answer never came: both start with the sequence, so
-    /// everything up to `head` is read and checked (Dispatch spec 12.5 step 4).
+    /// everything up to `head` is read and checked (Dispatch spec 12.5 step 4). The key
+    /// bundle parts stored before that batch are taken first ([`App::ensure_scope_keys`]).
     fn start_feed(
         &mut self,
         first: Option<&TransitionProof>,
@@ -1485,7 +1489,9 @@ impl App {
             time_ms: 0,
             sent: 0,
         };
-        tx.put(key::CURSOR, &self.state.cursor)
+        tx.put(key::CURSOR, &self.state.cursor)?;
+        self.state.join = JoinStep::Registered;
+        tx.put(key::JOIN, &self.state.join)
     }
 
     /// Load an app from the store alone: nothing is sent. Work left by a crash (a
@@ -1845,6 +1851,7 @@ impl App {
             rotation: state.rotation,
             device: state.device,
             cursor: state.cursor,
+            parts_to_take: state.join == JoinStep::Registered,
             chain: record,
             chain_at: at
                 .into_iter()
@@ -3445,6 +3452,8 @@ impl App {
             self.keep_observations().await?;
             self.state = Self::read_state(&self.reader()).await?;
             self.own_lists = None;
+            // What an answer told of the page since isn't in the store.
+            self.peer_requests.forget_rest();
             self.validate_waiting_state()?;
             self.check_saved_records()?;
             let mut client = self.own_read_client()?;
@@ -3524,17 +3533,24 @@ impl App {
     /// Raise an alarm: keep it, stop, and return it as the error. The first one is kept.
     pub(crate) async fn raise(&mut self, alarm: Alarm) -> AppError {
         self.peer_requests.forget_page();
+        self.hold_alarm(&alarm);
+        if self.alarm_dirty
+            && let Ok(tx) = self.tx()
+        {
+            // Keep the pending evidence after any failure, including an unknown
+            // outcome; a later commit retries it before any reload can discard it.
+            let _ = self.commit(tx).await;
+        }
+        AppError::Alarm(alarm)
+    }
+
+    /// Stop on `alarm` ahead of the commit that keeps it. The first one is kept.
+    fn hold_alarm(&mut self, alarm: &Alarm) {
         if self.state.alarm.is_none() {
             self.state.alarm = Some(alarm.clone());
             self.alarm_dirty = true;
             self.events.push(AppEvent::Alarm(alarm.clone()));
-            if let Ok(tx) = self.tx() {
-                // Keep the pending evidence after any failure, including an unknown
-                // outcome; a later commit retries it before any reload can discard it.
-                let _ = self.commit(tx).await;
-            }
         }
-        AppError::Alarm(alarm)
     }
 
     /// Take a call's result: note the service time of a checked answer, raise an alarm for
@@ -3566,7 +3582,7 @@ impl App {
         result: Result<T, ClientError>,
         bound: bool,
     ) -> Result<T, AppError> {
-        if let Some(alarm) = self.note_service_time() {
+        if let Some(alarm) = self.note_service_time(None) {
             return Err(self.raise(alarm).await);
         }
         // An answer verified with the pinned key, an error answer included, to a request the
@@ -3603,14 +3619,25 @@ impl App {
         Ok(())
     }
 
-    /// Keep every comparable answer, independently of the latest stamped clock sample
-    /// (Dispatch spec 10.1). The first backward answer of an internal retry also counts.
-    fn note_service_time(&mut self) -> Option<Alarm> {
-        let compared = self.client.compared_times()?;
+    /// The service time held, where it is of the service the app follows now.
+    fn held_service_time(&self) -> Option<ServiceTime> {
         let key = self.state.meta.service_key;
-        let held = self.state.service_time.filter(|held| held.key == key);
+        self.state.service_time.filter(|held| held.key == key)
+    }
+
+    /// Keep every comparable answer, independently of the latest stamped clock sample
+    /// (Dispatch spec 10.1). The first backward answer of an internal retry also counts. The
+    /// answers are those of the app's last call, or of the call of `beside`, made at the same
+    /// time as others. Those are compared already, with what was verified before their requests
+    /// ([`DispatchClient::call_together`]), and one overtaken by an answer stamped later measures
+    /// no clock.
+    fn note_service_time(&mut self, beside: Option<&DispatchClient>) -> Option<Alarm> {
+        let client = beside.unwrap_or(&self.client);
+        let (compared, stamped) = (client.compared_times()?, client.latest_stamped());
+        let key = self.state.meta.service_key;
+        let held = self.held_service_time();
         let backwards = held
-            .filter(|held| compared.first < held.highest_ms)
+            .filter(|held| beside.is_none() && compared.first < held.highest_ms)
             .map(|held| (held.highest_ms, compared.first))
             .or(compared.backwards);
         let alarm =
@@ -3618,12 +3645,12 @@ impl App {
         let highest_ms = held.map_or(compared.highest, |held| {
             held.highest_ms.max(compared.highest)
         });
+        // By another stamped answer: a refusal without a head raises the highest time alone.
+        let sampled = self.time_fresh_at.as_ref().filter(|last| last.key == key);
+        let overtaken = |time: u64| sampled.is_some_and(|last| time < last.service_ms);
+        let stamped = stamped.filter(|time| beside.is_none() || !overtaken(*time));
         // A headless refusal supplies a lower bound, never a clock-offset sample: on an
         // idle account its last committed time may be days old (Dispatch wire 7.1).
-        let stamped = self
-            .client
-            .latest_compared_time()
-            .and(self.client.latest_server_time());
         let offset_ms = match stamped {
             Some(time) => {
                 let local = self.clock.sample();

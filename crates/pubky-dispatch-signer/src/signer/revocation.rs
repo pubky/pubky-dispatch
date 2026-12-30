@@ -329,12 +329,12 @@ impl Signer {
         let key = self.signing_key_for(super::gate::Step::MakesRoom)?;
         // The apps removed get no part, whatever the Dispatch shows of them.
         let cut: Vec<[u8; 16]> = removing.iter().map(|r| r.app_id).collect();
-        let (ops, mut alerts) = if removing.is_empty() {
-            (Vec::new(), Vec::new())
+        let (ops, mut left_out) = if removing.is_empty() {
+            (Vec::new(), super::renewal::LeftOut::default())
         } else {
             self.catch_up(&key, newest, statuses, answered_at, &cut, last)?
         };
-        alerts.extend(found.alerts);
+        left_out.alerts.extend(found.alerts);
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let mut before_sizing = 0;
         let next = self.next_version_closing(&key, |body| {
@@ -376,7 +376,7 @@ impl Signer {
                 state.cleanup.push(removed.app_id);
             }
         }
-        self.commit_batches(state, newest, statuses, alerts, batches, &doc, flow)
+        self.commit_batches(state, newest, statuses, left_out, batches, &doc, flow)
             .await?;
         self.resume().await
     }
@@ -1051,6 +1051,7 @@ impl Signer {
                 sent: 0,
                 doc: held.doc,
                 prev: held.prev,
+                left_out: Vec::new(),
             };
             self.commit(self.state.clone(), Some(flow)).await?;
             match self.resume().await {

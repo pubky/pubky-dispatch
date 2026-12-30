@@ -23,7 +23,7 @@ use crate::app::provider::FRESH_SERVICE_TIME_MS;
 use crate::app::{
     Alarm, AppEvent, DOC_CACHE_MS, Delivery, HeldCursor, MAX_UNVERIFIED_AGE_MS,
     PARKED_RETRIES_PER_READ, PEERS_ASKED_AT_ONCE, PeerWork, ReceiveReport, SENDER_REREAD_MS,
-    StepAnswer, StepAsk, Woken, drive_peers,
+    StepAnswer, StepAsk, WaitingCalls, Woken, drive_peers,
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::{DISPATCH_ORIGIN, Fault, Retention};
@@ -1873,12 +1873,28 @@ async fn test_peers_page_from_before_a_restored_apps_cursor_move_ends_nothing() 
     assert_eq!(restore(&app), None);
 }
 
-/// An alarm ends the page, also one that the user resolved since.
+/// An alarm ends the page, also one that the user resolved since, and also the rest of a page
+/// that a read stopped inside.
 #[tokio::test]
 async fn test_peers_page_is_dropped_by_an_alarm() {
-    for alarm in [false, true] {
+    for (alarm, rest) in [(false, false), (true, false), (false, true), (true, true)] {
         let s = Setup::new(false);
-        let (mut app, ..) = answered(&s, Arc::new(MemoryStore::new())).await;
+        let (mut app, _, carol, _) = answered(&s, Arc::new(MemoryStore::new())).await;
+        if rest {
+            carol.note(&s.w, app.app_id());
+            carol.note(&s.w, app.app_id());
+            let calls = WaitingCalls::default();
+            let _waiting = calls.add();
+            while app.cursor().seq < s.w.dispatch.seq() {
+                let kept = app.peer_requests.page.as_ref();
+                if kept.is_some_and(|kept| kept.rest.is_some() && !kept.page.items.is_empty()) {
+                    break;
+                }
+                app.receive_until_called(&calls).await.unwrap();
+            }
+        }
+        let kept = app.peer_requests.page.as_ref().expect("a page kept");
+        assert_eq!(kept.rest.is_some(), rest);
         if alarm {
             let reason = "test".to_owned();
             app.raise(Alarm::Rollback { reason }).await;
@@ -1886,7 +1902,8 @@ async fn test_peers_page_is_dropped_by_an_alarm() {
         }
         app.peer_requests.read_begins(None);
         app.reads_begun += 1;
-        assert_eq!(app.take_page().is_none(), alarm);
+        let taken = app.take_page(app.cursor().seq).await.unwrap();
+        assert_eq!(taken.is_none(), alarm, "the rest of a page: {rest}");
     }
 }
 

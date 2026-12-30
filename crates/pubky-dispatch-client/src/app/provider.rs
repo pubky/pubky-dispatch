@@ -1338,7 +1338,10 @@ impl App {
     /// The read starts at the verified chain position and pages by each page's `next`,
     /// kept apart from that position (Dispatch wire 7.4.4): inbox entries aren't chain items
     /// (Dispatch spec 8.3), so a page of entries alone moves the read but not the chain.
+    /// What it reads is held against the chain alone, never against the rest of a page kept
+    /// from before, which goes: a move that is cancelled reads on from the cursor.
     async fn read_old_feed_to_end(&mut self) -> Result<(), AppError> {
+        self.peer_requests.forget_rest();
         let multi = self.state.device.multi_device;
         let Some(start) = self.state.chain.as_ref().map(|c| c.verified_seq()) else {
             return Ok(());
@@ -2328,8 +2331,9 @@ impl App {
             .map(|(n, _)| n)
             .collect();
         // `gone` and its duty events go with the copy, in its commit: a copy that fails
-        // leaves them.
-        self.take_own_copy_with(doc, None, None, |tx| {
+        // leaves them. The keys of a later data epoch are left to the reads that follow: a
+        // fetch that failed here would lose the event, which nothing tells a second time.
+        self.commit_own_copy(doc, None, |tx| {
             tx.delete(keys::GONE)?;
             for n in gone_duties {
                 tx.delete(&key::duty(n))?;

@@ -178,7 +178,7 @@ impl App {
     /// still to be sent, so it looks.
     pub(crate) fn own_key_unchecked(&self) -> bool {
         !self.own_key_checked
-            && matches!(self.state.join, JoinStep::Done)
+            && !matches!(self.state.join, JoinStep::Registering { .. })
             && !self.restore_key_open()
             && !self.state.device.multi_device
             && self.state.alarm.is_none()

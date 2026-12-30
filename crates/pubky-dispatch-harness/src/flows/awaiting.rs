@@ -292,7 +292,7 @@ pub async fn awaiting_key(world: &World) -> FlowResult {
 }
 
 /// How many `GET` and `POST` calls for key bundles the run made from trace line `mark` on.
-fn key_calls(world: &World, mark: usize) -> (usize, usize) {
+pub(super) fn key_calls(world: &World, mark: usize) -> (usize, usize) {
     let trace = world.trace();
     let calls = |method: &str| {
         trace

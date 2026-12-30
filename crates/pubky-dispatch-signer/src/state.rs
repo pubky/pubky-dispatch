@@ -1559,6 +1559,10 @@ pub(crate) enum Flow {
         doc: SignedDoc,
         /// The document hash of the version it builds on.
         prev: Option<[u8; 32]>,
+        /// The App IDs of the current apps that get no part of its rotation on purpose. The
+        /// repair of an interrupted one goes by this: what holds then may differ from what held
+        /// at the signing.
+        left_out: Vec<[u8; 16]>,
     },
     /// Taking the identity over from a hand-over (Dispatch wire 3.12), until the first
     /// delivery has won and the secret is in the vault.

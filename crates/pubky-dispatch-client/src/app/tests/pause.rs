@@ -1385,7 +1385,9 @@ async fn test_pause_at_a_key_request_in_a_page_keeps_what_the_read_did_before() 
     // The first write after a load asks for the keys a bundle part on the page left short.
     let w = World::new();
     let phone = w.join("phone").await;
-    let app = w.join("wallet").await;
+    let mut app = w.join("wallet").await;
+    // The first read after a join fetches the keys before any page.
+    app.receive(None).await.unwrap();
     let me = app.app_id();
     let cert = app.cert().clone();
     drop(app);

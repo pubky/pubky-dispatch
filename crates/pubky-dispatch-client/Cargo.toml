@@ -21,7 +21,7 @@ approval-inbox = [
 ]
 # The HTTPS transport on reqwest and rustls, with the public-address resolver.
 http = [
-    "dep:reqwest", "dep:tokio", "dep:url", "dep:hyper", "dep:hyper-util",
+    "dep:reqwest", "dep:h2", "dep:tokio", "dep:url", "dep:hyper", "dep:hyper-util",
     "dep:http-body-util", "dep:bytes", "dep:tokio-rustls", "dep:webpki-roots",
     "tokio?/net", "tokio?/time", "tokio?/io-util", "tokio?/macros", "tokio?/sync",
 ]
@@ -46,7 +46,9 @@ ed25519-dalek = { workspace = true, optional = true }
 futures-util.workspace = true
 getrandom.workspace = true
 pubky-dispatch-core.workspace = true
-reqwest = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true, features = ["http2"] }
+# The version reqwest uses: its errors say how the server ended a request.
+h2 = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -2204,7 +2204,11 @@ async fn restored_state(
             .collect(),
         parked: parts.parked,
         departed: parts.position.departed,
-        join: JoinStep::Done,
+        join: if backup.parts_to_take {
+            JoinStep::Registered
+        } else {
+            JoinStep::Done
+        },
         pending_effect: None,
         pending_record: None,
         // The newest record the Dispatch accepted, as the backup carries it apart from

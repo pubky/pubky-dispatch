@@ -242,13 +242,18 @@ async fn pending_change(world: &World, change: PendingChange, applied: bool) -> 
     let expected = pubky_dispatch_core::enc::unb64(
         batches[0]["bytes"].as_str().ok_or("missing signed batch")?,
     )?;
-    if unjoined.is_some() {
+    if let Some(unjoined) = unjoined {
+        // One part for each app that stays, the one that hasn't joined included.
         let batch = pubky_dispatch_client::client::Batch::from_body(expected.clone())?;
-        assert!(!batch.ops().is_empty());
-        assert!(batch.ops().iter().all(|op| matches!(
-            &op.body().kind,
-            pubky_dispatch_core::ops::OpKind::KeyBundlePut(put) if put.target_app_id == app.app_id()
-        )));
+        let targets: Option<Vec<[u8; 16]>> = batch
+            .ops()
+            .iter()
+            .map(|op| match &op.body().kind {
+                pubky_dispatch_core::ops::OpKind::KeyBundlePut(put) => Some(put.target_app_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(targets, Some(vec![app.app_id(), unjoined]));
     }
     let mut damaged: Value = serde_json::from_slice(&state)?;
     *damaged

@@ -22,6 +22,7 @@ pub use batch::{Batch, Submitted};
 pub(crate) use calls::StartedCall;
 
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use futures_util::future::{Either, select};
@@ -377,7 +378,8 @@ pub fn check_response(
     check_response_with_head(service_key, account, sent, response).map_err(ClientError::from)
 }
 
-fn check_response_with_head(
+/// [`check_response`], with the verified head of an answer that fails.
+pub(crate) fn check_response_with_head(
     service_key: &[u8; 32],
     account: &[u8; 32],
     sent: &SentRequest,
@@ -385,18 +387,23 @@ fn check_response_with_head(
 ) -> Result<CheckedResponse, CallError> {
     let status = response.status;
     let unauthenticated = ClientError::BadServiceSignature { status };
-    // Each header the signature decides on comes once at most (Dispatch wire 7.1).
-    let repeated = [header::SERVICE_SIGNATURE, header::SERVER_TIME, header::HEAD]
+    // Each header the signature decides on comes once at most, in printable ASCII (Dispatch
+    // wire 7.1).
+    let unreadable = [header::SERVICE_SIGNATURE, header::SERVER_TIME, header::HEAD]
         .iter()
         .any(|name| {
-            response
+            let mut found = response
                 .headers
                 .iter()
-                .filter(|header| header.name.eq_ignore_ascii_case(name))
-                .count()
-                > 1
+                .filter(|header| header.name.eq_ignore_ascii_case(name));
+            let first = found.next();
+            found.next().is_some()
+                || first.is_some_and(|header| {
+                    let mut bytes = header.value.bytes();
+                    !bytes.all(|byte| (0x20..=0x7e).contains(&byte))
+                })
         });
-    if repeated {
+    if unreadable {
         return Err(unauthenticated.into());
     }
     let signature = response
@@ -455,15 +462,21 @@ fn check_response_with_head(
         };
     }
     // Only a full binding and an accepted head can establish an authenticated malformed
-    // answer. An unread answer remains final for nothing (Dispatch wire 7.1).
-    let server_time_ms = parse_rfc3339(server_time).map_err(|_| {
-        ClientError::InvalidResponse("Dispatch wire 7.1: Dispatch-Server-Time doesn't parse".into())
-    })?;
-    if !(200..300).contains(&status) {
-        return Err(CallError {
-            error: parse_error(status, &response.body, head.is_some()),
+    // answer. An unread answer remains final for nothing (Dispatch wire 7.1). The head of an
+    // answer that fails is verified all the same.
+    let failed = |error| {
+        Err(CallError {
+            error,
             head: head.map(Box::new),
-        });
+        })
+    };
+    let Ok(server_time_ms) = parse_rfc3339(server_time) else {
+        return failed(ClientError::InvalidResponse(
+            "Dispatch wire 7.1: Dispatch-Server-Time doesn't parse".into(),
+        ));
+    };
+    if !(200..300).contains(&status) {
+        return failed(parse_error(status, &response.body, head.is_some()));
     }
     Ok(CheckedResponse {
         status,
@@ -615,8 +628,45 @@ impl OwnAnswer {
     }
 }
 
+/// What calls to the own service made at the same time share.
+#[derive(Debug)]
+pub(crate) struct Together {
+    /// The highest service time any of them verified, or that was verified before them.
+    highest: AtomicU64,
+    absence: Mutex<Absence>,
+}
+
+/// What one try at the service has shown of its absence so far (Dispatch spec 12.6). Calls made
+/// at the same time are one try.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Absence {
+    /// The try failed, and counts already.
+    pub(crate) counted: bool,
+    /// Whether the own `identity.json` names the service, once a refusal had it read.
+    pub(crate) named: Option<bool>,
+}
+
+impl Together {
+    pub(crate) fn new(highest: u64) -> Self {
+        Self {
+            highest: AtomicU64::new(highest),
+            absence: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn absence(&self) -> Absence {
+        *self.absence.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn keep_absence(&self, absence: Absence) {
+        *self.absence.lock().unwrap_or_else(PoisonError::into_inner) = absence;
+    }
+}
+
 #[derive(Default)]
 struct CallTimes {
+    /// What this call shares with those made at the same time, once the app judges it.
+    together: Option<Arc<Together>>,
     own: Option<OwnAnswer>,
     refused_at: Option<u64>,
     latest: Option<u64>,
@@ -624,24 +674,21 @@ struct CallTimes {
 }
 
 impl CallTimes {
-    fn observe(&mut self, time: Option<u64>) {
+    /// Compare `time` with the call's times before it, and with `beside`, the highest of the
+    /// calls made at the same time when its request went out.
+    fn observe(&mut self, time: Option<u64>, beside: Option<u64>) {
         self.latest = time;
         let Some(time) = time else { return };
-        match &mut self.compared {
-            Some(held) => {
-                if time < held.highest && held.backwards.is_none() {
-                    held.backwards = Some((held.highest, time));
-                }
-                held.highest = held.highest.max(time);
-            }
-            None => {
-                self.compared = Some(ComparedTimes {
-                    first: time,
-                    highest: time,
-                    backwards: None,
-                })
-            }
-        }
+        let before = self.compared.map(|held| held.highest).max(beside);
+        let held = self.compared.get_or_insert(ComparedTimes {
+            first: time,
+            highest: time,
+            backwards: None,
+        });
+        held.highest = held.highest.max(time);
+        held.backwards = held.backwards.or(before
+            .filter(|before| time < *before)
+            .map(|before| (before, time)));
     }
 }
 
@@ -687,6 +734,8 @@ pub struct DispatchClient {
     last_server_time: Mutex<Option<u64>>,
     latest_server_time: Mutex<Option<u64>>,
     call_times: Mutex<CallTimes>,
+    /// Shared with the calls made at the same time ([`Self::call_together`]).
+    together: Option<Arc<Together>>,
     own_hold: Option<u64>,
     pub(crate) own_reads: Option<Arc<own::OwnReads>>,
     /// The calls the requests give way to, for as long as whoever set them holds them.
@@ -752,6 +801,7 @@ impl DispatchClient {
             last_server_time: Mutex::new(None),
             latest_server_time: Mutex::new(None),
             call_times: Mutex::new(CallTimes::default()),
+            together: None,
             own_hold: None,
             own_reads: None,
             gives_way_to: Arc::default(),
@@ -862,6 +912,12 @@ impl DispatchClient {
             .latest
     }
 
+    /// [`Self::latest_server_time`] where the answer that brought it counts in the comparison
+    /// ([`Self::latest_compared_time`]): what the service's clock is measured from.
+    pub(crate) fn latest_stamped(&self) -> Option<u64> {
+        self.latest_compared_time().and(self.latest_server_time())
+    }
+
     /// All comparable answers of the call, even if its retry answered an excluded class
     /// or failed to return a verified answer.
     pub(crate) fn compared_times(&self) -> Option<ComparedTimes> {
@@ -871,9 +927,17 @@ impl DispatchClient {
             .compared
     }
 
-    /// The generation the verified head names on the refusal of this client's latest call to
-    /// its own account. `None` for a refusal without the head, for any other outcome and after
-    /// a public read.
+    /// The app keeps what [`Self::compared_times`] gave: each time counts once.
+    pub(crate) fn compared_times_kept(&self) {
+        self.call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .compared = None;
+    }
+
+    /// The generation the verified head names on the answer that failed this client's latest
+    /// call to its own account, such as a refusal. `None` for one without the head, for any
+    /// other outcome and after a public read.
     pub(crate) fn refused_at(&self) -> Option<u64> {
         self.call_times
             .lock()
@@ -960,6 +1024,47 @@ impl DispatchClient {
             .take()
     }
 
+    /// This client's calls are made at the same time as others that share `together`. Each answer
+    /// is held against the highest service time any of them had verified when its own request went
+    /// out (Dispatch spec 10.1): those to requests under way together may come in any order.
+    pub(crate) fn call_together(&mut self, together: Arc<Together>) {
+        self.together = Some(together);
+    }
+
+    /// What this client's latest call shares with the calls made at the same time, if any were.
+    pub(crate) fn answered_together(&self) -> Option<Arc<Together>> {
+        self.call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .together
+            .clone()
+    }
+
+    /// Take over what the answer to the last call of `client` showed beside its times, which the
+    /// app kept as it came, as if this client had made the call: the app judges it next.
+    pub(crate) fn take_answer_of(&self, client: &Self) {
+        let mut answer = std::mem::take(
+            &mut *client
+                .call_times
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        (answer.latest, answer.compared) = (None, None);
+        answer.together.clone_from(&client.together);
+        self.set_latest(client.latest_server_time());
+        *self
+            .call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = answer;
+        // The time its head is as of (Dispatch wire 6.7).
+        if let Some(time) = client.last_server_time() {
+            *self
+                .last_server_time
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(time);
+        }
+    }
+
     /// A hold set only by the app for its own followed service (Dispatch spec 12.6).
     pub(crate) fn hold_own_writes(&mut self, generation: Option<u64>) {
         self.own_hold = generation;
@@ -1009,6 +1114,7 @@ impl DispatchClient {
         sent: &SentRequest,
         checked: Result<&CheckedResponse, &ClientError>,
         response: &Response,
+        beside: Option<u64>,
     ) {
         let shown = || {
             response
@@ -1069,7 +1175,10 @@ impl DispatchClient {
         self.call_times
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(compared);
+            .observe(compared, beside);
+        if let (Some(together), Some(time)) = (&self.together, compared) {
+            together.highest.fetch_max(time, Ordering::SeqCst);
+        }
         self.set_latest(time);
         if let Some(time) = time {
             *self
@@ -1539,6 +1648,11 @@ impl DispatchClient {
         } else {
             None
         };
+        // What an answer to this request can't be from before.
+        let beside = self
+            .together
+            .as_ref()
+            .map(|together| together.highest.load(Ordering::SeqCst));
         let response = match self.send_response_before(signed.request, first).await {
             // The app ended this one itself, which tells nothing of the service.
             Err(error @ ClientError::Transport(TransportError::GaveWay)) => {
@@ -1619,16 +1733,30 @@ impl DispatchClient {
                 times.own = observation;
                 times.refused_at = refused_at;
             }
-            if let (Some((reads, order)), Some(answer)) = (ordered, observation) {
-                reads.observe(order.order, answer, self.clock.now_ms());
+            if let Some((reads, order)) = ordered {
+                reads.note_answer_head(&checked);
+                if let Some(answer) = observation {
+                    reads.observe(order.order, answer, self.clock.now_ms());
+                }
             }
         }
         self.note_server_time(
             &sent,
             checked.as_ref().map_err(|failure| &failure.error),
             &response,
+            beside,
         );
         checked
+    }
+
+    /// Verify the newest head an answer carries in its body with `key`, and note it as the one
+    /// in its header (Dispatch wire 6.7, 7.4.4).
+    fn answer_head(&self, head: &SignedHead, key: &[u8; 32]) -> Result<(), ClientError> {
+        verify_head(head, key, &self.account())?;
+        if let Some(reads) = &self.own_reads {
+            reads.note_head(head);
+        }
+        Ok(())
     }
 
     /// Check the signed time of a public read's answer against the device clock (Dispatch wire

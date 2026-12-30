@@ -75,14 +75,14 @@ impl Transport for Taps {
 }
 
 /// Alice's wallet, which holds the document of bob, whose notes it gets.
-async fn joined(s: &Setup) -> App {
+pub(super) async fn joined(s: &Setup) -> App {
     let mut app = s.join("wallet").await;
     app.receive_known(None).await.unwrap();
     app
 }
 
 /// The reply grants the Dispatch applied: one for each of bob's notes handled.
-fn grants(s: &Setup) -> usize {
+pub(super) fn grants(s: &Setup) -> usize {
     let applied = s.w.dispatch.applied();
     let grants = applied.iter().filter(|op| {
         matches!(
@@ -97,12 +97,12 @@ fn grants(s: &Setup) -> usize {
 }
 
 /// The notes the protocol was handed, by `seq`, in order.
-fn handed(s: &Setup) -> Vec<u64> {
+pub(super) fn handed(s: &Setup) -> Vec<u64> {
     let received = s.protocol.sample.received.lock().unwrap();
     received.iter().map(|(seq, ..)| *seq).collect()
 }
 
-fn feeds(s: &Setup, from: usize) -> Vec<String> {
+pub(super) fn feeds(s: &Setup, from: usize) -> Vec<String> {
     let mut log = s.router.log().split_off(from);
     log.retain(|line| line.contains("/feed?"));
     log
@@ -132,9 +132,10 @@ async fn test_receive_until_called_ends_after_the_item_in_hand_and_goes_on_later
     let second = app.receive_until_called(&taps.calls).await.unwrap();
     assert_eq!(received(&second.events), notes[3..], "{:?}", second.events);
     assert!(!second.more && !second.stopped);
+    // The page the first read got had them all: the feed is asked only for what came since.
     let asked = feeds(&s, from);
     assert_eq!(asked.len(), 1, "{asked:?}");
-    assert!(asked[0].contains(&format!("{}&", notes[2])), "{asked:?}");
+    assert!(asked[0].contains(&format!("{}&", notes[11])), "{asked:?}");
     assert_eq!(handed(&s), notes);
     assert_eq!(grants(&s) - before, notes.len());
 }
@@ -143,7 +144,7 @@ async fn test_receive_until_called_ends_after_the_item_in_hand_and_goes_on_later
 async fn test_receive_until_called_gets_on_by_an_item_while_calls_keep_coming() {
     // One call waits before each read begins and is still there when it ends. After the notes
     // the feed shows the app's own reply grants, which the reads pass one by one too: they come
-    // to the feed's end with a call still waiting.
+    // to the feed's end with a call still waiting, once a last read asked for more.
     let s = Setup::new(false);
     let mut app = joined(&s).await;
     let calls = WaitingCalls::default();
@@ -158,7 +159,7 @@ async fn test_receive_until_called_gets_on_by_an_item_while_calls_keep_coming() 
     let mut reads = 0;
     loop {
         reads += 1;
-        assert!(reads <= notes.len(), "a read got no further");
+        assert!(reads <= notes.len() + 1, "a read got no further");
         let report = app.receive_until_called(&calls).await.unwrap();
         assert!(received(&report.events).is_empty(), "{:?}", report.events);
         if !report.more {

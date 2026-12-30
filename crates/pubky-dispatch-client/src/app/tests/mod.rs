@@ -33,7 +33,9 @@ mod protocol_reads;
 mod protocol_set;
 pub(super) mod providers;
 mod push;
+mod reads_at_once;
 mod received_position;
+mod rest_of_page;
 mod restore_again;
 mod restore_duties;
 mod retention;
@@ -576,6 +578,20 @@ impl App {
             let _ = self.take_identity(answer.identity().unwrap()).await;
         }
         self.receive(wait).await
+    }
+
+    /// [`App::receive_known`] with no wait, for a host whose call waits: the read ends after its
+    /// first item ([`App::receive_until_called`]).
+    pub(crate) async fn receive_known_and_stop(
+        &mut self,
+    ) -> Result<super::ReceiveReport, super::AppError> {
+        let bob = identity("bob").public();
+        if self.read_is_due(&bob).await.unwrap_or(false) {
+            self.know(&bob).await;
+        }
+        let calls = super::WaitingCalls::default();
+        let _waiting = calls.add();
+        self.receive_until_called(&calls).await
     }
 
     /// End reconcile mode as each registered protocol does, in turn.

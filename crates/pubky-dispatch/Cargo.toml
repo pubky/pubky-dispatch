@@ -46,6 +46,9 @@ tracing-subscriber.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+# A relay that speaks HTTP/2, which the service's client does only beside a crate that asks for it.
+h2.workspace = true
+reqwest = { workspace = true, features = ["http2"] }
 # Hand-overs sealed with fixed randomness, for the refusals the tests need.
 pubky-dispatch-core = { workspace = true, features = ["test-vectors"] }
 pubky-dispatch = { path = ".", features = ["test-util"] }

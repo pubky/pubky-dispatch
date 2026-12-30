@@ -71,6 +71,8 @@ pub(crate) struct ChainView {
     /// nothing links an item before it to the chain the app verified.
     pub(crate) unlinked_through: u64,
     held: BTreeMap<u64, HeldMark>,
+    /// Since the last page, an own-write proof named an item the verified chain covers.
+    answered_behind: bool,
     pub(crate) restore: Option<RestorePending>,
 }
 
@@ -120,6 +122,7 @@ impl ChainView {
             gap: None,
             unlinked_through: 0,
             held: BTreeMap::new(),
+            answered_behind: false,
             restore: None,
         }
     }
@@ -193,6 +196,7 @@ impl ChainView {
     ) -> Result<(), AppError> {
         for proof in proofs {
             let envelope = proof.envelope();
+            self.answered_behind |= envelope.seq <= self.verified_seq();
             let written = Some(envelope.server_time);
             self.hold(envelope.seq, proof.body().chain.chain_hash, written)?;
         }
@@ -251,6 +255,18 @@ impl ChainView {
             self.held.pop_first();
         }
         Ok(())
+    }
+
+    /// Whether a head or own-write proof may contradict the last page taken, read through
+    /// `through`. The verified chain has every chain item such a page covers, so none is held
+    /// for one; at [`HELD_MARKS`] the earliest may have gone, so that counts too. A proof the
+    /// chain covers counts whatever hash it names, since not every position has one to compare:
+    /// a write made since the page came lies past it, and one from before, sent again, costs
+    /// one more page.
+    pub(crate) fn may_contradict(&self, through: u64) -> bool {
+        self.answered_behind
+            || self.held.len() >= HELD_MARKS
+            || self.held.range(..=through).next().is_some()
     }
 
     /// Check one feed page, read after the position `after` (Dispatch wire 7.4.4).
@@ -358,6 +374,7 @@ impl ChainView {
         // Continued from a checkpoint, a later page may still have to show an item behind it.
         self.held
             .retain(|seq, _| *seq > verified || *seq > page.scanned_through);
+        self.answered_behind = false;
         self.observe_head(page.head, Some(page.server_time_ms))?;
         if !page.more {
             self.verifier.end_of_feed().map_err(rollback)?;
@@ -554,6 +571,7 @@ impl ChainView {
             gap: record.gap,
             unlinked_through: record.unlinked_through,
             held: record.held,
+            answered_behind: false,
             restore: record.restore,
         })
     }
@@ -736,6 +754,23 @@ mod tests {
             .feed_page(&page(&stubs[..1], 0, head(&tips[1]), false), 0, false)
             .unwrap_err();
         assert!(matches!(error, AppError::Alarm(_)));
+    }
+
+    #[test]
+    fn test_chain_view_may_contradict_a_page_once_marks_went() {
+        let bound = HELD_MARKS as u64;
+        let (stubs, tips) = chain(2 + bound);
+        let mut view = ChainView::from_start(1);
+        view.feed_page(&page(&stubs[..2], 0, head(&tips[2]), true), 0, false)
+            .unwrap();
+        // Items past the page contradict nothing, but past the bound the earliest marks go.
+        for tip in &tips[3..=bound as usize + 1] {
+            view.observe_head(head(tip), None).unwrap();
+        }
+        assert!(!view.may_contradict(2) && view.may_contradict(3));
+        view.observe_head(head(&tips[bound as usize + 2]), None)
+            .unwrap();
+        assert!(view.may_contradict(2));
     }
 
     #[test]
