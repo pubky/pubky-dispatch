@@ -25,9 +25,9 @@
 //! service holds no registration, so the app starts afresh there; when the app stops being
 //! current the service drops it, and the app drops its setting.
 //!
-//! Every call goes in turns of at most one request to the service, with the app free in between
-//! and while the relay is asked ([`App::push_turn`]). What the app keeps when a turn starts
-//! decides whether the call goes on.
+//! Every call goes in turns, with the app free in between and while the relay is asked
+//! ([`App::push_turn`]). A turn makes one step at the service: a look at the app's own entry, or
+//! one write. What the app keeps when a turn starts decides whether the call goes on.
 
 use std::sync::Arc;
 
@@ -550,8 +550,18 @@ impl Replacement {
 }
 
 impl PushRecord {
+    /// The push key of the registration that the app has or replaces.
     fn known_key(&self) -> Option<[u8; 32]> {
         self.push_key.or(self.replacing.map(Replacement::key))
+    }
+
+    /// Keep `key` as the registration's current one. A handle is bound to its key.
+    fn take_key(&mut self, key: [u8; 32]) {
+        if self.push_key != Some(key) {
+            self.handle = None;
+        }
+        self.push_key = Some(key);
+        self.replacing = None;
     }
 }
 
@@ -566,11 +576,12 @@ impl std::fmt::Debug for PushRecord {
 const MAX_STARTS: usize = 4;
 
 /// A push call made in turns ([`App::push_turn`]), so that the app is free for its other calls
-/// between two requests and while the push relay is asked. The host holds it between two turns.
+/// between two steps and while the push relay is asked. The host holds it between two turns.
 ///
 /// Each turn saves what it did, so a call can be dropped between two turns:
-/// [`App::reregister_push`] then goes on with a registration, and [`App::unregister_push`]
-/// starts the removal again. The call holds the device token, which its `Debug` doesn't show.
+/// the same call made again resumes it. [`App::reregister_push`] goes on with the setting saved
+/// last: with an earlier one, if a registration was dropped before it saved its own. The call
+/// holds the device token, which its `Debug` doesn't show.
 pub struct PushCall {
     step: Step,
     /// How many starts it made ([`MAX_STARTS`]).
@@ -602,8 +613,11 @@ enum Wanted {
 
 /// Where a registration stands (Dispatch spec 9).
 enum Registering {
-    /// The service holds the registration under this push key.
+    /// The service holds the registration under this push key. The setting keeps it already,
+    /// unless a `409 conflict` named it.
     Started([u8; 32]),
+    /// The setting names the registration to take over: another start is next.
+    TakesOver,
     /// The service holds a registration for another relay, under this push key, or none.
     Replaced(Option<[u8; 32]>),
     /// The relay bound this handle to the push key.
@@ -864,9 +878,13 @@ impl App {
         }
     }
 
-    /// Make the next turn of a push call: at most one request to the app's service, whose answer
-    /// it saves. The relay is asked between two turns ([`PushTurn::Relay`]). So the app's other
+    /// Make the next turn of a push call: at most one step at the app's service, whose answer it
+    /// saves. The relay is asked between two turns ([`PushTurn::Relay`]). So the app's other
     /// calls can go in between, and none waits for the relay.
+    ///
+    /// A step is a look at the app's own entry or one write. It is one request, sent once more
+    /// after a `401 stale_timestamp` (Dispatch wire 7.1). Only when the service shows the app no
+    /// entry to look at does the write go in the same turn, for the service's own answer.
     ///
     /// ```
     /// use futures_util::lock::Mutex;
@@ -961,8 +979,19 @@ impl App {
                 }
                 self.begin_push(record).await
             }
-            Step::Registering(record, Registering::Started(key)) => {
-                self.take_push_key(record, key, starts).await
+            Step::Registering(mut record, Registering::Started(key)) => {
+                if record.push_key != Some(key) {
+                    record.take_key(key);
+                    self.save_push(&record).await?;
+                }
+                Ok(PushTurn::Relay(PushAsk {
+                    record,
+                    push_key: key,
+                    starts,
+                }))
+            }
+            Step::Registering(record, Registering::TakesOver) => {
+                self.start_push(record, starts).await
             }
             Step::Registering(mut record, Registering::Replaced(now)) => {
                 record.replacing = now.map(Replacement::Requested);
@@ -1075,10 +1104,10 @@ impl App {
         self.start_push(record, 0).await
     }
 
-    /// Step 1: the start.
+    /// Step 1: the start. The push key it answers is kept at once.
     async fn start_push(
         &mut self,
-        record: PushRecord,
+        mut record: PushRecord,
         starts: usize,
     ) -> Result<PushTurn, AppError> {
         if starts == MAX_STARTS {
@@ -1092,7 +1121,24 @@ impl App {
             replaces,
         };
         let at = match (replaces, self.put_push(&start).await?) {
-            (_, PushReply::Kept(answer)) => Registering::Started(answer.push_key),
+            (_, PushReply::Kept(answer)) => {
+                let key = answer.push_key;
+                // Rotate on restore so an old removal already in flight conflicts
+                // even if its first attempt cleared the handles (Dispatch wire 8.1).
+                let takes_over =
+                    record.known_key().is_none() && self.restored_without_shared_key(key).await?;
+                if takes_over {
+                    record.replacing = Some(Replacement::Takeover(key));
+                } else {
+                    record.take_key(key);
+                }
+                self.save_push(&record).await?;
+                if takes_over {
+                    Registering::TakesOver
+                } else {
+                    Registering::Started(key)
+                }
+            }
             // The key replaced is no longer current: this rotation took, its answer lost, or
             // another device's did; either way the registration is the app's.
             (Some(old), PushReply::Conflict(Some(now))) if now != old => Registering::Started(now),
@@ -1111,36 +1157,6 @@ impl App {
             at,
             starts + 1,
         )))
-    }
-
-    /// Keep the push key the service holds the registration under. The relay is next.
-    async fn take_push_key(
-        &mut self,
-        mut record: PushRecord,
-        key: [u8; 32],
-        starts: usize,
-    ) -> Result<PushTurn, AppError> {
-        // Rotate on restore so an old removal already in flight conflicts
-        // even if its first attempt cleared the handles (Dispatch wire 8.1).
-        if record.replacing.is_none()
-            && record.push_key.is_none()
-            && self.restored_without_shared_key(key).await?
-        {
-            record.replacing = Some(Replacement::Takeover(key));
-            self.save_push(&record).await?;
-            return self.start_push(record, starts).await;
-        }
-        if record.push_key != Some(key) {
-            record.handle = None;
-        }
-        record.push_key = Some(key);
-        record.replacing = None;
-        self.save_push(&record).await?;
-        Ok(PushTurn::Relay(PushAsk {
-            record,
-            push_key: key,
-            starts,
-        }))
     }
 
     /// Step 3: the handles, merged with the other devices' (Dispatch wire 8.1).
@@ -1400,10 +1416,12 @@ impl App {
 
     /// Look at the app's own entry before a write: an old copy of the app may still be running
     /// (Dispatch spec 3.6). `again` also when it did since the load, for a write that changes the
-    /// registration's handles. That is the turn's request, so the write goes in the next turn:
-    /// `true` then.
+    /// registration's handles. The write goes in the next turn after it: `true` then. `false`
+    /// when it goes now, also when the service shows the app nothing to compare
+    /// ([`App::check_own_key`]).
     async fn look_first(&mut self, call: &mut PushCall, again: bool) -> Result<bool, AppError> {
-        if std::mem::take(&mut call.looked) {
+        // One made before the app was loaded again isn't one of the app as it is now.
+        if std::mem::take(&mut call.looked) && !self.own_key_unchecked() {
             return Ok(false);
         }
         if again {
@@ -1412,9 +1430,8 @@ impl App {
         if !self.own_key_unchecked() {
             return Ok(false);
         }
-        self.check_own_key().await?;
-        call.looked = true;
-        Ok(true)
+        call.looked = self.check_own_key().await?;
+        Ok(call.looked)
     }
 
     async fn restored_without_shared_key(&self, key: [u8; 32]) -> Result<bool, AppError> {
@@ -1454,7 +1471,7 @@ impl App {
         let Some(mut record) = self.push_record().await? else {
             return Ok(());
         };
-        if record.service_key == self.state.meta.service_key || record.push_key.is_none() {
+        if record.service_key == self.state.meta.service_key || record.known_key().is_none() {
             return Ok(());
         }
         record.push_key = None;
