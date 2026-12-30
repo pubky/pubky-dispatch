@@ -180,7 +180,7 @@ impl App {
     /// lists for the app, and take it when it is there. The page passes the checks of the walk's
     /// ([`App::check_page`]), and nothing else of it is acted on but a freeze: the walk hands over
     /// each item later, in its order. `None` when there is more to look at, and [`Look::More`]
-    /// after a freeze, which the next read follows first.
+    /// after a new freeze, which the next read follows first.
     pub(in crate::app) async fn look_at_next_page(&mut self) -> Result<Option<Look>, AppError> {
         let me = self.app_id();
         let Some(cert) = self.state.other_listed_cert() else {
@@ -231,10 +231,11 @@ impl App {
         }
         if let Some(freeze) = &page.freeze {
             // Noted as the walk notes it, which can't come to this page while the listing waits.
-            // The next read follows the move.
+            // The next read follows the move. One the app followed already moves nothing.
             self.commit(tx).await?;
             self.note_freeze(freeze).await?;
-            return Ok(Some(Look::More));
+            let moves = freeze.body().next_generation > generation;
+            return Ok(Some(if moves { Look::More } else { Look::NotThere }));
         }
         if page.service_key != service
             || page.head.generation != generation

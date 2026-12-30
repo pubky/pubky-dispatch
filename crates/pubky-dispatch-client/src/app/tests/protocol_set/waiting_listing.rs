@@ -415,19 +415,39 @@ async fn test_waiting_listing_asks_for_the_document_its_key_parts_are_made_for()
 
 /// The signer prepares a move while the listing waits. The walk doesn't come to the page that
 /// shows the freeze, and an app that writes nothing meanwhile gets no `410 moved`: the look notes
-/// it (Dispatch spec 12.5 step 2).
+/// it (Dispatch spec 12.5 step 2). Shown again by the service the app moved to, it moves nothing,
+/// and no other read is asked for because of it.
 #[tokio::test]
 async fn test_waiting_listing_notes_a_freeze_the_look_shows() {
-    use super::super::moves::{freeze_for, next_key};
-    let c = Closed::new(listing_pair(true), Signer::Renews, true, 9).await;
-    let mut app = c.load(short()).await;
+    use super::super::moves::{NEXT, Router, freeze_for, next_key, publish_at};
+    let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 9).await;
+    let router = Router::of(&c.p.w);
+    let store = Arc::clone(&c.p.store) as Arc<dyn StateStore>;
+    let env = router.env(&c.p.w, store);
+    let mut app = App::load(env, c.p.set(), short(), c.me).await.unwrap();
     read(&mut app, 2).await;
-    assert_ne!(app.cert().hash(), c.renewed.hash());
-    let freeze = freeze_for(&c.p.w, &next_key(), 2);
+    let key = next_key();
+    let freeze = freeze_for(&c.p.w, &key, 2);
     c.p.w.dispatch.freeze(&freeze).unwrap();
+    let next = c.p.w.dispatch.import_into(key.to_bytes());
+    router.add(NEXT, &next);
     let report = app.receive_known(None).await.unwrap();
     assert!(report.events.contains(&AppEvent::Moved), "{report:?}");
     assert!(report.more, "{report:?}");
+
+    let inbox = freeze.next().clone();
+    publish_at(&c.p.w, &next, inbox, 2, None);
+    next.fail_next(Fault::Unreachable {
+        path: "/feed".into(),
+        after: 0,
+    });
+    app.receive_known(None).await.unwrap_err();
+    assert_eq!(app.state.meta.generation, 2);
+    assert_ne!(app.cert().hash(), c.renewed.hash());
+    next.lock().frozen = Some(freeze.signed().clone());
+    let report = app.receive_known(None).await.unwrap();
+    assert!(!report.events.contains(&AppEvent::Moved), "{report:?}");
+    assert!(!report.more, "{report:?}");
 }
 
 /// The look goes on where a read's time or a failed request stopped it, page by page, and
