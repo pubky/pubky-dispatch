@@ -4,6 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use pubky_dispatch_core::http::{ErrorCode, not_hosted_current};
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::message::{MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::{KeyBundlePut, OpKind};
@@ -17,6 +18,7 @@ use crate::app::{
     RecordTarget, StoreFailure,
 };
 use crate::error::StoreError;
+use crate::testing::Fault;
 use crate::transport::MockTransport;
 
 /// What [`Keyed`]'s receive step does with a note.
@@ -1289,16 +1291,18 @@ async fn test_join_after_rotations_reads_the_keys_before_the_feed() {
 /// (Dispatch spec 3.2, 12.2 steps 2 and 3): nothing the service lists shows the rotation. The
 /// app takes its part before its cursor moves, which lets the service drop it, whether or not
 /// its protocol names a collection or its certificate a scope with keys, and also where it goes
-/// on from a backup taken before its first read. So the version finds the keys held.
+/// on from a backup taken before its first read, or the service first says for a while that it
+/// doesn't host the account. So the version finds the keys held.
 #[tokio::test]
 async fn test_join_during_a_rotation_reads_its_part_before_the_version() {
-    for (scope, collections, restored) in [
-        ("sample-a", true, false),
-        ("sample-a", false, false),
-        ("sample-a", false, true),
-        ("sample-b", false, false),
+    for (scope, collections, restored, refused) in [
+        ("sample-a", true, false, false),
+        ("sample-a", false, false, false),
+        ("sample-a", false, true, false),
+        ("sample-a", false, false, true),
+        ("sample-b", false, false, false),
     ] {
-        let case = format!("{scope}, collections {collections}, restored {restored}");
+        let case = format!("{scope}, {collections}, restored {restored}, refused {refused}");
         let w = World::new();
         let transport = w.dispatch.transport();
         let env = || {
@@ -1329,6 +1333,14 @@ async fn test_join_during_a_rotation_reads_its_part_before_the_version() {
             // The restored app sends its cursor again, but not past a part it hasn't read.
             app.flush_cursor().await.unwrap();
             assert!(!w.dispatch.bundle_parts_of(&me).is_empty(), "{case}");
+        }
+        if refused {
+            w.dispatch.fail_next(Fault::Error {
+                path: "/keys".into(),
+                code: ErrorCode::NotFound,
+                current: not_hosted_current(),
+            });
+            app.receive_known(None).await.unwrap_err();
         }
         let from = transport.requests().len();
         // The second read's cursor move is due.

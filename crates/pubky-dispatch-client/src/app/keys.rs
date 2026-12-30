@@ -141,7 +141,7 @@ impl App {
     ///
     /// [`Refusal::Stopped`] or [`Refusal::Left`] for a stopped or departed app; a failed
     /// call or commit; an alarm, the reopening's included. A `404` (no part stored) isn't
-    /// one.
+    /// one, unless it says that the service doesn't host the account.
     ///
     /// [`Refusal::Stopped`]: super::Refusal::Stopped
     /// [`Refusal::Left`]: super::Refusal::Left
@@ -163,7 +163,9 @@ impl App {
         self.read_key_parts(parts).await
     }
 
-    /// The app's key bundle parts at the service (Dispatch wire 7.4.11): none for a `404`.
+    /// The app's key bundle parts at the service (Dispatch wire 7.4.11): none for a `404`, but
+    /// for one that says the service doesn't host the account. That tells nothing of the parts,
+    /// so whatever is owed them stays owed.
     async fn stored_key_parts(&mut self) -> Result<Vec<BundlePart>, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
@@ -172,6 +174,9 @@ impl App {
             let result = self.client.keys().await;
             match self.take(result).await {
                 Ok(answer) => Ok(bundle_parts(answer)),
+                Err(AppError::Dispatch(error)) if error.is_not_hosted() => {
+                    Err(AppError::Dispatch(error))
+                }
                 Err(error) if error.code() == Some(ErrorCode::NotFound) => Ok(Vec::new()),
                 Err(error) => Err(error),
             }
