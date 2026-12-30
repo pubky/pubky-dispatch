@@ -28,7 +28,7 @@ use crate::transport::BoxFuture;
 
 const EACH: [Side; 3] = [Side::Record, Side::Claim, Side::Identity];
 
-type Claimed = Result<(Option<ClaimRead>, Result<IdentityRefresh, AppError>), AppError>;
+type Claimed = Result<(Option<ClaimRead>, Option<Result<IdentityRefresh, AppError>>), AppError>;
 
 /// The wallet, which holds the record `a`, its requests under `Arrivals`, and the claim another
 /// own app settled or left open.
@@ -47,8 +47,9 @@ fn orders() -> impl Iterator<Item = [Side; 3]> {
     ORDERS.into_iter().map(|order| order.map(|side| EACH[side]))
 }
 
+/// The reads for an attempt that goes on whatever the record shows.
 async fn read(app: &mut App) -> (Result<RecordRead, AppError>, Claimed) {
-    app.read_record_claim_and_identity(&target("a"), &CLAIM)
+    app.read_record_claim_and_identity(&target("a"), &CLAIM, |_| true)
         .await
         .unwrap()
 }
@@ -64,7 +65,7 @@ fn status(claim: &Claimed) -> Option<ClaimStatus> {
 }
 
 fn identity(claim: &Claimed) -> Option<&Result<IdentityRefresh, AppError>> {
-    Some(&claim.as_ref().ok()?.1)
+    claim.as_ref().ok()?.1.as_ref()
 }
 
 /// Each was asked once, and the service for nothing else.
@@ -78,7 +79,7 @@ async fn assert_stopped(app: &mut App, arrivals: &Arrivals, case: &str) {
     assert!(app.alarm().is_some(), "{case}");
     arrivals.arm_all(&EACH);
     let next = app
-        .read_record_claim_and_identity(&target("a"), &CLAIM)
+        .read_record_claim_and_identity(&target("a"), &CLAIM, |_| true)
         .await;
     assert_eq!(next.unwrap_err(), Refusal::Stopped.into(), "{case}");
     assert_eq!(EACH.map(|side| arrivals.asked(side)), [0; 3], "{case}");
@@ -198,6 +199,81 @@ async fn test_record_beside_claim_only_a_claim_that_is_read_waits_for_the_homese
     }
 }
 
+/// A record that ends the attempt has the call wait for the Dispatch alone, whether it could be
+/// read or not. The next call asks for all three again.
+#[tokio::test]
+async fn test_record_beside_claim_record_that_ends_the_attempt_waits_for_no_homeserver() {
+    for record_fails in [false, true] {
+        let case = format!("record fails {record_fails}");
+        let (w, mut app, arrivals) = setup(true).await;
+        publish_another_body(&w, &app);
+        *arrivals.silent.lock().unwrap() = Some(Side::Identity);
+        if record_fails {
+            fail(&w, Side::Record, false);
+        }
+        arrivals.arm_all(&EACH);
+        let (target, mut judged) = (target("a"), None);
+        let reads = app.read_record_claim_and_identity(&target, &CLAIM, |record| {
+            judged = Some(is_fresh(record));
+            false
+        });
+        let reads = tokio::time::timeout(Duration::from_secs(5), reads).await;
+        let (record, claim) = reads.expect("no wait for the Homeserver").unwrap();
+        assert_eq!(judged, Some(!record_fails), "{case}");
+        assert_eq!(is_fresh(&record), !record_fails, "{case}: {record:?}");
+        assert_eq!(status(&claim), Some(ClaimStatus::Settled), "{case}");
+        assert_eq!(identity(&claim), None, "{case}");
+        assert_asked_once(&arrivals, &case);
+        assert_eq!(app.alarm(), None, "{case}");
+        assert_eq!(app.identity_confirmed_at(), None, "{case}");
+        *arrivals.silent.lock().unwrap() = None;
+        arrivals.arm_all(&EACH);
+        let (_, claim) = read(&mut app).await;
+        assert_asked_once(&arrivals, &case);
+        let alarm = identity(&claim);
+        assert!(
+            matches!(alarm, Some(Err(AppError::Alarm(_)))),
+            "{case}: {alarm:?}"
+        );
+    }
+}
+
+/// An answer of the Homeserver that is there by then is taken whatever the record shows: a newer
+/// copy is held and confirmed, and an alarm it raises stops the app.
+#[tokio::test]
+async fn test_record_beside_claim_identity_that_is_there_counts_after_any_record() {
+    for alarms in [false, true] {
+        let (w, mut app, arrivals) = setup(true).await;
+        let newer = if alarms {
+            publish_another_body(&w, &app);
+            app.own_identity().version()
+        } else {
+            publish_newer(&w, &app)
+        };
+        arrivals.arm_all(&[Side::Identity, Side::Record, Side::Claim]);
+        let target = target("a");
+        let reads = app.read_record_claim_and_identity(&target, &CLAIM, |_| {
+            panic!("asked although there is nothing to wait for")
+        });
+        let (record, claim) = reads.await.unwrap();
+        assert!(is_fresh(&record), "{record:?}");
+        assert_eq!(status(&claim), Some(ClaimStatus::Settled));
+        assert_asked_once(&arrivals, "there already");
+        assert_eq!(app.own_identity().version(), newer);
+        if alarms {
+            let told = Err(AppError::Alarm(app.alarm().cloned().unwrap()));
+            assert_eq!(identity(&claim), Some(&told));
+            assert_stopped(&mut app, &arrivals, "alarm").await;
+        } else {
+            assert!(matches!(
+                identity(&claim),
+                Some(Ok(IdentityRefresh::Newer { .. }))
+            ));
+            assert_eq!(app.identity_confirmed_at(), Some(START));
+        }
+    }
+}
+
 /// A host that reads one file at a time for an identity.
 struct OneAtATime {
     inner: Arc<dyn HomeserverReader>,
@@ -261,7 +337,8 @@ async fn test_record_beside_claim_dropped_takes_no_answer() {
         arrivals.arm_all(&others);
         {
             let target = target("a");
-            let mut read = std::pin::pin!(app.read_record_claim_and_identity(&target, &CLAIM));
+            let mut read =
+                std::pin::pin!(app.read_record_claim_and_identity(&target, &CLAIM, |_| true));
             for _ in 0..50 {
                 assert!(read.as_mut().now_or_never().is_none(), "{silent:?}");
             }
@@ -496,7 +573,7 @@ async fn test_record_beside_claim_open_claim_is_noted_at_its_own_time() {
             stamp(&w, &arrivals, Side::Record, read_at + 1);
             arrivals.arm_all(&order);
             let (record, claim) = app
-                .read_record_claim_and_identity(&target("a"), &UNPINNED)
+                .read_record_claim_and_identity(&target("a"), &UNPINNED, |_| true)
                 .await
                 .unwrap();
             assert!(is_fresh(&record), "{case}: {record:?}");
@@ -576,7 +653,8 @@ async fn test_record_beside_claim_gives_way_to_a_waiting_call() {
     let _reads = app.reads_give_way_to(&calls);
     let target = target("a");
     let (record, claim) = {
-        let mut read = std::pin::pin!(app.read_record_claim_and_identity(&target, &CLAIM));
+        let mut read =
+            std::pin::pin!(app.read_record_claim_and_identity(&target, &CLAIM, |_| true));
         assert!(read.as_mut().now_or_never().is_none());
         let _waiting = calls.add();
         read.as_mut().now_or_never().unwrap().unwrap()

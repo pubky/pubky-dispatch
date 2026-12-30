@@ -132,6 +132,13 @@ impl App {
     /// call wait for no answer of the Homeserver, while a record that can't be read says nothing of
     /// the claim.
     ///
+    /// `goes_on` says of the record's result whether the attempt goes on after it. Where it doesn't,
+    /// as for a record that shows the attempt's work done, the call waits for no answer of the
+    /// Homeserver either, which may be silent for as long as the host lets it: the identity's result
+    /// is `None` unless its answer was there by then, and an attempt made all the same reads the
+    /// identity again. It is asked only before such a wait, so at most once: not where the
+    /// Homeserver's answer is there already, nor beside a claim that can't be read.
+    ///
     /// A Dispatch that answers that it doesn't host the account has the app read its own
     /// `identity.json` once more, as after a record read alone (Dispatch spec 12.6), also where the
     /// answer to the read made beside is there already.
@@ -150,10 +157,11 @@ impl App {
         &mut self,
         target: &RecordTarget,
         claim_key: &[u8; 32],
+        goes_on: impl FnOnce(&Result<RecordRead, AppError>) -> bool + Send,
     ) -> Result<
         (
             Result<RecordRead, AppError>,
-            Result<(Option<ClaimRead>, Result<IdentityRefresh, AppError>), AppError>,
+            Result<(Option<ClaimRead>, Option<Result<IdentityRefresh, AppError>>), AppError>,
         ),
         AppError,
     > {
@@ -202,13 +210,13 @@ impl App {
                     (record, claim)
                 });
                 match select(own, identity).await {
-                    Either::Left(((record, Ok(claim)), identity)) => {
-                        (record, Ok(claim), identity.await)
-                    }
-                    Either::Left(((record, Err(error)), identity)) => {
-                        match identity.now_or_never() {
-                            Some(answer) => (record, Err(error), answer),
-                            None => return Ok((record, Err(error))),
+                    Either::Left(((record, claim), mut identity)) => {
+                        match (&mut identity).now_or_never() {
+                            Some(answer) => (record, claim, answer),
+                            None if claim.is_ok() && goes_on(&record) => {
+                                (record, claim, identity.await)
+                            }
+                            None => return Ok((record, claim.map(|claim| (claim, None)))),
                         }
                     }
                     Either::Right((answer, own)) => {
@@ -218,7 +226,10 @@ impl App {
                 }
             };
             let claim = self.take_identity_beside(claim, answer).await;
-            Ok((record, claim))
+            Ok((
+                record,
+                claim.map(|(claim, identity)| (claim, Some(identity))),
+            ))
         })
         .await
     }
