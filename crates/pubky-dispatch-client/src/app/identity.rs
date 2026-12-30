@@ -346,7 +346,8 @@ pub trait HomeserverReader: Send + Sync {
 /// What own identity copies contribute to the rest of a read.
 #[derive(Default)]
 pub(super) struct OwnCopies {
-    /// Fetch the bundle after the page if any copy raised the data epoch.
+    /// Fetch the bundle after the page if any copy raised the data epoch and the app is still
+    /// listed.
     pub(super) epoch_rose: bool,
     /// Earlier service keys needed to check subsequent items before this page commits.
     pub(super) kept_keys: BTreeMap<u64, [u8; 32]>,
@@ -430,11 +431,13 @@ impl App {
             version: self.state.own_doc.version(),
         });
         if let Some(stop) = self.not_current_here() {
-            let removed = matches!(stop, AppEvent::Removed);
-            self.events.push_once(stop);
-            if removed {
+            if matches!(stop, AppEvent::Removed) {
+                // It gets no key of the epoch that began with its removal, and the service
+                // would refuse the request (Dispatch spec 12.2).
+                copies.epoch_rose = false;
                 self.read_short = true;
             }
+            self.events.push_once(stop);
             return Ok(IdentityUpdate::Stop);
         }
         Ok(IdentityUpdate::Current)

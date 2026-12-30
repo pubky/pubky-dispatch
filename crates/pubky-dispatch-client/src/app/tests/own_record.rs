@@ -11,7 +11,7 @@ mod unread_entry;
 
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::labels;
-use pubky_dispatch_core::records::{AppRecord, AppRecordBody, app_record_path};
+use pubky_dispatch_core::records::{AppRecord, AppRecordBody, Inbox, app_record_path};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::Map;
 
@@ -3247,11 +3247,19 @@ async fn test_own_record_look_that_fails_lets_the_read_go_on() {
     assert!(app.renewal_looked_ms.is_some());
 }
 
-/// A look whose directory carries a newer own `identity.json` that removes the app and
-/// raises the data epoch, and the key fetch the epoch rise makes fails after the document
-/// is taken. The read still stops at the removal, before its feed, and hands nothing over.
+/// A look whose directory carries a newer own `identity.json` that raises the data epoch and
+/// removes the app, or names another service. The read stops at that document, before its feed,
+/// and hands nothing over. A removed app asks for no key of the new epoch, which the service would
+/// refuse it. One that follows the identity asks, and goes on to the other service all the same when
+/// this one doesn't answer.
 #[tokio::test]
-async fn test_take_listed_renewal_removal_with_an_epoch_rise_stops_the_read() {
+async fn test_take_listed_renewal_stops_the_read_at_a_document_with_an_epoch_rise() {
+    for moves in [false, true] {
+        stops_at_a_document_with_an_epoch_rise(moves).await;
+    }
+}
+
+async fn stops_at_a_document_with_an_epoch_rise(moves: bool) {
     let w = World::new();
     let mut app = w.join_publishing("wallet").await;
     let id = app.app_id();
@@ -3281,28 +3289,41 @@ async fn test_take_listed_renewal_removal_with_an_epoch_rise_stops_the_read() {
     .unwrap_err();
     assert_eq!(app.kept_batches().await.unwrap().len(), 1);
     let (note, _) = w.note(id, "hello");
-    w.next_doc(|body| {
-        body.apps.retain(|a| a.app_id != id);
-        body.removed.push(pubky_dispatch_core::records::RemovedApp {
-            app_id: id,
-            distrust_from: w.clock.now_ms(),
+    if moves {
+        let next = super::providers::next_key().verifying_key().to_bytes();
+        let doc = w.signer.sign_next(|body| {
+            body.generation += 1;
+            body.inbox = Inbox::new(super::providers::NEXT, next);
+            body.data_epoch += 1;
         });
-        body.data_epoch += 1;
-    });
-    w.dispatch.lock().directory_to_removed = true;
-    // The key fetch the epoch rise makes fails, after the look took the document.
+        w.dispatch.fail_next(Fault::Replace {
+            path: "/directory".into(),
+            member: "identity".into(),
+            value: serde_json::to_value(doc.unwrap().signed()).unwrap(),
+        });
+    } else {
+        w.next_doc(|body| {
+            body.apps.retain(|a| a.app_id != id);
+            body.removed.push(pubky_dispatch_core::records::RemovedApp {
+                app_id: id,
+                distrust_from: w.clock.now_ms(),
+            });
+            body.data_epoch += 1;
+        });
+        w.dispatch.lock().directory_to_removed = true;
+    }
+    // A key fetch after the look took the document would meet the first fault, and the kept
+    // batch, sent again after it, the second.
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/keys".into(),
         after: 0,
     });
-    // The kept batch, sent again after the removal, would meet this fault.
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/ops".into(),
         after: 0,
     });
     let reads = w.dispatch.lock().feed_reads;
-    let report = app.receive(None).await.unwrap();
-    assert!(report.stopped, "{:?}", report.events);
+    let read = app.receive(None).await;
     let left: Vec<String> = w
         .dispatch
         .lock()
@@ -3313,36 +3334,27 @@ async fn test_take_listed_renewal_removal_with_an_epoch_rise_stops_the_read() {
             _ => String::new(),
         })
         .collect();
-    assert_eq!(
-        left,
-        ["/ops"],
-        "the key fetch failed, and nothing was sent after it"
-    );
-    // Told once: the read stops at the removal rather than going on to find it again.
-    assert_eq!(
-        report
-            .events
-            .iter()
-            .filter(|e| matches!(e, AppEvent::Removed))
-            .count(),
-        1,
-        "{:?}",
-        report.events
-    );
-    assert!(
-        !report
-            .events
-            .iter()
-            .any(|e| matches!(e, AppEvent::MessageReceived { seq, .. } if *seq == note)),
-        "{:?}",
-        report.events
-    );
+    let unsent: &[&str] = if moves { &["/ops"] } else { &["/keys", "/ops"] };
+    assert_eq!(left, unsent, "moves {moves}");
     // It stops at the document the look took, before its feed.
     assert_eq!(
         w.dispatch.lock().feed_reads,
         reads,
-        "no feed read after the removal"
+        "no feed read after the document"
     );
+    if moves {
+        // It went on to the next service, where nothing answers.
+        assert!(read.unwrap_err().refused_or_failed());
+        return;
+    }
+    let report = read.unwrap();
+    assert!(report.stopped, "{:?}", report.events);
+    // Told once: the read stops at the removal rather than going on to find it again.
+    let removed = |e: &&AppEvent| matches!(e, AppEvent::Removed);
+    let told = report.events.iter().filter(removed).count();
+    assert_eq!(told, 1, "{:?}", report.events);
+    let note = |e: &AppEvent| matches!(e, AppEvent::MessageReceived { seq, .. } if *seq == note);
+    assert!(!report.events.iter().any(note), "{:?}", report.events);
 }
 
 #[tokio::test]

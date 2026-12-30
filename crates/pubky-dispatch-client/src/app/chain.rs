@@ -27,9 +27,10 @@ use std::collections::BTreeMap;
 use pubky_dispatch_core::chain::{
     ChainEnvelope, ChainError, SignedHead, Stub, TransitionProof, Verifier, VerifierState,
 };
-use pubky_dispatch_core::enc::{b64, unb64_array};
+use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::ops::BatchRef;
 use pubky_dispatch_core::records::DAY_MS;
+use serde::{Deserialize, Serialize};
 
 use super::error::AppError;
 use super::state::{ChainRecord, HeldMark, Reader, RestorePending, Tx, key, parse_num};
@@ -74,6 +75,17 @@ pub(crate) struct ChainView {
     /// Since the last page, an own-write proof named an item the verified chain covers.
     answered_behind: bool,
     pub(crate) restore: Option<RestorePending>,
+}
+
+/// The last chain item a look ahead of the walk verified ([`ChainView::look_page`]).
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct LookedTo {
+    generation: u64,
+    seq: u64,
+    #[serde(with = "serde_b64")]
+    chain_hash: [u8; 32],
+    /// When it was written; none right after a checkpoint.
+    server_time: Option<u64>,
 }
 
 /// What reading one page did to the view.
@@ -389,6 +401,55 @@ impl ChainView {
             self.read_through = (page.head.generation, page.scanned_through);
         }
         Ok(check)
+    }
+
+    /// Check a page that a look ahead of the walk read after `after`, as [`Self::feed_page`]
+    /// would, on a copy that goes on from `from`, the last item the look verified, once that is
+    /// past this view's and the page is past it: a look that begins again at an earlier position
+    /// is checked against what the walk verified there. The view itself takes the page's head
+    /// only, as from any other answer: were it to go on with the look, a checkpoint moved past an
+    /// item no walk has handed over yet would no longer show as a gap (Dispatch spec 8.3).
+    /// Returns the last item verified now too.
+    ///
+    /// Of the pages before it a copy holds no more than `from`, not their batch IDs or the heads
+    /// beyond them: the walk checks the same items against those when it comes to them, and the
+    /// look acts only on a certificate that the signed `identity.json` lists.
+    pub(crate) fn look_page(
+        &mut self,
+        page: &FeedPage,
+        after: u64,
+        from: Option<LookedTo>,
+        multi_device: bool,
+    ) -> Result<(PageCheck, LookedTo), AppError> {
+        let past = |from: &LookedTo| from.seq > self.verified_seq() && after >= from.seq;
+        let mut view = match from.filter(past) {
+            Some(from) => {
+                let anchored = Self::anchored(from.generation, from.seq, from.chain_hash);
+                let verifier = Verifier::from_state(VerifierState {
+                    last_time: from.server_time,
+                    ..anchored.verifier.state()
+                });
+                Self {
+                    verifier,
+                    newest: self.newest,
+                    newest_at: self.newest_at,
+                    held: self.held.clone(),
+                    restore: self.restore,
+                    ..anchored
+                }
+            }
+            None => self.clone(),
+        };
+        let checked = view.feed_page(page, after, multi_device)?;
+        self.observe_head(page.head, Some(page.server_time_ms))?;
+        let last = view.verifier.state();
+        let last = LookedTo {
+            generation: last.generation,
+            seq: last.last_seq,
+            chain_hash: last.last_hash,
+            server_time: last.last_time,
+        };
+        Ok((checked, last))
     }
 
     /// Whether the service rule keeps the stubs from the app's position: the chain item
@@ -746,6 +807,26 @@ mod tests {
     }
 
     #[test]
+    fn test_chain_view_look_begun_again_is_checked_against_the_walk() {
+        let (stubs, tips) = chain(6);
+        let mut view = ChainView::from_start(1);
+        view.feed_page(&page(&stubs[..3], 0, head(&tips[6]), true), 0, false)
+            .unwrap();
+        let ahead = page(&stubs[3..], 3, head(&tips[6]), false);
+        let (_, last) = view.look_page(&ahead, 3, None, false).unwrap();
+        assert_eq!(last.seq, 6);
+        // From the start again, past the last item it verified: another item 2 than the walk's.
+        let (forked, _) = tips[1]
+            .append(2, START, ItemType::Identity, [99; 32], None)
+            .unwrap();
+        let again = |second: Stub| page(&[stubs[0].clone(), second], 0, head(&tips[6]), true);
+        view.look_page(&again(stubs[1].clone()), 0, Some(last), false)
+            .unwrap();
+        let error = view.look_page(&again(forked), 0, Some(last), false);
+        assert!(matches!(error, Err(AppError::Alarm(_))));
+    }
+
+    #[test]
     fn test_chain_view_refuses_a_head_older_than_one_seen() {
         let (stubs, tips) = chain(3);
         let mut view = ChainView::from_start(1);
@@ -797,6 +878,23 @@ mod tests {
         p.checkpoint = Some(head(&tips[5]));
         let error = view.feed_page(&p, 2, false).unwrap_err();
         assert!(matches!(error, AppError::Alarm(_)));
+    }
+
+    #[test]
+    fn test_chain_view_gap_a_later_page_of_the_look_shows_is_judged_by_its_age() {
+        let (stubs, tips) = chain(6);
+        let mut view = ChainView::from_start(1);
+        let first = page(&stubs[..2], 0, head(&tips[6]), true);
+        let (_, last) = view.look_page(&first, 0, None, false).unwrap();
+        // The stubs after item 2, the last one of the page before, are gone.
+        let mut p = page(&stubs[5..], 5, head(&tips[6]), false);
+        p.checkpoint = Some(head(&tips[5]));
+        let written = START + 2 * 60_000;
+        p.server_time_ms = written + 30 * DAY_MS - 1;
+        assert!(view.clone().look_page(&p, 2, Some(last), false).is_err());
+        p.server_time_ms = written + 30 * DAY_MS;
+        let (check, _) = view.look_page(&p, 2, Some(last), false).unwrap();
+        assert_eq!(check.gap, Some((2, 5)));
     }
 
     #[test]
