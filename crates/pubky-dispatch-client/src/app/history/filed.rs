@@ -16,9 +16,10 @@ use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::{Deserialize, Serialize};
 
+use super::super::context::RecordView;
 use super::super::records::{Collection, PolicyFamily, store_corrupt};
 use super::super::state::decode;
-use super::super::{App, AppError, ReceiveContext};
+use super::super::{App, AppError};
 use super::Place;
 use super::files::{Opened, Unusable};
 use super::index::{
@@ -120,7 +121,7 @@ pub(super) fn file_row(rest: &str, value: &[u8]) -> Option<FileRow> {
 /// What the device has of the record at `key` of the collection `id` in the history file `file` of
 /// `place`, `None` where it has no such row: it may not have opened that file.
 pub(super) fn kept_value(
-    cx: &ReceiveContext<'_>,
+    cx: &RecordView<'_>,
     place: &Place,
     id: &[u8; 32],
     key: &[u8; 32],
@@ -132,10 +133,7 @@ pub(super) fn kept_value(
 }
 
 /// The files of `place` that the device has rows of, by their names.
-fn file_rows(
-    cx: &ReceiveContext<'_>,
-    place: &Place,
-) -> Result<BTreeMap<[u8; 32], FileRow>, AppError> {
+fn file_rows(cx: &RecordView<'_>, place: &Place) -> Result<BTreeMap<[u8; 32], FileRow>, AppError> {
     let rows = cx.committed_under(&files_prefix(place))?.into_iter();
     rows.map(|(rest, value)| Ok((row_name(&rest)?, decode(&value)?)))
         .collect()
@@ -143,7 +141,7 @@ fn file_rows(
 
 /// The names of the files of `place` that the device has all of.
 pub(super) fn kept_files(
-    cx: &ReceiveContext<'_>,
+    cx: &RecordView<'_>,
     place: &Place,
 ) -> Result<BTreeSet<[u8; 32]>, AppError> {
     let rows = file_rows(cx, place)?.into_iter();
