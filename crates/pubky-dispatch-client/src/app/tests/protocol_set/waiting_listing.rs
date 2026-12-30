@@ -374,7 +374,8 @@ async fn test_waiting_listing_looks_for_a_refused_renewal_at_intervals() {
 
 /// The parts are for a renewal that the app's `identity.json` doesn't list, or go past the epoch
 /// after its own, and nothing the app reads brings a newer one while the listing waits. It asks
-/// for one once in [`DOC_CACHE_MS`], and goes on from there (Dispatch wire 3.5 "Reading").
+/// for one once in [`DOC_CACHE_MS`], at the next read again if it got no answer, and goes on from
+/// there (Dispatch wire 3.5 "Reading").
 #[tokio::test]
 async fn test_waiting_listing_asks_for_the_document_its_key_parts_are_made_for() {
     for renews in [true, false] {
@@ -385,17 +386,29 @@ async fn test_waiting_listing_asks_for_the_document_its_key_parts_are_made_for()
         app.receive_known(None).await.unwrap();
         let former = app.cert().clone();
         let mut asked = Vec::new();
-        for wait in [1_000, 1_000, DOC_CACHE_MS, 1_000] {
+        c.p.w.dispatch.fail_next(Fault::Unreachable {
+            path: "/directory".into(),
+            after: 0,
+        });
+        for (read, wait) in [1_000, 1_000, 1_000, DOC_CACHE_MS, 1_000]
+            .into_iter()
+            .enumerate()
+        {
             c.p.w.clock.advance_ms(wait);
             let from = c.sent();
-            let report = app.receive_known(None).await.unwrap();
-            assert!(waits(&report) && !report.more, "{case}: {report:?}");
+            match app.receive_known(None).await {
+                Err(error) => assert!(read == 0 && error.refused_or_failed(), "{case}: {error}"),
+                Ok(report) => {
+                    assert!(read > 0 && waits(&report), "{case}: {report:?}");
+                    assert!(!report.more, "{case}: {report:?}");
+                }
+            }
             let requests = c.transport.requests();
             let directory = |path: &str| path.split('?').next().unwrap().ends_with("/directory");
             let requests = requests[from..].iter();
             asked.push(requests.filter(|r| directory(&r.path_and_query)).count());
         }
-        assert_eq!(asked, [1, 0, 1, 0], "{case}");
+        assert_eq!(asked, [1, 1, 0, 1, 0], "{case}");
         c.p.w.clock.advance_ms(DOC_CACHE_MS);
         if renews {
             c.p.w
@@ -721,7 +734,8 @@ async fn test_waiting_listing_tells_the_deny_gap_a_renewal_owes_first() {
 }
 
 /// The look's directory read is the first to show that the app was removed: the read stops there
-/// and asks for no page, also where `chat`, which lists nothing, could go on.
+/// and asks for no page, also where `chat`, which lists nothing, could go on, and for no key of
+/// the epoch that began with the removal (Dispatch spec 12.2).
 #[tokio::test]
 async fn test_waiting_listing_stops_where_the_look_finds_the_app_removed() {
     let c = Closed::new(listing_pair(false), Signer::RisesThenRenews, true, 9).await;
@@ -738,6 +752,7 @@ async fn test_waiting_listing_stops_where_the_look_finds_the_app_removed() {
         app_id: c.me,
         distrust_from: START,
     });
+    body.data_epoch += 1;
     let removed = IdentityDoc::sign(&c.p.w.alice, body).unwrap();
     c.p.w.dispatch.fail_next(Fault::Replace {
         path: "/directory".into(),
@@ -748,6 +763,9 @@ async fn test_waiting_listing_stops_where_the_look_finds_the_app_removed() {
     let report = app.receive_known(None).await.unwrap();
     assert!(report.stopped, "{report:?}");
     assert!(report.events.contains(&AppEvent::Removed), "{report:?}");
+    let requests = c.transport.requests();
+    let last = &requests[from..].last().unwrap().path_and_query;
+    assert!(last.contains("/directory"), "nothing after it: {last}");
     assert!(c.pages(from).is_empty());
     assert_eq!(app.cursor(), cursor);
 }

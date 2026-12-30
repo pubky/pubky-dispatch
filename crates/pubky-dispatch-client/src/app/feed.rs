@@ -464,7 +464,7 @@ struct Read {
     admission_declined: BTreeSet<u64>,
     /// The lowest `seq` held in this read (held entries, or entries retried next read).
     blocked: Option<u64>,
-    /// The own data epoch rose: fetch the key bundle after the page.
+    /// The own data epoch rose, and the app is still listed: fetch the key bundle after the page.
     epoch_rose: bool,
     /// The service doesn't answer: an own copy read has nothing asked of it.
     silent: bool,
@@ -5126,6 +5126,9 @@ impl App {
             version: doc.version(),
         });
         if Self::own_unlisted_in(&doc, &me) {
+            // It gets no key of the epoch that began with its removal, and the service would
+            // refuse the request (Dispatch spec 12.2).
+            read.epoch_rose = false;
             self.events.push_once(AppEvent::Removed);
             self.read_short = true;
             return Ok(Step::Stop);

@@ -10820,18 +10820,22 @@ async fn test_move_to_destination_without_app_record_reaches_registration() {
 
 #[tokio::test]
 async fn test_unlisted_app_in_feed_stops_as_not_current() {
-    // An `identity.json` delivered in the feed that lists the app in neither `apps` nor
-    // `removed` (standing "none", Dispatch wire 3.8) stops the feed at that item, sets
-    // `read_short`, emits `AppEvent::Removed`, and marks the app gone.
+    // An `identity.json` that lists the app in neither `apps` nor `removed` (standing "none",
+    // Dispatch wire 3.8): the service refuses the feed, the app takes the newest copy, reports
+    // `AppEvent::Removed` and is gone. It asks for no key of the epoch that began with it.
     let (w, _router, mut app) = join_with_fresh_store().await;
     let me = app.app_id();
     app.receive(None).await.unwrap();
     let mut body = app.own_identity().body().clone();
     body.version += 1;
     body.apps.retain(|listed| listed.app_id != me);
+    body.data_epoch += 1;
     let unlisted = IdentityDoc::sign(&w.alice, body).unwrap();
     w.dispatch.deliver_identity(&unlisted).unwrap();
-    // Keep the service returning the feed page so the app reads the identity delivery itself.
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/keys".into(),
+        after: 0,
+    });
     let report = app.receive(None).await.unwrap();
     assert!(report.stopped);
     assert!(has(&report.events, |e| matches!(e, AppEvent::Removed)));

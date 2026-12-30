@@ -4204,6 +4204,7 @@ async fn test_app_removed_by_the_signer_stops_reading() {
             app_id: me,
             distrust_from: START,
         });
+        body.data_epoch += 1;
     });
     let report = app.receive(None).await.unwrap();
     assert!(report.stopped);

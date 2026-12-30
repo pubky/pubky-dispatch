@@ -1098,8 +1098,8 @@ impl App {
             {
                 self.renewal_looked_ms = Some(now);
                 // The look may have failed after it took a newer own document, such as at
-                // the key fetch an epoch rise makes, refused for an app that document
-                // removes: the read stops at that document all the same.
+                // the key fetch an epoch rise makes while that document names another
+                // service: the read stops at that document all the same.
                 if self.not_current_here().is_some() {
                     return Ok(Some(Listed::NotCurrentHere));
                 }
@@ -1156,7 +1156,8 @@ impl App {
     ///
     /// With `unknown_parts` the service holds parts for a certificate or a data epoch that the
     /// `identity.json` held doesn't name. The feed that brings a newer one waits as well, so the
-    /// directory is read for it, as often ([`Look::More`] when it shows one).
+    /// directory is read for it, as often ([`Look::More`] when it shows one). A directory read
+    /// that failed is made again at the next read: no message comes in before the key.
     pub(super) async fn take_listed_cert_to_list(
         &mut self,
         unknown_parts: bool,
