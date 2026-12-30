@@ -709,25 +709,36 @@ async fn test_batch_error_says_kept_exactly_when_the_batch_stays() {
         ),
     ];
     for (name, fault, stays) in cases {
-        let s = Setup::new();
-        let mut app = s.join("wallet").await;
-        // A first send reads the service time only when the one held is over a day old.
-        if name.starts_with("time read") {
-            s.w.clock
-                .advance_ms(crate::app::provider::RECENT_SERVICE_TIME_MS + 1);
+        // Sent alone, and as one of those that go at the same time.
+        for at_once in [false, true] {
+            let s = Setup::new();
+            let mut app = s.join("wallet").await;
+            // A first send reads the service time only when the one held is over a day old.
+            if name.starts_with("time read") {
+                s.w.clock
+                    .advance_ms(crate::app::provider::RECENT_SERVICE_TIME_MS + 1);
+            }
+            s.w.dispatch.fail_next(fault.clone());
+            let batch = OpBatch::new().op(OpKind::AllowPut {
+                pubky: [9; 32],
+                reason: PeerReason::Kept,
+            });
+            let answer = if at_once {
+                let answers = app.submit_at_once(vec![batch]).await.unwrap();
+                answers.into_iter().next().unwrap()
+            } else {
+                app.submit_batch(batch).await
+            };
+            let error = answer.unwrap_err();
+            let kept = app.kept_batches().await.unwrap();
+            let case = format!("{name}, at once {at_once}: {error:?}");
+            assert_eq!(kept.len(), usize::from(stays), "{case}");
+            assert_eq!(
+                error.kept_batch(),
+                kept.first().map(|(id, _)| *id),
+                "{case}"
+            );
         }
-        s.w.dispatch.fail_next(fault);
-        let error = app
-            .submit_batch(OpBatch::new().op(OpKind::DenyPut { pubky: [9; 32] }))
-            .await
-            .unwrap_err();
-        let kept = app.kept_batches().await.unwrap();
-        assert_eq!(kept.len(), usize::from(stays), "{name}: {error:?}");
-        assert_eq!(
-            error.kept_batch(),
-            kept.first().map(|(id, _)| *id),
-            "{name}: {error:?}"
-        );
     }
 }
 

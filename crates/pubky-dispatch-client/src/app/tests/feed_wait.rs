@@ -804,6 +804,15 @@ fn reply_grant(pubky: [u8; 32]) -> OpBatch {
     })
 }
 
+/// [`reply_grant`] on a condition that holds: a write sends one such batch again before its own, and
+/// not a few ([`crate::app::KEPT_RESENDS_PER_WRITE`]).
+fn conditional_grant(pubky: [u8; 32]) -> OpBatch {
+    reply_grant(pubky).when(Condition::ServerTimeIn {
+        start: Some(0),
+        end: Some(u64::MAX),
+    })
+}
+
 /// The peers of the `allow.put` operations the Dispatch applied, in order.
 fn allow_puts(w: &World) -> Vec<[u8; 32]> {
     w.dispatch
@@ -1584,14 +1593,17 @@ async fn test_write_sends_one_kept_batch_again_and_keeps_its_own_behind_the_rest
     for n in 0..3u8 {
         s.w.clock.advance_ms(1_000);
         let error = app
-            .submit_batch(reply_grant([n + 10; 32]))
+            .submit_batch(conditional_grant([n + 10; 32]))
             .await
             .unwrap_err();
         assert!(error.kept_batch().is_some(), "{error:?}");
     }
     s.w.dispatch.unfreeze(&freeze).unwrap();
     let before = allow_puts(&s.w).len();
-    let error = app.submit_batch(reply_grant([13; 32])).await.unwrap_err();
+    let error = app
+        .submit_batch(conditional_grant([13; 32]))
+        .await
+        .unwrap_err();
     let own = error.kept_batch().expect("its own batch kept");
     let AppError::Refused(crate::app::Refusal::KeptBatchesAhead(ahead)) = error.unkept() else {
         panic!("{error:?}");
@@ -1830,12 +1842,17 @@ async fn test_kept_batches_behind_others_go_out_in_creation_order() {
     let freeze = s.freeze();
     for n in 10..13u8 {
         s.w.clock.advance_ms(1_000);
-        app.submit_batch(reply_grant([n; 32])).await.unwrap_err();
+        app.submit_batch(conditional_grant([n; 32]))
+            .await
+            .unwrap_err();
     }
     s.w.dispatch.unfreeze(&freeze).unwrap();
     for n in 20..26u8 {
         s.w.clock.advance_ms(1_000);
-        let error = app.submit_batch(reply_grant([n; 32])).await.unwrap_err();
+        let error = app
+            .submit_batch(conditional_grant([n; 32]))
+            .await
+            .unwrap_err();
         assert!(kept_behind(&error), "{error:?}");
     }
     let unsent = app
@@ -1871,15 +1888,23 @@ async fn test_write_during_a_freeze_goes_after_a_batch_kept_behind() {
     let freeze = s.freeze();
     for n in 10..12u8 {
         s.w.clock.advance_ms(1_000);
-        app.submit_batch(reply_grant([n; 32])).await.unwrap_err();
+        app.submit_batch(conditional_grant([n; 32]))
+            .await
+            .unwrap_err();
     }
     s.w.dispatch.unfreeze(&freeze).unwrap();
     s.w.clock.advance_ms(1_000);
-    let error = app.submit_batch(reply_grant([12; 32])).await.unwrap_err();
+    let error = app
+        .submit_batch(conditional_grant([12; 32]))
+        .await
+        .unwrap_err();
     assert!(kept_behind(&error), "{error:?}");
     let again = s.freeze_again(3);
     s.w.clock.advance_ms(1_000);
-    let error = app.submit_batch(reply_grant([13; 32])).await.unwrap_err();
+    let error = app
+        .submit_batch(conditional_grant([13; 32]))
+        .await
+        .unwrap_err();
     assert!(error.kept_batch().is_some(), "{error:?}");
     s.w.dispatch.unfreeze(&again).unwrap();
     for _ in 0..4 {

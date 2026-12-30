@@ -456,8 +456,9 @@ async fn test_http_own_connection_lost_while_unused_holds_one_request() {
     }
 }
 
-/// The time a connection stays unused is counted by the wall clock too, which goes on while the
-/// device sleeps.
+/// The device slept for as long as the clock that goes on meanwhile counted beyond the one that
+/// stands still, since a request last began. A connection from before a sleep that is longer than an
+/// unused one is kept is left; time awake doesn't count.
 #[tokio::test]
 async fn test_http_own_connection_from_before_a_sleep_is_left() {
     for offers in [HTTP_1, BOTH] {
@@ -472,10 +473,14 @@ async fn test_http_own_connection_from_before_a_sleep_is_left() {
         ask("/now").await.unwrap();
         sleep(UNUSED - Duration::from_secs(5));
         ask("/now").await.unwrap();
-        // Awake for longer than that, as beside a long poll.
+        // Awake for longer than that, as beside a long poll: both clocks move. The one that stands
+        // still may count from the machine's start, so not on one that is up for less.
         let awake = UNUSED + Duration::from_secs(1);
-        http.own.began().0 -= awake;
-        sleep(awake);
+        let since = http.own.began().0.checked_sub(awake);
+        if let Some(since) = since {
+            http.own.began().0 = since;
+            sleep(awake);
+        }
         ask("/now").await.unwrap();
         assert_eq!(server.connections(), 1);
         // An answer on its way since before the sleep doesn't hide it.

@@ -53,6 +53,7 @@ mod waiting;
 mod waiting_calls;
 mod waits_behind;
 mod writer_certs;
+mod writes_at_once;
 
 use std::sync::{Arc, Mutex};
 

@@ -2762,17 +2762,32 @@ impl App {
         message: SignedMessage,
         local: &[LocalWrite],
     ) -> Result<String, AppError> {
+        let msg_id = message.msg_id.clone();
+        self.queue_all_signed_with(protocol, vec![message], local)
+            .await?;
+        Ok(msg_id)
+    }
+
+    /// Queue several freshly signed originals with their owning protocol's local writes in one
+    /// store commit, each as [`App::queue_signed_with`] queues one. All of them are queued, or
+    /// none and nothing is written: also when the outbox or the commit has no room for all.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::queue_signed_with`] for any of them; [`Refusal::Usage`] for a message
+    /// given twice, or for none.
+    pub async fn queue_all_signed_with(
+        &mut self,
+        protocol: &str,
+        messages: Vec<SignedMessage>,
+        local: &[LocalWrite],
+    ) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
-            if self
-                .protocols
-                .of_kind(message.kind())
-                .is_none_or(|owner| owner.name != protocol)
-            {
-                return Err(
-                    Refusal::Usage("the protocol does not own this message kind".into()).into(),
-                );
+            let ids: BTreeSet<&str> = messages.iter().map(|one| one.msg_id.as_str()).collect();
+            if ids.is_empty() || ids.len() < messages.len() {
+                return Err(Refusal::Usage("no message, or one given twice".into()).into());
             }
             if local_writes_bytes(local) > MAX_STEP_LOCAL_BYTES {
                 return Err(Refusal::Usage(
@@ -2780,41 +2795,57 @@ impl App {
                 )
                 .into());
             }
-            if message.signing_cert != self.state.cert.hash() {
-                return Err(
-                    Refusal::Usage("the signing certificate is no longer current".into()).into(),
-                );
-            }
-            let item = self.outbox_item(&message).await?;
-            let signed = item
-                .signed_message(&self.state.meta, &self.state.cert)
-                .ok_or_else(|| Refusal::Usage("a message this app did not sign".into()))?;
-            let until_ms = replay_deadline(signed.created_at_ms);
-            let reader = self.reader();
-            if given_up(&reader, &item.msg_id, self.now()).await? {
-                return Err(Refusal::WontDeliver(WontDeliver::GivenUp).into());
-            }
-            if self.kept_window_now() > until_ms {
-                return Err(
-                    Refusal::WontDeliver(WontDeliver::PastReplayWindow { until_ms }).into(),
-                );
-            }
-            let kept = super::batch::kept_queued(&reader).await?;
-            let copies = self
-                .copies_of(&BTreeSet::from([item.msg_id.as_str()]), &kept)
-                .await?;
-            if copies.contains_key(&item.msg_id)
-                || self.batch_for_message(&item.msg_id).await?.is_some()
-            {
-                return Err(Refusal::Usage("the message ID is already retained".into()).into());
-            }
+            let kept = super::batch::kept_queued(&self.reader()).await?;
+            let copies = self.copies_of(&ids, &kept).await?;
             let mut tx = self.tx()?;
-            put_outbox_item(&mut tx, &item)?;
+            for message in &messages {
+                let item = self.fresh_item(protocol, message).await?;
+                if copies.contains_key(&item.msg_id)
+                    || self.batch_for_message(&item.msg_id).await?.is_some()
+                {
+                    return Err(Refusal::Usage("the message ID is already retained".into()).into());
+                }
+                put_outbox_item(&mut tx, &item)?;
+            }
             tx.local(&super::protocols::qualify(protocol, local.iter().cloned()))?;
-            self.commit(tx).await?;
-            Ok(item.msg_id)
+            self.commit(tx).await
         })
         .await
+    }
+
+    /// The outbox item of a message `protocol` just signed, which may still go for the first
+    /// time ([`App::queue_signed_with`]).
+    async fn fresh_item(
+        &self,
+        protocol: &str,
+        message: &SignedMessage,
+    ) -> Result<OutboxItem, AppError> {
+        if self
+            .protocols
+            .of_kind(message.kind())
+            .is_none_or(|owner| owner.name != protocol)
+        {
+            return Err(
+                Refusal::Usage("the protocol does not own this message kind".into()).into(),
+            );
+        }
+        if message.signing_cert != self.state.cert.hash() {
+            return Err(
+                Refusal::Usage("the signing certificate is no longer current".into()).into(),
+            );
+        }
+        let item = self.outbox_item(message).await?;
+        let signed = item
+            .signed_message(&self.state.meta, &self.state.cert)
+            .ok_or_else(|| Refusal::Usage("a message this app did not sign".into()))?;
+        let until_ms = replay_deadline(signed.created_at_ms);
+        if given_up(&self.reader(), &item.msg_id, self.now()).await? {
+            return Err(Refusal::WontDeliver(WontDeliver::GivenUp).into());
+        }
+        if self.kept_window_now() > until_ms {
+            return Err(Refusal::WontDeliver(WontDeliver::PastReplayWindow { until_ms }).into());
+        }
+        Ok(item)
     }
 
     /// Queue again a message this app signed itself, from its stored signed plaintext, with
@@ -3025,9 +3056,10 @@ impl App {
     /// answer that puts the `identity.json` held in doubt ends the first, and the second reads it
     /// again and tries the message once more. It stays queued if that gives such an answer too.
     ///
-    /// A try whose reply grant is owed sends one kept batch first, and the entry is written
-    /// only once no batch is kept; otherwise the call sends no kept batch beyond the one each
-    /// write of the try sends first. A read, a write or [`App::flush_outbox`] sends the rest.
+    /// A try whose reply grant is owed sends kept batches first, as a write does
+    /// ([`super::KEPT_RESENDS_PER_WRITE`]), and the entry is written only once no batch is kept;
+    /// otherwise the call sends no kept batch beyond those each write of the try sends first. A
+    /// read, a write or [`App::flush_outbox`] sends the rest.
     ///
     /// # Errors
     ///
@@ -3466,8 +3498,8 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         self.lanes.asked_to_send();
-        // One kept batch goes first, as before any write: a message whose reply grant is in
-        // it, or that it would queue, goes with this flush, and one past its answer window gets
+        // Kept batches go first, as before any write: a message whose reply grant is in one,
+        // or that one would queue, goes with this flush, and one past its answer window gets
         // its end.
         if !self.kept_batches().await?.is_empty() {
             let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);
@@ -4265,10 +4297,10 @@ impl App {
         if let Some(why) = &self.lanes.own_silent {
             return Ok(Some(Tried::Queued(why.clone())));
         }
-        // The reply grant is a write, and a write first sends a batch kept from an
-        // earlier call, whose settlement may commit local policy the holds read. So that
-        // batch goes first and the holds are read again after it: the entry goes by this
-        // one decision, with nothing kept settled after it.
+        // The reply grant is a write, and a write first sends batches kept from earlier
+        // calls, whose settlement may commit local policy the holds read. So those go
+        // first and the holds are read again after them: the entry goes by this one
+        // decision, with nothing kept settled after it.
         let mut granted = Ok(());
         if self.kept_ahead().await?.is_some() {
             let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);

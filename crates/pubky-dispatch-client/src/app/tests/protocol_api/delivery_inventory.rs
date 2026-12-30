@@ -1911,6 +1911,54 @@ async fn test_queue_signed_with_commits_the_original_and_owner_state_together() 
     .await;
 }
 
+/// Several messages are queued in one commit, and none of them, nor the writes, when one is
+/// refused. Queued one by one, a host with many to queue would wait for a commit each.
+#[tokio::test]
+async fn test_queue_all_signed_with_queues_all_in_one_commit_or_none() {
+    Box::pin(async {
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let (store, wallet) = p.wallet_with_store(&protocol).await;
+        let id = wallet.app_id();
+        drop(wallet);
+        let counted = Arc::new(FaultStore::new(store, StoreFault::None));
+        let env = p.env(&p.alice, counted.clone());
+        let mut wallet = App::load(env, protocol, config(), id).await.unwrap();
+        let note = |text| wallet.sign_message(Pair::note(&p.bob, text)).unwrap();
+        let (first, second, third, before) = (note("1"), note("2"), note("3"), note("0"));
+        let writes = [LocalWrite::Put {
+            key: b"origin".to_vec(),
+            value: b"first".to_vec(),
+        }];
+        wallet.queue_signed(before.clone()).await.unwrap();
+        for refused in [
+            vec![],
+            vec![first.clone(), first.clone()],
+            vec![first.clone(), before.clone()],
+        ] {
+            let result = wallet.queue_all_signed_with("sample", refused, &writes);
+            assert!(matches!(
+                result.await,
+                Err(AppError::Refused(Refusal::Usage(_)))
+            ));
+            assert_eq!(inventory(&wallet, "sample").await.len(), 1);
+            let stored = wallet.protocol_get("sample", b"origin").await.unwrap();
+            assert_eq!(stored, None);
+        }
+        let commits = counted.commits();
+        let all = vec![first, second, third];
+        wallet
+            .queue_all_signed_with("sample", all, &writes)
+            .await
+            .unwrap();
+        assert_eq!(counted.commits() - commits, 1);
+        assert_eq!(inventory(&wallet, "sample").await.len(), 4);
+        let stored = wallet.protocol_get("sample", b"origin").await.unwrap();
+        assert_eq!(stored.as_deref(), Some(b"first".as_slice()));
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn test_queue_signed_with_requires_a_fresh_message_of_the_registered_owner() {
     Box::pin(async {

@@ -14,6 +14,7 @@ use super::*;
 use crate::app::{
     Alarm, AppError, OpBatch, RecordContent, RecordRead, RecordTarget, Refusal, WaitingCalls,
 };
+use crate::client::Batch;
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore, KeyValue};
 use crate::testing::Fault;
@@ -24,21 +25,37 @@ use crate::transport::{BoxFuture, Request, Response, Transport};
 const LOOKS: usize = 5_000;
 
 /// How long each answer takes, and how much later the Dispatch gets the next request.
-const STEP_MS: u64 = 1_000;
+pub(super) const STEP_MS: u64 = 1_000;
 
 type Between = Box<dyn FnOnce() + Send>;
 
+/// What a test calls a request: its path, and for a batch of allow list entries the first byte of
+/// the first one too.
+fn name_of(request: &Request) -> String {
+    let path = request.path_and_query.clone();
+    let batch = Batch::from_body(request.body.clone()).ok();
+    match batch.as_ref().and_then(|batch| batch.ops().first()) {
+        Some(first) => match &first.body().kind {
+            OpKind::AllowPut { pubky, .. } | OpKind::AllowDelete { pubky, .. } => {
+                format!("{path}/{}", pubky[0])
+            }
+            _ => path,
+        },
+        None => path,
+    }
+}
+
 /// The own Dispatch, which gets the requests of one call, and answers them, in a chosen order.
-struct Arrivals {
+pub(super) struct Arrivals {
     inner: Arc<dyn Transport>,
     clock: Arc<TestClock>,
-    /// The ends of the requests' paths, in the order they are answered. None is before each of
+    /// The ends of the requests' names, in the order they are answered. None is before each of
     /// them was asked. Requests for anything else go through at once.
     order: Mutex<Vec<String>>,
     asked: Mutex<Vec<String>>,
-    answered: Mutex<usize>,
+    pub(super) answered: Mutex<usize>,
     /// How many are answered; the rest never are.
-    until: Mutex<usize>,
+    pub(super) until: Mutex<usize>,
     /// Done before the request at this place in the order is answered.
     between: Mutex<Option<(usize, Between)>>,
     /// How long an answer takes: [`STEP_MS`] unless a test says otherwise.
@@ -48,14 +65,14 @@ struct Arrivals {
 }
 
 impl Arrivals {
-    fn arm(&self, order: &[&str]) {
+    pub(super) fn arm(&self, order: &[&str]) {
         *self.order.lock().unwrap() = order.iter().map(|path| (*path).to_owned()).collect();
         self.asked.lock().unwrap().clear();
         *self.answered.lock().unwrap() = 0;
         *self.until.lock().unwrap() = usize::MAX;
     }
 
-    fn asked(&self) -> Vec<String> {
+    pub(super) fn asked(&self) -> Vec<String> {
         self.asked.lock().unwrap().clone()
     }
 
@@ -75,7 +92,7 @@ impl Transport for Arrivals {
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
         Box::pin(async move {
-            let path = request.path_and_query.clone();
+            let path = name_of(&request);
             self.asked.lock().unwrap().push(path.clone());
             if self.silent.load(Ordering::SeqCst) {
                 return std::future::pending().await;
@@ -111,30 +128,45 @@ impl Transport for Arrivals {
     }
 }
 
-fn target(name: &str) -> RecordTarget {
+pub(super) fn target(name: &str) -> RecordTarget {
     RecordTarget::new(items(), name.as_bytes())
 }
 
 /// The wallet, which holds the records `a` and `b`, with its requests under `Arrivals`.
-struct Setup {
-    w: World,
-    app: App,
-    arrivals: Arc<Arrivals>,
+pub(super) struct Setup {
+    pub(super) w: World,
+    pub(super) app: App,
+    pub(super) arrivals: Arc<Arrivals>,
     /// The ends of the paths of `a`, `b` and the lists.
     paths: [String; 3],
 }
 
 impl Setup {
-    async fn new(permissions: &[Permission]) -> Self {
+    pub(super) async fn new(permissions: &[Permission]) -> Self {
         let w = World::new();
         let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
         Self::with_store(w, store, permissions).await
     }
 
-    async fn with_store(w: World, store: Arc<dyn StateStore>, permissions: &[Permission]) -> Self {
+    pub(super) async fn with_store(
+        w: World,
+        store: Arc<dyn StateStore>,
+        permissions: &[Permission],
+    ) -> Self {
+        let inner = w.dispatch.transport();
+        Self::through(w, store, inner, permissions).await
+    }
+
+    /// As [`Self::with_store`], with every request sent on through `inner`.
+    pub(super) async fn through(
+        w: World,
+        store: Arc<dyn StateStore>,
+        inner: Arc<dyn Transport>,
+        permissions: &[Permission],
+    ) -> Self {
         w.protocol.collections.lock().unwrap().push(items());
         let arrivals = Arc::new(Arrivals {
-            inner: w.dispatch.transport(),
+            inner,
             clock: Arc::clone(&w.clock),
             order: Mutex::default(),
             asked: Mutex::default(),
@@ -175,7 +207,7 @@ impl Setup {
     }
 
     /// Sign the next answer at this place with a head at `seq` of another chain.
-    fn fork(&self, place: usize, seq: u64) {
+    pub(super) fn fork(&self, place: usize, seq: u64) {
         self.w.dispatch.fail_next(Fault::Head {
             path: self.paths[place].clone(),
             at: Some(seq),
@@ -183,20 +215,24 @@ impl Setup {
         });
     }
 
+    /// Do `work` before the request at `place` in the order is answered.
+    pub(super) fn before(&self, place: usize, work: impl FnOnce() + Send + 'static) {
+        *self.arrivals.between.lock().unwrap() = Some((place, Box::new(work)));
+    }
+
     /// Before the request at `place` in the order is answered, set the clock of the Dispatch, which
     /// is the device's, to `now_ms`, also where it goes back.
-    fn set_clock_before(&self, place: usize, now_ms: u64) {
+    pub(super) fn set_clock_before(&self, place: usize, now_ms: u64) {
         self.set_times_before(place, now_ms, now_ms);
     }
 
     /// As [`Self::set_clock_before`], with `stamped_ms` as the last time the Dispatch stamped.
     fn set_times_before(&self, place: usize, now_ms: u64, stamped_ms: u64) {
         let (clock, dispatch) = (Arc::clone(&self.w.clock), Arc::clone(&self.w.dispatch));
-        let work = move || {
+        self.before(place, move || {
             clock.set_ms(now_ms);
             dispatch.lock().stamped_ms = stamped_ms;
-        };
-        *self.arrivals.between.lock().unwrap() = Some((place, Box::new(work)));
+        });
     }
 
     /// Start a read of both records and the lists, and drop it once `answered` of them are there.
@@ -220,7 +256,7 @@ impl Setup {
     }
 
     /// Everything the app has stored.
-    fn stored(&self) -> Vec<KeyValue> {
+    pub(super) fn stored(&self) -> Vec<KeyValue> {
         self.w
             .store
             .scan(&self.app.ns, b"", None, u32::MAX)
@@ -229,7 +265,7 @@ impl Setup {
 }
 
 /// Every order in which three requests can be answered.
-const ORDERS: [[usize; 3]; 6] = [
+pub(super) const ORDERS: [[usize; 3]; 6] = [
     [0, 1, 2],
     [0, 2, 1],
     [1, 0, 2],

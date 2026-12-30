@@ -56,10 +56,11 @@ impl Router {
     }
 
     pub(crate) fn env(&self, w: &World, store: Arc<dyn StateStore>) -> AppEnv {
-        w.signer.env_with(
-            store,
-            Arc::clone(&self.0) as Arc<dyn crate::transport::Transport>,
-        )
+        w.signer.env_with(store, self.transport())
+    }
+
+    pub(super) fn transport(&self) -> Arc<dyn crate::transport::Transport> {
+        Arc::clone(&self.0) as Arc<dyn crate::transport::Transport>
     }
 }
 
