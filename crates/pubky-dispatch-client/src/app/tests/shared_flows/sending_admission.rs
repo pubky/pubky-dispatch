@@ -1476,14 +1476,25 @@ async fn test_admission_is_kept_peer_counts_no_reply_grant() {
     app.receive_known(None).await.unwrap();
     assert_eq!(s.reply_grants(&bob), 1);
     assert!(app.is_kept_peer(&bob).await.unwrap());
+    let both = [PeerReason::Kept, PeerReason::Reply];
+    assert_eq!(app.allow_reasons(&bob).await.unwrap(), both);
     app.remove_kept_peer(&bob).await.unwrap();
     let asked = s.log().len();
     assert!(app.admits(&bob).await.unwrap());
     assert!(!app.is_kept_peer(&bob).await.unwrap());
+    assert_eq!(app.allow_reasons(&bob).await.unwrap(), both[1..]);
     assert_eq!(s.log().len(), asked, "it is a question to the own copy");
     app.keep_peer(&bob).await.unwrap();
     app.deny(&bob).await.unwrap();
     assert!(!app.is_kept_peer(&bob).await.unwrap());
+    let there = app.allow_list().await.unwrap().peers;
+    let there: Vec<_> = there
+        .iter()
+        .map(|peer| (peer.kept, peer.reply.is_some()))
+        .collect();
+    let known = app.allow_reasons(&bob).await.unwrap();
+    let known = both.map(|reason| known.contains(&reason));
+    assert_eq!(there, [(known[0], known[1])], "a deny hides no entry");
     app.undeny(&bob).await.unwrap();
     assert!(app.is_kept_peer(&bob).await.unwrap());
 }
@@ -1503,10 +1514,35 @@ async fn test_admission_is_kept_peer_after_a_restore_waits_for_the_lists() {
     let mut restored = s.restore_fresh(&backup).await.unwrap();
     for peer in [&carol, &dave] {
         assert!(!restored.is_kept_peer(peer).await.unwrap());
+        assert!(restored.allow_reasons(peer).await.unwrap().is_empty());
     }
     restored.receive_known(None).await.unwrap();
     assert!(restored.is_kept_peer(&carol).await.unwrap());
     assert!(!restored.is_kept_peer(&dave).await.unwrap());
+    assert_eq!(
+        restored.allow_reasons(&carol).await.unwrap(),
+        [PeerReason::Kept]
+    );
+    assert!(restored.allow_reasons(&dave).await.unwrap().is_empty());
+}
+
+/// While a write has no answer, a read of the lists shows what they hold before it goes again.
+#[tokio::test]
+async fn test_admission_keeps_batches_tells_that_the_lists_can_still_change() {
+    let s = Setup::new();
+    let mut app = s.join("wallet").await;
+    let carol = [21; 32];
+    assert!(!app.keeps_batches().await.unwrap());
+    s.w.dispatch.fail_next(Fault::Unanswered {
+        path: "/ops".into(),
+        after: 0,
+    });
+    app.keep_peer(&carol).await.unwrap_err();
+    assert!(app.keeps_batches().await.unwrap());
+    assert!(app.allow_list().await.unwrap().peers.is_empty());
+    app.send_kept_batches().await.unwrap();
+    assert!(!app.keeps_batches().await.unwrap());
+    assert_eq!(app.allow_reasons(&carol).await.unwrap(), [PeerReason::Kept]);
 }
 
 #[tokio::test]

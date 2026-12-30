@@ -78,10 +78,11 @@ impl Router {
     }
 
     pub(crate) fn env(&self, w: &World, store: Arc<dyn StateStore>) -> AppEnv {
-        w.signer.env_with(
-            store,
-            Arc::clone(&self.0) as Arc<dyn crate::transport::Transport>,
-        )
+        w.signer.env_with(store, self.transport())
+    }
+
+    pub(super) fn transport(&self) -> Arc<dyn crate::transport::Transport> {
+        Arc::clone(&self.0) as Arc<dyn crate::transport::Transport>
     }
 }
 
@@ -256,7 +257,7 @@ async fn join_with_fresh_store() -> (World, Router, App) {
 }
 
 #[track_caller]
-fn import_at_next(w: &World, router: &Router) -> (SigningKey, Arc<ScriptedDispatch>) {
+pub(super) fn import_at_next(w: &World, router: &Router) -> (SigningKey, Arc<ScriptedDispatch>) {
     let n_key = next_key();
     w.dispatch.freeze(&freeze_for(w, &n_key, 2)).unwrap();
     let next = w.dispatch.import_into(n_key.to_bytes());
@@ -304,7 +305,7 @@ pub(crate) fn publish_at(
     doc
 }
 
-fn publish_generation_two(w: &World, next: &ScriptedDispatch, key: &SigningKey) {
+pub(super) fn publish_generation_two(w: &World, next: &ScriptedDispatch, key: &SigningKey) {
     publish_at(
         w,
         next,
@@ -1097,6 +1098,42 @@ async fn test_move_with_kept_batches_at_the_cap_completes() {
             OpKind::AllowPut { pubky, .. } if pubky == [n + 40; 32]
         )));
     }
+}
+
+/// Batches sent at the same time to a Dispatch that froze for a move are each kept, and go once at
+/// the next one, in their order.
+#[tokio::test]
+async fn test_move_brings_batches_that_were_sent_at_the_same_time() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = lists_app(&w, &router).await;
+    let n_key = next_key();
+    w.dispatch.freeze(&freeze_for(&w, &n_key, 2)).unwrap();
+    let put = |n: u8| OpKind::AllowPut {
+        pubky: [n + 40; 32],
+        reason: PeerReason::Kept,
+    };
+    let batches = (0..3).map(|n| crate::app::OpBatch::new().op(put(n)));
+    let answers = app.submit_at_once(batches.collect()).await.unwrap();
+    for answer in &answers {
+        let error = answer.as_ref().unwrap_err();
+        assert_eq!(error.code(), Some(ErrorCode::Moved), "{error:?}");
+        assert!(error.kept_batch().is_some(), "{error:?}");
+    }
+    let next = w.dispatch.import_into(n_key.to_bytes());
+    router.add(NEXT, &next);
+    app.receive(None).await.unwrap();
+    publish_generation_two(&w, &next, &n_key);
+    app.receive(None).await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
+    app.receive(None).await.unwrap();
+    assert!(app.kept_batches().await.unwrap().is_empty());
+    let applied = next.applied();
+    let applied = applied.iter().filter_map(|op| match op.body().kind {
+        OpKind::AllowPut { pubky, .. } if pubky[0] >= 40 => Some(pubky[0] - 40),
+        _ => None,
+    });
+    assert_eq!(applied.collect::<Vec<_>>(), [0, 1, 2]);
 }
 
 #[tokio::test]

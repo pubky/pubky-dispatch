@@ -6282,9 +6282,10 @@ impl App {
     ///
     /// The app makes at most four update tries. Each further try must begin within
     /// [`super::AppConfig::call_budget_ms`] (20 s by default). Across these tries the
-    /// app can read the service time once and resubmit one kept batch. Each try can
-    /// submit its own batch and read the held record after a conflict. Record writes
-    /// and reads use the bulk timeout because they can return a full record view.
+    /// app can read the service time once and resubmit the kept batches that go before one write
+    /// ([`super::KEPT_RESENDS_PER_WRITE`]). Each try can submit its own batch and read the held
+    /// record after a conflict. Record writes and reads use the bulk timeout because they can
+    /// return a full record view.
     /// Each HTTP send has its own deadline. A timestamp correction or the recovery
     /// cases described by [`App::submit_batch`] can add sends.
     ///

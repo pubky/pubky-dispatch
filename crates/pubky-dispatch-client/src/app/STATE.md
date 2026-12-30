@@ -55,6 +55,13 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   `App::kept_batch` name the first one; the wire ID is in the record's body. The commit
   that applies or drops it writes its end (`kb/<batch_id>`, `kbt/`) with that change, so
   no crash leaves a batch neither kept nor ended.
+- **Batches sent at the same time are each a kept batch of its own** (`App::submit_at_once`).
+  One commit keeps all of them, in the order given, and one stamps them, before the first
+  request leaves. Then each answer is settled as it comes, in a commit of its own, as a
+  single batch's is, so a crash or a dropped call leaves exactly those kept whose answer
+  wasn't settled, and they go again one by one. The service may have applied a later one of them before an earlier one that is
+  still kept: they only put and delete entries of the admission lists, and no entry is in
+  two operations of a call.
 - **A passed entry keeps nothing** (`Outcome::Pass`): the cursor moves past it as past a
   processed one, or `seen/<seq>` marks it past a held one, and nothing else is written: no
   `proc/` or `proct/` pair, so a re-send of the message is delivered again (Dispatch spec
@@ -846,7 +853,7 @@ uploads; `push.rs` holds the push registration. The peek (`peek.rs`) writes noth
 | `invite/<code_hash>` | the code of an invite code the app registered, to show it again | yes |
 | `opq/<batch_id>` | a batch of operations, signed and kept before it is sent, under the batch ID it was first kept under, whatever batch ID its body carries once signed again, with what its answer settles and, from its first send on, when that left (`kept_ms`, absent while never sent): the protocol's local writes, kept in base64 as in `pending/effect`, and the signed messages it puts in the outbox; it goes with its answer or a refusal for good, and stays through anything else, except that one never sent that holds an `attempt` goes unsent, reported as dropped with its attempts, when it would be sent while the app may not attempt (reconcile mode, Dispatch spec 12.4). All of them together take at most `MAX_KEPT_BATCHES_BYTES` (12 MiB), so a provider change carries them in its one commit: `submit_batch` keeps no batch past it, and a record replacement a move or a key change in place would keep with no room left is dropped, of unknown outcome. A record replacement's batch keeps the cursor move its first send carried (`cursor_seq`) | the messages' |
 | `opqm/<batch_id>` | the cursor move (`cursor_seq`) of a kept record replacement, written with its `opq/` entry and removed when the batch ends, so the furthest position sent is read without decoding kept batches | |
-| `keptn` | the next creation number of a kept batch (`queued_n` in `opq/`, written in the commit that keeps the batch): kept batches go in that order, whether sent before or not, so no write overtakes an earlier one. A write sends at most one kept batch again before its own (`KEPT_RESENDS_PER_WRITE`); with more kept, its own is kept unsent behind them (`Refusal::KeptBatchesAhead`) | |
+| `keptn` | the next creation number of a kept batch (`queued_n` in `opq/`, written in the commit that keeps the batch): kept batches go in that order, whether sent before or not, so no write overtakes an earlier one. A write sends one kept batch again before its own, or up to four that only change the admission lists (`KEPT_RESENDS_PER_WRITE`); with more kept, its own is kept unsent behind them (`Refusal::KeptBatchesAhead`) | |
 | `kb/<batch_id>` | the end of a batch kept under `opq/`, written in the commit that applies or drops it: when (app clock), applied or dropped and why (refused for good with its code, dropped never sent, or dropped once sent, uncertain), and the `msg_id`s and attempts it named; `App::kept_batch` answers it until `SENT_RETENTION_MS` (30 days) from that time, and the next `flush_outbox` after forgets it with `kbt/` and the `kbm/` and `kba/` entries still naming it | |
 | `kbt/<time>/<batch_id>` | the time index for forgetting those ends | |
 | `kbm/<msg_id>` | the batch kept last that queues this message, written in the commit that keeps it: `App::delivery` answers `Kept` while the batch is kept, `Failed` with the drop's time once it is dropped; every delivery completion removes the index with every retained copy of that message | |
