@@ -1189,6 +1189,109 @@ async fn test_account_binding_replaced_store_rejects_old_authority() {
     );
 }
 
+#[tokio::test]
+async fn test_account_binding_store_replaced_during_discovery_history_read_returns_503() {
+    let Some(replay) = support::replay().await else {
+        return;
+    };
+    support::replay_chain_through_revoke(&replay).await;
+    let at = replay.clock.now_ms();
+    let initial = discover(&replay, at).await;
+    let old = AccountObservationBody::from_json(&initial.body).unwrap();
+    let MarkRead::Mark(held) = replay.marks.read(&key().id()).await.unwrap() else {
+        panic!("expected a persisted mark for the replayed account");
+    };
+    assert!(held.state_version > 0);
+
+    let mut lock_conn = replay.fresh_connection().await;
+    let mut probe_conn = replay.fresh_connection().await;
+    // Pin the tagged `evidence_at` branch: `state_history` holds the mark's exact tag so the
+    // missing-tag fallback reread does not run.
+    let tagged_row: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT state_tag FROM state_history WHERE account_id = $1 AND state_version = $2",
+    )
+    .bind(key().id())
+    .bind(i64::try_from(held.state_version).unwrap())
+    .fetch_optional(&mut probe_conn)
+    .await
+    .unwrap();
+    assert_eq!(tagged_row.as_deref(), Some(held.state_tag.as_slice()));
+
+    sqlx::raw_sql("BEGIN; LOCK TABLE state_history IN ACCESS EXCLUSIVE MODE;")
+        .execute(&mut lock_conn)
+        .await
+        .unwrap();
+
+    let discovery_req = signed("GET", &path("account"), vec![], None, at);
+    let discovery = replay.service.handle(discovery_req);
+    let swap_while_blocked = async {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut blocked = false;
+        while tokio::time::Instant::now() < deadline {
+            let waiting: bool = sqlx::query_scalar(
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_locks l
+                    JOIN pg_stat_activity a ON a.pid = l.pid
+                    WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+                      AND l.relation = 'state_history'::regclass
+                      AND NOT l.granted
+                      AND a.query LIKE '%SELECT state_tag FROM state_history WHERE account_id = a.id%'
+                )",
+            )
+            .fetch_one(&mut probe_conn)
+            .await
+            .unwrap();
+            if waiting {
+                blocked = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        if !blocked {
+            let _ = sqlx::raw_sql("ROLLBACK").execute(&mut lock_conn).await;
+            panic!("timed out waiting for account discovery to block on state_history lock");
+        }
+        std::fs::rename(
+            replay.key_dir().join("accounts"),
+            replay.key_dir().join("accounts.saved"),
+        )
+        .unwrap();
+        let replacement = MarkStore::open(replay.key_dir()).unwrap();
+        let new_store_id = replacement.identity().await.unwrap();
+        assert_ne!(new_store_id, old.store_id);
+        sqlx::raw_sql("ROLLBACK")
+            .execute(&mut lock_conn)
+            .await
+            .unwrap();
+        new_store_id
+    };
+
+    let (answer, new_store_id) = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        tokio::join!(discovery, swap_while_blocked)
+    })
+    .await
+    .expect("timed out waiting for account discovery and mark-store swap");
+    lock_conn.close().await.unwrap();
+    probe_conn.close().await.unwrap();
+
+    // Replacing the mark store while discovery waited on `state_history` must return 503
+    // unavailable without signing an observation for the old store (account binding 2).
+    status(&answer, 503);
+    assert_eq!(value(&answer)["code"], "unavailable");
+    assert!(AccountObservationBody::from_json(&answer.body).is_err());
+
+    // A subsequent discovery reads the replacement store cleanly and reports its store ID.
+    let after = discover(&replay, at).await;
+    assert_eq!(
+        AccountObservationBody::from_json(&after.body)
+            .unwrap()
+            .store_id,
+        new_store_id
+    );
+    replay.db.drop_database().await.unwrap();
+}
+
 async fn sql(replay: &Replay, statement: &str) {
     let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
         .await

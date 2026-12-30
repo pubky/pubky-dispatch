@@ -359,11 +359,10 @@ pub(super) struct Judged {
     pub(super) erasure_at_ms: Option<u64>,
     /// The account, as judged.
     pub(super) account: Option<Account>,
-    /// The mark store's identity when both the pre-SQL read (`mark_inputs`) and post-lookup
-    /// confirmation (`confirm_verdict`, before `evidence_at` and rechecked on the fallback mark
-    /// re-read if `evidence_at` finds no tag at a positive mark count) observed the same
-    /// readable store. Every mark-store input is read at or before that point; `evidence_at`
-    /// reads SQL under the identity lock, and later writes re-check `expected_store`
+    /// The mark store's identity when the pre-SQL read (`mark_inputs`), post-lookup
+    /// confirmation (`confirm_verdict`), and any post-`evidence_at` recheck (either
+    /// `read_identity_inputs` when a positive mark count finds no tag or `identity()` when
+    /// `evidence_at` succeeds with a tag or zero count) all observed the same readable store
     /// (Dispatch account binding 2).
     pub(super) store_id: Option<[u8; 16]>,
 }
@@ -664,11 +663,23 @@ impl Service {
                                 store_id = None;
                             }
                         }
+                    } else if let Some(expected) = store_id {
+                        // `evidence_at` awaited PostgreSQL; reconfirm the mark store identity
+                        // afterward so a store replaced during the history query cannot sign an
+                        // observation or bound decision under the old store ID (account binding 2).
+                        match self.marks.identity().await {
+                            Ok(current) if current == expected => {}
+                            _ => {
+                                mark = MarkInput::StoreUnreadable;
+                                store_id = None;
+                            }
+                        }
                     }
                 }
                 Err(failure) => {
                     tracing::error!(%failure, "reading the history at the mark");
                     mark = MarkInput::StoreUnreadable;
+                    store_id = None;
                 }
             }
         }
