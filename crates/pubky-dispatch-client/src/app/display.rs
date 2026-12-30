@@ -8,7 +8,8 @@ use super::{App, AppState, PeekReport};
 use crate::client::answers::FeedQuery;
 use crate::client::own::{Decision, OwnReads};
 use crate::client::{
-    CallError, CheckedResponse, DispatchClient, OwnAnswer, SentRequest, check_response_with_head,
+    Absence, CallError, CheckedResponse, DispatchClient, OwnAnswer, SentRequest,
+    check_response_with_head,
 };
 use crate::error::ClientError;
 use crate::transport::{Header, Request, Response, TimeoutClass};
@@ -254,7 +255,9 @@ impl App {
             OwnAnswer::from_response(checked.as_ref().map_err(|failure| &failure.error), response)
         });
         let answer = answer.unwrap_or(OwnAnswer::Unavailable);
-        let mut next = self.health_after(answer, receipt.received_at_ms).await?;
+        let mut next = self
+            .health_after(answer, &mut Absence::default(), receipt.received_at_ms)
+            .await?;
         let reads = OwnReads::new(generation, next.notice);
         reads.observe(1, answer, receipt.received_at_ms);
         let mut alarm = None;

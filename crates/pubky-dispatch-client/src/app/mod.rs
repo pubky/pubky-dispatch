@@ -79,6 +79,7 @@ mod wait;
 mod writer_certs;
 
 mod admission;
+mod at_once;
 mod batch;
 mod calls;
 mod claims;
@@ -3526,17 +3527,24 @@ impl App {
     /// Raise an alarm: keep it, stop, and return it as the error. The first one is kept.
     pub(crate) async fn raise(&mut self, alarm: Alarm) -> AppError {
         self.peer_requests.forget_page();
+        self.hold_alarm(&alarm);
+        if self.alarm_dirty
+            && let Ok(tx) = self.tx()
+        {
+            // Keep the pending evidence after any failure, including an unknown
+            // outcome; a later commit retries it before any reload can discard it.
+            let _ = self.commit(tx).await;
+        }
+        AppError::Alarm(alarm)
+    }
+
+    /// Stop on `alarm` ahead of the commit that keeps it. The first one is kept.
+    fn hold_alarm(&mut self, alarm: &Alarm) {
         if self.state.alarm.is_none() {
             self.state.alarm = Some(alarm.clone());
             self.alarm_dirty = true;
             self.events.push(AppEvent::Alarm(alarm.clone()));
-            if let Ok(tx) = self.tx() {
-                // Keep the pending evidence after any failure, including an unknown
-                // outcome; a later commit retries it before any reload can discard it.
-                let _ = self.commit(tx).await;
-            }
         }
-        AppError::Alarm(alarm)
     }
 
     /// Take a call's result: note the service time of a checked answer, raise an alarm for
@@ -3568,7 +3576,7 @@ impl App {
         result: Result<T, ClientError>,
         bound: bool,
     ) -> Result<T, AppError> {
-        if let Some(alarm) = self.note_service_time() {
+        if let Some(alarm) = self.note_service_time(None) {
             return Err(self.raise(alarm).await);
         }
         // An answer verified with the pinned key, an error answer included, to a request the
@@ -3605,14 +3613,25 @@ impl App {
         Ok(())
     }
 
-    /// Keep every comparable answer, independently of the latest stamped clock sample
-    /// (Dispatch spec 10.1). The first backward answer of an internal retry also counts.
-    fn note_service_time(&mut self) -> Option<Alarm> {
-        let compared = self.client.compared_times()?;
+    /// The service time held, where it is of the service the app follows now.
+    fn held_service_time(&self) -> Option<ServiceTime> {
         let key = self.state.meta.service_key;
-        let held = self.state.service_time.filter(|held| held.key == key);
+        self.state.service_time.filter(|held| held.key == key)
+    }
+
+    /// Keep every comparable answer, independently of the latest stamped clock sample
+    /// (Dispatch spec 10.1). The first backward answer of an internal retry also counts. The
+    /// answers are those of the app's last call, or of the call of `beside`, made at the same
+    /// time as others. Those are compared already, with what was verified before their requests
+    /// ([`DispatchClient::call_together`]), and one overtaken by an answer stamped later measures
+    /// no clock.
+    fn note_service_time(&mut self, beside: Option<&DispatchClient>) -> Option<Alarm> {
+        let client = beside.unwrap_or(&self.client);
+        let (compared, stamped) = (client.compared_times()?, client.latest_stamped());
+        let key = self.state.meta.service_key;
+        let held = self.held_service_time();
         let backwards = held
-            .filter(|held| compared.first < held.highest_ms)
+            .filter(|held| beside.is_none() && compared.first < held.highest_ms)
             .map(|held| (held.highest_ms, compared.first))
             .or(compared.backwards);
         let alarm =
@@ -3620,12 +3639,12 @@ impl App {
         let highest_ms = held.map_or(compared.highest, |held| {
             held.highest_ms.max(compared.highest)
         });
+        // By another stamped answer: a refusal without a head raises the highest time alone.
+        let sampled = self.time_fresh_at.as_ref().filter(|last| last.key == key);
+        let overtaken = |time: u64| sampled.is_some_and(|last| time < last.service_ms);
+        let stamped = stamped.filter(|time| beside.is_none() || !overtaken(*time));
         // A headless refusal supplies a lower bound, never a clock-offset sample: on an
         // idle account its last committed time may be days old (Dispatch wire 7.1).
-        let stamped = self
-            .client
-            .latest_compared_time()
-            .and(self.client.latest_server_time());
         let offset_ms = match stamped {
             Some(time) => {
                 let local = self.clock.sample();

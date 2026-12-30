@@ -32,6 +32,7 @@ mod protocol_api;
 mod protocol_reads;
 mod protocol_set;
 mod push;
+mod reads_at_once;
 mod received_position;
 mod rest_of_page;
 mod restore_again;
