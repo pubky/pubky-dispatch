@@ -29,7 +29,7 @@ use super::next_body::{CertBody, NextBody};
 use super::own_record::{RecordExpiries, RecordExpiry};
 use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
 use super::state::{PendingRecord, Tx, UnreadEntry, key};
-use super::{App, AppError, CallBudget, Publication, Refusal};
+use super::{App, AppError, CallBudget, Publication};
 use crate::client::Batch;
 use crate::client::answers::{Directory, OwnDirectory, OwnEntry};
 use crate::error::ClientError;
@@ -1119,18 +1119,13 @@ impl App {
     /// may present the listed certificate already, its record not delivered when the backup
     /// was taken: that record goes as it is. An entry that doesn't verify is gone on over here,
     /// since the feed waits for the key ([`App::go_on_from_held_record`]). Otherwise the feed is
-    /// looked through for the certificate's `cert.put` ([`App::look_for_listed_renewal`]):
+    /// looked through for the certificate's `cert.put` ([`App::look_at_next_page`]):
     /// nothing is passed or handed over. A look `budget` doesn't allow to finish goes on at the
     /// next read.
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::NotNow`] when it isn't found or can't be taken, tried again at the next
-    /// read; a failed call or commit.
     pub(super) async fn take_listed_cert_ahead(
         &mut self,
         budget: &CallBudget,
-    ) -> Result<(), AppError> {
+    ) -> Result<Look, AppError> {
         let current = match self.base_unread_now() {
             Some(RecordBaseCause::EntryUnverified) => {
                 Box::pin(self.go_on_from_held_record()).await?
@@ -1138,54 +1133,48 @@ impl App {
             _ => matches!(self.take_listed_cert().await?, Listed::Entry(_)),
         };
         if !current {
-            return Err(Refusal::NotNow("the app is not current at this service".into()).into());
+            return Ok(Look::NotCurrent);
         }
         if self.holds_listed_cert() {
-            return self.deliver_held_record().await;
+            self.deliver_held_record().await?;
+            return Ok(Look::Taken);
         }
-        while self.look_for_listed_renewal().await? && !self.spent(budget) {}
-        if self.holds_listed_cert() {
-            return Ok(());
+        while self.may_read_page(budget) {
+            if let Some(look) = self.look_at_next_page().await? {
+                return Ok(look);
+            }
         }
-        Err(Refusal::NotNow(
-            "the certificate the own identity.json lists for the app can't be taken yet".into(),
-        )
-        .into())
+        Ok(Look::More)
     }
 
     /// [`App::take_listed_cert_ahead`] for a listing that waits for a scope key while the own
     /// `identity.json` lists another certificate than the one presented: the parts with the
     /// key may be made for that one, and no read reaches its `cert.put` before the listing
     /// (Dispatch wire 3.8 step 3). A look that ended without it, as for a renewal the
-    /// protocols refuse, is made again after [`super::DOC_CACHE_MS`]; one that `budget` or a
-    /// failure cut short, at the next read. Returns whether the certificate was taken.
+    /// protocols refuse, is made again after [`super::DOC_CACHE_MS`]; one with more to look
+    /// through or that failed, at the next read.
     pub(super) async fn take_listed_cert_to_list(
         &mut self,
         budget: &CallBudget,
-    ) -> Result<bool, AppError> {
+    ) -> Result<Look, AppError> {
         if self.state.other_listed_cert().is_none() {
-            return Ok(false);
+            return Ok(Look::NotThere);
         }
         let now = self.now();
         if self
             .renewal_sought_ms
             .is_some_and(|at| now >= at && now - at < super::DOC_CACHE_MS)
         {
-            return Ok(false);
+            return Ok(Look::NotThere);
         }
-        match Box::pin(self.take_listed_cert_ahead(budget)).await {
-            Ok(()) => Ok(true),
-            Err(AppError::Refused(Refusal::NotNow(_))) => {
-                if !self.spent(budget) {
-                    self.renewal_sought_ms = Some(now);
-                }
-                Ok(false)
-            }
-            Err(error) => Err(error),
+        let look = Box::pin(self.take_listed_cert_ahead(budget)).await?;
+        if look == Look::NotThere {
+            self.renewal_sought_ms = Some(now);
         }
+        Ok(look)
     }
 
-    fn holds_listed_cert(&self) -> bool {
+    pub(super) fn holds_listed_cert(&self) -> bool {
         let listed = self.state.own_doc.listed_cert(&self.state.meta.app_id);
         listed == Some(self.state.cert.hash())
     }
@@ -1572,6 +1561,20 @@ pub(crate) enum Listed {
     Entry(Box<OwnEntry>),
     /// The newest own `identity.json` removes the app or names another generation.
     NotCurrentHere,
+}
+
+/// How a look for the certificate the own `identity.json` lists for the app ended
+/// ([`App::take_listed_cert_ahead`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Look {
+    /// The app holds it, and delivered its record under it.
+    Taken,
+    /// The feed shows none that the app can take.
+    NotThere,
+    /// There is more to look through, at the next read.
+    More,
+    /// The newest own `identity.json` removes the app or names another generation.
+    NotCurrent,
 }
 
 /// The record a kept `app.put` batch delivers.

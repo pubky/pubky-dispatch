@@ -183,7 +183,7 @@ pub use send::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -291,6 +291,8 @@ pub(crate) struct CallBudget {
     calls: Option<WaitingCalls>,
     /// Whether one did, so that something was left for it.
     gave_way: AtomicBool,
+    /// The feed pages asked for ([`App::may_read_page`]).
+    feed_pages: AtomicU32,
 }
 
 impl CallBudget {
@@ -3402,12 +3404,24 @@ impl App {
             budget_ms: self.config.call_budget_ms,
             calls: None,
             gave_way: AtomicBool::new(false),
+            feed_pages: AtomicU32::new(0),
         }
     }
 
     /// Whether `budget` is spent now.
     pub(crate) fn spent(&self, budget: &CallBudget) -> bool {
         budget.spent(self.now())
+    }
+
+    /// Whether the call may ask for one more feed page, counted here: at most
+    /// [`FEED_PAGES_PER_READ`], and none past its time once it asked for one.
+    fn may_read_page(&self, budget: &CallBudget) -> bool {
+        let asked = budget.feed_pages.load(Ordering::Relaxed);
+        if asked >= FEED_PAGES_PER_READ || (asked > 0 && self.spent(budget)) {
+            return false;
+        }
+        budget.feed_pages.store(asked + 1, Ordering::Relaxed);
+        true
     }
 
     /// Take before the first await or fallible call of a step that changes memory first.

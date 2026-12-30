@@ -29,8 +29,9 @@ use pubky_dispatch_core::sig::SignedDoc;
 
 use super::error::Refusal;
 use super::events::{AppEvent, Duty};
+use super::renewal::Look;
 use super::state::{Device, HeldKey, KnownKid, RegStatus, Registration, Rotation, Tx, key};
-use super::{App, AppError, DeviceKeys, HeldKeyOut, Pause};
+use super::{App, AppError, CallBudget, DeviceKeys, HeldKeyOut, Pause};
 use crate::client::Batch;
 use crate::client::answers::{EntryPart, OwnDirectory, receive_key_n};
 use crate::error::ClientError;
@@ -123,7 +124,13 @@ impl App {
             self.refuse_when_stopped()?;
             self.may_write_own()?;
             if self.restore_key_open() {
-                self.register_restore_key().await?;
+                let budget = self.begin_budget();
+                if !self.register_restore_key(&budget).await? {
+                    return Err(Refusal::NotNow(
+                        "the look for the listed certificate goes on at the next call".into(),
+                    )
+                    .into());
+                }
                 return Ok(true);
             }
             let current = self
@@ -700,16 +707,31 @@ impl App {
     ///
     /// A service that cut off the app's keys for a removed scope takes a new one only under
     /// the certificate the own `identity.json` lists, which the backup may not hold
-    /// ([`App::take_listed_cert_ahead`]).
-    pub(crate) async fn register_restore_key(&mut self) -> Result<(), AppError> {
+    /// ([`App::take_listed_cert_ahead`]). Returns whether the read can go on: not while the
+    /// look for that one has more of the feed to go through.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::NotNow`] when the listed certificate can't be taken yet; as
+    /// [`App::try_restore_key`].
+    pub(crate) async fn register_restore_key(
+        &mut self,
+        budget: &CallBudget,
+    ) -> Result<bool, AppError> {
         match self.try_restore_key().await {
             Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
-            answered => return answered,
+            answered => return answered.map(|()| true),
         }
         // Boxed, as `App::receive_inner` says: every read awaits this.
-        let budget = self.begin_budget();
-        Box::pin(self.take_listed_cert_ahead(&budget)).await?;
-        self.try_restore_key().await
+        let waits = match Box::pin(self.take_listed_cert_ahead(budget)).await? {
+            Look::Taken => return self.try_restore_key().await.map(|()| true),
+            Look::More => return Ok(false),
+            Look::NotThere => {
+                "the certificate the own identity.json lists for the app can't be taken yet"
+            }
+            Look::NotCurrent => "the app is not current at this service",
+        };
+        Err(Refusal::NotNow(waits.into()).into())
     }
 
     /// [`App::register_restore_key`] under the certificate the app presents, once.

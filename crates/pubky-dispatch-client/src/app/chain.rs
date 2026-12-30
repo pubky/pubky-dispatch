@@ -25,7 +25,7 @@
 use std::collections::BTreeMap;
 
 use pubky_dispatch_core::chain::{
-    ChainEnvelope, ChainError, SignedHead, Stub, TransitionProof, Verifier, VerifierState,
+    ChainEnvelope, ChainError, ChainTip, SignedHead, Stub, TransitionProof, Verifier, VerifierState,
 };
 use pubky_dispatch_core::enc::{b64, unb64_array};
 use pubky_dispatch_core::ops::BatchRef;
@@ -389,6 +389,40 @@ impl ChainView {
             self.read_through = (page.head.generation, page.scanned_through);
         }
         Ok(check)
+    }
+
+    /// Check a page that a look ahead of the walk read after `after`, as [`Self::feed_page`]
+    /// would, on a copy that goes on from `from`, the last item the look verified, once that is
+    /// past this view's. The view itself takes the page's head only, as from any other answer:
+    /// were it to go on with the look, a checkpoint moved past an item no walk has handed over
+    /// yet would no longer show as a gap (Dispatch spec 8.3). Returns the last item verified now
+    /// too.
+    pub(crate) fn look_page(
+        &mut self,
+        page: &FeedPage,
+        after: u64,
+        from: Option<ChainTip>,
+        multi_device: bool,
+    ) -> Result<(PageCheck, ChainTip), AppError> {
+        let mut view = match from.filter(|from| from.seq > self.verified_seq()) {
+            Some(from) => Self {
+                newest: self.newest,
+                newest_at: self.newest_at,
+                held: self.held.clone(),
+                restore: self.restore,
+                ..Self::anchored(from.generation, from.seq, from.chain_hash)
+            },
+            None => self.clone(),
+        };
+        let checked = view.feed_page(page, after, multi_device)?;
+        self.observe_head(page.head, Some(page.server_time_ms))?;
+        let (seq, chain_hash) = view.verifier.last();
+        let last = ChainTip {
+            generation: view.verifier.generation(),
+            seq,
+            chain_hash,
+        };
+        Ok((checked, last))
     }
 
     /// Whether the service rule keeps the stubs from the app's position: the chain item

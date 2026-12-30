@@ -2,12 +2,15 @@
 //! app looks for the renewal further on in its feed, and takes the entries it looked through
 //! later, in their order (Dispatch wire 3.8 step 3, spec 8.2).
 
-use pubky_dispatch_core::ops::KeyBundlePut;
-use pubky_dispatch_core::records::{RemovedApp, seal_bundle_parts};
+use pubky_dispatch_core::chain::{ChainTip, SignedHead};
+use pubky_dispatch_core::ops::{KeyBundlePut, SignedOp};
+use pubky_dispatch_core::records::{DAY_MS, RemovedApp, seal_bundle_parts};
+use pubky_dispatch_core::sig::SignedDoc;
 
 use super::super::shared_flows::list_renewal;
 use super::*;
-use crate::app::{AppConfig, DOC_CACHE_MS, ReceiveReport};
+use crate::app::{Alarm, AppConfig, DOC_CACHE_MS, FEED_PAGES_PER_READ, ReceiveReport};
+use crate::store::{Fault as StoreFault, FaultStore};
 use crate::transport::MockTransport;
 
 const DENIED: [u8; 32] = [7; 32];
@@ -20,6 +23,8 @@ enum Signer {
     RenewsThenRises,
     /// One renewal that takes `chat` away, which rises the epoch too (Dispatch spec 3.2).
     Reduces,
+    /// As [`Self::RisesThenRenews`], for an app without `lists.read`, which the renewal adds.
+    AddsLists,
 }
 
 /// An app of `tasks` and `chat` that was closed for a while.
@@ -74,7 +79,11 @@ impl Closed {
     /// first step comes after `waiting` messages with a block among them, and the second after
     /// as many messages again.
     async fn new(p: Pair, signer: Signer, missed: bool, waiting: usize) -> Self {
-        let request = p.approve("wallet", &[Permission::ListsRead]);
+        let lists: &[Permission] = match signer {
+            Signer::AddsLists => &[],
+            _ => &[Permission::ListsRead],
+        };
+        let request = p.approve("wallet", lists);
         let mut app = App::join(p.env(), p.set(), config(), request)
             .await
             .unwrap();
@@ -110,7 +119,11 @@ impl Closed {
         };
         let renew = |scopes: &[&str], epoch: u64| {
             p.w.clock.advance_ms(1_000);
-            let spec = AppSpec::new(scopes).with_permissions(cert.permissions());
+            let permissions: &[Permission] = match signer {
+                Signer::AddsLists => &[Permission::ListsRead, Permission::ReplyAdd],
+                _ => cert.permissions(),
+            };
+            let spec = AppSpec::new(scopes).with_permissions(permissions);
             let now = p.w.clock.now_ms();
             let renewed = issue_cert(&p.w.alice, &app_keys("wallet"), &spec, now).unwrap();
             p.w.dispatch
@@ -133,7 +146,7 @@ impl Closed {
         }
         let both = ["tasks", "chat"];
         let renewed = match signer {
-            Signer::RisesThenRenews => {
+            Signer::RisesThenRenews | Signer::AddsLists => {
                 rise(&cert);
                 wait(&mut told);
                 renew(&both, 2)
@@ -158,17 +171,42 @@ impl Closed {
     }
 
     async fn load(&self, config: AppConfig) -> App {
-        let store = Arc::clone(&self.p.store) as Arc<dyn StateStore>;
+        self.load_on(Arc::clone(&self.p.store) as Arc<dyn StateStore>, config)
+            .await
+    }
+
+    async fn load_on(&self, store: Arc<dyn StateStore>, config: AppConfig) -> App {
         let transport = Arc::clone(&self.transport) as Arc<dyn crate::transport::Transport>;
         let env = self.p.w.signer.env_with(store, transport);
         App::load(env, self.p.set(), config, self.me).await.unwrap()
+    }
+
+    /// Read until the app holds the renewed certificate and owes no listing, and a read leaves
+    /// nothing for the next. No read asks for more pages than one may, whoever asks.
+    async fn settle(&self, app: &mut App, case: &str) -> Vec<AppEvent> {
+        let mut events = Vec::new();
+        for _ in 0..20 {
+            let from = self.sent();
+            let report = app.receive_known(None).await.unwrap();
+            let pages = self.pages(from);
+            assert!(
+                pages.len() <= FEED_PAGES_PER_READ as usize,
+                "{case}: {pages:?}"
+            );
+            events.extend(report.events);
+            let renewed = app.cert().hash() == self.renewed.hash();
+            if renewed && !report.more && !app.listing_owed().await.unwrap() {
+                return events;
+            }
+        }
+        panic!("{case}: {events:?}");
     }
 
     /// The app holds the renewed certificate and epoch 2's keys, and took every item it was
     /// closed for once and in order, then `after`, sent now.
     async fn check_current(&self, app: &mut App, case: &str) {
         let after = self.p.send(self.me, "tasks.item");
-        app.receive_known(None).await.unwrap();
+        while app.receive_known(None).await.unwrap().more {}
         assert_eq!(app.cert().hash(), self.renewed.hash(), "{case}");
         assert_eq!(app.keys_through(), 2, "{case}");
         let mut told = self.told.clone();
@@ -191,6 +229,17 @@ impl Closed {
                 })
             })
             .collect()
+    }
+
+    /// A head at `seq` that no chain item of the service has.
+    fn head(&self, seq: u64) -> SignedHead {
+        let inner = self.p.w.dispatch.lock();
+        let tip = ChainTip {
+            seq,
+            chain_hash: [0x55; 32],
+            ..inner.tip
+        };
+        SignedHead::sign(&inner.service, &inner.identity.public(), &tip)
     }
 
     fn sent(&self) -> usize {
@@ -220,7 +269,7 @@ async fn test_waiting_listing_after_a_restore_finds_the_renewal() {
     }
 }
 
-/// An app that owes a listing for a `missed` item, the renewal more than a page further on.
+/// An app that owes a listing for a `missed` item, the renewal more than a read's pages on.
 /// A block before the renewal holds every protocol until the listing is made, also `chat`
 /// where it lists nothing (Dispatch spec 8.3).
 #[tokio::test]
@@ -231,13 +280,9 @@ async fn test_waiting_listing_finds_the_renewal_past_the_page() {
         (Signer::RisesThenRenews, false),
     ] {
         let case = format!("{signer:?}, chat lists {chat_lists}");
-        let c = Closed::new(listing_pair(chat_lists), signer, true, 5).await;
+        let c = Closed::new(listing_pair(chat_lists), signer, true, 9).await;
         let mut app = c.load(config()).await;
-        let mut reads = 0;
-        while app.receive_known(None).await.unwrap().more || app.cert().hash() != c.renewed.hash() {
-            reads += 1;
-            assert!(reads < 10, "{case}");
-        }
+        c.settle(&mut app, &case).await;
         c.check_current(&mut app, &case).await;
         // Both protocols took the `missed` item and the block once too.
         assert_eq!(*c.p.chat.missed.lock().unwrap(), c.told[..1], "{case}");
@@ -263,73 +308,310 @@ async fn test_waiting_listing_past_a_reduction_receives_again() {
     );
     assert!(refused.is_err());
     let mut app = c.load(config()).await;
-    let mut reads = 0;
-    while app.receive_known(None).await.unwrap().more || app.cert().hash() != c.renewed.hash() {
-        reads += 1;
-        assert!(reads < 10);
-    }
+    c.settle(&mut app, "reduced").await;
     c.check_current(&mut app, "reduced").await;
 }
 
-/// A renewal a protocol refuses is looked for once in [`DOC_CACHE_MS`], not at every read, and
-/// at once after a load, where an updated app may accept it.
+/// A renewal a protocol refuses is looked for once in [`DOC_CACHE_MS`], not at every read, also
+/// by reads whose time is spent before the look ends, and at once after a load, where an
+/// updated app may accept it.
 #[tokio::test]
 async fn test_waiting_listing_looks_for_a_refused_renewal_at_intervals() {
-    let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 5).await;
-    let mut app = c.load(config()).await;
-    *c.p.tasks.refuse_cert.lock().unwrap() = true;
-    // This read reaches the `missed` item, which owes the listing from then on.
-    app.receive_known(None).await.unwrap();
-    let mut pages = Vec::new();
-    for wait in [1_000, 1_000, DOC_CACHE_MS, 1_000] {
-        c.p.w.clock.advance_ms(wait);
-        let from = c.sent();
-        let report = app.receive_known(None).await.unwrap();
-        assert!(waits(&report), "{report:?}");
-        pages.push(c.pages(from).len());
+    for config in [config(), short()] {
+        let case = format!("budget {}", config.call_budget_ms);
+        let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 5).await;
+        let mut app = c.load(config.clone()).await;
+        *c.p.tasks.refuse_cert.lock().unwrap() = true;
+        // This read reaches the `missed` item, which owes the listing from then on.
+        app.receive_known(None).await.unwrap();
+        let mut pages = Vec::new();
+        for wait in [1_000, 1_000, DOC_CACHE_MS, 1_000] {
+            c.p.w.clock.advance_ms(wait);
+            let from = c.sent();
+            let mut reads = 0;
+            let last = loop {
+                let report = app.receive_known(None).await.unwrap();
+                reads += 1;
+                assert!(reads < 20, "{case}");
+                if !report.more {
+                    break report;
+                }
+            };
+            assert!(waits(&last), "{case}: {last:?}");
+            pages.push(c.pages(from).len());
+        }
+        assert!(pages[0] > 1 && pages[2] > 1, "{case}: {pages:?}");
+        assert_eq!((pages[1], pages[3]), (0, 0), "{case}: {pages:?}");
+        assert!(c.p.tasks.taken.lock().unwrap().len() <= 1, "{case}");
+        drop(app);
+        *c.p.tasks.refuse_cert.lock().unwrap() = false;
+        let mut app = c.load(config).await;
+        c.check_current(&mut app, &case).await;
     }
-    assert!(pages[0] > 1 && pages[2] > 1, "{pages:?}");
-    assert_eq!((pages[1], pages[3]), (0, 0), "{pages:?}");
-    assert!(c.p.tasks.taken.lock().unwrap().len() <= 1);
-    drop(app);
-    *c.p.tasks.refuse_cert.lock().unwrap() = false;
-    let mut app = c.load(config()).await;
-    app.receive_known(None).await.unwrap();
-    c.check_current(&mut app, "accepted").await;
 }
 
 /// The look goes on where a read's time or a failed request stopped it, page by page, and
-/// hands nothing over meanwhile.
+/// hands nothing over meanwhile. A read that can't store the certificate it found fails, and
+/// doesn't ask to be made again at once.
 #[tokio::test]
 async fn test_waiting_listing_goes_on_looking_at_the_next_read() {
     let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 9).await;
-    let mut app = c.load(short()).await;
+    let store = Arc::new(FaultStore::new(
+        Arc::clone(&c.p.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    let mut app = c
+        .load_on(Arc::clone(&store) as Arc<dyn StateStore>, short())
+        .await;
     app.receive_known(None).await.unwrap();
     let (cursor, taken) = (app.cursor(), c.p.tasks.taken.lock().unwrap().clone());
     let from = c.sent();
-    let mut reads = 0;
+    store.fail_put_once(crate::app::state::key::CERT.as_bytes());
+    let (mut reads, mut failed) = (0, 0);
     while app.cert().hash() != c.renewed.hash() {
         assert_eq!(app.cursor(), cursor);
         assert_eq!(*c.p.tasks.taken.lock().unwrap(), taken);
-        let fails = reads == 2;
-        if fails {
+        if reads == 2 {
             c.p.w.dispatch.fail_next(Fault::Unreachable {
                 path: "/feed".into(),
                 after: 0,
             });
         }
-        assert_eq!(app.receive_known(None).await.is_err(), fails);
+        match app.receive_known(None).await {
+            Ok(report) => assert!(report.more && reads != 2),
+            Err(_) => failed += 1,
+        }
         reads += 1;
         assert!(reads < 20);
     }
     let pages = c.pages(from);
     let mut once = pages.clone();
     once.dedup();
-    // Only the page that failed was asked for twice.
+    // Only the page that failed, and the one whose certificate wasn't stored, were asked for
+    // twice.
     assert!(once.len() > 5, "{pages:?}");
-    assert_eq!(once.len() + 1, pages.len(), "{pages:?}");
-    while app.receive_known(None).await.unwrap().more {}
+    assert_eq!((failed, once.len() + 2), (2, pages.len()), "{pages:?}");
     c.check_current(&mut app, "short reads").await;
+}
+
+/// A search that an earlier build kept names no last chain item: the look begins again at the
+/// cursor, and what it finds past it raises no alarm.
+#[tokio::test]
+async fn test_waiting_listing_begins_again_without_the_last_item_it_verified() {
+    let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 9).await;
+    let mut app = c.load(short()).await;
+    read(&mut app, 6).await;
+    let key = "record_reader_renewal";
+    let mut kept: Value = app.reader().get(key).await.unwrap().unwrap();
+    // The look passed a chain item that the walk didn't.
+    let walked = app.state.chain.as_ref().unwrap().verified_seq();
+    assert!(kept["verified"]["seq"].as_u64().unwrap() > walked);
+    kept.as_object_mut().unwrap().remove("verified").unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.put(key, &kept).unwrap();
+    app.commit(tx).await.unwrap();
+    drop(app);
+    let mut app = c.load(config()).await;
+    c.settle(&mut app, "begun again").await;
+    c.check_current(&mut app, "begun again").await;
+}
+
+/// The look leaves the walk where it was: an app closed in the middle of it takes what came
+/// before and after, with no alarm. Where the service dropped the stubs behind a checkpoint
+/// meanwhile, before or after the last item the look verified, the walk still finds the gap,
+/// which owes the protocols the deny list (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_waiting_listing_leaves_the_walk_its_gap() {
+    for (dropped, looked) in [(false, 4), (true, 1), (true, 4)] {
+        let case = format!("stubs dropped {dropped}, pages looked at {looked}");
+        let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 5).await;
+        let mut app = c.load(short()).await;
+        read(&mut app, 1 + looked).await;
+        assert_ne!(app.cert().hash(), c.renewed.hash(), "{case}");
+        // The join's own reading of the deny list is told as one too.
+        let joined = c.p.chat.gaps.lock().unwrap().len();
+        let kept: Value = app
+            .reader()
+            .get("record_reader_renewal")
+            .await
+            .unwrap()
+            .unwrap();
+        let verified = kept["verified"]["seq"].as_u64().unwrap();
+        let cursor = app.cursor().seq;
+        drop(app);
+        if dropped {
+            // Old enough, everything up to the block goes.
+            c.p.w.clock.advance_ms(31 * DAY_MS);
+            let mut inner = c.p.w.dispatch.lock();
+            let block = c.told[5] + 1;
+            let tip = *inner.tips.iter().find(|tip| tip.seq == block).unwrap();
+            assert!(cursor < block, "{case}");
+            assert_eq!(verified >= block, looked == 4, "{case}");
+            let owner = inner.identity.public();
+            inner.checkpoint = Some(SignedHead::sign(&inner.service, &owner, &tip));
+            inner.dropped_through = block;
+        }
+        let late = c.p.w.other_app("late", &[Permission::ListsManage]);
+        let deny = OpKind::DenyPut { pubky: [8; 32] };
+        c.p.w.dispatch.app_op(&late, deny).unwrap();
+        let mut told = c.told.clone();
+        told.push(c.p.send(c.me, "tasks.item"));
+        let mut app = c.load(config()).await;
+        let events = c.settle(&mut app, &case).await;
+        assert_eq!(app.alarm(), None, "{case}");
+        let unverified = |event: &AppEvent| matches!(event, AppEvent::ContinuityUnverified { .. });
+        assert_eq!(events.iter().any(unverified), dropped, "{case}: {events:?}");
+        for protocol in [&c.p.tasks, &c.p.chat] {
+            let gaps = protocol.gaps.lock().unwrap().clone();
+            let expected = joined + usize::from(dropped);
+            assert_eq!(gaps.len(), expected, "{case}: {gaps:?}");
+            assert!(gaps.iter().all(|(_, list_read)| *list_read), "{case}");
+        }
+        assert_eq!(*c.p.tasks.taken.lock().unwrap(), told, "{case}");
+    }
+}
+
+/// The look reads pages before the end of the walk's last one, which the walk may take again
+/// from memory: a later head inside that one still counts against it (Dispatch wire 7.4.4).
+#[tokio::test]
+async fn test_waiting_listing_leaves_the_reach_of_the_walks_page() {
+    let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 9).await;
+    let last = c.p.send(c.me, "tasks.item");
+    let one_page = AppConfig {
+        call_budget_ms: 0,
+        ..World::config()
+    };
+    let mut app = c.load(one_page).await;
+    // The page reaches past the last chain item. The read stops at its `missed` item.
+    app.receive_known(None).await.unwrap();
+    app.config = config();
+    let from = c.sent();
+    app.receive_known(None).await.unwrap();
+    assert_eq!(c.pages(from).len(), FEED_PAGES_PER_READ as usize);
+    assert_ne!(app.cert().hash(), c.renewed.hash());
+    let reads = app.client.own_reads.clone().unwrap();
+    let before = reads.contradictions();
+    reads.note_head(&c.head(last));
+    assert_eq!(reads.contradictions(), before + 1);
+}
+
+/// A page the look reads that shows another history than the app knows, or an operation other
+/// than its stub names, is a rollback, as on the walk, and the certificate on it isn't taken
+/// (Dispatch spec 10.1, wire 7.4.4).
+#[tokio::test]
+async fn test_waiting_listing_raises_a_rollback_the_look_shows() {
+    for (restored, forked) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = format!("restored {restored}, forked {forked}");
+        let c = Closed::new(listing_pair(true), Signer::Reduces, true, 5).await;
+        // One page of the look shows everything.
+        let mut app = if restored {
+            App::restore(c.p.fresh_env(), c.p.set(), World::config(), &c.backup)
+                .await
+                .unwrap()
+        } else {
+            c.load(short()).await.receive_known(None).await.unwrap();
+            c.load(World::config()).await
+        };
+        let (member, value) = if forked {
+            let forked = c.head(c.p.w.dispatch.tip_seq());
+            ("head", forked.to_value())
+        } else {
+            // The renewal and the operation after it change places.
+            let mut items = c.p.w.dispatch.shown(c.me);
+            items.retain(|item| item["seq"].as_u64().unwrap() > app.cursor().seq);
+            let renews = |item: &Value| {
+                let signed = serde_json::from_value::<SignedDoc>(item["item"].clone());
+                signed.is_ok_and(|signed| {
+                    SignedOp::peek(&signed)
+                        .is_ok_and(|op| matches!(op.body().kind, OpKind::CertPut { .. }))
+                })
+            };
+            let at = items.iter().position(renews).unwrap();
+            assert_eq!(items[at + 1]["item_type"], "op");
+            let (renewal, next) = (items[at]["item"].take(), items[at + 1]["item"].take());
+            (items[at]["item"], items[at + 1]["item"]) = (next, renewal);
+            ("items", json!(items))
+        };
+        c.p.w.dispatch.fail_next(Fault::Replace {
+            path: "/feed".into(),
+            member: member.into(),
+            value,
+        });
+        let read = app.receive_known(None).await;
+        assert!(
+            matches!(read, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+            "{case}: {read:?}"
+        );
+        assert_ne!(app.cert().hash(), c.renewed.hash(), "{case}");
+    }
+}
+
+/// The service's clock goes on from one answer of the look to the next: wherever the app stops,
+/// the time it kept is no earlier than the one before, or it would miss a service set back
+/// (Dispatch spec 10.1).
+#[tokio::test]
+async fn test_waiting_listing_never_takes_the_service_time_back() {
+    for restored in [false, true] {
+        let mut kept = 0;
+        for commits in 1.. {
+            let mut c = Closed::new(listing_pair(true), Signer::Reduces, true, 5).await;
+            let (dispatch, clock) = (Arc::clone(&c.p.w.dispatch), Arc::clone(&c.p.w.clock));
+            c.transport = Arc::new(MockTransport::with_handler(move |request| {
+                clock.advance_ms(1_000);
+                dispatch.handle(request)
+            }));
+            let inner: Arc<dyn StateStore> = if restored {
+                let inner = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+                let env = c.p.w.env_on(Arc::clone(&inner));
+                let app = App::restore(env, c.p.set(), config(), &c.backup).await;
+                drop(app.unwrap());
+                inner
+            } else {
+                Arc::clone(&c.p.store) as Arc<dyn StateStore>
+            };
+            // Loading commits too.
+            let store = Arc::new(FaultStore::new(
+                Arc::clone(&inner),
+                StoreFault::StopAfter(commits + 5),
+            ));
+            let mut app = c
+                .load_on(Arc::clone(&store) as Arc<dyn StateStore>, config())
+                .await;
+            for _ in 0..10 {
+                let read = app.receive_known(None).await;
+                if read.is_err() || app.cert().hash() == c.renewed.hash() {
+                    break;
+                }
+            }
+            let taken = app.cert().hash() == c.renewed.hash() && !store.stopped();
+            drop(app);
+            let app = c.load_on(inner, config()).await;
+            let time = app.highest_service_time().unwrap();
+            assert!(time >= kept, "restored {restored}, commits {commits}");
+            kept = time;
+            if taken {
+                break;
+            }
+        }
+    }
+}
+
+/// The renewal adds `lists.read`. The app passed the block as a stub, so the protocols are told
+/// of a gap in the deny list, with the list, before any message (Dispatch spec 8.3).
+#[tokio::test]
+async fn test_waiting_listing_tells_the_deny_gap_a_renewal_owes_first() {
+    let c = Closed::new(listing_pair(true), Signer::AddsLists, true, 5).await;
+    let mut app = c.load(config()).await;
+    c.settle(&mut app, "adds lists.read").await;
+    c.check_current(&mut app, "adds lists.read").await;
+    for protocol in [&c.p.tasks, &c.p.chat] {
+        let gaps = protocol.gaps.lock().unwrap().clone();
+        assert!(
+            matches!(gaps[..], [(at, true)] if at < c.told[1]),
+            "{gaps:?}, messages from {}",
+            c.told[1]
+        );
+    }
 }
 
 /// The look's directory read is the first to show that the app was removed: the read stops there
