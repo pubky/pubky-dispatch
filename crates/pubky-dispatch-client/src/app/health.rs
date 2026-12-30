@@ -267,10 +267,11 @@ impl App {
         let mut absence = together.as_ref().map(|shared| shared.absence());
         let next = self
             .health_after(answer, absence.get_or_insert_default(), self.now())
-            .await?;
+            .await;
         if let (Some(shared), Some(absence)) = (together, absence) {
             shared.keep_absence(absence);
         }
+        let next = next?;
         if let OwnAnswer::Success(Some(generation)) = answer
             && generation > self.state.meta.generation
         {
@@ -297,7 +298,11 @@ impl App {
             OutageAction::ConfirmService => {
                 let named = match absence.named {
                     Some(named) => named,
-                    None => Box::pin(self.read_provider_document(None)).await?,
+                    None => {
+                        // A look that fails confirms nothing, and the try makes no other.
+                        absence.named = Some(false);
+                        Box::pin(self.read_provider_document(None)).await?
+                    }
                 };
                 absence.named = Some(named);
                 if named {

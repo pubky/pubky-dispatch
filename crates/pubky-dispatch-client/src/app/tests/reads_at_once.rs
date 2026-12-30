@@ -507,6 +507,37 @@ async fn test_reads_at_once_count_one_try_at_a_service_absent_in_two_ways() {
     }
 }
 
+/// Refusals as for an identity the service doesn't host have the own `identity.json` read once a
+/// call, also when what it brought couldn't be kept. That look confirms nothing.
+#[tokio::test]
+async fn test_reads_at_once_look_once_at_a_document_the_store_refuses() {
+    let w = World::new();
+    let store = Arc::new(FaultStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    let store_of_app = Arc::clone(&store) as Arc<dyn StateStore>;
+    let mut s = Setup::with_store(w, store_of_app, &Permission::ALL).await;
+    let identity = s.app.identity();
+    let mut newer = s.w.signer.body();
+    newer.version += 1;
+    let newer = IdentityDoc::sign(&s.w.alice, newer).unwrap();
+    s.w.homeserver.publish(&newer).unwrap();
+    for path in &s.paths {
+        s.w.dispatch.fail_next(Fault::Error {
+            path: path.clone(),
+            code: ErrorCode::NotFound,
+            current: pubky_dispatch_core::http::not_hosted_current(),
+        });
+    }
+    let doc = crate::app::state::key::ident_doc(&identity);
+    store.refuse_puts_as_too_large(Some(doc.as_bytes()));
+    let before = s.w.homeserver.identity_reads(&identity);
+    s.app.read_at_once(&both(), true).await.unwrap();
+    assert_eq!(s.w.homeserver.identity_reads(&identity) - before, 1);
+    assert!(!s.app.state.health.unanswered());
+}
+
 /// An alarm in one answer stops the app and is what the call returns, also when an answer taken
 /// before it had failed.
 #[tokio::test]
