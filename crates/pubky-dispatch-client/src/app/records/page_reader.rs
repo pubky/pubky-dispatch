@@ -5,8 +5,9 @@ use pubky_dispatch_core::ops::{OpKind, Position, SignedOp};
 use serde::{Deserialize, Serialize};
 
 use super::{FeedPosition, ListProgress, position, serde_b64};
-use crate::app::renewal::Listed;
-use crate::app::{App, AppError};
+use crate::app::chain::LookedTo;
+use crate::app::renewal::{Listed, Look};
+use crate::app::{App, AppError, CallBudget};
 use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory, OwnEntry};
 
 pub(super) const READER_RENEWAL: &str = "record_reader_renewal";
@@ -31,6 +32,9 @@ struct RenewalSearch {
     cert: [u8; 32],
     after: u64,
     from_start: bool,
+    /// The last chain item verified on its pages, which the next page goes on from. A search
+    /// kept without it begins again.
+    verified: Option<LookedTo>,
 }
 
 impl App {
@@ -133,11 +137,14 @@ impl App {
         &mut self,
         progress: &ListProgress,
         upload: Option<FeedPosition>,
+        budget: Option<&CallBudget>,
     ) -> Result<Option<bool>, AppError> {
         let Some(own) = self.unconfirmed_page_reader(None, progress, upload).await? else {
             return Ok(None);
         };
-        Box::pin(self.follow_page_reader(own)).await.map(Some)
+        Box::pin(self.follow_page_reader(own, budget))
+            .await
+            .map(Some)
     }
 
     /// Acquire only the listed account-signed certificate, even when every
@@ -145,7 +152,11 @@ impl App {
     /// all entries, including any messages before the renewal. A restore's first read comes
     /// before any listing: it takes the base a record under that certificate builds on.
     /// Returns whether the app's own record in that directory doesn't verify.
-    pub(super) async fn follow_page_reader(&mut self, own: OwnDirectory) -> Result<bool, AppError> {
+    pub(super) async fn follow_page_reader(
+        &mut self,
+        own: OwnDirectory,
+        budget: Option<&CallBudget>,
+    ) -> Result<bool, AppError> {
         let record_unread = own.entry.record.is_unreadable();
         if self.restore_read_due() {
             return Ok(record_unread);
@@ -159,17 +170,21 @@ impl App {
         if record_unread {
             self.settle_base(&entry).await?;
         }
-        self.look_for_listed_renewal().await?;
+        if budget.is_none_or(|budget| self.may_read_page(budget)) {
+            self.look_at_next_page().await?;
+        }
         Ok(record_unread)
     }
 
-    /// Look through one more page of the feed for the certificate the newest own
-    /// `identity.json` lists for the app, and take it when it is there. Whether there is
-    /// more to look through.
-    pub(in crate::app) async fn look_for_listed_renewal(&mut self) -> Result<bool, AppError> {
+    /// Look at one more page of the feed for the certificate the newest own `identity.json`
+    /// lists for the app, and take it when it is there. The page passes the checks of the walk's
+    /// ([`App::check_page`]), and nothing else of it is acted on but a freeze: the walk hands over
+    /// each item later, in its order. `None` when there is more to look at, and [`Look::More`]
+    /// after a new freeze, which the next read follows first.
+    pub(in crate::app) async fn look_at_next_page(&mut self) -> Result<Option<Look>, AppError> {
         let me = self.app_id();
         let Some(cert) = self.state.other_listed_cert() else {
-            return Ok(false);
+            return Ok(Some(Look::NotThere));
         };
         let generation = self.state.meta.generation;
         let service = self.state.meta.service_key;
@@ -179,14 +194,17 @@ impl App {
             0
         };
         let prior = self.reader().get::<RenewalSearch>(READER_RENEWAL).await?;
-        let (after, from_start) = prior
-            .filter(|search| {
-                search.service == service && search.generation == generation && search.cert == cert
-            })
-            .map_or((delivered, delivered == 0), |search| {
-                let from = if search.from_start { 0 } else { delivered };
-                (search.after.max(from), search.from_start)
-            });
+        let prior = prior.filter(|search| {
+            search.service == service
+                && search.generation == generation
+                && search.cert == cert
+                && search.verified.is_some()
+        });
+        let verified = prior.as_ref().and_then(|search| search.verified);
+        let (after, from_start) = prior.map_or((delivered, delivered == 0), |search| {
+            let from = if search.from_start { 0 } else { delivered };
+            (search.after.max(from), search.from_start)
+        });
         let result = self
             .client
             .feed(FeedQuery {
@@ -198,26 +216,51 @@ impl App {
                 wait: None,
             })
             .await;
+        // How far the walk's last page reaches stays noted as it is
+        // ([`crate::client::own::OwnReads::read_through`]): the walk may still take that page
+        // from memory, and takes this one again.
         let page = self.take(result).await?;
+        let (checked, verified) = self
+            .check_page(&page, after, |chain, multi| {
+                chain.look_page(&page, after, verified, multi)
+            })
+            .await?;
+        let mut tx = self.tx()?;
+        if let Some(chain) = self.state.chain.as_mut() {
+            chain.write(&mut tx)?;
+        }
+        if let Some(freeze) = &page.freeze {
+            // Noted as the walk notes it, which can't come to this page while the listing waits.
+            // The next read follows the move. One the app followed already moves nothing.
+            self.commit(tx).await?;
+            self.note_freeze(freeze).await?;
+            let moves = freeze.body().next_generation > generation;
+            return Ok(Some(if moves { Look::More } else { Look::NotThere }));
+        }
         if page.service_key != service
             || page.head.generation != generation
             || page.next.generation != generation
-            || page.freeze.is_some()
-            || page.scanned_through < after
         {
-            return Ok(false);
+            self.commit(tx).await?;
+            return Ok(Some(Look::NotThere));
         }
-        let mut tx = self.tx()?;
+        let mut found = None;
         for member in &page.items {
             let FeedItem::Chain(item) = member else {
                 continue;
             };
-            if item.item_type != ItemType::Op
-                || item.seq <= after
-                || item.seq > page.scanned_through
-            {
+            if item.item_type != ItemType::Op || item.seq <= after {
                 continue;
             }
+            // An item from before the checkpoint of a gap has no more than its own stub.
+            let envelope = match checked.envelopes.get(&item.seq) {
+                Some(envelope) => *envelope,
+                None => match item.stub.open() {
+                    Ok(envelope) => envelope,
+                    Err(_) => continue,
+                },
+            };
+            self.check_chain_item(item, &envelope).await?;
             let own = self.identity();
             let Ok(op) = SignedOp::verify(&item.item, &own, &own, None) else {
                 continue;
@@ -229,35 +272,43 @@ impl App {
                 && target_app_id == &me
                 && signed.doc_hash()? == cert
             {
-                if let Some(renewal) = self.renewal_from_feed(signed) {
-                    // The account already lists this renewal. Take it at its
-                    // feed position before retiring the search, so a failed
-                    // adoption can replay the same ordered grant after a restart.
-                    self.events.push(crate::app::AppEvent::RenewalSeen);
-                    self.take_listed_renewal(renewal, (generation, item.seq))
-                        .await?;
-                }
-                tx.delete(READER_RENEWAL)?;
-                self.commit(tx).await?;
-                return Ok(false);
+                found = Some((self.renewal_from_feed(signed), item.seq));
+                break;
             }
         }
-        let ahead = page.more && page.scanned_through > after;
-        let search = RenewalSearch {
-            service,
-            generation,
-            cert,
-            after: if ahead || from_start {
-                page.scanned_through
-            } else {
-                0
-            },
-            from_start: from_start || !ahead,
-        };
-        if search.after != after || search.from_start != from_start {
+        let Some((renewal, seq)) = found else {
+            let ahead = page.more && page.scanned_through > after;
+            let search = RenewalSearch {
+                service,
+                generation,
+                cert,
+                after: if ahead || from_start {
+                    page.scanned_through
+                } else {
+                    0
+                },
+                from_start: from_start || !ahead,
+                verified: Some(verified),
+            };
             tx.put(READER_RENEWAL, &search)?;
             self.commit(tx).await?;
+            return Ok((!ahead && from_start).then_some(Look::NotThere));
+        };
+        // Before the certificate is taken: that asks the service again, and a commit made after
+        // it with this page's service time would take the highest one back (Dispatch spec 10.1).
+        // The search stays before the item, so one that isn't finished looks at it again.
+        self.commit(tx).await?;
+        if let Some(renewal) = renewal {
+            self.events.push(crate::app::AppEvent::RenewalSeen);
+            self.take_listed_renewal(renewal, (generation, seq)).await?;
         }
-        Ok(ahead || !from_start)
+        let mut tx = self.tx()?;
+        tx.delete(READER_RENEWAL)?;
+        self.commit(tx).await?;
+        Ok(Some(if self.holds_listed_cert() {
+            Look::Taken
+        } else {
+            Look::NotThere
+        }))
     }
 }

@@ -11,6 +11,7 @@ mod record_members;
 mod renewal_member;
 mod retained_authority;
 mod retirement;
+mod waiting_listing;
 
 use std::sync::{Arc, Mutex};
 

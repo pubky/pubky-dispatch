@@ -3388,7 +3388,7 @@ impl App {
                 if !tx.is_empty() {
                     self.commit(tx).await?;
                 }
-                let record_unread = Box::pin(self.follow_page_reader(directory)).await?;
+                let record_unread = Box::pin(self.follow_page_reader(directory, budget)).await?;
                 return Ok(Listed::Paused {
                     records: listed,
                     record_unread,
@@ -3609,7 +3609,7 @@ impl App {
                     .is_some_and(|p| !p.collections().is_empty())
             })
             && let Some(record_unread) = self
-                .follow_reader_without_a_page(&progress, due.upload)
+                .follow_reader_without_a_page(&progress, due.upload, budget)
                 .await?
         {
             return Ok(Listing::Unfinished { record_unread });
@@ -3801,7 +3801,7 @@ impl App {
         if has_collections && *pages == before {
             let due = self.reader().get::<ListDue>(LIST_DUE).await?;
             if self
-                .follow_reader_without_a_page(&progress, due.and_then(|due| due.upload))
+                .follow_reader_without_a_page(&progress, due.and_then(|due| due.upload), budget)
                 .await?
                 .is_some()
             {
