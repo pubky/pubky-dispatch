@@ -14,7 +14,7 @@
 //! [`App::refresh_identity`] reads the own copy from the Homeserver and says whether the read
 //! confirmed the copy held, which an attempt needs within the last 60 seconds (Dispatch spec
 //! 12.6). [`App::read_claim_and_identity`] makes that read beside the read of the attempt's
-//! claim.
+//! claim, and [`App::read_record_claim_and_identity`] beside that of a record too.
 //!
 //! The Homeserver is read through [`HomeserverReader`], one method, so tests can fake it.
 //! The Pubky implementation (a `PublicStorage` read of
@@ -100,7 +100,7 @@ pub(crate) struct Confirmed {
 }
 
 /// What the Homeserver answered to one read of the own `identity.json`, not yet taken.
-struct OwnIdentityAnswer {
+pub(super) struct OwnIdentityAnswer {
     /// When the request began.
     start: crate::clock::ClockSample,
     read: Result<Option<IdentityDoc>, AppError>,
@@ -176,34 +176,43 @@ impl App {
                     Either::Right((answer, claim)) => (claim.await, answer),
                 }
             };
-            let claim = match claim {
-                Ok(claim) => claim,
-                Err(error) => {
-                    // The state is as every call begins with it, also where the store failed the
-                    // claim, and the service is asked for nothing more.
-                    let taken = match self.reload_if_needed().await {
-                        Ok(()) => self.take_own_identity(answer, true).await,
-                        Err(error) => Err(error),
-                    };
-                    // An alarm or a store failure is this app's own, never hidden behind a
-                    // claim that couldn't be read.
-                    let is_own = |error: &AppError| {
-                        matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_))
-                    };
-                    return Err(match taken {
-                        Err(own) if is_own(&own) && !is_own(&error) => own,
-                        _ => error,
-                    });
-                }
-            };
-            Ok((claim, self.take_own_identity(answer, false).await))
+            self.take_identity_beside(claim, answer).await
         })
         .await
     }
 
+    /// Take `answer`, the Homeserver's to the read of the own `identity.json` made beside that of
+    /// the claim read as `claim` ([`App::read_claim_and_identity`]).
+    pub(super) async fn take_identity_beside(
+        &mut self,
+        claim: Result<Option<ClaimRead>, AppError>,
+        answer: OwnIdentityAnswer,
+    ) -> Result<(Option<ClaimRead>, Result<IdentityRefresh, AppError>), AppError> {
+        let error = match claim {
+            Ok(claim) => return Ok((claim, self.take_own_identity(answer, false).await)),
+            Err(error) => error,
+        };
+        // The state is as every call begins with it, also where the store failed the
+        // claim, and the service is asked for nothing more.
+        let taken = match self.reload_if_needed().await {
+            Ok(()) => self.take_own_identity(answer, true).await,
+            Err(error) => Err(error),
+        };
+        // An alarm or a store failure is this app's own, never hidden behind a
+        // claim that couldn't be read.
+        let is_own =
+            |error: &AppError| matches!(error.unkept(), AppError::Alarm(_) | AppError::Store(_));
+        Err(match taken {
+            Err(own) if is_own(&own) && !is_own(&error) => own,
+            _ => error,
+        })
+    }
+
     /// Ask the Homeserver for the own `identity.json`. The request holds nothing of the app
     /// and changes nothing in it: [`App::take_own_identity`] judges the answer.
-    fn ask_own_identity(&self) -> impl Future<Output = OwnIdentityAnswer> + Send + use<> {
+    pub(super) fn ask_own_identity(
+        &self,
+    ) -> impl Future<Output = OwnIdentityAnswer> + Send + use<> {
         let homeserver = Arc::clone(&self.env.homeserver);
         let identity = self.state.meta.identity;
         let clock = Arc::clone(&self.clock);
@@ -325,7 +334,8 @@ pub trait HomeserverReader: Send + Sync {
     /// ([`super::App::flush_outbox`]), and a host may run some beside the app's other calls
     /// ([`super::PeerAsk`]). The app itself reads its own identity's beside a call to its
     /// Dispatch, and drops the read when that call fails
-    /// ([`super::App::read_claim_and_identity`]) or is answered ([`super::App::receive`]).
+    /// ([`super::App::read_claim_and_identity`], [`super::App::read_record_claim_and_identity`])
+    /// or is answered ([`super::App::receive`]).
     ///
     /// With `limit_ms` the read has to end by itself after so many milliseconds, as
     /// [`TransportError::Timeout`], whether the app still waits for it or not. Many people's
