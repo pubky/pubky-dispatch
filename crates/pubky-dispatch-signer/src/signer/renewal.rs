@@ -257,12 +257,12 @@ impl Signer {
         let full = seal_bundle_parts(&key, &new, 1, last, &keyed)?;
         push_parts(&mut ops, app_id, new.hash(), full);
         // A rotation: every other current app's bundle through the new epoch.
-        let mut alerts = Vec::new();
+        let mut left_out = LeftOut::default();
         if rotates {
             let (more, skipped) =
                 self.catch_up(&key, &newest, &statuses, dispatch_time, &[app_id], last)?;
             ops.extend(more);
-            alerts = skipped;
+            left_out = skipped;
         }
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let (doc, flow) = self.next_version(&key, |body| {
@@ -310,7 +310,7 @@ impl Signer {
                 state.user_renewals.push((app_id, new.hash()));
             }
         }
-        self.commit_batches(state, &newest, &statuses, alerts, batches, &doc, flow)
+        self.commit_batches(state, &newest, &statuses, left_out, batches, &doc, flow)
             .await?;
         self.resume().await?;
         Ok(doc)
@@ -358,20 +358,21 @@ impl Signer {
     ) -> Result<()> {
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         let key = self.signing_key()?;
-        let (ops, alerts) = self.catch_up(&key, &newest, statuses, dispatch_time, &[], through)?;
+        let (ops, left_out) =
+            self.catch_up(&key, &newest, statuses, dispatch_time, &[], through)?;
         let batches = self.sign_batches(&key, newest.generation(), ops)?;
         let (doc, flow) = self.next_version_closing(&key, |body| body.data_epoch = through)?;
         drop(key);
         let mut state = self.state.clone();
         state.epoch_through = state.epoch_through.max(through);
-        self.commit_batches(state, &newest, statuses, alerts, batches, &doc, flow)
+        self.commit_batches(state, &newest, statuses, left_out, batches, &doc, flow)
             .await?;
         self.resume().await
     }
 
     /// The bundles that bring every current app the newest version lists, but `except`,
     /// through epoch `last`, each with its own scopes' keys for the epochs it lacks, and the
-    /// alerts for the apps left out (Dispatch wire 3.5, 3.8).
+    /// apps left out on purpose (Dispatch wire 3.5, 3.8).
     ///
     /// The signer's own records decide who is cut off, never the Dispatch's status alone: an
     /// App ID that is a tombstone or has a revocation asked for gets no part, whatever the
@@ -393,11 +394,11 @@ impl Signer {
         dispatch_time: u64,
         except: &[[u8; 16]],
         last: u64,
-    ) -> Result<(Vec<Op>, Vec<Alert>)> {
+    ) -> Result<(Vec<Op>, LeftOut)> {
         let certs = self.held_certs()?;
         let keyed = keyed(&self.env.protocols);
         let mut ops = Vec::new();
-        let mut alerts = Vec::new();
+        let mut left_out = LeftOut::default();
         for listed in &newest.body().apps {
             if except.contains(&listed.app_id) || self.cut_off(&listed.app_id) {
                 continue;
@@ -409,16 +410,15 @@ impl Signer {
                 continue;
             }
             let cert = certs.iter().find(|c| c.hash() == listed.cert);
-            match no_part(&self.env.protocols, cert, status, dispatch_time) {
-                Some(NoPart::Expired) => continue,
-                Some(NoPart::Unowned(scopes)) => {
-                    alerts.push(Alert::RotationSkipped {
+            if let Some(reason) = no_part(&self.env.protocols, cert, status, dispatch_time) {
+                left_out.apps.push(listed.app_id);
+                if let NoPart::Unowned(scopes) = reason {
+                    left_out.alerts.push(Alert::RotationSkipped {
                         app_id: listed.app_id,
                         scopes,
                     });
-                    continue;
                 }
-                None => {}
+                continue;
             }
             let Some(cert) = cert else {
                 return Err(SignerError::Records(RecordsFault::Invariant(
@@ -434,7 +434,7 @@ impl Signer {
             let sealed = seal_bundle_parts(key, cert, first, last, &keyed)?;
             push_parts(&mut ops, listed.app_id, listed.cert, sealed);
         }
-        Ok((ops, alerts))
+        Ok((ops, left_out))
     }
 
     /// Sign `ops` in batches at `generation`, each with the parts it stores.
@@ -461,22 +461,22 @@ impl Signer {
     }
 
     /// Commit `state` with the flow that sends `batches` and then delivers `doc`, the
-    /// version `flow` delivers, built on `newest`; `alerts` are added. Parts the Dispatch no
-    /// longer keeps go: those of apps `newest` doesn't list, and those made for the listed
-    /// certificate that an app has passed, which the Dispatch may drop (Dispatch wire 3.5,
-    /// 7.4.12).
+    /// version `flow` delivers, built on `newest`; the alerts of `left_out` are added. Parts
+    /// the Dispatch no longer keeps go: those of apps `newest` doesn't list, and those made for
+    /// the listed certificate that an app has passed, which the Dispatch may drop (Dispatch wire
+    /// 3.5, 7.4.12).
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn commit_batches(
         &mut self,
         state: SignerState,
         newest: &IdentityDoc,
         statuses: &[AppStatus],
-        alerts: Vec<Alert>,
+        left_out: LeftOut,
         batches: Vec<RenewBatch>,
         doc: &IdentityDoc,
         flow: Flow,
     ) -> Result<()> {
-        Box::pin(self.commit_batches_steps(state, newest, statuses, alerts, batches, doc, flow))
+        Box::pin(self.commit_batches_steps(state, newest, statuses, left_out, batches, doc, flow))
             .await
     }
 
@@ -488,7 +488,7 @@ impl Signer {
         mut state: SignerState,
         newest: &IdentityDoc,
         statuses: &[AppStatus],
-        alerts: Vec<Alert>,
+        left_out: LeftOut,
         batches: Vec<RenewBatch>,
         doc: &IdentityDoc,
         flow: Flow,
@@ -499,7 +499,7 @@ impl Signer {
             )));
         };
         state.signed_through = state.signed_through.max(doc.version());
-        for alert in alerts {
+        for alert in left_out.alerts {
             state.alert(alert);
         }
         state.bundle_parts.retain(|held| {
@@ -522,6 +522,7 @@ impl Signer {
             sent: 0,
             doc: doc.signed().clone(),
             prev,
+            left_out: left_out.apps,
         };
         self.commit(state, Some(flow)).await
     }
@@ -548,6 +549,7 @@ impl Signer {
         sent: usize,
         doc: SignedDoc,
         prev: Option<[u8; 32]>,
+        left_out: Vec<[u8; 16]>,
     ) -> Result<()> {
         let client = self.account_client(&account)?;
         for (index, batch) in batches.iter().enumerate().skip(sent) {
@@ -583,6 +585,7 @@ impl Signer {
                         sent: index.saturating_add(1),
                         doc: doc.clone(),
                         prev,
+                        left_out: left_out.clone(),
                     };
                     self.commit(state, Some(flow)).await?;
                 }
@@ -1375,8 +1378,17 @@ pub(super) struct Answering<'a> {
 /// A batch operation, with the key bundle part it stores, if any.
 pub(super) type Op = (OpKind, Option<StoredPart>);
 
+/// The current apps a rotation gives no part on purpose, and the alerts that come with it.
+#[derive(Default)]
+pub(super) struct LeftOut {
+    /// Their App IDs.
+    pub(super) apps: Vec<[u8; 16]>,
+    /// The alerts to raise.
+    pub(super) alerts: Vec<Alert>,
+}
+
 /// Why a rotation gives a current app no part, on purpose.
-pub(super) enum NoPart {
+enum NoPart {
     /// The app's certificate has expired.
     Expired,
     /// These scopes of its certificate have no registered protocol, so their keys can't be
@@ -1385,10 +1397,8 @@ pub(super) enum NoPart {
 }
 
 /// Whether a rotation gives the app of `status` no part, `cert` being the certificate the
-/// newest version lists for it and `now` the Dispatch's signed time of `status`. The repair of
-/// an interrupted rotation asks the same for an app that hasn't joined, so that it wants no
-/// part the rotation left out.
-pub(super) fn no_part(
+/// newest version lists for it and `now` the Dispatch's signed time of `status`.
+fn no_part(
     protocols: &Protocols,
     cert: Option<&AppCert>,
     status: &AppStatus,
