@@ -1,14 +1,19 @@
 //! The shared connection to the own Dispatch, against TLS servers on loopback.
 
+use std::io;
+use std::pin::Pin;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
 
 use pubky_dispatch_core::enc::unb64;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use tokio_rustls::server::TlsStream;
 
 use super::first_send_tests::{CA, tls_server};
+use super::own::UNUSED;
 use super::*;
 
 const BOTH: &[&[u8]] = &[b"h2", b"http/1.1"];
@@ -33,11 +38,50 @@ struct Seen {
     resets: Vec<h2::Reason>,
 }
 
+/// The server's end of a connection. Once it is lost, what the server sends doesn't arrive any more,
+/// and nothing closes it.
+struct Line {
+    socket: TcpStream,
+    on: usize,
+    /// The connections up to this one are lost.
+    lost: Arc<AtomicUsize>,
+}
+
+impl AsyncRead for Line {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        read: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_read(cx, read)
+    }
+}
+
+impl AsyncWrite for Line {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bytes: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.on <= self.lost.load(Ordering::SeqCst) {
+            return Poll::Ready(Ok(bytes.len()));
+        }
+        Pin::new(&mut self.socket).poll_write(cx, bytes)
+    }
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_flush(cx)
+    }
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
 /// Answers every request with `{}`, one for `/hold` only when told to.
 struct Server {
     origin: String,
     seen: Arc<Mutex<Seen>>,
     answer: Arc<Notify>,
+    lost: Arc<AtomicUsize>,
 }
 
 impl Server {
@@ -48,8 +92,10 @@ impl Server {
             origin: format!("https://localhost:{port}"),
             seen: Arc::default(),
             answer: Arc::default(),
+            lost: Arc::default(),
         };
         let (seen, answer) = (Arc::clone(&server.seen), Arc::clone(&server.answer));
+        let lost = Arc::clone(&server.lost);
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let (seen, answer) = (Arc::clone(&seen), Arc::clone(&answer));
@@ -58,8 +104,10 @@ impl Server {
                     seen.connections += 1;
                     seen.connections
                 };
+                let lost = Arc::clone(&lost);
+                let line = Line { socket, on, lost };
                 tokio::spawn(async move {
-                    let Ok(tls) = tls_server(offers).accept(socket).await else {
+                    let Ok(tls) = tls_server(offers).accept(line).await else {
                         return;
                     };
                     if tls.get_ref().1.alpn_protocol() == Some(b"h2".as_slice()) {
@@ -104,6 +152,11 @@ impl Server {
         self.seen.lock().unwrap().connections
     }
 
+    /// Every connection there is now dies without a word. New ones work.
+    fn lose_connections(&self) {
+        self.lost.store(self.connections(), Ordering::SeqCst);
+    }
+
     /// The target of each request, and the connection it came on.
     fn targets(&self) -> Vec<(String, usize)> {
         let seen = self.seen.lock().unwrap();
@@ -114,12 +167,7 @@ impl Server {
     }
 }
 
-async fn serve_2(
-    tls: TlsStream<TcpStream>,
-    on: usize,
-    seen: Arc<Mutex<Seen>>,
-    answer: Arc<Notify>,
-) {
+async fn serve_2(tls: TlsStream<Line>, on: usize, seen: Arc<Mutex<Seen>>, answer: Arc<Notify>) {
     // Requests at once each open a connection where there is none yet, and only one of them stays.
     let Ok(mut connection) = h2::server::handshake(tls).await else {
         return;
@@ -184,12 +232,7 @@ async fn serve_2(
     }
 }
 
-async fn serve_1(
-    mut tls: TlsStream<TcpStream>,
-    on: usize,
-    seen: Arc<Mutex<Seen>>,
-    answer: Arc<Notify>,
-) {
+async fn serve_1(mut tls: TlsStream<Line>, on: usize, seen: Arc<Mutex<Seen>>, answer: Arc<Notify>) {
     let mut bytes = Vec::new();
     loop {
         // Every request here has the same body.
@@ -391,6 +434,60 @@ async fn test_http_own_request_at_its_limit_leaves_the_connection() {
         ("/now", 2),
     ];
     assert_eq!(server.targets(), targets.map(|(to, on)| (to.into(), on)));
+}
+
+/// A connection that died while no request used it costs one request its limit.
+#[tokio::test]
+async fn test_http_own_connection_lost_while_unused_holds_one_request() {
+    for offers in [HTTP_1, BOTH] {
+        let server = Server::start(offers).await;
+        let http = transport(HttpConfig {
+            request_timeout_ms: 300,
+            ..HttpConfig::default()
+        });
+        let ask = |class| http.send(server.request("/now", class));
+        ask(TimeoutClass::Bulk).await.unwrap();
+        server.lose_connections();
+        let limit = ask(TimeoutClass::Ordinary).await;
+        assert_eq!(limit, Err(TransportError::Timeout));
+        ask(TimeoutClass::Ordinary).await.unwrap();
+        ask(TimeoutClass::Ordinary).await.unwrap();
+        assert_eq!(server.connections(), 2);
+    }
+}
+
+/// The time a connection stays unused is counted by the wall clock too, which goes on while the
+/// device sleeps.
+#[tokio::test]
+async fn test_http_own_connection_from_before_a_sleep_is_left() {
+    for offers in [HTTP_1, BOTH] {
+        let server = Server::start(offers).await;
+        let http = transport(HttpConfig {
+            request_timeout_ms: 300,
+            ..HttpConfig::default()
+        });
+        let ask = || http.send(server.request("/now", TimeoutClass::Ordinary));
+        ask().await.unwrap();
+        *http.own.used() -= UNUSED - Duration::from_secs(5);
+        ask().await.unwrap();
+        assert_eq!(server.connections(), 1);
+        server.lose_connections();
+        *http.own.used() -= UNUSED + Duration::from_secs(1);
+        ask().await.unwrap();
+        ask().await.unwrap();
+        assert_eq!(server.connections(), 2);
+        // Requests that begin together after a sleep share what is new.
+        *http.own.used() -= UNUSED + Duration::from_secs(1);
+        let before = http.own.now();
+        let [one, two] = [(); 2].map(|()| http.own.ask(TimeoutClass::Bulk).client.clone());
+        assert!(Arc::ptr_eq(&one, &two) && !Arc::ptr_eq(&one, &before));
+        // While one is under way, as a long poll, the connections are in use.
+        *http.own.used() -= UNUSED - Duration::from_secs(15);
+        let poll = http.own.ask(TimeoutClass::LongPoll { wait_s: 25 });
+        *http.own.used() -= Duration::from_secs(20);
+        let beside = http.own.ask(TimeoutClass::Bulk);
+        assert!(Arc::ptr_eq(&beside.client, &poll.client));
+    }
 }
 
 /// Without that, an app that gives up each request before its limit stays on a dead connection.
