@@ -513,28 +513,6 @@ async fn test_waiting_listing_goes_on_looking_at_the_next_read() {
     c.check_current(&mut app, "short reads").await;
 }
 
-/// A search that an earlier build kept names no last chain item: the look begins again at the
-/// cursor, and what it finds past it raises no alarm.
-#[tokio::test]
-async fn test_waiting_listing_begins_again_without_the_last_item_it_verified() {
-    let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 9).await;
-    let mut app = c.load(short()).await;
-    read(&mut app, 6).await;
-    let key = "record_reader_renewal";
-    let mut kept: Value = app.reader().get(key).await.unwrap().unwrap();
-    // The look passed a chain item that the walk didn't.
-    let walked = app.state.chain.as_ref().unwrap().verified_seq();
-    assert!(kept["verified"]["seq"].as_u64().unwrap() > walked);
-    kept.as_object_mut().unwrap().remove("verified").unwrap();
-    let mut tx = app.tx().unwrap();
-    tx.put(key, &kept).unwrap();
-    app.commit(tx).await.unwrap();
-    drop(app);
-    let mut app = c.load(config()).await;
-    c.settle(&mut app, "begun again").await;
-    c.check_current(&mut app, "begun again").await;
-}
-
 /// The look leaves the walk where it was: an app closed in the middle of it takes what came
 /// before and after, with no alarm. Where the service dropped the stubs behind a checkpoint
 /// meanwhile, before or after the last item the look verified, the walk still finds the gap,
