@@ -71,6 +71,7 @@ pub(crate) use owed::{Owed, OwedCall, owed_place};
 
 use super::list_settlement::{ListKey, ListPlacement};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::ControlFlow;
 use std::pin::pin;
 use std::sync::Arc;
 
@@ -91,7 +92,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::batch::PendingBatch;
-use super::chain::PageCheck;
+use super::chain::{ChainView, PageCheck};
 use super::claims::ObligationDeadline;
 use super::context::{ClaimFetch, ContextWrites, ReceiveContext};
 use super::error::{Alarm, Refusal, RefusalPlace, refused_at, refused_for_good};
@@ -108,6 +109,7 @@ use super::protocol::{
 use super::protocols::Rules;
 use super::provider::{Looked, TakeOver};
 use super::records::{Collection, LISTING_PAGES_PER_READ, ListedBefore, Listing, pending_name_key};
+use super::renewal::Look;
 use super::rotation::RegistrationStep;
 use super::state::{
     HeldEntry, KeptEntry, PROTOCOL_PREFIX, ParkedEntry, ParkedRound, PendingEffect, Processed,
@@ -120,9 +122,9 @@ use crate::client::answers::{ChainItem, EntryItem, FeedItem, FeedPage, FeedQuery
 use crate::error::ClientError;
 use crate::store::{MAX_BATCH_BYTES, MAX_VALUE_BYTES};
 
-/// The most feed pages one read asks for ([`App::receive`]): a read that needs more stops
-/// between pages, says so ([`ReceiveReport::more`]), and the next read goes on from where it
-/// got.
+/// The most feed pages one read asks for ([`App::receive`]), those it looks through for a
+/// renewed certificate included: a read that needs more stops between pages, says so
+/// ([`ReceiveReport::more`]), and the next read goes on from where it got.
 pub const FEED_PAGES_PER_READ: u32 = 4;
 
 /// Where a read that stopped with more to do went on to, kept so the next read goes on from
@@ -173,10 +175,11 @@ pub struct ReceiveReport {
     /// or [`RECORD_REREADS_PER_READ`](super::RECORD_REREADS_PER_READ), the listing a provider
     /// loss owes once its steps are done (Dispatch spec 12.6 step 4), or any of these left
     /// once the time budget was spent ([`super::AppConfig::call_budget_ms`]). So does a read
-    /// that asked for no new page ([`ReceiveReport::page_kept`]), and one that left anything
-    /// because a call waited ([`App::receive_until_called`]). Entries stored locally that a
-    /// read didn't retry otherwise don't set it: they are retried at the next read whenever it
-    /// comes. The host reads again without waiting.
+    /// that asked for no new page ([`ReceiveReport::page_kept`]), one that found the renewed
+    /// certificate its owed listing waited for, which the next read makes under it, and one that
+    /// left anything because a call waited ([`App::receive_until_called`]). Entries stored
+    /// locally that a read didn't retry otherwise don't set it: they are retried at the next
+    /// read whenever it comes. The host reads again without waiting.
     ///
     /// While it is set, messages may still wait at the Dispatch that no read has shown yet. A
     /// protocol that mustn't act before it knows them all waits for a read that sets neither
@@ -461,7 +464,7 @@ struct Read {
     admission_declined: BTreeSet<u64>,
     /// The lowest `seq` held in this read (held entries, or entries retried next read).
     blocked: Option<u64>,
-    /// The own data epoch rose: fetch the key bundle after the page.
+    /// The own data epoch rose, and the app is still listed: fetch the key bundle after the page.
     epoch_rose: bool,
     /// The service doesn't answer: an own copy read has nothing asked of it.
     silent: bool,
@@ -943,7 +946,10 @@ impl App {
                 self.renewal_looked_ms = Some(self.now());
             }
         }
-        self.register_restore_key().await?;
+        // The look for the certificate that key needs has more of the feed to go through.
+        if !self.register_restore_key(budget).await? {
+            return Ok(self.begins_again());
+        }
         // A renewed certificate is taken before the kept effect goes again: the effect may
         // wait on it, refused for the expired one (`403 cert_expired`). So is one another
         // device took, which the feed showed only as a stub.
@@ -993,12 +999,9 @@ impl App {
         self.order.end_walk();
         let kept = self.kept_things().await?;
         self.order.settle_told(&self.state, &self.protocols, &kept);
-        let Some((listing, pages)) = self.list_before_feed(budget).await? else {
-            return Ok(ReceiveReport {
-                stopped: true,
-                cursor: self.cursor(),
-                ..ReceiveReport::default()
-            });
+        let (listing, pages) = match self.list_before_feed(budget).await? {
+            ControlFlow::Continue(listed) => listed,
+            ControlFlow::Break(report) => return Ok(report),
         };
         let waits_for_key = listing == Listing::WaitsForKey;
         let unfinished = matches!(listing, Listing::Unfinished { .. });
@@ -1097,23 +1100,22 @@ impl App {
                 .order
                 .begin_walk(&self.state, &self.protocols, progress.after, &kept);
             progress.rewind(start);
-            let mut feed_pages = 0u32;
+            let mut walked = false;
             loop {
-                // At most FEED_PAGES_PER_READ pages, and none past the call's time budget
-                // once one is read: the next read goes on from here.
-                if feed_pages >= FEED_PAGES_PER_READ || (feed_pages > 0 && self.spent(budget)) {
+                // Past the read's pages or its time, the next read goes on from here.
+                if !self.may_read_page(budget) {
                     self.feed_goes_on(&progress).await?;
                     report.more = true;
                     break FeedEnd::Incomplete;
                 }
-                feed_pages += 1;
                 let generation = self.state.cursor.generation;
-                let first = feed_pages == 1 && progress.after == self.state.cursor.seq;
-                let kept = if feed_pages == 1 {
-                    self.take_page(progress.after).await?
-                } else {
+                let first = !walked && progress.after == self.state.cursor.seq;
+                let kept = if walked {
                     None
+                } else {
+                    self.take_page(progress.after).await?
                 };
+                walked = true;
                 report.page_kept = kept.is_some();
                 let (page, source, mut checked) = match kept {
                     Some(KeptPage {
@@ -1336,11 +1338,12 @@ impl App {
         Ok(report)
     }
 
-    /// None when the app is no longer current. Keep the unspent pages for the walk.
+    /// The listing, with its unspent pages for the walk, or the report of a read that ends
+    /// before its feed: the app is no longer current, or the next read begins again.
     async fn list_before_feed(
         &mut self,
         budget: &super::CallBudget,
-    ) -> Result<Option<(Listing, u32)>, AppError> {
+    ) -> Result<ControlFlow<ReceiveReport, (Listing, u32)>, AppError> {
         // The listing precedes even the calls and entries already stored. A later gap
         // draws on the same page budget (Dispatch spec 8.2, wire 7.4.4).
         let mut pages = LISTING_PAGES_PER_READ;
@@ -1351,10 +1354,23 @@ impl App {
             // A prerequisite can hold the feed even while another protocol's listing is
             // ready. Fetch the key parts once here, then try the listing again: acquiring
             // its key never depends on handing over an item past that prerequisite.
-            self.fetch_key_parts().await?;
+            let unknown_parts = self.fetch_key_parts().await?;
             listing = self
                 .list_collections_if_due(&mut pages, Some(budget))
                 .await?;
+            // The key may be in parts made for a renewal the feed shows only after what waits
+            // for this listing. Once it is taken, the read begins again: what comes before the
+            // listing depends on the certificate too, such as the deny list gap owed when it
+            // adds `lists.read` (Dispatch spec 8.3).
+            if listing == Listing::WaitsForKey || listing.one_waits() {
+                match Box::pin(self.take_listed_cert_to_list(unknown_parts, budget)).await? {
+                    Look::NotThere => {}
+                    Look::Taken | Look::More => {
+                        return Ok(ControlFlow::Break(self.begins_again()));
+                    }
+                    Look::NotCurrent => return Ok(ControlFlow::Break(self.not_current_report())),
+                }
+            }
         }
         // The feed waits for the listing, and the listing for the app's own record, which
         // doesn't verify: that is gone on over here, since no read would reach the feed's end
@@ -1366,10 +1382,7 @@ impl App {
             }
         ) {
             if !Box::pin(self.go_on_from_held_record()).await? {
-                if let Some(stop) = self.not_current_here() {
-                    self.events.push_once(stop);
-                }
-                return Ok(None);
+                return Ok(ControlFlow::Break(self.not_current_report()));
             }
             if self.deliver_pending_record().await? {
                 listing = self
@@ -1377,7 +1390,24 @@ impl App {
                     .await?;
             }
         }
-        Ok(Some((listing, pages)))
+        Ok(ControlFlow::Continue((listing, pages)))
+    }
+
+    /// The report of a read that ends before its feed for the next one to begin again.
+    fn begins_again(&self) -> ReceiveReport {
+        ReceiveReport {
+            more: true,
+            cursor: self.cursor(),
+            ..ReceiveReport::default()
+        }
+    }
+
+    /// The report of a read that ends before its feed, the app no longer current.
+    fn not_current_report(&mut self) -> ReceiveReport {
+        if let Some(stop) = self.not_current_here() {
+            self.events.push_once(stop);
+        }
+        self.stopped_report()
     }
 
     /// None means this read has already listed. Unlike the initial listing we retry
@@ -1427,6 +1457,63 @@ impl App {
         Ok(())
     }
 
+    /// Check a page read after `after` against the chain, with `verify`, and what earlier pages
+    /// showed, before anything of it is used: a page of the walk ([`ChainView::feed_page`]) or
+    /// of a look ahead of it ([`ChainView::look_page`]).
+    pub(super) async fn check_page<T>(
+        &mut self,
+        page: &FeedPage,
+        after: u64,
+        verify: impl FnOnce(&mut ChainView, bool) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let multi = self.state.device.multi_device;
+        let Some(chain) = self.state.chain.as_mut() else {
+            return Err(Refusal::NotNow("the app isn't registered".into()).into());
+        };
+        let checked = match verify(chain, multi) {
+            Ok(checked) => checked,
+            Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
+            Err(error) => return Err(error),
+        };
+        // Two signed pages that contradict each other at a `seq` tell two histories: a
+        // rollback or fork. Nothing of the page is kept but its service time, as of every
+        // verified answer: the cursor and the observation stay as they were, the chain view
+        // is read again from the store at the next call, and the alarm stops the app until
+        // the user resolves it (Dispatch spec 10.1, wire 7.4.4).
+        if let Some(seq) = self.contradicted_observation(page) {
+            return Err(self
+                .raise(Alarm::Rollback {
+                    reason: format!(
+                        "Dispatch wire 7.4.4: a page contradicts the entry an earlier page showed at seq {seq}"
+                    ),
+                })
+                .await);
+        }
+        if page.scanned_through < after || (page.more && page.scanned_through == after) {
+            return Err(AppError::InvalidData(
+                "Dispatch wire 7.4.4: a page that doesn't move past the position asked".into(),
+            ));
+        }
+        Ok(checked)
+    }
+
+    /// Check a chain item against its stub.
+    pub(super) async fn check_chain_item(
+        &mut self,
+        item: &ChainItem,
+        envelope: &ChainEnvelope,
+    ) -> Result<(), AppError> {
+        let bytes = item.item.doc_bytes()?;
+        if let Err(error) = Verifier::check_item(envelope, item.item_type, &bytes) {
+            return Err(self
+                .raise(Alarm::Rollback {
+                    reason: error.to_string(),
+                })
+                .await);
+        }
+        Ok(())
+    }
+
     /// Process a page after any preceding listing. A freeze, unresolved gap or pause
     /// returns `None`. A walk stopped before an item reports `PageEnd::StoppedBefore`.
     ///
@@ -1455,38 +1542,14 @@ impl App {
         budget: Option<&super::CallBudget>,
         attempt: &mut FeedAttempt,
     ) -> Result<Option<PageEnd>, AppError> {
-        let multi = self.state.device.multi_device;
-        let Some(chain) = self.state.chain.as_mut() else {
-            return Err(Refusal::NotNow("the app isn't registered".into()).into());
-        };
-        let checked = match checks.take() {
-            Some(checked) => checked,
-            None => match chain.feed_page(page, progress.after, multi) {
-                Ok(checked) => checked,
-                Err(AppError::Alarm(alarm)) => return Err(self.raise(alarm).await),
-                Err(error) => return Err(error),
-            },
-        };
-        // Two signed pages that contradict each other at a `seq` tell two histories: a
-        // rollback or fork. Nothing of the page is kept but its service time, as of every
-        // verified answer: the cursor and the observation stay as they were, the chain view
-        // is read again from the store at the next call, and the alarm stops the app until
-        // the user resolves it (Dispatch spec 10.1, wire 7.4.4).
-        if let Some(seq) = self.contradicted_observation(page) {
-            return Err(self
-                .raise(Alarm::Rollback {
-                    reason: format!(
-                        "Dispatch wire 7.4.4: a page contradicts the entry an earlier page showed at seq {seq}"
-                    ),
-                })
-                .await);
-        }
         let start = progress.after;
-        if page.scanned_through < start || (page.more && page.scanned_through == start) {
-            return Err(AppError::InvalidData(
-                "Dispatch wire 7.4.4: a page that doesn't move past the position asked".into(),
-            ));
-        }
+        let kept = checks.take();
+        let checked = self
+            .check_page(page, start, |chain, multi| match kept {
+                Some(checked) => Ok(checked),
+                None => chain.feed_page(page, start, multi),
+            })
+            .await?;
         // Held entries lie after the cursor, so each read meets each again before any later
         // item, and blocks the cursor there if it is still held; later pages of the read
         // carry the block on.
@@ -4757,14 +4820,7 @@ impl App {
         read: &mut Read,
         directory_answer: &mut Option<bool>,
     ) -> Result<Step, AppError> {
-        let bytes = item.item.doc_bytes()?;
-        if let Err(error) = Verifier::check_item(envelope, item.item_type, &bytes) {
-            return Err(self
-                .raise(Alarm::Rollback {
-                    reason: error.to_string(),
-                })
-                .await);
-        }
+        self.check_chain_item(item, envelope).await?;
         let identity = self.state.meta.identity;
         let me = self.state.meta.app_id;
         match item.item_type {
@@ -5070,6 +5126,9 @@ impl App {
             version: doc.version(),
         });
         if Self::own_unlisted_in(&doc, &me) {
+            // It gets no key of the epoch that began with its removal, and the service would
+            // refuse the request (Dispatch spec 12.2).
+            read.epoch_rose = false;
             self.events.push_once(AppEvent::Removed);
             self.read_short = true;
             return Ok(Step::Stop);

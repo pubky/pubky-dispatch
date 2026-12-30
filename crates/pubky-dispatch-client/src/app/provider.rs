@@ -2331,8 +2331,9 @@ impl App {
             .map(|(n, _)| n)
             .collect();
         // `gone` and its duty events go with the copy, in its commit: a copy that fails
-        // leaves them.
-        self.take_own_copy_with(doc, None, None, |tx| {
+        // leaves them. The keys of a later data epoch are left to the reads that follow: a
+        // fetch that failed here would lose the event, which nothing tells a second time.
+        self.commit_own_copy(doc, None, false, |tx| {
             tx.delete(keys::GONE)?;
             for n in gone_duties {
                 tx.delete(&key::duty(n))?;

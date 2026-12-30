@@ -183,7 +183,7 @@ pub use send::{
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use pubky_dispatch_core::chain::{SignedHead, TransitionProof};
 use pubky_dispatch_core::enc::zbase32_encode;
@@ -291,6 +291,8 @@ pub(crate) struct CallBudget {
     calls: Option<WaitingCalls>,
     /// Whether one did, so that something was left for it.
     gave_way: AtomicBool,
+    /// The feed pages asked for ([`App::may_read_page`]).
+    feed_pages: AtomicU32,
 }
 
 impl CallBudget {
@@ -1012,9 +1014,13 @@ pub struct App {
     /// [`keys::KEY_REQUEST_RETRY_MS`]). In memory only.
     bundle_asked_ms: Option<u64>,
     /// When a read last looked in the directory for a renewal the own `identity.json` lists
-    /// and the app holds no `cert.put` for, without finding it, device clock
-    /// ([`App::take_renewal_listed_elsewhere`]). In memory only.
+    /// and the app holds no `cert.put` for, without finding it, or for a newer `identity.json`
+    /// while a listing waits for a key, device clock ([`App::take_renewal_listed_elsewhere`],
+    /// [`App::take_listed_cert_to_list`]). In memory only.
     renewal_looked_ms: Option<u64>,
+    /// When a waiting listing last looked for the listed certificate in the feed without taking
+    /// it, device clock ([`App::take_listed_cert_to_list`]). In memory only.
+    renewal_sought_ms: Option<u64>,
     /// Where a wait for the feed starts, as the last read left it ([`App::feed_wait`]). In
     /// memory only: a restart waits from the cursor.
     next_wait: wait::NextWait,
@@ -1169,6 +1175,7 @@ impl App {
             published_check: None,
             bundle_asked_ms: None,
             renewal_looked_ms: None,
+            renewal_sought_ms: None,
             next_wait: wait::NextWait::Cursor,
             read_done_ms: None,
             peer_rereads: HashMap::new(),
@@ -3398,12 +3405,24 @@ impl App {
             budget_ms: self.config.call_budget_ms,
             calls: None,
             gave_way: AtomicBool::new(false),
+            feed_pages: AtomicU32::new(0),
         }
     }
 
     /// Whether `budget` is spent now.
     pub(crate) fn spent(&self, budget: &CallBudget) -> bool {
         budget.spent(self.now())
+    }
+
+    /// Whether the call may ask for one more feed page, counted here: at most
+    /// [`FEED_PAGES_PER_READ`], and none past its time once it asked for one.
+    fn may_read_page(&self, budget: &CallBudget) -> bool {
+        let asked = budget.feed_pages.load(Ordering::Relaxed);
+        if asked >= FEED_PAGES_PER_READ || (asked > 0 && self.spent(budget)) {
+            return false;
+        }
+        budget.feed_pages.store(asked + 1, Ordering::Relaxed);
+        true
     }
 
     /// Take before the first await or fallible call of a step that changes memory first.
