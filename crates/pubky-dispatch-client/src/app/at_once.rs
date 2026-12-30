@@ -1,9 +1,10 @@
-//! Reads of the own Dispatch made at the same time (Dispatch wire 7.4.6, 7.4.9).
+//! Requests to the own Dispatch made at the same time: reads (Dispatch wire 7.4.6, 7.4.9), and
+//! batches that write entries of the admission lists (Dispatch wire 6.4).
 //!
 //! Each request goes through a client of its own, so what one answer shows of the service
-//! doesn't take the place of what another showed. While they are under way the app keeps only the
-//! service times of the answers that came. Once all of them have ended, the answers are taken one
-//! after the other, each through every check of a read made alone.
+//! doesn't take the place of what another showed. The answers are taken one after the other, each
+//! through every check of a request made alone: those to batches as they come, those to reads once
+//! all of them have ended. Until then the app keeps only the service times of a read's answer.
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -13,15 +14,17 @@ use std::task::Poll;
 use futures_util::future::maybe_done;
 use pubky_dispatch_core::scopes::Permission;
 
+use super::batch::New;
 use super::records::RecordAsked;
-use super::{App, AppError, FeedPosition, RecordRead, RecordTarget};
+use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget, Refusal};
 use crate::client::answers::AllowList;
-use crate::client::{DispatchClient, Together};
+use crate::client::{DispatchClient, Submitted, Together};
 
-/// One of the requests, with the client it goes through.
-type Asked<'a> = (
+/// One of the requests under way: its place among them, the client it goes through, and itself.
+type Asked<'a, T> = (
+    usize,
     &'a DispatchClient,
-    Pin<&'a mut (dyn Future<Output = ()> + Send)>,
+    Pin<&'a mut (dyn Future<Output = T> + Send + 'a)>,
 );
 
 impl App {
@@ -82,15 +85,15 @@ impl App {
                 .iter()
                 .map(|one| Box::pin(maybe_done(one.client.record_with_head(&one.key))))
                 .collect();
-            let mut all: Vec<Asked<'_>> = Vec::with_capacity(targets.len() + 1);
+            let mut all: Vec<Asked<'_, ()>> = Vec::with_capacity(targets.len() + 1);
             if let (Some(client), Some(read)) = (lists_client, &mut list) {
-                all.push((client, read.as_mut()));
+                all.push((targets.len(), client, read.as_mut()));
             }
-            for (one, read) in asked.iter().zip(&mut records) {
-                all.push((&one.client, read.as_mut()));
+            for (place, (one, read)) in asked.iter().zip(&mut records).enumerate() {
+                all.push((place, &one.client, read.as_mut()));
             }
             let ahead_of_the_store = self.guard_step();
-            self.end_all(&mut all).await;
+            while self.next_ended(&mut all).await.is_some() {}
             drop(all);
             ahead_of_the_store.done();
             if let Some(alarm) = self.alarm().cloned() {
@@ -121,7 +124,149 @@ impl App {
         .await
     }
 
-    /// Make the requests of `all` until each has ended or an answer stopped the app.
+    /// Submit several batches that only put and delete entries of the admission lists
+    /// ([`pubky_dispatch_core::ops::OpKind::AllowPut`],
+    /// [`pubky_dispatch_core::ops::OpKind::AllowDelete`]), at the same time, for a change of more
+    /// entries than one batch holds. Each batch applies whole or not at all, and one that is
+    /// refused changes nothing in the others.
+    ///
+    /// Batches kept from earlier calls go first, as before [`App::submit_batch`], and none of these
+    /// is sent while one is left. All of them are saved before the first is sent, in the order
+    /// given. The Dispatch may apply them in any order, and one kept without an answer goes again
+    /// after others of the call were applied, so an entry is written once in the call.
+    ///
+    /// Returns each batch's own result, in the order given: what [`App::submit_batch`] would answer
+    /// for it. One without an answer is [`AppError::Kept`] and goes again by itself, after those
+    /// before it. The call returns once every request has ended. An alarm ends them all, and so
+    /// does a store that fails to settle an answer: the batches whose answers weren't taken by then
+    /// stay kept.
+    ///
+    /// Each answer is settled, in a commit of its own, as it comes. So a call dropped before it
+    /// returns leaves kept only the batches that had no answer yet.
+    ///
+    /// [`OpBatch::may_wait`] counts where each batch has it.
+    ///
+    /// # Errors
+    ///
+    /// With nothing of the call saved or sent: [`super::Refusal::Usage`] for an empty batch, one of
+    /// more than 8 entries, an entry written twice, or a batch that holds anything else, such as a
+    /// condition, a local write, a protocol or a deadline; and what refuses any write before it is
+    /// saved, such as [`AppError::Ahead`] or a stopped app.
+    pub async fn submit_at_once(
+        &mut self,
+        batches: Vec<OpBatch>,
+    ) -> Result<Vec<Result<Submitted, AppError>>, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            self.may_write_own()?;
+            Self::check_at_once(&batches)?;
+            self.refuse_before_upload().await?;
+            if batches.is_empty() {
+                return Ok(Vec::new());
+            }
+            let waits = batches.iter().all(OpBatch::waits);
+            let behind = self.kept_go_first(waits).await?;
+            // The answer to one of those may have changed what the app may write.
+            self.may_write_own()?;
+            let (new, tx) = self.stage_new(batches).await?;
+            // From this commit on, a failure says of each batch whether it is kept: a commit
+            // answered `StoreError::Unknown` may have kept them too.
+            let sent = match (self.commit(tx).await, behind) {
+                (Ok(()), None) => self.send_at_once(&new).await,
+                (Ok(()), Some(error)) | (Err(error), _) => Err(error),
+            };
+            let error = match sent {
+                Ok(answers) => return Ok(answers),
+                Err(error) => error,
+            };
+            let mut answers = Vec::with_capacity(new.len());
+            for one in &new {
+                answers.push(Err(self.kept_or_dropped(one.id, error.clone()).await));
+            }
+            Ok(answers)
+        })
+        .await
+    }
+
+    /// Send the kept batches `new` at the same time, each for the first time, and settle each answer
+    /// as it comes, before the next is looked at. An error says that none was sent, also where they
+    /// are marked as sent by then: those are kept as batches that may have been.
+    async fn send_at_once(
+        &mut self,
+        new: &[New],
+    ) -> Result<Vec<Result<Submitted, AppError>>, AppError> {
+        // New writes run to their end, with the requests that go before their own.
+        let _to_its_end = self.client.to_its_end();
+        self.check_own_key().await?;
+        let unsent: Vec<_> = new.iter().map(|one| (&one.id, &one.pending)).collect();
+        let stamped = self.stamp_first_sends(&unsent).await?;
+        let highest = self.held_service_time().map_or(0, |held| held.highest_ms);
+        let together = Arc::new(Together::new(highest));
+        let mut asked = Vec::with_capacity(new.len());
+        for one in new {
+            let key = self.before_submit(&one.signed).await?;
+            asked.push((self.client_beside(&together)?, key));
+        }
+        let mut calls: Vec<_> = new
+            .iter()
+            .zip(&asked)
+            .map(|(one, (client, key))| Box::pin(client.submit_before(&one.signed, key, None)))
+            .collect();
+        let mut under_way: Vec<Asked<'_, _>> = Vec::with_capacity(new.len());
+        for (place, ((client, _), call)) in asked.iter().zip(&mut calls).enumerate() {
+            under_way.push((place, client, call.as_mut()));
+        }
+        // For a batch whose answer isn't taken, until it is known why.
+        let not_taken = |_| Err(AppError::Refused(Refusal::Stopped));
+        let mut results: Vec<_> = new.iter().map(not_taken).collect();
+        let mut failed = None;
+        while let Some((place, answer)) = self.next_ended(&mut under_way).await {
+            let (one, (client, _)) = (&new[place], &asked[place]);
+            let settled = match self.next_answer_of(client).await {
+                Ok(()) => {
+                    let answer = self.take_submitted(&one.signed, answer).await;
+                    let (unsent, pending) = (Some(&one.pending), &stamped[place]);
+                    self.settle_answer(&one.id, unsent, pending, &one.signed, false, answer)
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            // The store failed, in a read or in the commit: after a failed commit what this answer
+            // told of the chain is lost with the state that is loaded again, and the next answer
+            // couldn't be held against it. So the call ends as if it was dropped here, and the
+            // batches left go again in their order, one by one.
+            failed = settled
+                .as_ref()
+                .err()
+                .filter(|error| matches!(error, AppError::Store(_)) || self.needs_reload())
+                .cloned();
+            results[place] = settled;
+            if failed.is_some() {
+                break;
+            }
+        }
+        let ended_by = match self.alarm().cloned() {
+            Some(alarm) => Some(self.raise(alarm).await),
+            None => failed,
+        };
+        if let Some(why) = ended_by {
+            for result in &mut results {
+                if matches!(result, Err(AppError::Refused(Refusal::Stopped))) {
+                    *result = Err(why.clone());
+                }
+            }
+        }
+        for (one, result) in new.iter().zip(&mut results) {
+            if let Err(error) = result {
+                *error = self.kept_or_dropped(one.id, error.clone()).await;
+            }
+        }
+        Ok(results)
+    }
+
+    /// Wait for the next of the requests `under_way` to end, and take it out: its place, and what it
+    /// came to. `None` once none is left or an answer stopped the app, which ends the others.
     ///
     /// Each starts at its first poll, so over a network all are under way before any ends. All of
     /// them are polled at every wake, as one task: the reads give way by one waker
@@ -129,22 +274,27 @@ impl App {
     /// before anything else is polled, also where its request goes on with another try. So a call
     /// dropped meanwhile loses none, the next one stores them, and once one of them stopped the app
     /// no other request goes out.
-    async fn end_all(&mut self, all: &mut [Asked<'_>]) {
+    async fn next_ended<T>(&mut self, under_way: &mut Vec<Asked<'_, T>>) -> Option<(usize, T)> {
         poll_fn(|cx| {
-            let mut under_way = false;
-            for (client, read) in all.iter_mut() {
-                under_way |= read.as_mut().poll(cx).is_pending();
+            let mut at = 0;
+            while self.alarm().is_none() {
+                let Some((place, client, request)) = under_way.get_mut(at) else {
+                    return match under_way.is_empty() {
+                        true => Poll::Ready(None),
+                        false => Poll::Pending,
+                    };
+                };
+                let answer = request.as_mut().poll(cx).map(|answer| (*place, answer));
                 self.note_times_beside(client);
-                if self.alarm().is_some() {
-                    return Poll::Ready(());
+                if answer.is_ready() {
+                    under_way.remove(at);
+                    return answer.map(Some);
                 }
+                at += 1;
             }
-            match under_way {
-                true => Poll::Pending,
-                false => Poll::Ready(()),
-            }
+            Poll::Ready(None)
         })
-        .await;
+        .await
     }
 
     /// A client for one of several requests made at the same time to the own Dispatch, which share
