@@ -187,7 +187,7 @@ impl InviteCode {
 }
 
 impl App {
-    async fn need(&mut self, permission: Permission) -> Result<(), AppError> {
+    pub(super) async fn need(&mut self, permission: Permission) -> Result<(), AppError> {
         self.reload_if_needed().await?;
         if self.state.cert.has_permission(permission) {
             Ok(())
@@ -462,8 +462,19 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.need(Permission::ListsRead).await?;
-            let result = self.client.observed_allow().await;
-            let list = self.take(result).await?;
+            let answer = self.client.observed_allow().await;
+            self.take_allow_list(answer).await
+        })
+        .await
+    }
+
+    /// Take `answer`, the Dispatch's to `GET /allow` ([`Self::allow_list_with_head`]).
+    pub(super) async fn take_allow_list(
+        &mut self,
+        answer: Result<ObservedAllowList, ClientError>,
+    ) -> Result<(AllowList, Option<FeedPosition>), AppError> {
+        Box::pin(async move {
+            let list = self.take(answer).await?;
             self.own_lists = None;
             // A gap owed already has its lists read by the read that tells it.
             let gap_owed = self.reader().exists(DENY_GAP).await?;
@@ -691,13 +702,18 @@ impl App {
     ///
     /// # Errors
     ///
-    /// `403 not_admitted` where the identity takes no connect requests; `429` when its list
-    /// is full; a failed call.
+    /// [`Refusal::Usage`] for the app's own identity; `403 not_admitted` where the identity
+    /// takes no connect requests; `429` when its list is full; a failed call.
     pub async fn ask_to_connect(&mut self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         Box::pin(async move {
             let _reads = self.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
+            if *pubky == self.state.meta.identity {
+                return Err(
+                    Refusal::Usage("the app's own identity needs no invitation".into()).into(),
+                );
+            }
             self.check_own_key().await?;
             let mut delivered = false;
             loop {

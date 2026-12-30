@@ -59,7 +59,8 @@ impl WaitingCalls {
         self.0.calls.load(Ordering::Acquire) > 0
     }
 
-    /// Ends once a call waits. Only one of these waits at a time: that of the app's one call.
+    /// Ends once a call waits. Only one task waits here at a time, that of the app's one call: it
+    /// polls the requests it makes at the same time with one waker.
     pub(crate) async fn called(&self) {
         poll_fn(|cx| {
             // Registered first, so a call added after the look wakes this.

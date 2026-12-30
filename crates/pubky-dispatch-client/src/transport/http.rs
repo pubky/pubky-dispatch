@@ -13,6 +13,8 @@
 
 #[path = "http_first_send.rs"]
 mod first_send;
+#[path = "http_own.rs"]
+mod own;
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::Arc;
@@ -22,6 +24,7 @@ use pubky_dispatch_core::net::{UrlUse, check_addresses, check_url};
 use reqwest::header::{HeaderName, HeaderValue};
 use tokio::sync::Semaphore;
 
+use self::own::Own;
 use super::{BoxFuture, Header, Request, Response, TimeoutClass, Transport, TransportError};
 use crate::app::TURN_MS;
 
@@ -73,6 +76,9 @@ impl Default for HttpConfig {
         }
     }
 }
+
+/// How often a request is sent again ([`can_repeat`]).
+const REPEATS: usize = 2;
 
 /// An address that the resolver refused, named in the error it returns.
 #[derive(Debug)]
@@ -134,9 +140,18 @@ fn public(
 }
 
 /// The HTTPS transport.
+///
+/// It asks the own Dispatch over HTTP/2 where the server offers that, and other people's over
+/// HTTP/1.1. The vendor's push relay is asked as the own Dispatch is
+/// ([`HttpPushRelay`](crate::app::HttpPushRelay)): at worst, one that doesn't answer costs the own
+/// Dispatch a new connection.
+///
+/// A request whose HTTP/2 stream the server refused is sent again, and a `GET` also after the
+/// server ended the connection without an error: at most twice, all within the request's one
+/// timeout. No other request is sent a second time by itself.
 pub struct HttpTransport {
     /// For the own Dispatch.
-    client: reqwest::Client,
+    own: Own,
     /// For other people's ([`peers_builder`]).
     peers: reqwest::Client,
     first_send_tls: Arc<tokio_rustls::rustls::ClientConfig>,
@@ -194,15 +209,21 @@ fn builder(config: &HttpConfig) -> reqwest::ClientBuilder {
         .use_rustls_tls()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        // `send_with_repeats` does this. reqwest's own would also repeat a write that the server may
+        // have read, and after a repeat that can't connect the error would say that nothing was
+        // sent.
+        .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_millis(config.connect_timeout_ms))
         .tcp_nodelay(true)
 }
 
 /// The client for other people's servers, of which there may be hundreds in a short time. A phone
 /// may give an app only 256 files, so a connection to one of them closes once it wasn't used for
-/// as long as a turn there lasts.
+/// as long as a turn there lasts. Over HTTP/1.1 a request given up closes its own at once.
 fn peers_builder(config: &HttpConfig) -> reqwest::ClientBuilder {
-    builder(config).pool_idle_timeout(Duration::from_millis(TURN_MS))
+    builder(config)
+        .http1_only()
+        .pool_idle_timeout(Duration::from_millis(TURN_MS))
 }
 
 fn built(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, TransportError> {
@@ -224,11 +245,12 @@ impl HttpTransport {
     ///
     /// [`TransportError::Other`] if the HTTP client can't be built.
     pub fn new(config: HttpConfig) -> Result<Self, TransportError> {
-        let client = built(
-            builder(&config)
+        let settings = config.clone();
+        let own = Own::new(move || {
+            builder(&settings)
                 .https_only(true)
-                .dns_resolver(Arc::new(PublicOnly)),
-        )?;
+                .dns_resolver(Arc::new(PublicOnly))
+        })?;
         let peers = built(
             peers_builder(&config)
                 .https_only(true)
@@ -237,7 +259,7 @@ impl HttpTransport {
                 ))))),
         )?;
         Ok(Self {
-            client,
+            own,
             peers,
             origin_use: Some(UrlUse::DispatchOrigin {
                 extra_ports: config.extra_ports.clone(),
@@ -262,8 +284,9 @@ impl HttpTransport {
     pub fn without_address_checks_for_loopback_tests(
         config: HttpConfig,
     ) -> Result<Self, TransportError> {
+        let settings = config.clone();
         Ok(Self {
-            client: built(builder(&config))?,
+            own: Own::new(move || builder(&settings))?,
             peers: built(peers_builder(&config))?,
             origin_use: None,
             max_response_bytes: config.max_response_bytes,
@@ -322,7 +345,8 @@ impl HttpTransport {
             .await
             .map_err(|_| TransportError::Timeout)?;
         }
-        let response = call.send().await.map_err(map_error)?;
+        let native = call.build().map_err(map_error)?;
+        let response = send_with_repeats(client, native, timeout).await?;
         self.read_response(response, &request.method, &request.path_and_query)
             .await
     }
@@ -357,6 +381,59 @@ impl HttpTransport {
             body,
         })
     }
+}
+
+/// Sends `request`, and again where that is safe ([`can_repeat`]). All within `timeout`.
+async fn send_with_repeats(
+    client: &reqwest::Client,
+    mut request: reqwest::Request,
+    timeout: Duration,
+) -> Result<reqwest::Response, TransportError> {
+    let begun = std::time::Instant::now();
+    let mut repeats = 0;
+    loop {
+        *request.timeout_mut() = Some(timeout.saturating_sub(begun.elapsed()));
+        let again = request.try_clone();
+        let error = match client.execute(request).await {
+            Ok(response) => return Ok(response),
+            Err(error) => error,
+        };
+        match again {
+            Some(again) if repeats < REPEATS && can_repeat(&error, again.method()) => {
+                request = again
+            }
+            _ => {
+                return Err(match map_error(error) {
+                    // It was sent before, whatever the server said it did with it.
+                    TransportError::Connect(why) | TransportError::Refused(why) if repeats > 0 => {
+                        TransportError::Other(why)
+                    }
+                    error => error,
+                });
+            }
+        }
+        repeats += 1;
+    }
+}
+
+/// Whether a request that failed with `error` can be sent again. After an HTTP/2 server refused the
+/// request's own stream, any can: the server did nothing with it (RFC 9113, 8.7). After it ended the
+/// connection without an error, as it does after a number of requests or when it is reloaded, only a
+/// `GET` can: hyper reports that end also for a request that the server read before it.
+fn can_repeat(error: &reqwest::Error, method: &reqwest::Method) -> bool {
+    let mut source = std::error::Error::source(error);
+    while let Some(current) = source {
+        if let Some(error) = current.downcast_ref::<h2::Error>() {
+            let reason = error.reason();
+            return error.is_remote()
+                && ((error.is_reset() && reason == Some(h2::Reason::REFUSED_STREAM))
+                    || (error.is_go_away()
+                        && reason == Some(h2::Reason::NO_ERROR)
+                        && method == reqwest::Method::GET));
+        }
+        source = current.source();
+    }
+    false
 }
 
 /// The one conversion of an answer's HTTP header map into the transport's headers (Dispatch
@@ -452,11 +529,16 @@ impl Transport for HttpTransport {
         request: Request,
         first: &'a super::FirstSend,
     ) -> BoxFuture<'a, Result<Response, TransportError>> {
-        Box::pin(self.call(&self.client, request, Some(first)))
+        Box::pin(async move { self.call(&self.own.now(), request, Some(first)).await })
     }
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        Box::pin(self.call(&self.client, request, None))
+        Box::pin(async move {
+            let asked = self.own.ask(request.timeout);
+            let answer = self.call(&asked.client, request, None).await;
+            asked.ended(&answer);
+            answer
+        })
     }
 
     fn send_to_another(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
@@ -1139,3 +1221,7 @@ mod tests {
 #[cfg(test)]
 #[path = "http_first_send_tests.rs"]
 mod first_send_tests;
+
+#[cfg(test)]
+#[path = "http_own_tests.rs"]
+mod own_tests;

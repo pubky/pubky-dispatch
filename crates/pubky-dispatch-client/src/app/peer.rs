@@ -45,6 +45,7 @@ use pubky_dispatch_core::ops::Position;
 use pubky_dispatch_core::records::IdentityDoc;
 
 use super::admission::observations::verified_row;
+use super::chain::PageCheck;
 use super::directory::{AskedDirectory, DispatchAnswer, HomeserverCopy};
 use super::events::ParkReason;
 use super::feed::{ReadCoverage, SENDER_REREAD_MS};
@@ -400,22 +401,43 @@ pub(super) struct PeerRequests {
     walk_judges: bool,
     /// The waits for the feed handed out ([`super::FeedWait`]).
     waits: Mutex<Vec<Weak<WaitEnd>>>,
-    /// The one page of the last read, when a sender is awaited.
+    /// What the last read left of its page, for the next one.
     pub(super) page: Option<KeptPage>,
 }
 
-/// The page of the feed that left an entry waiting for its sender. The next read judges it
-/// again in place of a new request, once the sender's document came.
+/// A page of the feed that the next read takes in place of a new request: the only page of a
+/// read that left an entry waiting for its sender, which is judged again once the sender's
+/// document came, or the rest of a page that a read stopped inside, which goes on. In memory
+/// alone.
 pub(super) struct KeptPage {
-    page: FeedPage,
+    pub(super) page: FeedPage,
+    pub(super) source: PageSource,
+    /// What the checks of the whole page found when it came, for the rest of one; `None` for a
+    /// page to judge again.
+    pub(super) rest: Option<PageCheck>,
+    /// Where the walk goes on.
+    after: u64,
     /// The cursor after it.
     cursor: Position,
     /// The number of its read ([`App::reads_begun`]).
     read: u64,
-    /// The service time it brought.
-    time: Option<ServiceTimeSample>,
     /// What that read covered, noted once the next begins.
     coverage: Option<Arc<ReadCoverage>>,
+}
+
+/// What a page of the feed was asked for under, noted before any of its items: one of them may
+/// change it. An item that moves the generation the app follows changes the document with it.
+pub(super) struct PageSource {
+    /// The version of the own `identity.json`.
+    identity: u64,
+    /// The hash of the certificate, which decides what the page shows.
+    cert: [u8; 32],
+    /// The answers so far whose head contradicts an earlier one ([`OwnReads::contradictions`]).
+    ///
+    /// [`OwnReads::contradictions`]: crate::client::own::OwnReads::contradictions
+    contradictions: u64,
+    /// The service time the page brought.
+    pub(super) time: Option<ServiceTimeSample>,
 }
 
 /// What a read of a counterparty's `identity.json` brought.
@@ -657,6 +679,12 @@ impl PeerRequests {
         self.page = None;
     }
 
+    /// The rest of a page no longer counts (Dispatch wire 7.4.4): the app made a listing, or
+    /// what it would judge the rest by is gone.
+    pub(super) fn forget_rest(&mut self) {
+        self.page.take_if(|page| page.rest.is_some());
+    }
+
     /// Whether the next read judges an entry by a copy that came since the last.
     pub(super) fn to_judge(&self) -> bool {
         self.to_judge
@@ -891,45 +919,128 @@ where
 impl App {
     /// Keep the only page the read under way got, if a sender is awaited: what lies past the
     /// cursor, as a new request would show it now.
-    pub(super) fn keep_page(&mut self, mut page: FeedPage) {
+    pub(super) fn keep_page(&mut self, page: FeedPage, source: PageSource) {
         if self.peer_requests.awaited.is_empty() {
             return;
         }
-        let cursor = self.cursor();
-        page.items.retain(|item| item.seq() > cursor.seq);
+        self.keep_past(page, source, None, self.cursor().seq);
+    }
+
+    /// What a page asked for now is asked for under, its service time aside.
+    pub(super) fn page_source(&self) -> PageSource {
+        PageSource {
+            identity: self.state.own_doc.version(),
+            cert: self.state.cert.hash(),
+            contradictions: self.contradictions(),
+            time: None,
+        }
+    }
+
+    fn contradictions(&self) -> u64 {
+        let reads = self.client.own_reads.as_ref();
+        reads.map_or(0, |reads| reads.contradictions())
+    }
+
+    /// Keep what the read under way leaves of the page it stops inside, past the position
+    /// `after`, with what the checks of the page found. The feed isn't read to its end with it,
+    /// whatever the page said (Dispatch wire 7.4.4).
+    pub(super) fn keep_rest(
+        &mut self,
+        mut page: FeedPage,
+        source: PageSource,
+        checked: PageCheck,
+        after: u64,
+    ) {
+        page.more = true;
+        // The gap was told, and what it owes noted, when the page came.
+        let checked = PageCheck {
+            gap: None,
+            ..checked
+        };
+        self.keep_past(page, source, Some(checked), after);
+    }
+
+    fn keep_past(
+        &mut self,
+        mut page: FeedPage,
+        source: PageSource,
+        rest: Option<PageCheck>,
+        after: u64,
+    ) {
+        page.items.retain(|item| item.seq() > after);
         self.peer_requests.page = Some(KeptPage {
             page,
-            cursor,
+            source,
+            rest,
+            after,
+            cursor: self.cursor(),
             read: self.reads_begun,
-            time: self.time_fresh_at.clone(),
             coverage: None,
         });
     }
 
-    /// The page the read before this one kept, for this read alone: if a copy came to judge an
-    /// entry by, the page's service time still counts as fresh, and neither the cursor nor the
-    /// service's head the app knows moved since. The page brings that time with it, as old as
-    /// it is ([`App::fresh_service_time`]), and what that read covered. A restore, until
-    /// the feed was read to its end after a cursor move (Dispatch wire 7.4.4), and an app whose
-    /// devices share its cursor always ask.
-    pub(super) fn take_page(&mut self) -> Option<FeedPage> {
-        let kept = self.peer_requests.page.take()?;
-        let chain = self.state.chain.as_ref()?;
-        let usable = self.peer_requests.answers_count()
-            && self.is_fresh(kept.time.as_ref())
+    /// The page the read before this one kept, for this read alone, whose walk goes on after
+    /// `after`: if the walk and the cursor stand where that read left them and the page's
+    /// service time still counts as fresh. The page brings that time with it, as old as it is
+    /// ([`App::fresh_service_time`]), and what that read covered.
+    ///
+    /// - **A page to judge again:** only if a copy came to judge an entry by, and the service's
+    ///   head the app knows didn't move since.
+    /// - **The rest of a page:** only under the own `identity.json` and certificate the page was
+    ///   asked for under, and with no listing owed. One made since dropped it
+    ///   ([`PeerRequests::forget_rest`]). The app's own writes since don't count against it: a
+    ///   write between two items of one page doesn't either, and each item is judged against
+    ///   what the app holds by then. An honest one lies past the page. After an own-write
+    ///   proof for a position the page covers or a head there it showed no item for, the app
+    ///   asks: the checks of the new page tell a rollback before anything more is handled
+    ///   (Dispatch wire 7.4.4).
+    /// - **Either:** only while no answer to any request of the app since, a refusal or one
+    ///   beside the feed too, carried a head older than the newest one seen, or a later one
+    ///   where the page showed no chain item.
+    ///
+    /// A restore, until its check of the held cursor is settled and the feed was read to its
+    /// end after a cursor move (Dispatch wire 7.4.4), and an app whose devices share its cursor
+    /// always ask. A page to judge again isn't taken by a restored app at all.
+    pub(super) async fn take_page(&mut self, after: u64) -> Result<Option<KeptPage>, AppError> {
+        let Some(kept) = self.peer_requests.page.take() else {
+            return Ok(None);
+        };
+        let Some(chain) = self.state.chain.as_ref() else {
+            return Ok(None);
+        };
+        let check = self.state.restore_cursor;
+        let stands = match &kept.rest {
+            None => {
+                self.peer_requests.answers_count()
+                    && chain.newest == Some(kept.page.head)
+                    && check.is_none()
+            }
+            Some(_) => {
+                kept.source.identity == self.state.own_doc.version()
+                    && kept.source.cert == self.state.cert.hash()
+                    && !chain.may_contradict(kept.page.scanned_through)
+                    && check.is_none_or(|check| check.verdict.is_some())
+                    && !self.listing_owed().await?
+            }
+        };
+        let usable = stands
+            && kept.source.contradictions == self.contradictions()
+            && self.is_fresh(kept.source.time.as_ref())
             && kept.read.wrapping_add(1) == self.reads_begun
+            && kept.after == after
             && kept.cursor == self.cursor()
-            && chain.newest == Some(kept.page.head)
             && chain.restore.is_none()
-            && self.state.restore_cursor.is_none()
             && !self.state.restore_page_owed
             && !self.state.device.multi_device;
         if !usable {
-            return None;
+            return Ok(None);
         }
-        self.time_fresh_at = self.time_fresh_at.take().or(kept.time);
-        self.last_collection_read = kept.coverage;
-        Some(kept.page)
+        self.time_fresh_at = self
+            .time_fresh_at
+            .take()
+            .or_else(|| kept.source.time.clone());
+        self.last_collection_read.clone_from(&kept.coverage);
+        Ok(Some(kept))
     }
 
     /// The request for `asked` of `pubky` under way, with when it was made: now for one that
@@ -1307,7 +1418,8 @@ impl App {
             .collect();
         requests.awaited.retain(|pubky, _| senders.contains(pubky));
         requests.forget_ended(now);
-        if requests.awaited.is_empty() && !requests.to_judge {
+        let judged = requests.awaited.is_empty() && !requests.to_judge;
+        if judged && requests.page.as_ref().is_some_and(|p| p.rest.is_none()) {
             requests.forget_page();
         }
     }

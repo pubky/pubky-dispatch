@@ -114,7 +114,7 @@ impl DispatchClient {
         let (value, what) = read::body(&checked.body, "a write answer")?;
         let o = Obj::of(&value, what)?;
         let head = o.head("head")?;
-        verify_head(&head, key, &self.account())?;
+        self.answer_head(&head, key)?;
         let docs = o.required_each("proofs", read::doc)?;
         if docs.len() > 1 {
             return Err(proof_error("one proof for one item written"));
@@ -459,7 +459,7 @@ impl DispatchClient {
             checked.server_time_ms,
             key,
         )?;
-        verify_head(&page.head, &key, &self.account())?;
+        self.answer_head(&page.head, &key)?;
         if let Some(checkpoint) = &page.checkpoint {
             verify_head(checkpoint, &key, &self.account())?;
         }
@@ -1002,7 +1002,7 @@ impl DispatchClient {
                 "Dispatch wire 10.5: an activation answer doesn't read".into(),
             )
         })?;
-        verify_head(&answer.head, &self.key()?, &self.account())?;
+        self.answer_head(&answer.head, &self.key()?)?;
         Ok(answer)
     }
 
@@ -1059,7 +1059,7 @@ impl DispatchClient {
         answer.head = match o.opt_head("head")? {
             None => None,
             Some(head) => {
-                verify_head(&head, &self.key()?, &self.account())?;
+                self.answer_head(&head, &self.key()?)?;
                 Some(head)
             }
         };

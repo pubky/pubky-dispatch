@@ -7,7 +7,10 @@ use super::state::{Meta, Reader};
 use super::{App, AppState, PeekReport};
 use crate::client::answers::FeedQuery;
 use crate::client::own::{Decision, OwnReads};
-use crate::client::{CheckedResponse, DispatchClient, OwnAnswer, SentRequest, check_response};
+use crate::client::{
+    Absence, CallError, CheckedResponse, DispatchClient, OwnAnswer, SentRequest,
+    check_response_with_head,
+};
 use crate::error::ClientError;
 use crate::transport::{Header, Request, Response, TimeoutClass};
 use pubky_dispatch_core::ops::Position;
@@ -65,8 +68,8 @@ impl DisplayRead {
         }
     }
 
-    fn checked(&self, response: &Response) -> Result<CheckedResponse, ClientError> {
-        check_response(
+    fn checked(&self, response: &Response) -> Result<CheckedResponse, CallError> {
+        check_response_with_head(
             &self.meta.service_key,
             &self.meta.identity,
             &SentRequest::of(&self.request()),
@@ -181,6 +184,19 @@ impl App {
         Ok(read)
     }
 
+    /// Check the answer to `read`, and note its head as one of the app's own requests.
+    fn display_answer(
+        &self,
+        read: &DisplayRead,
+        response: &Response,
+    ) -> Result<CheckedResponse, CallError> {
+        let checked = read.checked(response);
+        if let Some(reads) = &self.client.own_reads {
+            reads.note_answer_head(&checked);
+        }
+        checked
+    }
+
     /// Check a returned page for display without changing the app. The host can show a
     /// generic notification on a failed read or for the unread remainder of this page.
     ///
@@ -197,7 +213,9 @@ impl App {
         let response = receipt.response.as_ref().ok_or_else(|| {
             Refusal::NotNow("the display read could not reach the service".into())
         })?;
-        let checked = read.checked(response)?;
+        let checked = self
+            .display_answer(read, response)
+            .map_err(ClientError::from)?;
         let page = self.client.feed_page(&checked)?;
         let (mut cursor, chain) = self.preview_cursor_and_chain().await?;
         let mut chain = chain.ok_or_else(super::corrupt)?;
@@ -232,14 +250,14 @@ impl App {
             return Ok(false);
         };
         let generation = read.meta.generation;
-        let answer = receipt
-            .response
-            .as_ref()
-            .and_then(|response| {
-                OwnAnswer::from_response(read.checked(response).as_ref(), response)
-            })
-            .unwrap_or(OwnAnswer::Unavailable);
-        let mut next = self.health_after(answer, receipt.received_at_ms).await?;
+        let answer = receipt.response.as_ref().and_then(|response| {
+            let checked = self.display_answer(read, response);
+            OwnAnswer::from_response(checked.as_ref().map_err(|failure| &failure.error), response)
+        });
+        let answer = answer.unwrap_or(OwnAnswer::Unavailable);
+        let mut next = self
+            .health_after(answer, &mut Absence::default(), receipt.received_at_ms)
+            .await?;
         let reads = OwnReads::new(generation, next.notice);
         reads.observe(1, answer, receipt.received_at_ms);
         let mut alarm = None;

@@ -15,6 +15,7 @@ use serde_json::json;
 use super::protocol_api::{BOB_ORIGIN, Pair, config};
 use super::shared_flows::{ItemsProtocol, ids, items, value};
 use super::*;
+use crate::app::batch::PENDING_PREFIX;
 use crate::app::{
     Alarm, AppError, AppEvent, ClaimFetch, ClaimOp, Collection, DOC_CACHE_MS, DeferCustody,
     Delivery, DispatchCopy, FeedPosition, HomeserverCopy, Initiator, LocalView, MAX_CLAIM_READS,
@@ -812,6 +813,247 @@ async fn test_kept_id_key_blocks_another_submission_until_its_owner_removes_it()
         .unwrap();
     app.submit_batch(batch().local(remove)).await.unwrap();
     assert!(app.protocol_get("sample", &key).await.unwrap().is_none());
+}
+
+/// Eight local keys, for a batch that does eight things tracked apart.
+fn eight_keys() -> Vec<Vec<u8>> {
+    (0..8).map(|n| format!("part/{n}").into_bytes()).collect()
+}
+
+/// `batch`, with its ID kept at each of `keys`.
+fn kept_at(batch: OpBatch, keys: &[Vec<u8>]) -> OpBatch {
+    keys.iter()
+        .fold(batch, |batch, key| batch.keep_id_at(key.clone()))
+}
+
+/// Eight writes whose ID is kept at `keys`, which the applied batch removes.
+fn eight_writes(keys: &[Vec<u8>]) -> OpBatch {
+    let batch = (0..8).fold(OpBatch::for_protocol("sample"), |batch, n| {
+        batch.op(OpKind::DenyPut { pubky: [n + 1; 32] })
+    });
+    let remove = |key: &Vec<u8>| LocalWrite::Delete { key: key.clone() };
+    kept_at(batch, keys).locals(keys.iter().map(remove))
+}
+
+/// The value each of `keys` holds.
+async fn held_at(app: &App, keys: &[Vec<u8>]) -> Vec<Option<Vec<u8>>> {
+    let mut held = Vec::new();
+    for key in keys {
+        held.push(app.protocol_get("sample", key).await.unwrap());
+    }
+    held
+}
+
+/// How many batches the app keeps.
+async fn batches_kept(app: &App) -> usize {
+    app.reader().scan_raw(PENDING_PREFIX).await.unwrap().len()
+}
+
+#[tokio::test]
+async fn test_kept_id_keys_crash_at_each_commit_leaves_all_or_none() {
+    let keys = eight_keys();
+    for stop_after in [false, true] {
+        let (mut marked, mut finished) = (false, false);
+        for n in 1..=50 {
+            let w = World::new();
+            let protocol = ReadsProtocol::new(Mode::Settle);
+            let inner = Arc::new(MemoryStore::new()) as Arc<dyn StateStore>;
+            let id = join_on(&w, protocol.clone(), "wallet", Arc::clone(&inner))
+                .await
+                .app_id();
+            let fault = Arc::new(FaultStore::new(
+                Arc::clone(&inner),
+                if stop_after {
+                    StoreFault::StopAfter(n)
+                } else {
+                    StoreFault::StopBefore(n)
+                },
+            ));
+            let store = Arc::clone(&fault) as Arc<dyn StateStore>;
+            let first = match App::load(w.env_on(store), protocol.clone(), config(), id).await {
+                Ok(mut app) => app.submit_batch(eight_writes(&keys)).await.map(drop),
+                Err(error) => Err(error),
+            };
+            if !fault.stopped() {
+                first.unwrap();
+                finished = true;
+                break;
+            }
+            assert!(first.is_err());
+            let mut app = App::load(w.env_on(inner), protocol, config(), id)
+                .await
+                .unwrap();
+            let held = held_at(&app, &keys).await;
+            assert!(
+                held.iter().all(|one| *one == held[0]),
+                "commit {n} ({stop_after}) leaves some of the markers"
+            );
+            assert_eq!(
+                batches_kept(&app).await,
+                usize::from(held[0].is_some()),
+                "commit {n} ({stop_after}) parts the batch from its markers"
+            );
+            let Some(batch) = &held[0] else { continue };
+            marked = true;
+            let batch: [u8; 16] = batch.as_slice().try_into().unwrap();
+            app.send_kept_batches().await.unwrap();
+            assert!(matches!(
+                app.kept_batch(batch).await.unwrap(),
+                Some(crate::app::KeptBatchStatus::Applied { .. })
+            ));
+            assert_eq!(held_at(&app, &keys).await, vec![None; 8]);
+        }
+        assert!(marked, "no stop left a kept batch ({stop_after})");
+        assert!(finished, "every commit was reached ({stop_after})");
+    }
+}
+
+#[tokio::test]
+async fn test_kept_id_keys_one_in_use_refuses_the_batch_and_saves_none() {
+    let w = World::new();
+    let mut app = join(&w, ReadsProtocol::new(Mode::Settle), "wallet").await;
+    let keys = eight_keys();
+    app.protocol_commit("sample", &[local("part/5")])
+        .await
+        .unwrap();
+    let applied = w.dispatch.applied().len();
+    assert!(matches!(
+        app.submit_batch(eight_writes(&keys)).await,
+        Err(AppError::Refused(Refusal::NotNow(_)))
+    ));
+    let mut untouched = vec![None; 8];
+    untouched[5] = Some(b"1".to_vec());
+    assert_eq!(held_at(&app, &keys).await, untouched);
+    assert_eq!(batches_kept(&app).await, 0);
+    assert_eq!(w.dispatch.applied().len(), applied);
+
+    // Vacant again, but named twice.
+    let remove = LocalWrite::Delete {
+        key: keys[5].clone(),
+    };
+    app.protocol_commit("sample", &[remove]).await.unwrap();
+    let twice = eight_writes(&keys).keep_id_at(keys[2].clone());
+    assert!(matches!(
+        app.submit_batch(twice).await,
+        Err(AppError::Refused(Refusal::Usage(_)))
+    ));
+    assert_eq!(held_at(&app, &keys).await, vec![None; 8]);
+    assert_eq!(batches_kept(&app).await, 0);
+    assert_eq!(w.dispatch.applied().len(), applied);
+
+    app.submit_batch(eight_writes(&keys)).await.unwrap();
+    assert_eq!(w.dispatch.applied().len(), applied + 8);
+}
+
+#[tokio::test]
+async fn test_kept_id_keys_unanswered_batch_holds_all_until_it_applies() {
+    let w = World::new();
+    let mut app = join(&w, ReadsProtocol::new(Mode::Settle), "wallet").await;
+    let keys = eight_keys();
+    w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    let Err(AppError::Kept { batch_id, .. }) = app.submit_batch(eight_writes(&keys)).await else {
+        panic!("a batch without an answer stays kept")
+    };
+    assert_eq!(held_at(&app, &keys).await, vec![Some(batch_id.to_vec()); 8]);
+    // Another batch can't take over a single one of them meanwhile.
+    let one = kept_at(
+        OpBatch::for_protocol("sample").op(OpKind::DenyPut { pubky: [9; 32] }),
+        &keys[7..],
+    );
+    assert!(app.submit_batch(one.may_wait()).await.is_err());
+    assert_eq!(batches_kept(&app).await, 1);
+    app.send_kept_batches().await.unwrap();
+    assert!(matches!(
+        app.kept_batch(batch_id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+    assert_eq!(held_at(&app, &keys).await, vec![None; 8]);
+}
+
+#[tokio::test]
+async fn test_kept_id_keys_all_count_toward_the_local_bytes() {
+    let w = World::new();
+    let mut app = join(&w, ReadsProtocol::new(Mode::Settle), "wallet").await;
+    let keys = eight_keys();
+    let batch = |bytes| {
+        let batch = OpBatch::for_protocol("sample")
+            .op(OpKind::DenyPut { pubky: [9; 32] })
+            .local(LocalWrite::Put {
+                key: b"payload".to_vec(),
+                value: vec![1; bytes],
+            });
+        kept_at(batch, &keys)
+    };
+    // Eight qualified marker keys with their IDs, and nine writes' overhead.
+    let room = crate::app::MAX_STEP_LOCAL_BYTES
+        - 9 * crate::app::LOCAL_WRITE_OVERHEAD_BYTES
+        - 8 * (b"sample/part/0".len() + 16)
+        - b"payload".len();
+    assert!(matches!(
+        app.submit_batch(batch(room + 1)).await,
+        Err(AppError::Refused(Refusal::Usage(_)))
+    ));
+    assert_eq!(held_at(&app, &keys).await, vec![None; 8]);
+    app.submit_batch(batch(room)).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_kept_id_keys_stale_epoch_replaces_all_of_them() {
+    let w = World::new();
+    let mut app = join(&w, ReadsProtocol::new(Mode::Settle), "wallet").await;
+    let keys = eight_keys();
+    let entry = app
+        .record_op(&inbox(), Some(&value(&["a"])), vec![])
+        .await
+        .unwrap();
+    let record = app.record_key(&inbox()).unwrap();
+    raise_epoch(&w, &app);
+    let batch = kept_at(OpBatch::for_protocol("sample").entry(entry), &keys);
+    app.submit_batch(batch).await.unwrap();
+    assert_eq!(sealed_epoch(&w, &record), Some(2));
+    let held = held_at(&app, &keys).await;
+    let id: [u8; 16] = held[0].clone().unwrap().try_into().unwrap();
+    assert_eq!(held, vec![Some(id.to_vec()); 8]);
+    assert!(matches!(
+        app.kept_batch(id).await.unwrap(),
+        Some(crate::app::KeptBatchStatus::Applied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn test_kept_id_keys_that_differ_are_not_sealed_again() {
+    for other in [Some(vec![7; 16]), None] {
+        let w = World::new();
+        let mut app = join(&w, ReadsProtocol::new(Mode::Settle), "wallet").await;
+        let keys = eight_keys();
+        let entry = app
+            .record_op(&inbox(), Some(&value(&["a"])), vec![])
+            .await
+            .unwrap();
+        let record = app.record_key(&inbox()).unwrap();
+        raise_epoch(&w, &app);
+        let batch = kept_at(OpBatch::for_protocol("sample").entry(entry), &keys);
+        let stale = app.submit_new(batch.clone()).await.unwrap_err();
+        assert_eq!(stale.code(), Some(ErrorCode::StaleEpoch));
+        let mut held = held_at(&app, &keys).await;
+        assert!(held[0].is_some() && held.iter().all(|one| *one == held[0]));
+
+        // One marker no longer names the refused try: it isn't this batch's to replace.
+        let key = keys[6].clone();
+        let change = match other.clone() {
+            Some(value) => LocalWrite::Put { key, value },
+            None => LocalWrite::Delete { key },
+        };
+        app.protocol_commit("sample", &[change]).await.unwrap();
+        held[6] = other;
+        let refused = app.submit_resealed(batch, stale).await.unwrap_err();
+        assert_eq!(refused.code(), Some(ErrorCode::StaleEpoch));
+        assert_eq!(held_at(&app, &keys).await, held);
+        assert_eq!(batches_kept(&app).await, 0);
+        assert!(w.dispatch.record(&record).is_none());
+    }
 }
 
 #[tokio::test]
