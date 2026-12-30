@@ -54,7 +54,6 @@ use super::{Signer, gate};
 use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
 use crate::key::{BackupView, IdentityKeyring};
-use crate::protocol::Protocols;
 use crate::state::{
     self, BackedUp, DeliverStep, Flow, Newest, RenewBatch, Revoking, Service, SignerState, TakenAt,
 };
@@ -541,7 +540,7 @@ impl Rotation {
 /// A correction sends no keys, so only its document is checked (Dispatch spec 3.2, 3.5, 12.2,
 /// 12.3, wire 7.4.12).
 fn confirm_rotation(
-    protocols: &Protocols,
+    left_out: &[[u8; 16]],
     state: &SignerState,
     backup: &BackupView,
     successor: &IdentityDoc,
@@ -714,22 +713,22 @@ fn confirm_rotation(
             {
                 return Err(Refusal::FlowInProgress.into());
             }
-            // The rotation leaves it out by the same rule. Where the records show a part of the
-            // epoch for it, or it joined, its part is required whatever the rule says now: the
-            // rotation may have given it before the certificate expired.
-            let given = batches
-                .iter()
-                .flat_map(|batch| &batch.parts)
-                .chain(&state.bundle_parts)
-                .chain(&backup.bundle_parts)
-                .any(|part| part.app_id == listed.app_id && part.last_epoch >= epoch);
-            let cert = backup.certs.iter().find(|c| c.hash() == listed.cert);
-            let left_out = super::renewal::no_part(protocols, cert, status, answer.server_time);
-            if !given && left_out.is_some() {
-                continue;
-            }
         } else if status.record_cert != Some(listed.cert) {
             return Err(Refusal::FlowInProgress.into());
+        }
+        // The rotation gave it no part on purpose, as one whose certificate had expired. Where
+        // the records show a part of the epoch for it all the same, as one stored by a rotation
+        // given up before, that part is required.
+        let given = batches
+            .iter()
+            .flat_map(|batch| &batch.parts)
+            .chain(&state.bundle_parts)
+            .chain(&backup.bundle_parts)
+            .any(|part| {
+                part.app_id == listed.app_id && part.cert == listed.cert && part.last_epoch >= epoch
+            });
+        if !given && left_out.contains(&listed.app_id) {
+            continue;
         }
         let (held, mut parts) =
             super::renewal::listed_bundle_ranges(&state.bundle_parts, listed, status);
@@ -1014,6 +1013,7 @@ impl Signer {
             doc,
             batches,
             sent,
+            left_out,
         } = flow
         else {
             return Err(Refusal::FlowInProgress.into());
@@ -1098,8 +1098,7 @@ impl Signer {
             if newest.prev != view.prev || !epoch_kept {
                 return Err(Refusal::FlowInProgress.into());
             }
-            let protocols = &self.env.protocols;
-            confirm_rotation(protocols, state, &view, &successor, batches, *sent, &answer)?;
+            confirm_rotation(left_out, state, &view, &successor, batches, *sent, &answer)?;
         }
         let (_, verified) = self
             .check_restore(&view, answer.identity.as_ref(), Some(&local), None)

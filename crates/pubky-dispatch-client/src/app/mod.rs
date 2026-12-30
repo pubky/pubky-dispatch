@@ -175,10 +175,10 @@ pub use records::{
 };
 pub use send::{
     AppendDecision, Delivery, DeliveryOrigin, DeliveryView, MAX_APPEND_RECORDS,
-    MAX_CARRIED_OUTBOX_BYTES, OutboxDelivery, OutboxReport, OutgoingMessage, QueuedMessage,
-    ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage, UNDELIVERABLE_MAX_MS,
-    UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, UNDELIVERABLE_TRIES,
-    UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
+    MAX_CARRIED_OUTBOX_BYTES, OutboxDelivery, OutboxReport, OutgoingMessage, OwedMessage,
+    QueuedMessage, ReplyGrantOnRelease, SENT_RETENTION_MS, SentMessage, SignedMessage,
+    UNDELIVERABLE_MAX_MS, UNDELIVERABLE_MS, UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS,
+    UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};

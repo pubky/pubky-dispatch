@@ -828,6 +828,22 @@ pub struct QueuedMessage {
     pub may_send: bool,
 }
 
+/// A message whose delivery is owed, by what it is addressed as ([`App::owed_messages`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct OwedMessage {
+    /// The message's identifier, as the per-message hold and withdrawal calls use it.
+    pub msg_id: String,
+    /// The recipient identity.
+    pub to: [u8; 32],
+    /// The authenticated message kind.
+    pub kind: String,
+}
+
+/// A message the app owes the delivery of, and the earliest retained batch that will
+/// materialize it; none if it is in the outbox.
+type Owed = (OutboxItem, Option<[u8; 16]>);
+
 impl QueuedMessage {
     /// Whether a host message hold, restore hold, recipient hold or protocol hold prevents
     /// delivery now.
@@ -1872,8 +1888,16 @@ impl App {
     /// Check every message in the outbox or queued by a kept batch, its sent copy
     /// included, for a call about all the app still has to send.
     async fn check_queued(&self) -> Result<(), AppError> {
+        let copies = queued_copies(&self.reader(), &self.state.meta, &self.state.cert).await?;
+        self.check_sent_copies(copies).await
+    }
+
+    /// Check the sent copy of each message of `copies` against them.
+    async fn check_sent_copies(
+        &self,
+        mut copies: BTreeMap<String, DeliveryCopy>,
+    ) -> Result<(), AppError> {
         let (reader, meta, cert) = (self.reader(), &self.state.meta, &self.state.cert);
-        let mut copies = queued_copies(&reader, meta, cert).await?;
         for msg_id in copies.keys().cloned().collect::<Vec<_>>() {
             if let Some(sent) = reader.get::<SentStored>(&sent_key(&msg_id)).await? {
                 check_sent_copy(msg_id, &sent, meta, cert, &mut copies)?;
@@ -2387,32 +2411,10 @@ impl App {
     /// [`Refusal::Usage`] for an unregistered protocol; [`Refusal::NotNow`] while a failed
     /// commit requires reload; a store failure or inconsistent retained copies.
     pub async fn queued_messages(&self, protocol: &str) -> Result<Vec<QueuedMessage>, AppError> {
-        self.check_registered(protocol)?;
-        self.require_loaded()?;
-        self.check_queued().await?;
-        let reader = self.reader();
-        let mut outbox = reader.scan::<OutboxItem>(OUT_PREFIX).await?;
-        outbox.sort_by(|a, b| (a.1.queued_ms, &a.0).cmp(&(b.1.queued_ms, &b.0)));
-        let mut owed: Vec<_> = outbox
-            .into_iter()
-            .filter(|(_, item)| item.delivery_pending())
-            .map(|(_, item)| (item, None))
-            .collect();
-        let mut listed = BTreeSet::new();
-        for (batch_id, pending) in self.kept_in_order().await? {
-            for item in pending.queued {
-                if kept_message_owed(&reader, &item.msg_id, self.now()).await?
-                    && listed.insert(item.msg_id.clone())
-                {
-                    owed.push((item, Some(batch_id)));
-                }
-            }
-        }
-        let mut result = Vec::new();
+        let (owed, copies) = self.owed(protocol).await?;
+        self.check_sent_copies(copies).await?;
+        let mut result = Vec::with_capacity(owed.len());
         for (item, kept_batch) in owed {
-            if !self.owns_kind(protocol, &item.kind) {
-                continue;
-            }
             let holds = self.delivery_holds(&item).await?;
             let may_send = self.may_send(&item);
             let hash = item.plaintext()?.hash();
@@ -2431,6 +2433,64 @@ impl App {
             });
         }
         Ok(result)
+    }
+
+    /// The messages [`App::queued_messages`] lists, in the same order, each only as what it is
+    /// addressed as: for a caller that looks for the messages to a recipient or of a kind.
+    /// The outbox is read as a whole, with every body, but for a message in it neither its holds
+    /// nor its sent copy is read, and no protocol is asked, so with many of them this costs far
+    /// less. A message that a saved batch holds is still read on its own, as there. The
+    /// per-message calls check a message's sent copy before they act on it.
+    ///
+    /// This reads local state only, as there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`App::queued_messages`], but for a sent copy that doesn't match a message only
+    /// the outbox holds, which this doesn't look for.
+    pub async fn owed_messages(&self, protocol: &str) -> Result<Vec<OwedMessage>, AppError> {
+        let (owed, _) = self.owed(protocol).await?;
+        let message = |(item, _): Owed| OwedMessage {
+            msg_id: item.msg_id,
+            to: item.to,
+            kind: item.kind,
+        };
+        Ok(owed.into_iter().map(message).collect())
+    }
+
+    /// What `protocol` owes the delivery of, in the order of [`App::queued_messages`], and the
+    /// checked copies of everything queued, without their sent copies.
+    async fn owed(
+        &self,
+        protocol: &str,
+    ) -> Result<(Vec<Owed>, BTreeMap<String, DeliveryCopy>), AppError> {
+        self.check_registered(protocol)?;
+        self.require_loaded()?;
+        let (reader, meta, cert) = (self.reader(), &self.state.meta, &self.state.cert);
+        let mut copies = BTreeMap::new();
+        let mut outbox = reader.scan::<OutboxItem>(OUT_PREFIX).await?;
+        for (msg_id, item) in &outbox {
+            check_queued_copy(msg_id.clone(), item, meta, cert, &mut copies)?;
+        }
+        outbox.sort_by(|a, b| (a.1.queued_ms, &a.0).cmp(&(b.1.queued_ms, &b.0)));
+        let mut owed: Vec<_> = outbox
+            .into_iter()
+            .filter(|(_, item)| item.delivery_pending())
+            .map(|(_, item)| (item, None))
+            .collect();
+        let mut listed = BTreeSet::new();
+        for (batch_id, pending) in self.kept_in_order().await? {
+            for item in pending.queued {
+                check_queued_copy(item.msg_id.clone(), &item, meta, cert, &mut copies)?;
+                if kept_message_owed(&reader, &item.msg_id, self.now()).await?
+                    && listed.insert(item.msg_id.clone())
+                {
+                    owed.push((item, Some(batch_id)));
+                }
+            }
+        }
+        owed.retain(|(item, _)| self.owns_kind(protocol, &item.kind));
+        Ok((owed, copies))
     }
 
     /// The kind of the message `msg_id` when the app owes its delivery, checked to be a

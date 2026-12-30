@@ -695,8 +695,9 @@ impl Signer {
                     sent,
                     doc,
                     prev,
+                    left_out,
                 } => {
-                    self.send_renewal(account, &batches, sent, doc, prev)
+                    self.send_renewal(account, &batches, sent, doc, prev, left_out)
                         .await?
                 }
                 Flow::Enroll {

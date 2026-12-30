@@ -16,8 +16,8 @@ use pubky_dispatch_core::keys::{AppKeys, HandoverKey};
 use pubky_dispatch_core::records::{AppRequestStep, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_signer::state::SCHEMA_VERSION;
 use pubky_dispatch_signer::{
-    CertChange, KeyError, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, Signer,
-    SignerError, SignerRecord, SignerStatus, UserConfirmed,
+    CertChange, KeyError, Protocol, Protocols, ReceivingApp, RecordsDiscarded, RecordsFault,
+    Refusal, Signer, SignerError, SignerRecord, SignerStatus, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -1595,6 +1595,15 @@ async fn test_records_restore_removal_whose_backup_revokes_an_app_id_held_apart(
 }
 
 #[tokio::test]
+async fn test_records_restore_removal_with_a_skipped_app_whose_protocol_returned() {
+    // The host registers the missing protocol again before the repair, as the alert asks: the
+    // signed removal still holds no part for the app, joined or not, and is repaired without
+    // one.
+    check_pending_removal(PendingRemoval::SkippedThenOwned).await;
+    check_pending_removal(PendingRemoval::JoinedSkippedThenOwned).await;
+}
+
+#[tokio::test]
 async fn test_records_restore_removal_refuses_a_missing_part_of_an_app_not_joined() {
     // The one app that stays was approved and hasn't joined. The removal's batch holds its part
     // (Dispatch spec 12.2 step 2), so a removal without it isn't the one signed and is refused;
@@ -1646,6 +1655,10 @@ enum PendingRemoval {
     LapsedUnjoined,
     /// As [`Self::UnjoinedSurvivor`], a scope of the app owned by no registered protocol.
     SkippedUnjoined,
+    /// As [`Self::SkippedUnjoined`], the protocol registered again before the repair.
+    SkippedThenOwned,
+    /// As [`Self::SkippedThenOwned`], the app joined before the removal.
+    JoinedSkippedThenOwned,
     /// A departure, the records holding an App ID apart that the backup revokes.
     HeldApart,
 }
@@ -1655,7 +1668,9 @@ async fn check_pending_removal(case: PendingRemoval) {
     const DAY_MS: u64 = 86_400_000;
     let world = World::new();
     let lapsed = case == PendingRemoval::LapsedUnjoined;
-    let skipped = case == PendingRemoval::SkippedUnjoined;
+    let joined = case == PendingRemoval::JoinedSkippedThenOwned;
+    let owned_again = joined || case == PendingRemoval::SkippedThenOwned;
+    let skipped = owned_again || case == PendingRemoval::SkippedUnjoined;
     let store = Arc::new(MemoryStore::new());
     let mut signer = notes_and_chat(&world, store.clone()).await;
     let install = signer.install_id();
@@ -1667,14 +1682,18 @@ async fn check_pending_removal(case: PendingRemoval) {
             None,
             [11; 32],
         );
-        let review = signer.review(&app.request, &app.auth).unwrap();
-        let claim = signer.approve(review).await.unwrap();
-        signer.claim_delivered(&claim.request).await.unwrap();
+        if joined {
+            world.approve(&mut signer, &app).await;
+        } else {
+            let review = signer.review(&app.request, &app.auth).unwrap();
+            let claim = signer.approve(review).await.unwrap();
+            signer.claim_delivered(&claim.request).await.unwrap();
+        }
         Some(app)
     } else {
         None
     };
-    // From here on, and in the repair, no protocol owns `chat`.
+    // From here on no protocol owns `chat`, but in the repair where it's owned again.
     drop(signer);
     let mut signer = Signer::open(world.env(store.clone()), world.keyring())
         .await
@@ -1768,10 +1787,35 @@ async fn check_pending_removal(case: PendingRemoval) {
         flow["Renew"]["batches"] = serde_json::json!([]);
     });
     assert_confirmed_refusal(&world, &store, &no_bundle, Refusal::FlowInProgress.into()).await;
+    if let Some(third) = third.as_ref().filter(|_| owned_again) {
+        // A rotation given up before had stored a part of the epoch for the app left out now,
+        // and the Dispatch lost it.
+        let id = third.keys.app_id_bytes();
+        let given = change(&damaged, b"state", |s| {
+            let part = pubky_dispatch_core::records::StoredPart {
+                app_id: id,
+                first_epoch: candidate.data_epoch(),
+                last_epoch: candidate.data_epoch(),
+                cert: predecessor.listed_cert(&id).unwrap(),
+            };
+            let parts = s["bundle_parts"].as_array_mut().unwrap();
+            parts.push(serde_json::to_value(part).unwrap());
+        });
+        assert_confirmed_refusal(&world, &store, &given, Refusal::FlowInProgress.into()).await;
+    }
     replace(&world, &store, &damaged);
-    let recovered = Box::pin(restore_records(&world, store.clone()))
-        .await
-        .unwrap();
+    let mut protocols: Vec<Arc<dyn Protocol>> = vec![Arc::new(Notes)];
+    if owned_again {
+        protocols.push(Arc::new(Chat));
+    }
+    let env = world.env_with(store.clone(), Protocols::new(protocols).unwrap());
+    let recovered = Box::pin(Signer::restore_over_unusable(
+        env,
+        world.keyring(),
+        discard_confirmed(),
+    ))
+    .await
+    .unwrap();
     assert_eq!(recovered.install_id(), install);
     assert_eq!(recovered.identity_doc().unwrap().unwrap().signed(), &signed);
     assert_eq!(world.dispatch.identity_doc().unwrap().signed(), &signed);
@@ -1945,6 +1989,13 @@ async fn check_interrupted_rotation(cut: RotationCut) {
         };
         world.dispatch.forget_bundle_parts(&lost);
         assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
+        // Also where the record names it as left out.
+        let named = change(&damaged, b"flow", |f| {
+            let left_out = f["Renew"]["left_out"].as_array_mut().unwrap();
+            assert!(left_out.is_empty());
+            left_out.push(lost.into());
+        });
+        assert_confirmed_refusal(&world, &store, &named, Refusal::FlowInProgress.into()).await;
         // The rotation gave the app its part: it's missing also once the certificate expired.
         world.clock.advance_ms(366 * 86_400_000);
         assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
