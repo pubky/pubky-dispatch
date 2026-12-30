@@ -50,8 +50,10 @@ struct Ordered {
     pending: VecDeque<Decision>,
     /// The `seq` and chain hash of the newest head an answer carried.
     newest: Option<(u64, [u8; 32])>,
-    /// See [`OwnReads::heads_back`].
-    heads_back: u64,
+    /// See [`OwnReads::read_through`].
+    read_through: u64,
+    /// See [`OwnReads::contradictions`].
+    contradictions: u64,
 }
 
 impl OwnReads {
@@ -68,7 +70,8 @@ impl OwnReads {
                 rollback: false,
                 pending: VecDeque::new(),
                 newest: None,
-                heads_back: 0,
+                read_through: 0,
+                contradictions: 0,
             }),
         }
     }
@@ -163,18 +166,29 @@ impl OwnReads {
         }
         let mut s = self.state();
         let head = (head.seq, head.chain_hash);
-        match s.newest {
-            Some(newest) if head.0 < newest.0 || (head.0 == newest.0 && head != newest) => {
-                s.heads_back += 1;
-            }
-            _ => s.newest = Some(head),
+        let newest = s.newest.unwrap_or_default();
+        if head.0 < newest.0 || (head.0 == newest.0 && s.newest.is_some_and(|held| held != head)) {
+            s.contradictions += 1;
+            return;
         }
+        if head.0 > newest.0 && head.0 <= s.read_through {
+            s.contradictions += 1;
+        }
+        s.newest = Some(head);
     }
 
-    /// How many answers so far carried a head older than the newest one, or another one at its
-    /// `seq`. No service that kept its chain shows one, except in an answer that was overtaken.
-    pub(crate) fn heads_back(&self) -> u64 {
-        self.state().heads_back
+    /// Note that the feed was read through `seq` by an answer whose head is noted: every chain
+    /// item there is at or before that head.
+    pub(crate) fn read_through(&self, seq: u64) {
+        self.state().read_through = seq;
+    }
+
+    /// How many answers so far carried a head older than the newest one, another one at its
+    /// `seq`, or a later one where the last feed page showed no chain item
+    /// ([`Self::read_through`]). No service that kept its feed shows one, except in an answer that
+    /// was overtaken. Each is counted as its answer comes, whatever becomes of the call.
+    pub(crate) fn contradictions(&self) -> u64 {
+        self.state().contradictions
     }
 
     pub(crate) fn observe(&self, order: u64, answer: OwnAnswer, observed_ms: u64) {
@@ -348,12 +362,9 @@ mod tests {
         assert!(decisions(&reads).is_empty());
     }
 
-    /// A later one counts from the newest seen, also after one that went back.
-    #[test]
-    fn test_own_reads_count_each_head_that_isnt_the_newest_seen_or_a_later_one() {
-        let reads = OwnReads::new(1, None);
-        let mut back = Vec::new();
-        for (seq, chain_hash) in [(5, 0), (5, 0), (7, 0), (6, 0), (7, 0), (7, 1), (8, 1)] {
+    /// What `reads` counted after each of `heads`, by `seq` and chain hash.
+    fn counted<const N: usize>(reads: &OwnReads, heads: [(u64, u8); N]) -> [u64; N] {
+        heads.map(|(seq, chain_hash)| {
             reads.note_head(&SignedHead {
                 chain_version: 1,
                 generation: 1,
@@ -361,8 +372,31 @@ mod tests {
                 chain_hash: [chain_hash; 32],
                 sig: [0; 64],
             });
-            back.push(reads.heads_back());
+            reads.contradictions()
+        })
+    }
+
+    /// A later one counts from the newest seen, also after one that went back.
+    #[test]
+    fn test_own_reads_count_each_head_that_isnt_the_newest_seen_or_a_later_one() {
+        let reads = OwnReads::new(1, None);
+        let heads = [(5, 0), (5, 0), (7, 0), (6, 0), (7, 0), (7, 1), (8, 1)];
+        assert_eq!(counted(&reads, heads), [0, 0, 0, 1, 1, 2, 2]);
+    }
+
+    /// The feed was read through 7 with the head at 5: no chain item is at 6 or 7. Two answers
+    /// under way at the same time show a head there in either order.
+    #[test]
+    fn test_own_reads_count_a_later_head_inside_the_feed_read() {
+        for (heads, contradictions) in [
+            ([(5, 0), (8, 0)], [0, 0]),
+            ([(7, 0), (8, 0)], [1, 1]),
+            ([(8, 0), (7, 0)], [0, 1]),
+        ] {
+            let reads = OwnReads::new(1, None);
+            counted(&reads, [(5, 0)]);
+            reads.read_through(7);
+            assert_eq!(counted(&reads, heads), contradictions, "{heads:?}");
         }
-        assert_eq!(back, [0, 0, 0, 1, 1, 2, 2]);
     }
 }

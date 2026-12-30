@@ -432,10 +432,10 @@ pub(super) struct PageSource {
     identity: u64,
     /// The hash of the certificate, which decides what the page shows.
     cert: [u8; 32],
-    /// The answers so far whose head had gone back ([`OwnReads::heads_back`]).
+    /// The answers so far whose head contradicts an earlier one ([`OwnReads::contradictions`]).
     ///
-    /// [`OwnReads::heads_back`]: crate::client::own::OwnReads::heads_back
-    heads_back: u64,
+    /// [`OwnReads::contradictions`]: crate::client::own::OwnReads::contradictions
+    contradictions: u64,
     /// The service time the page brought.
     pub(super) time: Option<ServiceTimeSample>,
 }
@@ -931,14 +931,14 @@ impl App {
         PageSource {
             identity: self.state.own_doc.version(),
             cert: self.state.cert.hash(),
-            heads_back: self.heads_back(),
+            contradictions: self.contradictions(),
             time: None,
         }
     }
 
-    fn heads_back(&self) -> u64 {
+    fn contradictions(&self) -> u64 {
         let reads = self.client.own_reads.as_ref();
-        reads.map_or(0, |reads| reads.heads_back())
+        reads.map_or(0, |reads| reads.contradictions())
     }
 
     /// Keep what the read under way leaves of the page it stops inside, past the position
@@ -995,7 +995,8 @@ impl App {
     ///   asks: the checks of the new page tell a rollback before anything more is handled
     ///   (Dispatch wire 7.4.4).
     /// - **Either:** only while no answer to any request of the app since, a refusal or one
-    ///   beside the feed too, carried a head older than the newest one seen.
+    ///   beside the feed too, carried a head older than the newest one seen, or a later one
+    ///   where the page showed no chain item.
     ///
     /// A restore, until its check of the held cursor is settled and the feed was read to its
     /// end after a cursor move (Dispatch wire 7.4.4), and an app whose devices share its cursor
@@ -1023,7 +1024,7 @@ impl App {
             }
         };
         let usable = stands
-            && kept.source.heads_back == self.heads_back()
+            && kept.source.contradictions == self.contradictions()
             && self.is_fresh(kept.source.time.as_ref())
             && kept.read.wrapping_add(1) == self.reads_begun
             && kept.after == after

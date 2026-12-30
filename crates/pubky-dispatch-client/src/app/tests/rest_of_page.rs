@@ -417,6 +417,29 @@ async fn test_rest_of_a_page_behind_a_checkpoint_an_answer_contradicts_is_a_roll
     }
 }
 
+/// The service goes back and puts a chain item where the page showed a note. The head of the signed
+/// lists is all the app sees of it, read alone or in a group.
+#[tokio::test]
+async fn test_rest_of_a_page_a_later_head_contradicts_is_a_rollback() {
+    for at_once in [false, true] {
+        let (s, mut app, notes) = stopped(2).await;
+        s.w.dispatch.roll_back_to(notes[0]);
+        s.w.next_doc(|_| {});
+        assert_eq!(s.w.dispatch.lock().tip.seq, notes[1]);
+        if at_once {
+            let (_, lists) = app.read_at_once(&[], true).await.unwrap();
+            lists.unwrap().unwrap();
+        } else {
+            app.allow_list().await.unwrap();
+        }
+        assert!(app.alarm().is_none());
+        let error = app.receive(None).await.unwrap_err();
+        let rollback = matches!(error, AppError::Alarm(Alarm::Rollback { .. }));
+        assert!(rollback, "{at_once}: {error:?}");
+        assert_eq!(handed(&s), notes[..1], "{at_once}");
+    }
+}
+
 #[tokio::test]
 async fn test_rest_of_a_page_with_a_batch_answered_again_is_asked_for_anew() {
     // Two answers to a batch were lost, the second as the first read sent it again, and the
