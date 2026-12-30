@@ -135,13 +135,16 @@ impl Batch {
 }
 
 /// The verified answer of a batch (Dispatch wire 6.4, 6.5): one proof per signed operation, in
-/// order, each bound to its operation, or none for an unchanged batch; and the newest head.
+/// order, each bound to its operation, or none for an unchanged batch; the newest head; and when
+/// the service answered.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Submitted {
     /// The transition proofs, verified with the pinned key and bound to the operations.
     pub proofs: Vec<TransitionProof>,
     /// The newest head, verified with the pinned key.
     pub head: SignedHead,
+    /// The service time of the answer, in Unix milliseconds, verified with it (Dispatch wire 7.1).
+    pub server_time_ms: u64,
 }
 
 impl DispatchClient {
@@ -275,6 +278,11 @@ impl DispatchClient {
         self.answer_head(&head, &key)?;
         let docs = o.required_each("proofs", read::doc)?;
         let proofs = bind_answer(&batch.ops, &docs, proof_key, &self.account())?;
-        Ok(Submitted { proofs, head })
+        let server_time_ms = checked.server_time_ms;
+        Ok(Submitted {
+            proofs,
+            head,
+            server_time_ms,
+        })
     }
 }

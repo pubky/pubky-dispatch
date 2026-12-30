@@ -3,8 +3,9 @@
 //!
 //! Each request goes through a client of its own, so what one answer shows of the service
 //! doesn't take the place of what another showed. While they are under way the app keeps only the
-//! service times of the answers that came. Once all of them have ended, the answers are taken one
-//! after the other, each through every check of a request made alone.
+//! service times of the answers that came, and what an answer to a batch says for good
+//! ([`App::judge_answer`]). Once all of them have ended, the answers are taken one after the other,
+//! each through every check of a request made alone.
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -14,17 +15,24 @@ use std::task::Poll;
 use futures_util::future::maybe_done;
 use pubky_dispatch_core::scopes::Permission;
 
-use super::batch::New;
+use super::batch::{New, is_refused};
 use super::records::RecordAsked;
 use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget};
 use crate::client::answers::AllowList;
-use crate::client::{DispatchClient, Submitted, Together};
+use crate::client::{Batch, CallError, DispatchClient, Submitted, Together};
 
 /// One of the requests, with the client it goes through.
-type Asked<'a> = (
+type Asked<'a, T> = (
     &'a DispatchClient,
-    Pin<&'a mut (dyn Future<Output = ()> + Send)>,
+    Pin<&'a mut (dyn Future<Output = T> + Send + 'a)>,
 );
+
+/// The refusal for good of one of several batches sent at the same time.
+pub(super) struct Refused {
+    /// The bytes refused.
+    body: Vec<u8>,
+    error: AppError,
+}
 
 impl App {
     /// Read each of `targets` ([`App::read_record_fresh_with_head`]) and, with `lists`, the
@@ -84,7 +92,7 @@ impl App {
                 .iter()
                 .map(|one| Box::pin(maybe_done(one.client.record_with_head(&one.key))))
                 .collect();
-            let mut all: Vec<Asked<'_>> = Vec::with_capacity(targets.len() + 1);
+            let mut all: Vec<Asked<'_, ()>> = Vec::with_capacity(targets.len() + 1);
             if let (Some(client), Some(read)) = (lists_client, &mut list) {
                 all.push((client, read.as_mut()));
             }
@@ -92,7 +100,7 @@ impl App {
                 all.push((&one.client, read.as_mut()));
             }
             let ahead_of_the_store = self.guard_step();
-            self.end_all(&mut all).await;
+            self.end_all(&mut all, |_, _, ()| ()).await;
             drop(all);
             ahead_of_the_store.done();
             if let Some(alarm) = self.alarm().cloned() {
@@ -138,6 +146,9 @@ impl App {
     /// for it. One without an answer is [`AppError::Kept`] and goes again by itself, after those
     /// before it. The call returns once every request has ended. An alarm ends them all: the
     /// batches whose answers weren't taken by then stay kept.
+    ///
+    /// A call dropped before it returns leaves the batches it didn't settle kept. A refusal for good
+    /// that came by then ends its batch at the next try, which doesn't send it, while the app lives.
     ///
     /// [`OpBatch::may_wait`] counts where each batch has it.
     ///
@@ -205,28 +216,32 @@ impl App {
         let mut calls: Vec<_> = new
             .iter()
             .zip(&asked)
-            .map(|(one, (client, key))| {
-                Box::pin(maybe_done(client.submit_before(&one.signed, key, None)))
-            })
+            .map(|(one, (client, key))| Box::pin(client.submit_before(&one.signed, key, None)))
             .collect();
-        let mut all: Vec<Asked<'_>> = Vec::with_capacity(new.len());
+        let mut all: Vec<Asked<'_, _>> = Vec::with_capacity(new.len());
         for ((client, _), call) in asked.iter().zip(&mut calls) {
             all.push((client, call.as_mut()));
         }
+        // No batch of an earlier call is kept any more.
+        self.refused_batches.clear();
+        let mut answers: Vec<_> = new.iter().map(|_| None).collect();
         let ahead_of_the_store = self.guard_step();
-        self.end_all(&mut all).await;
+        self.end_all(&mut all, |app, place, answer| {
+            app.judge_answer(&new[place].signed, &asked[place].0, &answer);
+            answers[place] = Some(answer);
+        })
+        .await;
         drop(all);
         ahead_of_the_store.done();
         if let Some(alarm) = self.alarm().cloned() {
             return Err(self.raise(alarm).await);
         }
-        let answers: Vec<_> = calls
-            .iter_mut()
-            .filter_map(|call| call.as_mut().take_output())
-            .collect();
         let mut results = Vec::with_capacity(new.len());
-        for (((one, pending), (client, _)), answer) in
-            new.iter().zip(&stamped).zip(&asked).zip(answers)
+        for (((one, pending), (client, _)), answer) in new
+            .iter()
+            .zip(&stamped)
+            .zip(&asked)
+            .zip(answers.into_iter().flatten())
         {
             let settled = match self.next_answer_of(client).await {
                 Ok(()) => {
@@ -246,7 +261,47 @@ impl App {
         Ok(results)
     }
 
-    /// Make the requests of `all` until each has ended or an answer stopped the app.
+    /// Keep what the `answer` to `batch`, which came through `client`, says for good, before anything
+    /// else is done: a failing store or a dropped call can't lose it then.
+    /// - One that contradicts itself or the chain stops the app (Dispatch spec 10.1).
+    /// - A batch refused for good is over, but its bytes could be applied later, once another batch
+    ///   of the call made room for them ([`App::refused_before`]).
+    fn judge_answer(
+        &mut self,
+        batch: &Batch,
+        client: &DispatchClient,
+        answer: &Result<Submitted, CallError>,
+    ) {
+        let alarm = match answer {
+            Ok(submitted) => {
+                let at = client.last_server_time();
+                self.note_head_at(submitted.head, &submitted.proofs, at)
+                    .err()
+            }
+            Err(failure) => {
+                let error = AppError::from(failure.error.clone());
+                if is_refused(&error) {
+                    let body = batch.body().to_vec();
+                    self.refused_batches.push(Refused { body, error });
+                }
+                Self::contradicts_itself(&failure.error)
+            }
+        };
+        if let Some(alarm) = alarm {
+            self.hold_alarm(&alarm);
+        }
+    }
+
+    /// The refusal for good of `batch` that came in an earlier call, dropped or left without its
+    /// store before it settled it.
+    pub(super) fn refused_before(&self, batch: &Batch) -> Option<AppError> {
+        let mut refused = self.refused_batches.iter();
+        let refused = refused.find(|one| one.body == batch.body());
+        refused.map(|one| one.error.clone())
+    }
+
+    /// Make the requests of `all` until each has ended or an answer stopped the app. `ended` takes
+    /// what each came to, with its place in `all`, before anything else is polled.
     ///
     /// Each starts at its first poll, so over a network all are under way before any ends. All of
     /// them are polled at every wake, as one task: the reads give way by one waker
@@ -254,17 +309,26 @@ impl App {
     /// before anything else is polled, also where its request goes on with another try. So a call
     /// dropped meanwhile loses none, the next one stores them, and once one of them stopped the app
     /// no other request goes out.
-    async fn end_all(&mut self, all: &mut [Asked<'_>]) {
+    async fn end_all<T>(
+        &mut self,
+        all: &mut [Asked<'_, T>],
+        mut ended: impl FnMut(&mut Self, usize, T),
+    ) {
+        let mut under_way = vec![true; all.len()];
         poll_fn(|cx| {
-            let mut under_way = false;
-            for (client, read) in all.iter_mut() {
-                under_way |= read.as_mut().poll(cx).is_pending();
+            let requests = all.iter_mut().zip(&mut under_way).enumerate();
+            for (place, ((client, request), under_way)) in requests.filter(|(_, one)| *one.1) {
+                let answer = request.as_mut().poll(cx);
                 self.note_times_beside(client);
+                if let Poll::Ready(answer) = answer {
+                    *under_way = false;
+                    ended(self, place, answer);
+                }
                 if self.alarm().is_some() {
                     return Poll::Ready(());
                 }
             }
-            match under_way {
+            match under_way.contains(&true) {
                 true => Poll::Pending,
                 false => Poll::Ready(()),
             }

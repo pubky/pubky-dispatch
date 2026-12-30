@@ -112,6 +112,11 @@ pub(crate) fn refuse_lifecycle_ops<'a>(
     Ok(())
 }
 
+/// Whether `error` says that a batch was never applied and never will be ([`RefusalPlace`]).
+pub(super) fn is_refused(error: &AppError) -> bool {
+    refused_at(error) == Some(RefusalPlace::AfterLookup)
+}
+
 /// Whether `error` refuses a batch for good before the service's batch ID lookup, about the
 /// caller or about these bytes ([`RefusalPlace`]).
 fn refused_before_lookup(error: &AppError) -> bool {
@@ -1626,12 +1631,20 @@ impl App {
 
     /// Note a kept batch's send answered `429 rate_limited`, or an unknown code that asks to
     /// try again later (Dispatch wire 7.6): the wait its `retry_after` asks, from now by the
-    /// device clock ([`App::resume_batches_before_feed`]).
+    /// device clock ([`App::resume_batches_before_feed`]). A longer one that lasts stays.
     fn note_kept_wait(&mut self, error: &AppError) {
-        if let Some(wait) = error.asked_wait(self.now()) {
-            let code = error.waited_code().unwrap_or_default().to_owned();
-            self.kept_wait = Some((wait.start, wait.end, code));
+        let now = self.now();
+        let Some(wait) = error.asked_wait(now) else {
+            return;
+        };
+        if let Some((from, until, _)) = &self.kept_wait
+            && *from <= now
+            && wait.end < *until
+        {
+            return;
         }
+        let code = error.waited_code().unwrap_or_default().to_owned();
+        self.kept_wait = Some((wait.start, wait.end, code));
     }
 
     /// Keep the new bytes under the original ID before sending them. A provider
@@ -1774,7 +1787,10 @@ impl App {
                 pending.first_send.is_some() || !super::provider::attempts_in(batch).is_empty();
             let _to_its_end = runs_on.then(|| self.client.to_its_end());
             match &pending.first_send {
-                None => self.submit(batch).await,
+                None => match self.refused_before(batch) {
+                    Some(error) => Err(error),
+                    None => self.submit(batch).await,
+                },
                 Some(first) => self.submit_guarded(id, pending, batch, first).await,
             }
         })

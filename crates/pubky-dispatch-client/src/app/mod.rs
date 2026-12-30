@@ -957,6 +957,9 @@ pub struct App {
     /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
     /// them at its first read.
     kept_wait: Option<(u64, u64, String)>,
+    /// The batches last sent at the same time that were refused for good (`at_once.rs`). In memory
+    /// only: an app just loaded sends again those that weren't settled.
+    refused_batches: Vec<at_once::Refused>,
     /// The end of the wait the answer to a recovery upload asked, device clock: no upload of a
     /// provider loss's steps goes before it. In memory only.
     loss_upload_wait: Option<u64>,
@@ -1165,6 +1168,7 @@ impl App {
             time_fresh_at: None,
             histories: history::Histories::default(),
             kept_wait: None,
+            refused_batches: Vec::new(),
             loss_upload_wait: None,
             published_check: None,
             bundle_asked_ms: None,
@@ -3601,12 +3605,20 @@ impl App {
         }
         match result {
             Ok(value) => Ok(value),
-            Err(ClientError::Chain(error)) => Err(self
-                .raise(Alarm::Rollback {
-                    reason: error.to_string(),
-                })
-                .await),
-            Err(error) => Err(error.into()),
+            Err(error) => Err(match Self::contradicts_itself(&error) {
+                Some(alarm) => self.raise(alarm).await,
+                None => error.into(),
+            }),
+        }
+    }
+
+    /// The alarm for a signed answer that contradicts itself (Dispatch spec 10.1).
+    fn contradicts_itself(error: &ClientError) -> Option<Alarm> {
+        match error {
+            ClientError::Chain(error) => Some(Alarm::Rollback {
+                reason: error.to_string(),
+            }),
+            _ => None,
         }
     }
 
@@ -3783,12 +3795,21 @@ impl App {
         head: pubky_dispatch_core::chain::SignedHead,
         proofs: &[TransitionProof],
     ) -> Result<(), Alarm> {
-        let time = self.client.last_server_time();
+        self.note_head_at(head, proofs, self.client.last_server_time())
+    }
+
+    /// [`App::note_answer_head`] for an answer stamped `at`.
+    fn note_head_at(
+        &mut self,
+        head: SignedHead,
+        proofs: &[TransitionProof],
+        at: Option<u64>,
+    ) -> Result<(), Alarm> {
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(());
         };
         chain
-            .observe_answer(head, proofs, time)
+            .observe_answer(head, proofs, at)
             .map_err(|error| match error {
                 AppError::Alarm(alarm) => alarm,
                 other => Alarm::Rollback {

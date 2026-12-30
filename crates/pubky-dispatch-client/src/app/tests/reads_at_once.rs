@@ -204,6 +204,11 @@ impl Setup {
         });
     }
 
+    /// Do `work` before the request at `place` in the order is answered.
+    pub(super) fn before(&self, place: usize, work: impl FnOnce() + Send + 'static) {
+        *self.arrivals.between.lock().unwrap() = Some((place, Box::new(work)));
+    }
+
     /// Before the request at `place` in the order is answered, set the clock of the Dispatch, which
     /// is the device's, to `now_ms`, also where it goes back.
     pub(super) fn set_clock_before(&self, place: usize, now_ms: u64) {
@@ -213,11 +218,10 @@ impl Setup {
     /// As [`Self::set_clock_before`], with `stamped_ms` as the last time the Dispatch stamped.
     fn set_times_before(&self, place: usize, now_ms: u64, stamped_ms: u64) {
         let (clock, dispatch) = (Arc::clone(&self.w.clock), Arc::clone(&self.w.dispatch));
-        let work = move || {
+        self.before(place, move || {
             clock.set_ms(now_ms);
             dispatch.lock().stamped_ms = stamped_ms;
-        };
-        *self.arrivals.between.lock().unwrap() = Some((place, Box::new(work)));
+        });
     }
 
     /// Start a read of both records and the lists, and drop it once `answered` of them are there.
