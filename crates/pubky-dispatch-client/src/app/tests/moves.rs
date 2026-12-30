@@ -5655,7 +5655,7 @@ async fn test_revoked_app_stops_and_drops_its_push_setting() {
     assert_eq!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
 }
 
-async fn w_load(w: &World, router: &Router) -> App {
+pub(super) async fn w_load(w: &World, router: &Router) -> App {
     App::load(
         router.env(w, Arc::clone(&w.store) as Arc<dyn StateStore>),
         w.protocol.clone(),

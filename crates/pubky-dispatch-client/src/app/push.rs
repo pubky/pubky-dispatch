@@ -26,8 +26,9 @@
 //! current the service drops it, and the app drops its setting.
 //!
 //! Every call goes in turns, with the app free in between and while the relay is asked
-//! ([`App::push_turn`]). A turn makes one step at the service: a look at the app's own entry, or
-//! one write. What the app keeps when a turn starts decides whether the call goes on.
+//! ([`App::push_turn`]). A turn makes one step at the service: one write at most, right after the
+//! look at the app's own entry that it needs. A look counts only in the turn that made it, and what
+//! the app keeps when a turn starts decides whether the call goes on.
 
 use std::sync::Arc;
 
@@ -589,12 +590,11 @@ pub struct PushCall {
     step: Step,
     /// How many starts it made ([`MAX_STARTS`]).
     starts: usize,
-    /// The turn before looked at the app's own entry, for what this one writes.
-    looked: bool,
 }
 
-/// What a [`PushCall`] does next. A step after the first holds the push setting as the call left
-/// it, and goes on only while the app still keeps exactly that.
+/// What a [`PushCall`] does next. The first turn makes the first step whole. So a call held between
+/// two turns always has the push setting as it left it, and goes on only while the app still keeps
+/// exactly that.
 enum Step {
     Begin(Wanted),
     Registering(PushRecord, Registering),
@@ -639,17 +639,13 @@ enum Removing {
 
 impl PushCall {
     fn at(step: Step) -> Self {
-        Self {
-            step,
-            starts: 0,
-            looked: false,
-        }
+        Self { step, starts: 0 }
     }
 
     fn registering(record: PushRecord, at: Registering, starts: usize) -> Self {
         Self {
+            step: Step::Registering(record, at),
             starts,
-            ..Self::at(Step::Registering(record, at))
         }
     }
 
@@ -884,13 +880,15 @@ impl App {
         }
     }
 
-    /// Make the next turn of a push call: at most one step at the app's service, whose answer it
+    /// Make the next turn of a push call: at most one write at the app's service, whose answer it
     /// saves. The relay is asked between two turns ([`PushTurn::Relay`]). So the app's other
     /// calls can go in between, and none waits for the relay.
     ///
-    /// A step is a look at the app's own entry or one write. It is one request, sent once more
-    /// after a `401 stale_timestamp` (Dispatch wire 7.1). Only when the service shows the app no
-    /// entry to look at does the write go in the same turn, for the service's own answer.
+    /// A write that can change the registration's handles goes right after a look at the app's own
+    /// entry, in the same turn: another copy of the app may have taken over since the turn before
+    /// (Dispatch spec 3.6). The look and the write are one request each, sent once more after a
+    /// `401 stale_timestamp` (Dispatch wire 7.1). A look that gets no answer ends the call, so a
+    /// turn waits for a silent service only once.
     ///
     /// ```
     /// use futures_util::lock::Mutex;
@@ -965,25 +963,18 @@ impl App {
             record.handle = Some(handle.clone());
             self.save_push(record).await?;
         }
-        if matches!(call.step, Step::Registering(..) | Step::Removing(..))
-            && self.look_first(&mut call, true).await?
-        {
-            return Ok(PushTurn::Next(call));
+        if matches!(call.step, Step::Registering(..) | Step::Removing(..)) {
+            self.look_first(true).await?;
         }
         let starts = call.starts;
         match call.step {
-            Step::Begin(ref wanted) => {
-                let Some(record) = self.first_setting(wanted, held.as_ref())? else {
+            Step::Begin(wanted) => {
+                let Some(record) = self.first_setting(&wanted, held.as_ref())? else {
                     return Ok(PushTurn::Done(self.push_registration().await?));
                 };
                 // A start that replaces a registration can clear every handle before it answers.
-                if self
-                    .look_first(&mut call, record.replacing.is_some())
-                    .await?
-                {
-                    return Ok(PushTurn::Next(call));
-                }
-                self.start_push(record, 0).await
+                self.look_first(record.replacing.is_some()).await?;
+                self.start_push(record, starts).await
             }
             Step::Registering(mut record, Registering::Started(key)) => {
                 if record.push_key != Some(key) {
@@ -1014,9 +1005,7 @@ impl App {
                 };
                 let here = record.service_key == service;
                 let known = record.known_key().filter(|_| here);
-                if self.look_first(&mut call, known.is_some()).await? {
-                    return Ok(PushTurn::Next(call));
-                }
+                self.look_first(known.is_some()).await?;
                 match known {
                     Some(key) => self.clear_push(record, key).await,
                     None if here => self.learn_push_key(record).await,
@@ -1419,24 +1408,17 @@ impl App {
         Ok(handles)
     }
 
-    /// Look at the app's own entry before a write: an old copy of the app may still be running
-    /// (Dispatch spec 3.6). `again` also when it did since the load, for a write that changes the
-    /// registration's handles. The write goes in the next turn after it: `true` then. `false`
-    /// when it goes now, also when the service shows the app nothing to compare
-    /// ([`App::check_own_key`]).
-    async fn look_first(&mut self, call: &mut PushCall, again: bool) -> Result<bool, AppError> {
-        // One made before the app was loaded again isn't one of the app as it is now.
-        if std::mem::take(&mut call.looked) && !self.own_key_unchecked() {
-            return Ok(false);
-        }
+    /// Look at the app's own entry right before a write, in the same turn: an old copy of the app
+    /// may still be running (Dispatch spec 3.6), and where both copies hold the same push key, no
+    /// `409 conflict` stops its write. `again` also when the app looked since the load, for a write
+    /// that can change the registration's handles. When the service shows the app nothing to
+    /// compare ([`App::check_own_key`]), the write goes all the same, for the service's own answer.
+    async fn look_first(&mut self, again: bool) -> Result<(), AppError> {
         if again {
             self.uncheck_own_key();
         }
-        if !self.own_key_unchecked() {
-            return Ok(false);
-        }
-        call.looked = self.check_own_key().await?;
-        Ok(call.looked)
+        self.check_own_key().await?;
+        Ok(())
     }
 
     async fn restored_without_shared_key(&self, key: [u8; 32]) -> Result<bool, AppError> {
