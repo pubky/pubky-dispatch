@@ -3446,6 +3446,8 @@ impl App {
             self.keep_observations().await?;
             self.state = Self::read_state(&self.reader()).await?;
             self.own_lists = None;
+            // What an answer told of the page since isn't in the store.
+            self.peer_requests.forget_rest();
             self.validate_waiting_state()?;
             self.check_saved_records()?;
             let mut client = self.own_read_client()?;

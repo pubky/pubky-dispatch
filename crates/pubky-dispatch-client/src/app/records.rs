@@ -3263,6 +3263,7 @@ impl App {
                 .records(&id, after.as_ref(), Some(LIST_PAGE))
                 .await;
             let page = self.take(result).await?;
+            self.peer_requests.forget_rest();
             // A page is current at its `seq`, in the generation of the head it came with,
             // never another's (Dispatch spec 10.3).
             let at = self.current_at(page.head, Some(page.seq)).await?;

@@ -378,7 +378,8 @@ pub fn check_response(
     check_response_with_head(service_key, account, sent, response).map_err(ClientError::from)
 }
 
-fn check_response_with_head(
+/// [`check_response`], with the verified head of an answer that fails.
+pub(crate) fn check_response_with_head(
     service_key: &[u8; 32],
     account: &[u8; 32],
     sent: &SentRequest,
@@ -386,18 +387,23 @@ fn check_response_with_head(
 ) -> Result<CheckedResponse, CallError> {
     let status = response.status;
     let unauthenticated = ClientError::BadServiceSignature { status };
-    // Each header the signature decides on comes once at most (Dispatch wire 7.1).
-    let repeated = [header::SERVICE_SIGNATURE, header::SERVER_TIME, header::HEAD]
+    // Each header the signature decides on comes once at most, in printable ASCII (Dispatch
+    // wire 7.1).
+    let unreadable = [header::SERVICE_SIGNATURE, header::SERVER_TIME, header::HEAD]
         .iter()
         .any(|name| {
-            response
+            let mut found = response
                 .headers
                 .iter()
-                .filter(|header| header.name.eq_ignore_ascii_case(name))
-                .count()
-                > 1
+                .filter(|header| header.name.eq_ignore_ascii_case(name));
+            let first = found.next();
+            found.next().is_some()
+                || first.is_some_and(|header| {
+                    let mut bytes = header.value.bytes();
+                    !bytes.all(|byte| (0x20..=0x7e).contains(&byte))
+                })
         });
-    if repeated {
+    if unreadable {
         return Err(unauthenticated.into());
     }
     let signature = response
@@ -456,15 +462,21 @@ fn check_response_with_head(
         };
     }
     // Only a full binding and an accepted head can establish an authenticated malformed
-    // answer. An unread answer remains final for nothing (Dispatch wire 7.1).
-    let server_time_ms = parse_rfc3339(server_time).map_err(|_| {
-        ClientError::InvalidResponse("Dispatch wire 7.1: Dispatch-Server-Time doesn't parse".into())
-    })?;
-    if !(200..300).contains(&status) {
-        return Err(CallError {
-            error: parse_error(status, &response.body, head.is_some()),
+    // answer. An unread answer remains final for nothing (Dispatch wire 7.1). The head of an
+    // answer that fails is verified all the same.
+    let failed = |error| {
+        Err(CallError {
+            error,
             head: head.map(Box::new),
-        });
+        })
+    };
+    let Ok(server_time_ms) = parse_rfc3339(server_time) else {
+        return failed(ClientError::InvalidResponse(
+            "Dispatch wire 7.1: Dispatch-Server-Time doesn't parse".into(),
+        ));
+    };
+    if !(200..300).contains(&status) {
+        return failed(parse_error(status, &response.body, head.is_some()));
     }
     Ok(CheckedResponse {
         status,
@@ -923,9 +935,9 @@ impl DispatchClient {
             .compared = None;
     }
 
-    /// The generation the verified head names on the refusal of this client's latest call to
-    /// its own account. `None` for a refusal without the head, for any other outcome and after
-    /// a public read.
+    /// The generation the verified head names on the answer that failed this client's latest
+    /// call to its own account, such as a refusal. `None` for one without the head, for any
+    /// other outcome and after a public read.
     pub(crate) fn refused_at(&self) -> Option<u64> {
         self.call_times
             .lock()
@@ -1721,8 +1733,11 @@ impl DispatchClient {
                 times.own = observation;
                 times.refused_at = refused_at;
             }
-            if let (Some((reads, order)), Some(answer)) = (ordered, observation) {
-                reads.observe(order.order, answer, self.clock.now_ms());
+            if let Some((reads, order)) = ordered {
+                reads.note_answer_head(&checked);
+                if let Some(answer) = observation {
+                    reads.observe(order.order, answer, self.clock.now_ms());
+                }
             }
         }
         self.note_server_time(
@@ -1732,6 +1747,16 @@ impl DispatchClient {
             beside,
         );
         checked
+    }
+
+    /// Verify the newest head an answer carries in its body with `key`, and note it as the one
+    /// in its header (Dispatch wire 6.7, 7.4.4).
+    fn answer_head(&self, head: &SignedHead, key: &[u8; 32]) -> Result<(), ClientError> {
+        verify_head(head, key, &self.account())?;
+        if let Some(reads) = &self.own_reads {
+            reads.note_head(head);
+        }
+        Ok(())
     }
 
     /// Check the signed time of a public read's answer against the device clock (Dispatch wire
