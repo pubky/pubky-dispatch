@@ -788,14 +788,8 @@ pub(crate) struct AppState {
     deletion_receipts: deletion::Receipts,
     /// The certificates and stored writes whose signatures verified. In memory only.
     checked: checked::CheckedWrites,
-    /// The indexes of histories opened from the store. In memory only.
-    open_indexes: history::OpenIndexes,
-    /// The indexes the Homeserver answered for and didn't give. In memory only.
-    withheld_indexes: history::WithheldIndexes,
-    /// The copies that a history file doesn't account for. In memory only.
-    compared_copies: history::ComparedCopies,
-    /// Where the app may lack a write that the feed showed only as a stub. In memory only.
-    stubs: history::Stubs,
+    /// In-memory history caches reset on state reload or key destruction.
+    history: history::HistoryCache,
     put_backs: put_back::Holds,
     pub(crate) retries: BTreeMap<u64, RetryEntry>,
     /// The counts of the store's retries at entries stored locally, by local ID.
@@ -838,8 +832,7 @@ pub(crate) struct AppState {
     pub(crate) service_time: Option<ServiceTime>,
     /// The app isn't current any more, or its account is gone: every read stops.
     pub(crate) gone: Option<provider::GoneRecord>,
-    pub(crate) health: health::ServiceHealth,
-    display_read: Option<DisplayRead>,
+    pub(crate) health: health::DurableHealth,
     /// The ID the next duty event takes (`dutyn`).
     pub(crate) next_duty: u64,
     /// The store's event epoch (`dutye`).
@@ -927,10 +920,8 @@ pub struct App {
     service_time_dirty: bool,
     /// The held alarm still needs a confirmed durable commit.
     alarm_dirty: bool,
-    /// A verified health change awaiting its durable state and duty commit.
-    pending_health: Option<health::ServiceHealth>,
-    /// Device-clock interval for reporting a sustained outage (Dispatch spec 12.6).
-    unreachable_after_ms: u64,
+    /// Pending service-health commit and sustained-outage threshold (in memory only).
+    health_runtime: health::HealthRuntime,
     /// The last Homeserver read that confirmed the own `identity.json`; kept in memory only.
     identity_confirmed: Option<identity::Confirmed>,
     /// When a read of the own `identity.json` from the Homeserver was last tried, answered or
@@ -1159,8 +1150,7 @@ impl App {
             already_restored: false,
             service_time_dirty: false,
             alarm_dirty: false,
-            pending_health: None,
-            unreachable_after_ms: health::DEFAULT_UNREACHABLE_MS,
+            health_runtime: health::HealthRuntime::default(),
             identity_confirmed: None,
             own_doc_tried: None,
             directory_asked: Vec::new(),
@@ -1332,10 +1322,7 @@ impl App {
                 deletions: BTreeMap::new(),
                 deletion_receipts: BTreeMap::new(),
                 checked: checked::CheckedWrites::default(),
-                open_indexes: history::OpenIndexes::default(),
-                withheld_indexes: history::WithheldIndexes::default(),
-                compared_copies: history::ComparedCopies::default(),
-                stubs: history::Stubs::default(),
+                history: history::HistoryCache::default(),
                 put_backs: BTreeMap::new(),
                 retries: BTreeMap::new(),
                 stored_retries: BTreeMap::new(),
@@ -1361,8 +1348,7 @@ impl App {
                 restore_page_owed: false,
                 leave: None,
                 service_time: None,
-                health: health::ServiceHealth::default(),
-                display_read: None,
+                health: health::DurableHealth::default(),
                 gone: None,
                 next_duty: FIRST_DUTY,
                 duty_epoch: state::DutyEpoch::random()?,
@@ -1533,7 +1519,7 @@ impl App {
             protocols.check_cert(&state.cert)?;
             protocols.check_own_certificate(&state.cert)?;
             let mut client = Self::client_for(&env, &state.meta, &state.keys, &state.cert)?;
-            client.follow_own_reads(state.meta.generation, state.health.notice, None);
+            client.follow_own_reads(state.meta.generation, state.health.notice(), None);
             display::restore(&client, &state)?;
             let mut app = App::from_parts(
                 MadeBy::Load,
@@ -1616,7 +1602,7 @@ impl App {
             .await?
             .ok_or_else(missing)?;
         let chain = ChainView::load(reader).await?;
-        let stubs = history::Stubs::at_start(chain.as_ref());
+        let history = history::HistoryCache::at_start(chain.as_ref());
         let mut known_kids = BTreeMap::new();
         for (rest, known) in reader.scan::<KnownKid>("kid/").await? {
             let kid = pubky_dispatch_core::enc::unb64_array::<8>(&rest).map_err(|_| corrupt())?;
@@ -1629,8 +1615,7 @@ impl App {
         }
         let parked: BTreeMap<u64, ParkedEntry> = reader.scan_numbered("parked/").await?;
         let next_stored_id = next_stored_id(reader.get::<u64>(key::STORED_NEXT).await?, &parked);
-        let health = health::ServiceHealth::read(reader, meta.generation).await?;
-        let display_read = display::load(reader, &meta, health.display_id).await?;
+        let health = health::DurableHealth::load(reader, &meta).await?;
         let base_unread: Option<RecordBaseCause> = reader.get(key::RECORD_BASE).await?;
         Ok(Box::new(AppState {
             keys,
@@ -1653,10 +1638,7 @@ impl App {
             deletions: deletion::load(reader).await?,
             deletion_receipts: deletion::load_receipts(reader).await?,
             checked: checked::CheckedWrites::default(),
-            open_indexes: history::OpenIndexes::default(),
-            withheld_indexes: history::WithheldIndexes::default(),
-            compared_copies: history::ComparedCopies::default(),
-            stubs,
+            history,
             put_backs: put_back::load(reader).await?,
             retries: reader.scan_numbered("retry/").await?,
             stored_retries: reader.scan_numbered("sretry/").await?,
@@ -1685,7 +1667,6 @@ impl App {
             service_time: reader.get(key::SERVICE_TIME).await?,
             gone: reader.get(provider::keys::GONE).await?,
             health,
-            display_read,
             next_duty: Self::next_duty(reader).await?,
             duty_epoch: reader.get(key::DUTY_EPOCH).await?.ok_or_else(missing)?,
             erasing: reader.get(provider::keys::ERASING).await?,
@@ -3267,10 +3248,7 @@ impl App {
         self.state.deletions.clear();
         self.state.deletion_receipts.clear();
         self.state.checked = checked::CheckedWrites::default();
-        self.state.open_indexes.clear();
-        self.state.withheld_indexes = history::WithheldIndexes::default();
-        self.state.compared_copies = history::ComparedCopies::default();
-        self.state.stubs = history::Stubs::default();
+        self.state.history.clear_on_destroy();
         self.histories.forget_records();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
@@ -3307,7 +3285,7 @@ impl App {
         let mut client = Self::client_for(&self.env, &self.state.meta, &self.state.keys, cert)?;
         client.follow_own_reads(
             self.state.meta.generation,
-            self.state.health.notice,
+            self.state.health.notice(),
             Some(&self.client),
         );
         Ok(client)

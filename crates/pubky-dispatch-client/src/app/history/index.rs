@@ -465,7 +465,10 @@ fn known_through(cx: &RecordView<'_>, place: &Place) -> Result<Option<FeedPositi
         return Ok(None);
     }
     let state = cx.state;
-    let told = state.stubs.complete_through(state, cx.told_of(collection)?);
+    let told = state
+        .history
+        .stubs
+        .complete_through(state, cx.told_of(collection)?);
     let shown = match cx.held(&place.key, None)? {
         Some(held) => Some(held.observed()),
         None => cx.key_found_absent(&place.key),
@@ -521,7 +524,7 @@ fn current_standing(cx: &RecordView<'_>, place: &Place) -> Result<Standing, AppE
         return Ok(Standing::Unjoined { over, lost });
     };
     let name = pointer.index;
-    if let Some(open) = cx.state.open_indexes.get(&place.key, &name) {
+    if let Some(open) = cx.state.history.open_indexes.get(&place.key, &name) {
         return Ok(Standing::Whole(open));
     }
     let last = index_row(cx, place)?.root;
@@ -540,7 +543,7 @@ pub(super) fn last_index(
     let Some(root) = row.root else {
         return Ok(None);
     };
-    let indexes = &cx.state.open_indexes;
+    let indexes = &cx.state.history.open_indexes;
     if let Some(open) = indexes.get(&place.key, &root.name) {
         return Ok(Some(open));
     }
@@ -698,7 +701,7 @@ impl<'a> Judge<'a> {
                 let wants = standing.wants();
                 let withheld = wants
                     .as_ref()
-                    .and_then(|wants| state.withheld_indexes.get(state, place, wants));
+                    .and_then(|wants| state.history.withheld_indexes.get(state, place, wants));
                 Moved::CantTell {
                     later: withheld.is_none_or(|withheld| withheld.answer.closed.is_some()),
                 }
@@ -780,7 +783,7 @@ impl App {
             answer,
             rests,
         };
-        let indexes = &mut self.state.withheld_indexes.indexes;
+        let indexes = &mut self.state.history.withheld_indexes.indexes;
         indexes.insert(place.key, withheld);
         self.histories.wanted.answered(place);
     }
@@ -789,38 +792,42 @@ impl App {
     /// answer it had again.
     pub(super) fn withheld(&self, place: &Place, wants: Option<&Wants>) -> Option<Rests> {
         let wants = asked_for(&self.state, wants);
-        let withheld = &self.state.withheld_indexes;
+        let withheld = &self.state.history.withheld_indexes;
         let held = withheld.get(&self.state, place, &wants)?;
         Some(held.rests)
     }
 
     /// Note that the Homeserver refused the app something in the folder of `place`.
     pub(super) fn note_refused_folder(&mut self, place: &Place, answer: Unusable) {
-        let refused = &mut self.state.withheld_indexes.refused;
+        let refused = &mut self.state.history.withheld_indexes.refused;
         refused.insert(place.key, answer);
     }
 
     /// Whether the Homeserver would refuse the app again what moving records of `place` needs.
     pub(super) fn is_refused_folder(&self, place: &Place) -> bool {
-        let refused = self.state.withheld_indexes.refused.get(&place.key);
+        let refused = self.state.history.withheld_indexes.refused.get(&place.key);
         refused.is_some_and(|answer| answer.lasts(&self.state, place))
     }
 
     /// Note that the app can't read `file`, which it noted, yet.
     pub(super) fn note_closed(&mut self, file: [u8; 32], answer: Unusable) {
-        let closed = &mut self.state.withheld_indexes.closed_notes;
+        let closed = &mut self.state.history.withheld_indexes.closed_notes;
         closed.insert(file, answer);
     }
 
     /// Whether the app still can't read `file`, which it noted for `place`.
     pub(super) fn is_note_closed(&self, place: &Place, file: &[u8; 32]) -> bool {
-        let closed = self.state.withheld_indexes.closed_notes.get(file);
+        let closed = self.state.history.withheld_indexes.closed_notes.get(file);
         closed.is_some_and(|answer| answer.lasts(&self.state, place))
     }
 
     /// Note that the app has what says where the records of `place` are.
     pub(super) fn note_given(&mut self, place: &Place) {
-        self.state.withheld_indexes.indexes.remove(&place.key);
+        self.state
+            .history
+            .withheld_indexes
+            .indexes
+            .remove(&place.key);
         self.histories.wanted.remove(place);
     }
 
@@ -877,7 +884,7 @@ impl App {
             ..row
         };
         tx.put(&format!("{INDEX_PREFIX}{}", b64(&place.key)), &row)?;
-        self.state.open_indexes.close(&place.key);
+        self.state.history.open_indexes.close(&place.key);
         self.commit(tx).await
     }
 
@@ -897,7 +904,7 @@ impl App {
             let page = String::from_utf8(page.to_json()?).map_err(|_| store_corrupt())?;
             let mut tx = self.tx()?;
             tx.put(&format!("{}{}", page_prefix(place), b64(&name)), &page)?;
-            self.state.open_indexes.close(&place.key);
+            self.state.history.open_indexes.close(&place.key);
             self.commit(tx).await?;
         }
         Ok(())
@@ -933,7 +940,7 @@ impl App {
             none_after: None,
         };
         tx.put(&format!("{INDEX_PREFIX}{}", b64(&place.key)), &row)?;
-        self.state.open_indexes.close(&place.key);
+        self.state.history.open_indexes.close(&place.key);
         self.commit(tx).await
     }
 

@@ -836,7 +836,7 @@ impl App {
                 StoreKeeps::read(&old, in_place, &meta, &own.cert, env.clock.as_ref()).await?;
             set_next_ids(&mut state, &old, backup, &owed.carried).await?;
             let mut client = Self::client_for(&env, &meta, &backup.keys, &own.cert)?;
-            client.follow_own_reads(meta.generation, state.health.notice, None);
+            client.follow_own_reads(meta.generation, state.health.notice(), None);
             display::restore(&client, &state)?;
             let mut app = App::from_parts(
                 MadeBy::Restore,
@@ -2187,10 +2187,7 @@ async fn restored_state(
         deletions: parts.deletions,
         deletion_receipts: parts.receipts,
         checked: checked::CheckedWrites::default(),
-        open_indexes: history::OpenIndexes::default(),
-        withheld_indexes: history::WithheldIndexes::default(),
-        compared_copies: history::ComparedCopies::default(),
-        stubs: parts.position.stubs,
+        history: history::HistoryCache::with_stubs(parts.position.stubs),
         put_backs: parts.put_backs,
         retries: backup.waiting.feed_retries.iter().copied().collect(),
         stored_retries: backup.waiting.retries.iter().copied().collect(),
@@ -2240,12 +2237,7 @@ async fn restored_state(
         restore_page_owed: true,
         leave: None,
         service_time: None,
-        health: parts.health,
-        display_read: if parts.health.display_id.is_some() {
-            display::load(old, &backup.meta, parts.health.display_id).await?
-        } else {
-            None
-        },
+        health: health::DurableHealth::load_for_restore(old, &backup.meta, parts.health).await?,
         gone: None,
         next_duty: FIRST_DUTY,
         duty_epoch: state::DutyEpoch::random()?,
@@ -2514,10 +2506,7 @@ impl AppState {
     /// Stage the restored state after clearing the namespace in the same commit (Dispatch spec 12.4).
     fn stage_restore(&mut self, tx: &mut Tx) -> Result<(), AppError> {
         tx.put(key::META, &self.meta)?;
-        self.health.write(tx)?;
-        if let Some(read) = &self.display_read {
-            tx.put(display::PENDING, read)?;
-        }
+        self.health.stage_restore(tx)?;
         tx.put(key::KEYS, &self.keys)?;
         tx.put(key::CERT, self.cert.signed())?;
         tx.put(key::RECORD, &self.record)?;

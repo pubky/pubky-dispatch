@@ -405,7 +405,7 @@ async fn test_try_that_gave_way_counts_as_no_outage_and_ends_nothing_else() {
         } else {
             let told = holding.submit(&mut app, batch, &calls, false).await;
             assert!(gave_way(&told), "{told:?}");
-            assert_eq!(app.state.health, ServiceHealth::default());
+            assert_eq!(app.state.health.state(), ServiceHealth::default());
         }
         holding.hold("/ops");
         let left = holding
@@ -538,7 +538,7 @@ async fn test_read_gives_way_and_none_is_begun_while_a_call_waits() {
         .while_a_call_waits(app.receive(None), &calls, false)
         .await;
     assert!(read_gave_way(read));
-    assert_eq!(app.state.health, ServiceHealth::default());
+    assert_eq!(app.state.health.state(), ServiceHealth::default());
 
     let waiting = calls.add();
     let requests = s.router.log().len();
@@ -567,7 +567,7 @@ async fn test_claim_read_that_gave_way_keeps_the_identity_that_came() {
         .await;
     assert!(read_gave_way(read));
     assert_eq!(app.own_identity().version(), newer.version());
-    assert_eq!(app.state.health, ServiceHealth::default());
+    assert_eq!(app.state.health.state(), ServiceHealth::default());
 }
 
 /// Once what [`App::reads_give_way_to`] returned is dropped, a read runs to its answer whoever
@@ -643,7 +643,7 @@ async fn test_kept_batch_sent_again_gives_way_to_a_call_and_goes_once_in_its_pla
             .while_a_call_waits(app.receive(None), &calls, false)
             .await;
         assert!(read_gave_way(read), "{case}");
-        assert_eq!(app.state.health, ServiceHealth::default(), "{case}");
+        assert_eq!(app.state.health.state(), ServiceHealth::default(), "{case}");
         let bytes = |kept: Vec<([u8; 16], crate::app::batch::PendingBatch)>| {
             let kept = kept.into_iter().map(|(id, batch)| (id, batch.body));
             kept.collect::<Vec<_>>()
@@ -1135,7 +1135,7 @@ async fn ended_at<T: std::fmt::Debug>(
 }
 
 async fn read_ended_at(app: &mut App, path: &'static str) {
-    let health = app.state.health;
+    let health = app.state.health.clone();
     ended_at(app, path, async |app: &mut App| app.receive(None).await).await;
     assert_eq!(app.state.health, health, "{path}");
 }

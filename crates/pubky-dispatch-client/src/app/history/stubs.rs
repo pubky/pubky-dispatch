@@ -72,7 +72,7 @@ impl App {
     /// read under way may have passed that one, but if it fails, the app hasn't.
     pub(in crate::app) fn note_stub(&mut self, at: FeedPosition, head: FeedPosition) {
         let state = &self.state;
-        self.state.stubs = Stubs(Some(match state.stubs.0 {
+        self.state.history.stubs = Stubs(Some(match state.history.stubs.0 {
             // A page read again can show a stub earlier than the first one.
             Some(Span { from, until }) => Span {
                 from: from.map(|from| match state.received_order(at, from) {
@@ -91,14 +91,14 @@ impl App {
     /// Forget the part whose end every protocol was told of, once a page is saved or the state is
     /// loaded: while a page is read, the app's place in the feed is ahead of the store.
     pub(in crate::app) fn end_stubs(&mut self) {
-        let Some(span) = self.state.stubs.0 else {
+        let Some(span) = self.state.history.stubs.0 else {
             return;
         };
         let names = self.protocols.names();
         let mut told = names.iter().map(|name| self.told(name));
         if told.all(|(generation, seq)| span.is_past(&self.state, FeedPosition { generation, seq }))
         {
-            self.state.stubs = Stubs::default();
+            self.state.history.stubs = Stubs::default();
         }
     }
 }
