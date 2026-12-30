@@ -420,34 +420,40 @@ async fn test_waiting_listing_asks_for_the_document_its_key_parts_are_made_for()
 #[tokio::test]
 async fn test_waiting_listing_notes_a_freeze_the_look_shows() {
     use super::super::moves::{NEXT, Router, freeze_for, next_key, publish_at};
-    let c = Closed::new(listing_pair(true), Signer::RisesThenRenews, true, 9).await;
-    let router = Router::of(&c.p.w);
-    let store = Arc::clone(&c.p.store) as Arc<dyn StateStore>;
-    let env = router.env(&c.p.w, store);
-    let mut app = App::load(env, c.p.set(), short(), c.me).await.unwrap();
-    read(&mut app, 2).await;
-    let key = next_key();
-    let freeze = freeze_for(&c.p.w, &key, 2);
-    c.p.w.dispatch.freeze(&freeze).unwrap();
-    let next = c.p.w.dispatch.import_into(key.to_bytes());
-    router.add(NEXT, &next);
-    let report = app.receive_known(None).await.unwrap();
-    assert!(report.events.contains(&AppEvent::Moved), "{report:?}");
-    assert!(report.more, "{report:?}");
+    for signer in [Signer::Renews, Signer::RisesThenRenews] {
+        let c = Closed::new(listing_pair(true), signer, true, 9).await;
+        let router = Router::of(&c.p.w);
+        let store = Arc::clone(&c.p.store) as Arc<dyn StateStore>;
+        let env = router.env(&c.p.w, store);
+        let mut app = App::load(env, c.p.set(), short(), c.me).await.unwrap();
+        read(&mut app, 2).await;
+        let key = next_key();
+        let freeze = freeze_for(&c.p.w, &key, 2);
+        c.p.w.dispatch.freeze(&freeze).unwrap();
+        let next = c.p.w.dispatch.import_into(key.to_bytes());
+        router.add(NEXT, &next);
+        let report = app.receive_known(None).await.unwrap();
+        assert!(report.events.contains(&AppEvent::Moved), "{report:?}");
+        assert!(report.more, "{report:?}");
+        if signer == Signer::Renews {
+            // The service refuses the listing itself, so each read asks for another until it is made.
+            continue;
+        }
 
-    let inbox = freeze.next().clone();
-    publish_at(&c.p.w, &next, inbox, 2, None);
-    next.fail_next(Fault::Unreachable {
-        path: "/feed".into(),
-        after: 0,
-    });
-    app.receive_known(None).await.unwrap_err();
-    assert_eq!(app.state.meta.generation, 2);
-    assert_ne!(app.cert().hash(), c.renewed.hash());
-    next.lock().frozen = Some(freeze.signed().clone());
-    let report = app.receive_known(None).await.unwrap();
-    assert!(!report.events.contains(&AppEvent::Moved), "{report:?}");
-    assert!(!report.more, "{report:?}");
+        let inbox = freeze.next().clone();
+        publish_at(&c.p.w, &next, inbox, 2, None);
+        next.fail_next(Fault::Unreachable {
+            path: "/feed".into(),
+            after: 0,
+        });
+        app.receive_known(None).await.unwrap_err();
+        assert_eq!(app.state.meta.generation, 2);
+        assert_ne!(app.cert().hash(), c.renewed.hash());
+        next.lock().frozen = Some(freeze.signed().clone());
+        let report = app.receive_known(None).await.unwrap();
+        assert!(!report.events.contains(&AppEvent::Moved), "{report:?}");
+        assert!(!report.more, "{report:?}");
+    }
 }
 
 /// The look goes on where a read's time or a failed request stopped it, page by page, and
