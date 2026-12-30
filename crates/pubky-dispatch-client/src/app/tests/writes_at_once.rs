@@ -337,16 +337,16 @@ async fn test_writes_at_once_go_on_after_a_crash_at_each_commit() {
         let (_, store) = on(StoreFault::None).await;
         store.commits()
     };
-    // Where it ends, how many batches it leaves, whether they may have been sent, and whether they
-    // were.
+    // Where it ends, how many batches it leaves, whether they may have been sent, and how many the
+    // Dispatch applied: none after the one whose answer the store failed at.
     for (crash, left, stamped, sent) in [
-        (StoreFault::StopBefore(before + 1), 0, false, false),
-        (StoreFault::StopAfter(before + 1), 3, false, false),
-        (StoreFault::StopAfter(before + 2), 3, true, false),
-        (StoreFault::StopBefore(before + 3), 3, true, true),
-        (StoreFault::StopAfter(before + 3), 2, true, true),
-        (StoreFault::StopAfter(before + 4), 1, true, true),
-        (StoreFault::StopAfter(before + 5), 0, true, true),
+        (StoreFault::StopBefore(before + 1), 0, false, 0),
+        (StoreFault::StopAfter(before + 1), 3, false, 0),
+        (StoreFault::StopAfter(before + 2), 3, true, 0),
+        (StoreFault::StopBefore(before + 3), 3, true, 1),
+        (StoreFault::StopAfter(before + 3), 2, true, 1),
+        (StoreFault::StopAfter(before + 4), 1, true, 2),
+        (StoreFault::StopAfter(before + 5), 0, true, 3),
     ] {
         let case = format!("{crash:?}");
         let (mut s, store) = on(crash).await;
@@ -357,9 +357,12 @@ async fn test_writes_at_once_go_on_after_a_crash_at_each_commit() {
         let mut app = reopen(&s).await;
         let expected: Vec<_> = (4 - left..=3).map(|of| (of, stamped)).collect();
         assert_eq!(kept(&app).await, expected, "{case}");
-        let all: &[u8] = if left > 0 || sent { &[1, 2, 3] } else { &[] };
-        let written = if sent { contacts(all) } else { Vec::new() };
-        assert_eq!(applied(&s), written, "{case}");
+        let all: &[u8] = if left > 0 || sent > 0 {
+            &[1, 2, 3]
+        } else {
+            &[]
+        };
+        assert_eq!(applied(&s), contacts(&[1, 2, 3][..sent]), "{case}");
         ends_with(&s, &mut app, all, &case).await;
     }
 }
@@ -569,93 +572,6 @@ async fn test_writes_at_once_contradiction_ends_the_others() {
         assert_eq!(kept(&s.app).await, [(1, true), (2, true), (3, true)]);
         assert_stopped(&mut s).await;
     }
-}
-
-/// What [`three`] come to where the store fails from the commit on that settles the answer to the
-/// second batch, the first to come, with `first` for that answer and `next` for the one after it,
-/// the first batch's.
-async fn on_a_failing_store(
-    first: impl FnOnce(&Setup) -> Option<Fault>,
-    next: impl FnOnce(&Setup) -> Option<Fault>,
-) -> (Setup, Arc<FaultStore>, Answers) {
-    let before = {
-        let (_, store) = on(StoreFault::None).await;
-        store.commits()
-    };
-    let (mut s, store) = on(StoreFault::FailBefore(before + 3)).await;
-    arm(&s, [1, 0, 2]);
-    if let Some(fault) = first(&s) {
-        s.w.dispatch.fail_next(fault);
-    }
-    let fault = next(&s);
-    let (dispatch, failing) = (Arc::clone(&s.w.dispatch), Arc::clone(&store));
-    s.before(1, move || {
-        failing.refuse_puts_as_too_large(Some(b""));
-        if let Some(fault) = fault {
-            dispatch.fail_next(fault);
-        }
-    });
-    let answers = s.app.submit_at_once(three()).await.unwrap();
-    assert_store_failed(&answers[1..2]);
-    let all = [(1, true), (2, true), (3, true)];
-    assert_eq!(kept(&reopen(&s).await).await, all);
-    assert!(reopen(&s).await.alarm().is_none(), "nothing could be saved");
-    (s, store, answers)
-}
-
-fn assert_store_failed(answers: &[Result<Submitted, AppError>]) {
-    for answer in answers {
-        let error = answer.as_ref().unwrap_err();
-        assert!(matches!(error.unkept(), AppError::Store(_)), "{error:?}");
-    }
-}
-
-fn ops_member(member: &str, value: Value) -> Fault {
-    Fault::Replace {
-        path: ops_path(),
-        member: member.into(),
-        value,
-    }
-}
-
-/// It stops the app also where the store has failed since the answer before it, whether the answer
-/// contradicts itself or what the app holds: the alarm is held, and saved once the store can.
-#[tokio::test]
-async fn test_writes_at_once_contradiction_on_a_failing_store_stops_the_app() {
-    let none = |_: &Setup| Some(ops_member("proofs", Value::Array(Vec::new())));
-    // The head of the first answer tells of what the next one gets another hash for.
-    let ahead = |s: &Setup| {
-        let head = head_of_another_chain(s, 2 * u64::from(ENTRIES));
-        Some(ops_member("head", head))
-    };
-    for (case, ended) in [
-        ("itself", on_a_failing_store(|_| None, none).await),
-        ("the chain", on_a_failing_store(ahead, |_| None).await),
-    ] {
-        let (mut s, store, answers) = ended;
-        assert_alarmed(&answers[..1], case);
-        assert_alarmed(&answers[2..], case);
-        store.refuse_puts_as_too_large(None);
-        assert_stopped(&mut s).await;
-    }
-}
-
-/// An answer of a later generation is none before the app follows it (Dispatch wire 7.1): on a
-/// failing store too, its head raises no alarm.
-#[tokio::test]
-async fn test_writes_at_once_later_generation_on_a_failing_store_raises_no_alarm() {
-    let later = |s: &Setup| {
-        let service = SigningKey::from_bytes(&identity("alice").service_secret());
-        let mut tip = *s.w.dispatch.lock().tips.last().unwrap();
-        tip.generation += 1;
-        tip.seq += u64::from(ENTRIES);
-        tip.chain_hash = [0x55; 32];
-        let head = SignedHead::sign(&service, &s.w.alice.public(), &tip);
-        Some(ops_member("head", head.to_value()))
-    };
-    let (s, _, answers) = on_a_failing_store(|_| None, later).await;
-    assert_store_failed(&answers);
-    assert_eq!(s.app.alarm(), None);
 }
 
 /// Two answers name another chain hash for the same place in the feed, both of one call, or the
@@ -953,10 +869,10 @@ async fn test_writes_at_once_failed_save_sends_nothing() {
     }
 }
 
-/// The commit that settles one answer fails: its batch stays kept, and the next answer is settled
-/// on the state as stored.
+/// The commit that settles one answer fails: no answer after it is taken, as what it told of the
+/// chain is lost, and its batch goes again with those behind it, in their order.
 #[tokio::test]
-async fn test_writes_at_once_failed_settlement_leaves_the_next_the_stored_state() {
+async fn test_writes_at_once_failed_settlement_ends_the_others() {
     let before = {
         let (_, store) = on(StoreFault::None).await;
         store.commits()
@@ -965,12 +881,43 @@ async fn test_writes_at_once_failed_settlement_leaves_the_next_the_stored_state(
         let (mut s, _) = on(StoreFault::FailBefore(before + 2 + u64::from(of))).await;
         let answers = s.app.submit_at_once(three()).await.unwrap();
         for (batch, answer) in (1..).zip(&answers) {
-            assert_eq!(answer.is_err(), batch == of, "{of}: {answers:?}");
+            assert_eq!(answer.is_err(), batch >= of, "{of}: {answers:?}");
+            if let Err(error) = answer {
+                assert!(
+                    matches!(error, AppError::Kept { .. })
+                        && matches!(error.unkept(), AppError::Store(_)),
+                    "{of}: {error:?}"
+                );
+            }
         }
-        assert_eq!(kept(&s.app).await, [(of, true)]);
-        assert_eq!(admitted(&s.app).await, others(of));
+        let left: Vec<_> = (of..=3).map(|batch| (batch, true)).collect();
+        assert_eq!(kept(&s.app).await, left);
+        let settled: Vec<_> = (1..of).collect();
+        assert_eq!(admitted(&s.app).await, settled);
         ends_with(&s, &mut reopen(&s).await, &[1, 2, 3], "failed settlement").await;
     }
+}
+
+/// With the store well again at once, an answer that names another chain hash than the one whose
+/// settlement failed isn't accepted beside it.
+#[tokio::test]
+async fn test_writes_at_once_failed_settlement_accepts_no_fork() {
+    let before = {
+        let (_, store) = on(StoreFault::None).await;
+        store.commits()
+    };
+    let (mut s, _) = on(StoreFault::FailBefore(before + 3)).await;
+    arm(&s, [1, 0, 2]);
+    // The head of the first answer tells of what the next one gets another hash for.
+    s.w.dispatch.fail_next(Fault::Replace {
+        path: ops_path(),
+        member: "head".into(),
+        value: head_of_another_chain(&s, 2 * u64::from(ENTRIES)),
+    });
+    let answers = s.app.submit_at_once(three()).await.unwrap();
+    assert!(answers.iter().all(Result::is_err), "{answers:?}");
+    let all = [(1, true), (2, true), (3, true)];
+    assert_eq!(kept(&s.app).await, all);
 }
 
 /// New writes run to their end, also while another call waits for the app.

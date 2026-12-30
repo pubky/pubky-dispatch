@@ -16,10 +16,9 @@ use pubky_dispatch_core::scopes::Permission;
 
 use super::batch::New;
 use super::records::RecordAsked;
-use super::{Alarm, App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget, Refusal};
+use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget, Refusal};
 use crate::client::answers::AllowList;
 use crate::client::{DispatchClient, Submitted, Together};
-use crate::error::ClientError;
 
 /// One of the requests under way: its place among them, the client it goes through, and itself.
 type Asked<'a, T> = (
@@ -138,8 +137,9 @@ impl App {
     ///
     /// Returns each batch's own result, in the order given: what [`App::submit_batch`] would answer
     /// for it. One without an answer is [`AppError::Kept`] and goes again by itself, after those
-    /// before it. The call returns once every request has ended. An alarm ends them all: the
-    /// batches whose answers weren't taken by then stay kept.
+    /// before it. The call returns once every request has ended. An alarm ends them all, and so
+    /// does a store that fails to settle an answer: the batches whose answers weren't taken by then
+    /// stay kept.
     ///
     /// Each answer is settled, in a commit of its own, as it comes. So a call dropped before it
     /// returns leaves kept only the batches that had no answer yet.
@@ -217,46 +217,42 @@ impl App {
         for (place, ((client, _), call)) in asked.iter().zip(&mut calls).enumerate() {
             under_way.push((place, client, call.as_mut()));
         }
-        // For a batch whose answer isn't taken, as an answer before it stopped the app.
-        let stopped = |_| Err(AppError::Refused(Refusal::Stopped));
-        let mut results: Vec<_> = new.iter().map(stopped).collect();
+        // For a batch whose answer isn't taken, until it is known why.
+        let not_taken = |_| Err(AppError::Refused(Refusal::Stopped));
+        let mut results: Vec<_> = new.iter().map(not_taken).collect();
+        let mut failed = None;
         while let Some((place, answer)) = self.next_ended(&mut under_way).await {
             let (one, (client, _)) = (&new[place], &asked[place]);
-            results[place] = match self.next_answer_of(client).await {
+            let settled = match self.next_answer_of(client).await {
                 Ok(()) => {
                     let answer = self.take_submitted(&one.signed, answer).await;
                     let (unsent, pending) = (Some(&one.pending), &stamped[place]);
                     self.settle_answer(&one.id, unsent, pending, &one.signed, false, answer)
                         .await
                 }
-                // The store fails. An answer that contradicts itself or the chain the app holds
-                // stops the app all the same, and the alarm is saved once the store can. One of a
-                // later generation says nothing before the app follows it (Dispatch wire 7.1).
-                Err(error) if self.alarm().is_none() => {
-                    let followed = self.state.meta.generation;
-                    let alarm = match answer.map_err(ClientError::from) {
-                        Ok(answer) if answer.head.generation <= followed => {
-                            self.note_answer_head(answer.head, &answer.proofs).err()
-                        }
-                        Ok(_) => None,
-                        Err(ClientError::Chain(why)) => Some(Alarm::Rollback {
-                            reason: why.to_string(),
-                        }),
-                        Err(_) => None,
-                    };
-                    match alarm {
-                        Some(alarm) => Err(self.raise(alarm).await),
-                        None => Err(error),
-                    }
-                }
                 Err(error) => Err(error),
             };
+            // The store failed: what this answer told of the chain is lost with the state that is
+            // loaded again, and the next answer couldn't be held against it. So the call ends as if
+            // it was dropped here, and the batches left go again in their order, one by one.
+            failed = settled
+                .as_ref()
+                .err()
+                .filter(|_| self.needs_reload())
+                .cloned();
+            results[place] = settled;
+            if failed.is_some() {
+                break;
+            }
         }
-        if let Some(alarm) = self.alarm().cloned() {
-            let alarm = self.raise(alarm).await;
+        let ended_by = match self.alarm().cloned() {
+            Some(alarm) => Some(self.raise(alarm).await),
+            None => failed,
+        };
+        if let Some(why) = ended_by {
             for result in &mut results {
                 if matches!(result, Err(AppError::Refused(Refusal::Stopped))) {
-                    *result = Err(alarm.clone());
+                    *result = Err(why.clone());
                 }
             }
         }
