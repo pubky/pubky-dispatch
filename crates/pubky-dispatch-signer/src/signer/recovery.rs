@@ -37,8 +37,8 @@
 
 use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::records::{
-    AccountObservation, CLOCK_TOLERANCE_MS, Enrollment, EnrollmentBody, IDENTITY_PATH,
-    IdentityBody, IdentityDoc, IdentityPolicy, Inbox,
+    AccountObservation, CLOCK_TOLERANCE_MS, Enrollment, EnrollmentBody, IdentityBody, IdentityDoc,
+    IdentityPolicy, Inbox,
 };
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
@@ -384,31 +384,25 @@ impl Signer {
         newest: &IdentityDoc,
         records_confirmed: bool,
     ) -> Result<bool> {
-        let held = self
-            .env
-            .homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?;
-        let Some(bytes) = held else {
-            let explained = self.state.erased
-                || matches!(self.flow, Some(Flow::Erase { .. }))
-                || !self.state.ever_published;
-            if explained || records_confirmed {
-                return Ok(true);
+        let copy = match self.read_homeserver_identity().await? {
+            super::HomeserverIdentity::Missing => {
+                let explained = self.state.erased
+                    || matches!(self.flow, Some(Flow::Erase { .. }))
+                    || !self.state.ever_published;
+                if explained || records_confirmed {
+                    return Ok(true);
+                }
+                return Err(Refusal::HomeserverCopyMissing.into());
             }
-            return Err(Refusal::HomeserverCopyMissing.into());
+            super::HomeserverIdentity::Unreadable => {
+                if records_confirmed {
+                    return Ok(true);
+                }
+                return Err(Refusal::HomeserverCopyUnreadable.into());
+            }
+            super::HomeserverIdentity::Verified(copy) => *copy,
         };
-        let copy = serde_json::from_slice::<SignedDoc>(&bytes)
-            .ok()
-            .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity).ok());
-        if copy.is_none() {
-            if records_confirmed {
-                return Ok(true);
-            }
-            return Err(Refusal::HomeserverCopyUnreadable.into());
-        }
-        match self.judge_homeserver_copy(newest, copy).await {
+        match self.judge_homeserver_copy(newest, Some(copy)).await {
             Ok(_) | Err(SignerError::Alarm(_)) => Ok(false),
             Err(error) => Err(error),
         }
@@ -789,19 +783,6 @@ impl Signer {
             lost,
             below,
         ))
-    }
-
-    /// The Homeserver's copy of `identity.json`, when the identity key signed it.
-    pub(super) async fn published_identity(&self) -> Result<Option<IdentityDoc>> {
-        let identity = self.state.identity;
-        Ok(self
-            .env
-            .homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?
-            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok()))
     }
 
     /// The key this install pinned for the service at `origin`: the enrolled service's, else

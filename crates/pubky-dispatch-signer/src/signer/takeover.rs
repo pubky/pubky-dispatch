@@ -68,8 +68,8 @@ use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::http::{ErrorCode, IdentityDelivery};
 use pubky_dispatch_core::keys::{AppKeys, HandoverKey};
 use pubky_dispatch_core::records::{
-    AppCert, IDENTITY_PATH, IdentityDoc, SignerHandover, SignerRecords, check_handover_copies,
-    revoked_after, take_over_body,
+    AppCert, IdentityDoc, SignerHandover, SignerRecords, check_handover_copies, revoked_after,
+    take_over_body,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::Value;
@@ -378,14 +378,7 @@ impl Signer {
             .as_ref()
             .map(|signed| IdentityDoc::verify(signed, &identity))
             .transpose()?;
-        let homeserver_copy = self
-            .env
-            .homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?
-            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok());
+        let homeserver_copy = self.published_identity().await?;
         let at_handed = dispatch_copy
             .as_ref()
             .is_some_and(|copy| copy.signed() == handed.signed());
@@ -521,14 +514,14 @@ impl Signer {
         let mut state = self.state.clone();
         state.taking_over = false;
         state.retain_alerts(|a| *a != Alert::KeyNotInstalled);
+        let taken = crate::state::stored_identity(&delivery.doc, &state.identity)?;
         // An identity taken over near or past its room is told at once (Dispatch spec 12.8;
         // Dispatch wire 3.3, 3.7, 7.1). Only an alert: the receiving signer always takes the
         // document so an identity is never stranded, and refuses growth until room exists.
-        if let Ok(nearest) = super::version_size(&state, &delivery.doc, Some(delivery.prev)) {
+        if let Ok(nearest) = super::version_size(&state, &taken) {
             state.note_size(nearest.bytes, nearest.limit);
         }
         // The Dispatch took it: a revocation it carries out is done (Dispatch spec 12.2).
-        let taken = crate::state::stored_identity(&delivery.doc, &state.identity)?;
         state.revocations_done_in(&taken);
         state.newest = Some(Newest {
             account: Some(self.service()?),

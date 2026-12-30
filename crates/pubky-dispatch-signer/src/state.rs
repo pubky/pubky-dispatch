@@ -840,18 +840,22 @@ impl SignerState {
     /// recovery's base counts as the newest version too, since the recovery's version is built
     /// on it. The claims of records another install manages, or that are behind, are dropped at
     /// every write whatever the versions list ([`SignerState::holds`]).
+    #[cfg(test)]
     pub(crate) fn prune_unreferenced(&mut self) -> Result<()> {
+        self.prune_unreferenced_verified().map(drop)
+    }
+
+    /// As [`SignerState::prune_unreferenced`], returning the verified documents checked along
+    /// the way so an immediate [`save_checked`] need not verify them again.
+    pub(crate) fn prune_unreferenced_verified(&mut self) -> Result<VerifiedDocs> {
         let identity = self.identity;
-        let docs: Vec<IdentityDoc> = self
-            .newest_doc()?
-            .into_iter()
-            .chain(
-                self.recovery_base
-                    .as_ref()
-                    .map(|base| stored_identity(base, &identity))
-                    .transpose()?,
-            )
-            .collect();
+        let newest = self.newest_doc()?;
+        let recovery_base = self
+            .recovery_base
+            .as_ref()
+            .map(|base| stored_identity(base, &identity))
+            .transpose()?;
+        let docs: Vec<&IdentityDoc> = newest.iter().chain(recovery_base.iter()).collect();
         let referenced = |hash: &[u8; 32]| {
             docs.iter().any(|doc| {
                 doc.body().apps.iter().any(|a| &a.cert == hash)
@@ -873,7 +877,11 @@ impl SignerState {
             docs.iter()
                 .any(|doc| doc.listed_cert(&claim.app_id) == Some(claim.cert))
         });
-        Ok(())
+        Ok(VerifiedDocs {
+            identity,
+            newest,
+            recovery_base,
+        })
     }
 
     /// The earlier times to distrust apps from that `doc` doesn't show, the earliest for each
@@ -1065,16 +1073,21 @@ impl SignerState {
         })
     }
 
-    /// Whether the Dispatch these records send to now took the revocation of `app_id`, so it
-    /// serves the app no more: one another account or generation took is sent again
-    /// (Dispatch spec 12.2 step 1, 12.6 step 1).
-    pub(crate) fn revocation_taken(&self, app_id: &[u8; 16]) -> bool {
-        let Some(here) = self.sending_to() else {
+    fn revocation_taken_at(&self, here: Option<&TakenAt>, app_id: &[u8; 16]) -> bool {
+        let Some(here) = here else {
             return false;
         };
         self.revoking
             .iter()
-            .any(|r| &r.app_id == app_id && r.taken_by(Some(&here)))
+            .any(|r| &r.app_id == app_id && r.taken_by(Some(here)))
+    }
+
+    /// Whether the Dispatch these records send to now took the revocation of `app_id`, so it
+    /// serves the app no more: one another account or generation took is sent again
+    /// (Dispatch spec 12.2 step 1, 12.6 step 1).
+    pub(crate) fn revocation_taken(&self, app_id: &[u8; 16]) -> bool {
+        let here = self.sending_to();
+        self.revocation_taken_at(here.as_ref(), app_id)
     }
 
     /// Bring each [`Alert::RevocationPending`] that says the Dispatch took the revocation in
@@ -1084,16 +1097,21 @@ impl SignerState {
     /// copy or a refused delivery leaves it. Only a version the Dispatch is known to hold
     /// settles a revocation ([`SignerState::revocations_done_in`]).
     pub(crate) fn settle_revocation_alerts(&mut self) {
+        let mut here: Option<Option<TakenAt>> = None;
         let mut alerts = Vec::with_capacity(self.alerts.len());
         for alert in std::mem::take(&mut self.alerts) {
             let alert = match alert {
                 Alert::RevocationPending {
                     app_id,
                     at_dispatch: true,
-                } if !self.revocation_taken(&app_id) => Alert::RevocationPending {
-                    app_id,
-                    at_dispatch: false,
-                },
+                } => {
+                    let target = here.get_or_insert_with(|| self.sending_to());
+                    let taken = self.revocation_taken_at(target.as_ref(), &app_id);
+                    Alert::RevocationPending {
+                        app_id,
+                        at_dispatch: taken,
+                    }
+                }
                 other => other,
             };
             if !alerts.contains(&alert) {
@@ -1139,16 +1157,35 @@ impl SignerState {
 
     /// Check state read from the store. A failed binding here describes the stored value.
     pub(crate) fn check_stored_copies(&self) -> Result<()> {
-        self.check_copies().map_err(|error| match error {
-            SignerError::Records(RecordsFault::Invariant(binding)) => {
-                RecordsFault::Damaged(binding).into()
-            }
-            other => other,
-        })
+        self.check_stored_copies_verified().map(drop)
+    }
+
+    fn check_stored_copies_verified(&self) -> Result<Option<IdentityDoc>> {
+        self.check_copies_with(None, true)
+            .map_err(|error| match error {
+                SignerError::Records(RecordsFault::Invariant(binding)) => {
+                    RecordsFault::Damaged(binding).into()
+                }
+                other => other,
+            })
     }
 
     /// Check the signed copies independently of the service and of caller-supplied keys.
-    fn check_copies(&self) -> Result<()> {
+    /// When `preverified` comes directly from [`SignerState::prune_unreferenced_verified`],
+    /// `newest`, `certs`, and `recovery_base` were already verified on this state; exact bytes
+    /// for `identity`, `newest`, and `recovery_base` are still confirmed against `preverified`.
+    /// Returns the verified `recovery_base` document when `need_recovery_base` is set (or when
+    /// freshly verified from `self.recovery_base`) for flow exclusion checks.
+    fn check_copies_with(
+        &self,
+        preverified: Option<&VerifiedDocs>,
+        need_recovery_base: bool,
+    ) -> Result<Option<IdentityDoc>> {
+        if let Some(verified) = preverified
+            && verified.identity != self.identity
+        {
+            return Err(RecordsFault::Invariant("verified copies for another identity").into());
+        }
         for service in self
             .service
             .iter()
@@ -1157,22 +1194,57 @@ impl SignerState {
         {
             service.check()?;
         }
-        if let Some(newest) = &self.newest {
-            let doc = stored_identity(&newest.doc, &self.identity)?;
-            if let Some(account) = &newest.account {
-                account.check_document(&doc)?;
-            } else if self.managed_by != Some(doc.body().signer)
-                || doc.body().signer == self.install
-            {
-                return Err(
-                    RecordsFault::Invariant("an owned version has no original account").into(),
-                );
+        match (&self.newest, preverified) {
+            (Some(newest), preverified) => {
+                let owned;
+                let doc = match preverified {
+                    Some(verified) => verified
+                        .newest
+                        .as_ref()
+                        .filter(|doc| doc.signed() == &newest.doc)
+                        .ok_or(RecordsFault::Invariant("missing verified newest copy"))?,
+                    None => {
+                        owned = stored_identity(&newest.doc, &self.identity)?;
+                        &owned
+                    }
+                };
+                if let Some(account) = &newest.account {
+                    account.check_document(doc)?;
+                } else if self.managed_by != Some(doc.body().signer)
+                    || doc.body().signer == self.install
+                {
+                    return Err(RecordsFault::Invariant(
+                        "an owned version has no original account",
+                    )
+                    .into());
+                }
             }
+            (None, Some(verified)) if verified.newest.is_some() => {
+                return Err(RecordsFault::Invariant("stale verified newest copy").into());
+            }
+            (None, _) => {}
         }
-        self.certificates()?;
-        if let Some(base) = &self.recovery_base {
-            stored_identity(base, &self.identity)?;
+        if preverified.is_none() {
+            self.certificates()?;
         }
+        let recovery_base = match (&self.recovery_base, preverified) {
+            (Some(base), Some(verified)) => {
+                let doc = verified
+                    .recovery_base
+                    .as_ref()
+                    .filter(|doc| doc.signed() == base)
+                    .ok_or(RecordsFault::Invariant("missing verified recovery base"))?;
+                need_recovery_base.then(|| doc.clone())
+            }
+            (None, Some(verified)) => {
+                if verified.recovery_base.is_some() {
+                    return Err(RecordsFault::Invariant("stale verified recovery base").into());
+                }
+                None
+            }
+            (Some(base), None) => Some(stored_identity(base, &self.identity)?),
+            (None, None) => None,
+        };
         if let Some(handing) = &self.handing_over {
             handing
                 .account
@@ -1185,7 +1257,7 @@ impl SignerState {
                 stored_identity(&take_back.doc, &self.identity)?;
             }
         }
-        Ok(())
+        Ok(recovery_base)
     }
 
     /// Held alerts in display order.
@@ -1478,33 +1550,39 @@ impl RecoveryEnrollment {
     /// (Dispatch spec 12.6 step 1), every one where a recovery with the key alone found no
     /// copy to build on (spec 12.8). Later revocations of listed apps remain deferred work.
     pub(crate) fn check_exclusions(&self, state: &SignerState, origin: &str) -> Result<()> {
-        let base = match &state.recovery_base {
-            Some(base) => Some(stored_identity(base, &state.identity)?),
-            None if state.newest.is_none() => None,
-            None => {
-                return Err(RecordsFault::Invariant("a recovery enrollment has no base").into());
+        let base = state
+            .recovery_base
+            .as_ref()
+            .map(|base| stored_identity(base, &state.identity))
+            .transpose()?;
+        Self::check_exclusions_with(state, base.as_ref(), || match self {
+            Self::Preparing { revoked_apps, .. } => Ok(revoked_apps.clone()),
+            Self::Ready { enrollment, .. } => {
+                Ok(Enrollment::verify(enrollment, &state.identity, origin)
+                    .map_err(SignerError::StoredData)?
+                    .revoked_apps()
+                    .to_vec())
             }
-        };
+        })
+    }
+
+    fn check_exclusions_with(
+        state: &SignerState,
+        base: Option<&IdentityDoc>,
+        excluded: impl FnOnce() -> Result<Vec<[u8; 16]>>,
+    ) -> Result<()> {
+        if base.is_none() && state.newest.is_some() {
+            return Err(RecordsFault::Invariant("a recovery enrollment has no base").into());
+        }
+        let mut excluded = excluded()?;
         let mut expected: Vec<_> = state
             .tombstones
             .iter()
             .copied()
-            .filter(|app| {
-                base.as_ref()
-                    .is_none_or(|base| base.listed_cert(app).is_none())
-            })
+            .filter(|app| base.is_none_or(|base| base.listed_cert(app).is_none()))
             .collect();
         expected.sort_unstable();
         expected.dedup();
-        let mut excluded = match self {
-            Self::Preparing { revoked_apps, .. } => revoked_apps.clone(),
-            Self::Ready { enrollment, .. } => {
-                Enrollment::verify(enrollment, &state.identity, origin)
-                    .map_err(SignerError::StoredData)?
-                    .revoked_apps()
-                    .to_vec()
-            }
-        };
         excluded.sort_unstable();
         if excluded != expected {
             return Err(
@@ -1513,6 +1591,20 @@ impl RecoveryEnrollment {
         }
         Ok(())
     }
+}
+
+/// Signed copies verified during pruning or copy checking, reused within one load or save.
+pub(crate) struct VerifiedDocs {
+    identity: [u8; 32],
+    newest: Option<IdentityDoc>,
+    recovery_base: Option<IdentityDoc>,
+}
+
+/// Artifacts already verified while checking a [`Flow`].
+#[derive(Default)]
+struct FlowVerified {
+    signed_hash: Option<[u8; 32]>,
+    recovery_exclusions: Option<Vec<[u8; 16]>>,
 }
 
 /// The flow in progress, with every artifact it signed.
@@ -1718,17 +1810,46 @@ impl Flow {
     }
 
     pub(crate) fn check_state(&self, state: &SignerState) -> Result<()> {
-        self.check_copies(&state.identity)?;
+        self.check_state_with(state, None).map(drop)
+    }
+
+    fn check_state_with(
+        &self,
+        state: &SignerState,
+        verified_base: Option<Option<&IdentityDoc>>,
+    ) -> Result<Option<[u8; 32]>> {
+        let checked = self.check_copies_verified(&state.identity)?;
         if matches!(self, Self::FirstAccountPresent { .. }) && !state.before_first_version() {
             return Err(RecordsFault::Invariant("first setup already selected an account").into());
         }
-        if let Self::Recover { origin, enrollment } = self {
-            enrollment.check_exclusions(state, origin)?;
+        if matches!(self, Self::Recover { .. }) {
+            let owned;
+            let base = match verified_base {
+                Some(base) => base,
+                None => {
+                    owned = state
+                        .recovery_base
+                        .as_ref()
+                        .map(|base| stored_identity(base, &state.identity))
+                        .transpose()?;
+                    owned.as_ref()
+                }
+            };
+            RecoveryEnrollment::check_exclusions_with(state, base, || {
+                checked.recovery_exclusions.ok_or_else(|| {
+                    RecordsFault::Invariant("recovery flow did not verify exclusions").into()
+                })
+            })?;
         }
-        Ok(())
+        Ok(checked.signed_hash)
     }
 
     pub(crate) fn check_copies(&self, identity: &[u8; 32]) -> Result<()> {
+        self.check_copies_verified(identity).map(drop)
+    }
+
+    fn check_copies_verified(&self, identity: &[u8; 32]) -> Result<FlowVerified> {
+        let mut verified = FlowVerified::default();
         match self {
             Self::Enroll { origin, .. } => {
                 if !pubky_dispatch_core::records::is_origin(origin) {
@@ -1782,6 +1903,7 @@ impl Flow {
                                 RecordsFault::Invariant("unordered recovery exclusions").into()
                             );
                         }
+                        verified.recovery_exclusions = Some(revoked_apps.clone());
                     }
                     RecoveryEnrollment::Ready {
                         observation,
@@ -1799,6 +1921,7 @@ impl Flow {
                                 RecordsFault::Invariant("another recovery enrollment").into()
                             );
                         }
+                        verified.recovery_exclusions = Some(signed.revoked_apps().to_vec());
                     }
                 }
             }
@@ -1808,10 +1931,12 @@ impl Flow {
                 doc,
                 ..
             } => {
-                account.check_document(&stored_identity(doc, identity)?)?;
+                let checked = stored_identity(doc, identity)?;
+                account.check_document(&checked)?;
                 for batch in batches {
                     batch.read(identity)?;
                 }
+                verified.signed_hash = Some(checked.hash());
             }
             Self::TakingOver {
                 handover,
@@ -1822,7 +1947,8 @@ impl Flow {
                     .verify(identity, app_id)
                     .map_err(SignerError::StoredData)?;
                 if let Some(delivery) = delivery {
-                    stored_identity(&delivery.doc, identity)?;
+                    let checked = stored_identity(&delivery.doc, identity)?;
+                    verified.signed_hash = Some(checked.hash());
                 }
             }
             Self::Deliver {
@@ -1831,14 +1957,16 @@ impl Flow {
                 backup,
                 ..
             } => {
-                account.check_document(&stored_identity(doc, identity)?)?;
+                let checked = stored_identity(doc, identity)?;
+                account.check_document(&checked)?;
                 if let Some(backup) = backup {
                     backup.verify(identity).map_err(SignerError::StoredData)?;
                 }
+                verified.signed_hash = Some(checked.hash());
             }
             Self::Erase { account, .. } => account.check()?,
         }
-        Ok(())
+        Ok(verified)
     }
 }
 
@@ -1975,9 +2103,9 @@ pub(crate) async fn load(
         return Ok(None);
     };
     let flow = records.flow?;
-    state.check_stored_copies()?;
+    let verified_base = state.check_stored_copies_verified()?;
     if let Some(flow) = &flow {
-        flow.check_state(&state)?;
+        flow.check_state_with(&state, Some(verified_base.as_ref()))?;
     }
     Ok(Some((state, flow)))
 }
@@ -2031,7 +2159,7 @@ impl ReadRecords {
 
 /// The one member every version of the state holds in the same form, read before anything else:
 /// a later version may change every other one.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct StateVersion {
     v: u32,
 }
@@ -2042,6 +2170,41 @@ struct StateIdentity {
     identity: [u8; 32],
 }
 
+fn decode_state(bytes: &[u8], identity: &[u8; 32]) -> Result<SignerState> {
+    let state = match decode::<SignerState>(bytes, SignerRecord::State) {
+        Ok(state) => {
+            if state.v != SCHEMA_VERSION {
+                return Err(RecordsFault::InvalidHeader.into());
+            }
+            if &state.identity != identity {
+                return Err(RecordsFault::OtherIdentity.into());
+            }
+            state
+        }
+        Err(full_err) => {
+            let StateVersion { v } = decode(bytes, SignerRecord::State)?;
+            if v != SCHEMA_VERSION {
+                return Err(RecordsFault::InvalidHeader.into());
+            }
+            let owner: StateIdentity = decode(bytes, SignerRecord::State)?;
+            if &owner.identity != identity {
+                return Err(RecordsFault::OtherIdentity.into());
+            }
+            return Err(full_err);
+        }
+    };
+    if !state.alerts_numbered() {
+        return Err(RecordsFault::Invariant("the stored alerts aren't numbered").into());
+    }
+    if !state.withheld_removals_kept_apart() {
+        return Err(RecordsFault::Invariant(
+            "the stored removals held apart aren't in order or are kept too",
+        )
+        .into());
+    }
+    Ok(state)
+}
+
 pub(crate) async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Result<ReadRecords> {
     if store.namespace() != signer_namespace(identity) {
         return Err(RecordsFault::Invariant("another store namespace").into());
@@ -2049,27 +2212,7 @@ pub(crate) async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Resul
     let bytes = store.get(STATE_KEY).await?;
     let flow = store.get(FLOW_KEY).await?;
     let state = bytes
-        .map(|bytes| {
-            let StateVersion { v } = decode(&bytes, SignerRecord::State)?;
-            if v != SCHEMA_VERSION {
-                return Err(RecordsFault::InvalidHeader.into());
-            }
-            let owner: StateIdentity = decode(&bytes, SignerRecord::State)?;
-            if &owner.identity != identity {
-                return Err(RecordsFault::OtherIdentity.into());
-            }
-            let state: SignerState = decode(&bytes, SignerRecord::State)?;
-            if !state.alerts_numbered() {
-                return Err(RecordsFault::Invariant("the stored alerts aren't numbered").into());
-            }
-            if !state.withheld_removals_kept_apart() {
-                return Err(RecordsFault::Invariant(
-                    "the stored removals held apart aren't in order or are kept too",
-                )
-                .into());
-            }
-            Ok(state)
-        })
+        .map(|bytes| decode_state(&bytes, identity))
         .transpose();
     let flow = flow
         .map(|bytes| decode(&bytes, SignerRecord::Flow))
@@ -2099,6 +2242,18 @@ pub(crate) async fn save(
     state: &mut SignerState,
     flow: Option<&Flow>,
 ) -> Result<()> {
+    save_checked(store, state, flow, None).await
+}
+
+/// As [`save`], reusing `preverified` documents from [`SignerState::prune_unreferenced_verified`]
+/// when `flow` is `None`.
+pub(crate) async fn save_checked(
+    store: &mut OwnedStoreHandle,
+    state: &mut SignerState,
+    flow: Option<&Flow>,
+    preverified: Option<&VerifiedDocs>,
+) -> Result<()> {
+    debug_assert!(preverified.is_none() || flow.is_none());
     state.drop_unheld_claims();
     // Numbered against the records this write replaces, when they are this install's: an
     // alert they hold keeps its number, and the counter never goes below theirs, whatever
@@ -2124,15 +2279,19 @@ pub(crate) async fn save(
         )
         .into());
     }
-    state.check_copies().map_err(|_| {
-        RecordsFault::Invariant("the state to write contains an invalid signed copy")
-    })?;
-    if let Some(flow) = flow {
-        flow.check_state(state).map_err(|_| {
-            RecordsFault::Invariant("the flow to write contains an invalid signed copy")
+    let verified_base = state
+        .check_copies_with(preverified, flow.is_some())
+        .map_err(|_| {
+            RecordsFault::Invariant("the state to write contains an invalid signed copy")
         })?;
-        if let Some(signed) = flow.signed() {
-            state.signed_last = Some(stored_identity(signed, &state.identity)?.hash());
+    if let Some(flow) = flow {
+        let signed_hash = flow
+            .check_state_with(state, Some(verified_base.as_ref()))
+            .map_err(|_| {
+                RecordsFault::Invariant("the flow to write contains an invalid signed copy")
+            })?;
+        if let Some(hash) = signed_hash {
+            state.signed_last = Some(hash);
         }
     }
     let ns = signer_namespace(&state.identity);
@@ -2467,5 +2626,223 @@ mod tests {
         let asked = AskedRenewal::between(held.app_id(), &held, &cert(&["claims.write"], 2_000));
         assert!(!asked.met_by(&cert(&[], 3_000)));
         assert!(asked.met_by(&wanted));
+    }
+
+    #[test]
+    fn test_decode_state_single_pass_preserves_header_identity_and_error_precedence() {
+        let identity = [1; 32];
+        let state = SignerState::new(identity, [2; 16]);
+        let valid_bytes = encode(&state).unwrap();
+        assert_eq!(decode_state(&valid_bytes, &identity).unwrap(), state);
+
+        // Wrong identity on a valid v1 state -> OtherIdentity.
+        let other_id = [9; 32];
+        assert!(matches!(
+            decode_state(&valid_bytes, &other_id),
+            Err(SignerError::Records(RecordsFault::OtherIdentity))
+        ));
+
+        // Future schema version with missing fields and non-array identity -> InvalidHeader.
+        let mut future: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+        future["v"] = serde_json::json!(SCHEMA_VERSION + 1);
+        future["identity"] = serde_json::json!("in another form");
+        future.as_object_mut().unwrap().remove("alerts");
+        let future_bytes = serde_json::to_vec(&future).unwrap();
+        assert!(matches!(
+            decode_state(&future_bytes, &identity),
+            Err(SignerError::Records(RecordsFault::InvalidHeader))
+        ));
+
+        // Future schema version with otherwise valid v1 fields -> InvalidHeader (not OtherIdentity).
+        let mut future_valid: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+        future_valid["v"] = serde_json::json!(SCHEMA_VERSION + 1);
+        let future_valid_bytes = serde_json::to_vec(&future_valid).unwrap();
+        assert!(matches!(
+            decode_state(&future_valid_bytes, &other_id),
+            Err(SignerError::Records(RecordsFault::InvalidHeader))
+        ));
+
+        // Damaged v1 state belonging to another identity -> OtherIdentity (not Undecodable).
+        let mut other_damaged: serde_json::Value = serde_json::from_slice(&valid_bytes).unwrap();
+        other_damaged.as_object_mut().unwrap().remove("alerts");
+        let other_damaged_bytes = serde_json::to_vec(&other_damaged).unwrap();
+        assert!(matches!(
+            decode_state(&other_damaged_bytes, &other_id),
+            Err(SignerError::Records(RecordsFault::OtherIdentity))
+        ));
+
+        // Damaged v1 state belonging to this identity -> Undecodable with exact position.
+        assert_eq!(
+            decode_state(&other_damaged_bytes, &identity).unwrap_err(),
+            decode::<SignerState>(&other_damaged_bytes, SignerRecord::State).unwrap_err()
+        );
+
+        // Invalid JSON syntax -> Undecodable at the exact syntax error position.
+        let bad_syntax = b"{not json";
+        assert_eq!(
+            decode_state(bad_syntax, &identity).unwrap_err(),
+            decode::<StateVersion>(bad_syntax, SignerRecord::State).unwrap_err()
+        );
+
+        // Duplicate `v` key -> Undecodable at the exact duplicate-field error position.
+        let dup_v = br#"{"v":1,"v":1}"#;
+        assert_eq!(
+            decode_state(dup_v, &identity).unwrap_err(),
+            decode::<StateVersion>(dup_v, SignerRecord::State).unwrap_err()
+        );
+    }
+
+    #[test]
+    fn test_flow_check_state_skips_recovery_base_for_non_recover_flows() {
+        let identity = [1; 32];
+        let mut damaged_base = SignerState::new(identity, [2; 16]);
+        damaged_base.recovery_base = Some(SignedDoc::from_parts(b"bad", &[0; 64]));
+        let erase = Flow::Erase {
+            account: Service {
+                origin: "https://dispatch.example".to_owned(),
+                service_key: [3; 32],
+                limits: Limits::default(),
+                created: 1,
+            },
+            unpublished: false,
+            reminded: Vec::new(),
+            unanswered: false,
+            first_404_ms: None,
+            shown: None,
+        };
+        assert!(erase.check_state(&damaged_base).is_ok());
+    }
+
+    #[test]
+    fn test_recovery_enrollment_check_exclusions_checks_missing_base_before_signature() {
+        use pubky_dispatch_core::{
+            keys::IdentityKey,
+            labels::sig,
+            records::{IdentityBody, Inbox},
+        };
+        let key = IdentityKey::from_secret([7; 32]);
+        let install = [2; 16];
+        let origin = "https://dispatch.example";
+        let service_key = [3; 32];
+        let body = IdentityBody::first(
+            key.public(),
+            install,
+            Inbox::new(origin, service_key),
+            IdentityPolicy::default(),
+        );
+        let signed = key.sign_doc(sig::IDENTITY, &[], body.to_json().unwrap());
+        let mut state = SignerState::new(key.public(), install);
+        state.newest = Some(Newest {
+            doc: signed,
+            account: Some(Service {
+                origin: origin.to_owned(),
+                service_key,
+                limits: Limits::default(),
+                created: 1,
+            }),
+            prev: None,
+            published: true,
+            delivered_at: Some(1),
+        });
+        state.recovery_base = None;
+        let ready = RecoveryEnrollment::Ready {
+            observation: CarriedAccountObservation {
+                body: b"bad-obs".to_vec(),
+                sig: [0; 64],
+                request_timestamp: "1970-01-01T00:00:00Z".to_owned(),
+                request_signature: [0; 64],
+            },
+            enrollment: SignedDoc::from_parts(b"bad-enroll", &[0; 64]),
+        };
+        let err = ready.check_exclusions(&state, origin).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                SignerError::Records(RecordsFault::Invariant("a recovery enrollment has no base"))
+            ),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_save_checked_with_preverified_matches_full_save_including_recovery_base() {
+        use std::sync::Arc;
+
+        use pubky_dispatch_client::store::{MemoryStore, StoreHandle};
+        use pubky_dispatch_core::{
+            keys::IdentityKey,
+            labels::sig,
+            records::{IdentityBody, Inbox},
+        };
+        let key = IdentityKey::from_secret([5; 32]);
+        let install = [4; 16];
+        let origin = "https://dispatch.example";
+        let service_key = [6; 32];
+        let service = Service {
+            origin: origin.to_owned(),
+            service_key,
+            limits: Limits::default(),
+            created: 10,
+        };
+        let body = IdentityBody::first(
+            key.public(),
+            install,
+            Inbox::new(origin, service_key),
+            IdentityPolicy::default(),
+        );
+        let signed = key.sign_doc(sig::IDENTITY, &[], body.to_json().unwrap());
+        let mut state = SignerState::new(key.public(), install);
+        state.service = Some(service.clone());
+        state.newest = Some(Newest {
+            doc: signed.clone(),
+            account: Some(service),
+            prev: None,
+            published: true,
+            delivered_at: Some(10),
+        });
+        state.recovery_base = Some(signed);
+
+        let mut baseline = state.clone();
+        let verified = state.prune_unreferenced_verified().unwrap();
+
+        // Preverified copy checks reject any drift in newest or recovery_base bytes.
+        let mut drifted_newest = state.clone();
+        drifted_newest.newest.as_mut().unwrap().doc = SignedDoc::from_parts(b"tampered", &[0; 64]);
+        assert!(matches!(
+            drifted_newest.check_copies_with(Some(&verified), false),
+            Err(SignerError::Records(RecordsFault::Invariant(
+                "missing verified newest copy"
+            )))
+        ));
+        let mut drifted_base = state.clone();
+        drifted_base.recovery_base = Some(SignedDoc::from_parts(b"tampered", &[0; 64]));
+        assert!(matches!(
+            drifted_base.check_copies_with(Some(&verified), false),
+            Err(SignerError::Records(RecordsFault::Invariant(
+                "missing verified recovery base"
+            )))
+        ));
+
+        let ns = signer_namespace(&key.public());
+        let store_fast = StoreHandle::new(Arc::new(MemoryStore::new()));
+        let mut owned_fast = store_fast.acquire(&ns).await.unwrap();
+        save_checked(&mut owned_fast, &mut state, None, Some(&verified))
+            .await
+            .unwrap();
+
+        let store_full = StoreHandle::new(Arc::new(MemoryStore::new()));
+        let mut owned_full = store_full.acquire(&ns).await.unwrap();
+        baseline.prune_unreferenced().unwrap();
+        save(&mut owned_full, &mut baseline, None).await.unwrap();
+
+        assert_eq!(state, baseline);
+        assert_eq!(
+            owned_fast.get(STATE_KEY).await.unwrap(),
+            owned_full.get(STATE_KEY).await.unwrap()
+        );
+        assert_eq!(
+            owned_fast.get(FLOW_KEY).await.unwrap(),
+            owned_full.get(FLOW_KEY).await.unwrap()
+        );
     }
 }

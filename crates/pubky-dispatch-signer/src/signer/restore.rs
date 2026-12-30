@@ -41,7 +41,7 @@ use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    IDENTITY_PATH, IdentityDoc, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup, app_record_path,
+    IdentityDoc, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup, app_record_path,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -1512,15 +1512,7 @@ impl Signer {
         if !transient || asked.is_some_and(|origin| origin != inbox.url) {
             return Ok(true);
         }
-        let identity = self.state.identity;
-        let published = self
-            .env
-            .homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?
-            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok());
+        let published = self.published_identity().await?;
         let kept = local
             .into_iter()
             .flat_map(|local| &local.copies)
@@ -1903,14 +1895,7 @@ impl Signer {
     ) -> Result<VerifiedCopies> {
         let read = match read {
             Some(read) => read,
-            None => self
-                .env
-                .homeserver
-                .get(IDENTITY_PATH)
-                .await
-                .map_err(SignerError::Homeserver)?
-                .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-                .and_then(|signed| IdentityDoc::verify(&signed, &self.state.identity).ok()),
+            None => self.published_identity().await?,
         };
         if let Some(copy) = read {
             let past = copy.version() > doc.version()
@@ -2045,10 +2030,13 @@ impl Signer {
         if gate::owed_version_refusal(&self.state).is_some() {
             return Ok(());
         }
-        if !self.backs_up_every_removal(&backup)? {
-            backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
-        }
-        let holds = self.removals_sealed_in(&backup)?;
+        let holds = match self.backup_removals_if_complete(&backup)? {
+            Some(holds) => holds,
+            None => {
+                backup = self.seal_backup(&self.state, &newest.doc, newest.prev, &account)?;
+                self.removals_sealed_in(&backup)?
+            }
+        };
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let written = self.put_backup(bytes, kept).await.is_ok();
         let confirmed = if written && self.state.handover_outcome {

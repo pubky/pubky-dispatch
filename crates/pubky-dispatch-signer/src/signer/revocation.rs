@@ -358,7 +358,7 @@ impl Signer {
         if let Some(over) = Self::over_limit(&state, doc.body(), super::SizeCheck::Growing)? {
             state.warn_size(over.bytes as u64, over.limit as u64);
         } else if doc.body().renewed.len() < before_sizing {
-            let size = super::version_size(&state, doc.signed(), Some(newest.hash()))?;
+            let size = super::version_size(&state, &doc)?;
             state.warn_size(size.bytes as u64, size.limit as u64);
         }
         state.epoch_through = state.epoch_through.max(last);
