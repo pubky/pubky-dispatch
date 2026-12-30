@@ -566,6 +566,27 @@ async fn test_rest_of_a_page_from_before_a_listing_of_the_hosts_is_asked_for_ane
 }
 
 #[tokio::test]
+async fn test_rest_of_a_page_left_for_a_listing_is_asked_for_anew() {
+    // A read makes one listing, here the one the first `missed` item owes. The next read makes
+    // that of the second, without a page of records since the protocol has no collection. What
+    // it hands on after the listing still comes from a page it asked for then.
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.receive(None).await.unwrap();
+    assert!(w.protocol.collections().is_empty());
+    let (me, now) = (app.app_id(), w.clock.now_ms());
+    w.dispatch.push_missed(1, now, now);
+    let mut notes = vec![w.note(me, "hello").0];
+    w.dispatch.push_missed(1, now, now);
+    notes.extend((0..3).map(|_| w.note(me, "hello").0));
+    let report = app.receive(None).await.unwrap();
+    assert!(report.more && app.listing_owed().await.unwrap());
+    assert_eq!(received(&report.events), notes[..1]);
+    assert!(!goes_on(&w.dispatch, &w.protocol, &mut app, &notes, notes[2]).await);
+    assert!(!app.listing_owed().await.unwrap());
+}
+
+#[tokio::test]
 async fn test_rest_of_a_page_isnt_used_by_an_app_whose_devices_share_its_cursor() {
     let (s, mut app, notes) = stopped(4).await;
     app.set_multi_device(true).await.unwrap();
