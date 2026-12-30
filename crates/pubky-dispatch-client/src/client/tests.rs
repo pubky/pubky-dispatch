@@ -2569,8 +2569,13 @@ fn test_response_malformed_time_preserves_binding_rejections() {
                 headers,
                 body,
             };
-            let checked = check_response(&service_public(), &identity().public(), &sent, &response);
-            let observed = match checked {
+            let checked =
+                check_response_with_head(&service_public(), &identity().public(), &sent, &response);
+            let kept = match &checked {
+                Ok(answer) => answer.head.is_some(),
+                Err(failure) => failure.head.is_some(),
+            };
+            let observed = match checked.map_err(|failure| failure.error) {
                 Ok(_) => "accepted",
                 Err(ClientError::BadServiceSignature { .. }) => "unauthenticated",
                 Err(error @ ClientError::BodyUnread { .. }) => {
@@ -2580,6 +2585,8 @@ fn test_response_malformed_time_preserves_binding_rejections() {
                 Err(ClientError::InvalidResponse(_)) => "authenticated malformed",
                 other => panic!("unexpected result: {other:?}"),
             };
+            // A head verified with the answer stays with it, whatever its time says.
+            assert_eq!(kept, read && head == Some(valid_head.as_str()), "{time}");
             actual.push(observed);
             expected.push(
                 if head == Some("not a head") || (!read && (status == 200 || head.is_some())) {

@@ -377,7 +377,7 @@ pub fn check_response(
     check_response_with_head(service_key, account, sent, response).map_err(ClientError::from)
 }
 
-/// [`check_response`], with the head a refusal carried.
+/// [`check_response`], with the verified head of an answer that fails.
 pub(crate) fn check_response_with_head(
     service_key: &[u8; 32],
     account: &[u8; 32],
@@ -456,15 +456,21 @@ pub(crate) fn check_response_with_head(
         };
     }
     // Only a full binding and an accepted head can establish an authenticated malformed
-    // answer. An unread answer remains final for nothing (Dispatch wire 7.1).
-    let server_time_ms = parse_rfc3339(server_time).map_err(|_| {
-        ClientError::InvalidResponse("Dispatch wire 7.1: Dispatch-Server-Time doesn't parse".into())
-    })?;
-    if !(200..300).contains(&status) {
-        return Err(CallError {
-            error: parse_error(status, &response.body, head.is_some()),
+    // answer. An unread answer remains final for nothing (Dispatch wire 7.1). The head of an
+    // answer that fails is verified all the same.
+    let failed = |error| {
+        Err(CallError {
+            error,
             head: head.map(Box::new),
-        });
+        })
+    };
+    let Ok(server_time_ms) = parse_rfc3339(server_time) else {
+        return failed(ClientError::InvalidResponse(
+            "Dispatch wire 7.1: Dispatch-Server-Time doesn't parse".into(),
+        ));
+    };
+    if !(200..300).contains(&status) {
+        return failed(parse_error(status, &response.body, head.is_some()));
     }
     Ok(CheckedResponse {
         status,
