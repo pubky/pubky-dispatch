@@ -466,27 +466,35 @@ async fn test_http_own_connection_from_before_a_sleep_is_left() {
             request_timeout_ms: 300,
             ..HttpConfig::default()
         });
-        let ask = || http.send(server.request("/now", TimeoutClass::Ordinary));
-        ask().await.unwrap();
-        *http.own.used() -= UNUSED - Duration::from_secs(5);
-        ask().await.unwrap();
+        let ask = |path| http.send(server.request(path, TimeoutClass::Ordinary));
+        // Only the clock that goes on while the device sleeps moves.
+        let sleep = |time| http.own.began().1 -= time;
+        ask("/now").await.unwrap();
+        sleep(UNUSED - Duration::from_secs(5));
+        ask("/now").await.unwrap();
+        // Awake for longer than that, as beside a long poll.
+        let awake = UNUSED + Duration::from_secs(1);
+        http.own.began().0 -= awake;
+        sleep(awake);
+        ask("/now").await.unwrap();
         assert_eq!(server.connections(), 1);
+        // An answer on its way since before the sleep doesn't hide it.
+        let wake = async {
+            server.got(4).await;
+            sleep(UNUSED + Duration::from_secs(1));
+            server.answer.notify_waiters();
+        };
+        let (held, ()) = tokio::join!(ask("/hold"), wake);
+        held.unwrap();
         server.lose_connections();
-        *http.own.used() -= UNUSED + Duration::from_secs(1);
-        ask().await.unwrap();
-        ask().await.unwrap();
+        ask("/now").await.unwrap();
+        ask("/now").await.unwrap();
         assert_eq!(server.connections(), 2);
         // Requests that begin together after a sleep share what is new.
-        *http.own.used() -= UNUSED + Duration::from_secs(1);
+        sleep(UNUSED + Duration::from_secs(1));
         let before = http.own.now();
         let [one, two] = [(); 2].map(|()| http.own.ask(TimeoutClass::Bulk).client.clone());
         assert!(Arc::ptr_eq(&one, &two) && !Arc::ptr_eq(&one, &before));
-        // While one is under way, as a long poll, the connections are in use.
-        *http.own.used() -= UNUSED - Duration::from_secs(15);
-        let poll = http.own.ask(TimeoutClass::LongPoll { wait_s: 25 });
-        *http.own.used() -= Duration::from_secs(20);
-        let beside = http.own.ask(TimeoutClass::Bulk);
-        assert!(Arc::ptr_eq(&beside.client, &poll.client));
     }
 }
 

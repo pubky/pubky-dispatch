@@ -21,9 +21,9 @@ pub(super) const UNUSED: Duration = Duration::from_secs(90);
 pub(super) struct Own {
     build: Box<dyn Fn() -> reqwest::ClientBuilder + Send + Sync>,
     now: RwLock<Arc<reqwest::Client>>,
-    /// When a request last began or was answered, by the clock that goes on while the device
-    /// sleeps.
-    used: Mutex<SystemTime>,
+    /// When a request last began, by the clock that stands still while the device sleeps and by the
+    /// one that goes on.
+    began: Mutex<(Instant, SystemTime)>,
 }
 
 impl Own {
@@ -35,7 +35,7 @@ impl Own {
         Ok(Self {
             build: Box::new(build),
             now: RwLock::new(Arc::new(now)),
-            used: Mutex::new(SystemTime::now()),
+            began: Mutex::new((Instant::now(), SystemTime::now())),
         })
     }
 
@@ -43,8 +43,8 @@ impl Own {
         Arc::clone(&self.now.read().unwrap_or_else(PoisonError::into_inner))
     }
 
-    pub(super) fn used(&self) -> MutexGuard<'_, SystemTime> {
-        self.used.lock().unwrap_or_else(PoisonError::into_inner)
+    pub(super) fn began(&self) -> MutexGuard<'_, (Instant, SystemTime)> {
+        self.began.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A request of `class` that begins now.
@@ -63,16 +63,18 @@ impl Own {
         }
     }
 
-    /// Notes that a request begins. Leaves the connections if they weren't used for longer than an
-    /// unused one is kept: while the device is awake they are closed by then, so only a sleep
-    /// leaves any.
+    /// Notes that a request begins. Leaves the connections if the device slept since the last one
+    /// began for longer than an unused one is kept. An answer that came in between, as from another
+    /// server, says nothing of them.
     fn leave_after_sleep(&self) {
-        let mut used = self.used();
-        let now = SystemTime::now();
-        if now.duration_since(*used).is_ok_and(|since| since > UNUSED) {
+        let mut began = self.began();
+        let now = (Instant::now(), SystemTime::now());
+        let awake = now.0.duration_since(began.0);
+        let since = now.1.duration_since(began.1);
+        if since.is_ok_and(|since| since > awake + UNUSED) {
             self.leave(&self.now());
         }
-        *used = now;
+        *began = now;
     }
 
     /// Lets later requests open a new connection. Those that still wait on one of `client` keep
@@ -101,10 +103,8 @@ pub(super) struct Asked<'a> {
 impl Asked<'_> {
     pub(super) fn ended<T>(mut self, with: &Result<T, TransportError>) {
         self.ended = true;
-        match with {
-            Ok(_) => *self.own.used() = SystemTime::now(),
-            Err(TransportError::Timeout) => self.own.leave(&self.client),
-            Err(_) => {}
+        if matches!(with, Err(TransportError::Timeout)) {
+            self.own.leave(&self.client);
         }
     }
 }
