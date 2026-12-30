@@ -9,6 +9,7 @@ use pubky_dispatch_core::http::ErrorCode;
 
 use super::moves::{Router, import_at_next, publish_generation_two};
 use super::reads_at_once::{ORDERS, STEP_MS, Setup, target};
+use super::shared_flows::value;
 use super::*;
 use crate::app::batch::{PENDING_PREFIX, PendingBatch};
 use crate::app::{Alarm, AppError, KeptBatchesLeft, OpBatch, Refusal, WaitingCalls};
@@ -639,8 +640,7 @@ async fn test_writes_at_once_fork_between_two_answers_stops_the_app() {
 }
 
 /// A batch kept from an earlier call goes alone and first: the call may write what that one wrote.
-/// With two kept, one goes and the new ones are saved behind the other. While the first gets no
-/// answer, nothing new is saved.
+/// While it gets no answer, nothing new is saved.
 #[tokio::test]
 async fn test_writes_at_once_go_after_the_batches_kept_before() {
     let lose = |s: &Setup| {
@@ -665,26 +665,6 @@ async fn test_writes_at_once_go_after_the_batches_kept_before() {
     assert!(!s.app.admits(&peer(1, 0)).await.unwrap());
     assert!(s.app.admits(&peer(1, 1)).await.unwrap());
 
-    // Two kept, the second saved behind the first.
-    let mut s = Setup::new(&Permission::ALL).await;
-    lose(&s);
-    s.app.submit_batch(keep(1)).await.unwrap_err();
-    s.app.submit_batch(keep(2).may_wait()).await.unwrap_err();
-    s.arrivals.arm(&[]);
-    let answers = s.app.submit_at_once(vec![keep(3)]).await.unwrap();
-    let error = answers[0].as_ref().unwrap_err();
-    assert!(error.kept_batch().is_some(), "{error:?}");
-    assert!(
-        matches!(
-            error.unkept(),
-            AppError::Refused(Refusal::KeptBatchesAhead(_))
-        ),
-        "{error:?}"
-    );
-    assert_eq!(written_to(&s.arrivals.asked()), 1);
-    assert_eq!(kept(&s.app).await, [(2, false), (3, false)]);
-    ends_with(&s, &mut reopen(&s).await, &[1, 2, 3], "two kept").await;
-
     let mut s = Setup::new(&Permission::ALL).await;
     lose(&s);
     s.app.submit_batch(keep(1)).await.unwrap_err();
@@ -692,6 +672,128 @@ async fn test_writes_at_once_go_after_the_batches_kept_before() {
     let error = s.app.submit_at_once(vec![keep(2), keep(3)]).await;
     assert!(matches!(error, Err(AppError::Ahead { .. })), "{error:?}");
     assert_eq!(kept(&s.app).await, [(1, true)]);
+}
+
+/// The operation of a record, which no other batch goes at the same time as.
+async fn record(s: &mut Setup, name: &str) -> OpBatch {
+    let (target, value) = (target(name), value(&[name]));
+    let op = s.app.record_op(&target, Some(&value), vec![]).await;
+    OpBatch::new().entry(op.unwrap())
+}
+
+/// Save each of `batches`, none of them sent.
+async fn save(s: &mut Setup, batches: Vec<OpBatch>) {
+    s.w.dispatch.fail_next(Fault::Unreachable {
+        path: ops_path(),
+        after: 0,
+    });
+    for batch in batches {
+        let error = s.app.submit_batch(batch.may_wait()).await.unwrap_err();
+        assert!(error.kept_batch().is_some(), "{error:?}");
+    }
+}
+
+/// Write a record with the batches kept already: whether it was written, or saved behind those
+/// left, and how many batches the Dispatch was asked for.
+async fn writes(s: &mut Setup, name: &str) -> (bool, usize) {
+    let batch = record(s, name).await;
+    s.arrivals.arm(&[]);
+    let done = s.app.submit_batch(batch).await;
+    let asked = written_to(&s.arrivals.asked());
+    let Err(error) = done else {
+        return (true, asked);
+    };
+    assert!(error.kept_batch().is_some(), "{error:?}");
+    let ahead = matches!(
+        error.unkept(),
+        AppError::Refused(Refusal::KeptBatchesAhead(_))
+    );
+    assert!(ahead, "{error:?}");
+    (false, asked)
+}
+
+/// Up to four batches that only change the admission lists go before the next write, each on its
+/// own and in the order kept, whether they were lost or never sent. A fifth, or one of another kind
+/// between them, holds the write up, and the reads send the rest.
+#[tokio::test]
+async fn test_writes_at_once_interrupted_go_before_the_next_write() {
+    for lost in [true, false] {
+        let mut s = Setup::new(&Permission::ALL).await;
+        for _ in 0..4 {
+            s.w.dispatch.fail_next(match lost {
+                true => Fault::LoseAnswer { path: ops_path() },
+                false => Fault::Unreachable {
+                    path: ops_path(),
+                    after: 0,
+                },
+            });
+        }
+        let batches = [1, 2, 3, 4].map(keep).to_vec();
+        let answers = s.app.submit_at_once(batches).await.unwrap();
+        assert!(answers.iter().all(Result::is_err), "{answers:?}");
+        let left = [1, 2, 3, 4].map(|of| (of, lost));
+        assert_eq!(kept(&s.app).await, left);
+        assert_eq!(writes(&mut s, "c").await, (true, 5), "{lost}");
+        assert!(kept(&s.app).await.is_empty());
+        assert_eq!(applied(&s), contacts(&[1, 2, 3, 4]), "{lost}");
+    }
+
+    for other in ["none", "a record", "a condition", "a deadline"] {
+        let mut s = Setup::new(&Permission::ALL).await;
+        let mut batches: Vec<_> = (1..=5).map(keep).collect();
+        let asked = match other {
+            "a record" => {
+                batches[1] = record(&mut s, "d").await;
+                1
+            }
+            "a condition" => {
+                batches[2] = keep(3).when(Condition::ServerTimeIn {
+                    start: Some(0),
+                    end: Some(u64::MAX),
+                });
+                2
+            }
+            "a deadline" => {
+                batches[3] = keep(4).first_send_before(s.w.clock.now_ms() + 600_000);
+                3
+            }
+            _ => 4,
+        };
+        save(&mut s, batches).await;
+        assert_eq!(writes(&mut s, "c").await, (false, asked), "{other}");
+        let left = s.app.kept_batches().await.unwrap().len();
+        assert_eq!(left, 6 - asked, "{other}");
+        if other == "a deadline" {
+            // The requests of this setup can't keep one.
+            continue;
+        }
+        s.app.send_kept_batches().await.unwrap();
+        let of: &[u8] = match other {
+            "a record" => &[1, 3, 4, 5],
+            _ => &[1, 2, 3, 4, 5],
+        };
+        assert_eq!(applied(&s), contacts(of), "{other}");
+    }
+}
+
+/// The first of them without an answer ends the row: the write waits once for an answer, and none
+/// behind that batch is asked for.
+#[tokio::test]
+async fn test_writes_at_once_interrupted_end_at_one_without_an_answer() {
+    let mut s = Setup::new(&Permission::ALL).await;
+    save(&mut s, (1..=4).map(keep).collect()).await;
+    let batch = record(&mut s, "c").await;
+    s.w.dispatch.fail_next(Fault::LoseAnswerAfter {
+        path: ops_path(),
+        after: 1,
+    });
+    s.arrivals.arm(&[]);
+    let error = s.app.submit_batch(batch).await.unwrap_err();
+    assert!(matches!(error, AppError::Ahead { .. }), "{error:?}");
+    assert_eq!(written_to(&s.arrivals.asked()), 2);
+    assert_eq!(kept(&s.app).await, [(2, true), (3, false), (4, false)]);
+    s.app.send_kept_batches().await.unwrap();
+    assert_eq!(applied(&s), contacts(&[1, 2, 3, 4]));
 }
 
 /// Batches that may wait are saved behind a kept one at once and ask nothing. One that may not

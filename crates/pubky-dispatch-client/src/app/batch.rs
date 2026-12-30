@@ -127,7 +127,10 @@ fn refused_before_lookup(error: &AppError) -> bool {
 pub const KEPT_RESENDS_PER_READ: usize = 4;
 
 /// The most batches kept from earlier calls that a write sends again before its own
-/// ([`App::submit_batch`]): with more kept, its own batch is kept behind them.
+/// ([`App::submit_batch`]): with more kept, its own batch is kept behind the rest. Where the oldest
+/// only change the admission lists, as those of [`App::submit_at_once`] do, up to
+/// [`KEPT_RESENDS_PER_READ`] of these go, one after the other until one gets no answer: a few left
+/// by a call that was interrupted don't hold up the next write.
 pub const KEPT_RESENDS_PER_WRITE: usize = 1;
 
 /// The next creation number of a kept batch ([`PendingBatch::queued_n`]).
@@ -478,10 +481,9 @@ impl OpBatch {
             && local.is_empty()
             && queued.is_empty()
             && kept_id_keys.is_empty()
-            && ops.iter().all(|(conditions, kind)| {
-                conditions.is_empty()
-                    && matches!(kind, OpKind::AllowPut { .. } | OpKind::AllowDelete { .. })
-            })
+            && ops
+                .iter()
+                .all(|(conditions, kind)| admits(conditions, kind))
     }
 
     fn check_entries(&self) -> Result<(), Refusal> {
@@ -502,6 +504,11 @@ impl OpBatch {
     pub fn ops(&self) -> &[(Vec<Condition>, OpKind)] {
         &self.ops
     }
+}
+
+/// Whether an operation writes an entry of the admission lists, on no condition.
+fn admits(conditions: &[Condition], kind: &OpKind) -> bool {
+    conditions.is_empty() && matches!(kind, OpKind::AllowPut { .. } | OpKind::AllowDelete { .. })
 }
 
 /// A new batch as it was kept, not sent yet.
@@ -566,6 +573,34 @@ pub(crate) struct BatchFirstSend {
 }
 
 impl PendingBatch {
+    /// [`OpBatch::only_admits`] for a kept batch.
+    fn only_admits(&self) -> bool {
+        let Self {
+            first_send: None,
+            body,
+            record_deletion: None,
+            invites,
+            deadlines,
+            local,
+            protocol: None,
+            queued,
+            kept_ms: _,
+            queued_n: _,
+            cursor_seq: None,
+        } = self
+        else {
+            return false;
+        };
+        invites.is_empty()
+            && deadlines.is_empty()
+            && local.is_empty()
+            && queued.is_empty()
+            && Batch::from_body(body.clone()).is_ok_and(|batch| {
+                let mut ops = batch.ops().iter().map(|op| op.body());
+                ops.all(|op| admits(&op.conditions, &op.kind))
+            })
+    }
+
     /// A new wire ID and a new first send, retaining the original order, conditions
     /// of the first send and everything its answer will settle (Dispatch spec 12.5).
     pub(super) fn signed_again(mut self, signed: &Batch) -> Result<(Self, [u8; 16]), AppError> {
@@ -624,7 +659,8 @@ impl App {
     ///
     /// # Queue order and retries
     ///
-    /// The client retries at most one earlier batch per write ([`KEPT_RESENDS_PER_WRITE`]).
+    /// The client retries one earlier batch per write, or a few that only change the admission
+    /// lists ([`KEPT_RESENDS_PER_WRITE`]).
     /// If more remain, it saves this one unsent and returns [`AppError::Kept`] around
     /// [`Refusal::KeptBatchesAhead`], with the oldest batch's ID and any first-send stamp.
     /// If the earlier resend returns `410 moved`, it likewise
@@ -676,8 +712,8 @@ impl App {
     ///
     /// `again` for a further try within one call ([`App::update_record`]): the service time
     /// the first try took still counts, and no kept batch is sent again, so the call reads
-    /// the service time at most once and resends at most one kept batch in all. With
-    /// batches kept, this one is kept behind them.
+    /// the service time at most once and sends kept batches again for one write only
+    /// ([`KEPT_RESENDS_PER_WRITE`]). With batches kept, this one is kept behind them.
     pub(crate) async fn submit_checked(
         &mut self,
         batch: OpBatch,
@@ -759,9 +795,10 @@ impl App {
         Ok((submitted, views))
     }
 
-    /// Before the first send of new batches, the batches kept from earlier calls go: at most one
-    /// of them, or none for new batches that wait behind them (`waits`). Returns why the new ones
-    /// are kept unsent behind those left, `None` where none is left and they go now.
+    /// Before the first send of new batches, the batches kept from earlier calls go: as many as go
+    /// before a write ([`KEPT_RESENDS_PER_WRITE`]), or none for new batches that wait behind them
+    /// (`waits`). Returns why the new ones are kept unsent behind those left, `None` where none is
+    /// left and they go now.
     ///
     /// # Errors
     ///
@@ -1424,8 +1461,9 @@ impl App {
         Ok(false)
     }
 
-    /// [`App::resume_batches`], for at most `limit` kept batches: returns whether more are
-    /// kept that this call didn't reach, left for the next one in the same order.
+    /// [`App::resume_batches`], for at most `limit` kept batches, or for the oldest that only change
+    /// the admission lists ([`KEPT_RESENDS_PER_WRITE`]): returns whether more are kept that this
+    /// call didn't reach, left for the next one in the same order.
     pub(crate) async fn resume_kept(
         &mut self,
         limit: usize,
@@ -1444,6 +1482,9 @@ impl App {
             checked => checked?,
         }
         let kept = self.kept_in_order().await?;
+        let oldest = kept.iter().take(KEPT_RESENDS_PER_READ);
+        let only_admit = oldest.take_while(|(_, pending)| pending.only_admits());
+        let limit = limit.max(only_admit.count());
         let mut left = kept.len() > limit;
         for (index, (id, pending)) in kept.into_iter().take(limit).enumerate() {
             // Past the call's time budget no further batch is sent: those left go at the

@@ -3039,9 +3039,10 @@ impl App {
     /// answer that puts the `identity.json` held in doubt ends the first, and the second reads it
     /// again and tries the message once more. It stays queued if that gives such an answer too.
     ///
-    /// A try whose reply grant is owed sends one kept batch first, and the entry is written
-    /// only once no batch is kept; otherwise the call sends no kept batch beyond the one each
-    /// write of the try sends first. A read, a write or [`App::flush_outbox`] sends the rest.
+    /// A try whose reply grant is owed sends kept batches first, as a write does
+    /// ([`super::KEPT_RESENDS_PER_WRITE`]), and the entry is written only once no batch is kept;
+    /// otherwise the call sends no kept batch beyond those each write of the try sends first. A
+    /// read, a write or [`App::flush_outbox`] sends the rest.
     ///
     /// # Errors
     ///
@@ -3480,8 +3481,8 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         self.lanes.asked_to_send();
-        // One kept batch goes first, as before any write: a message whose reply grant is in
-        // it, or that it would queue, goes with this flush, and one past its answer window gets
+        // Kept batches go first, as before any write: a message whose reply grant is in one,
+        // or that one would queue, goes with this flush, and one past its answer window gets
         // its end.
         if !self.kept_batches().await?.is_empty() {
             let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);
@@ -4284,10 +4285,10 @@ impl App {
         if let Some(why) = &self.lanes.own_silent {
             return Ok(Some(Tried::Queued(why.clone())));
         }
-        // The reply grant is a write, and a write first sends a batch kept from an
-        // earlier call, whose settlement may commit local policy the holds read. So that
-        // batch goes first and the holds are read again after it: the entry goes by this
-        // one decision, with nothing kept settled after it.
+        // The reply grant is a write, and a write first sends batches kept from earlier
+        // calls, whose settlement may commit local policy the holds read. So those go
+        // first and the holds are read again after them: the entry goes by this one
+        // decision, with nothing kept settled after it.
         let mut granted = Ok(());
         if self.kept_ahead().await?.is_some() {
             let resumed = self.resume_kept(super::batch::KEPT_RESENDS_PER_WRITE, None);
