@@ -25,8 +25,8 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::Alert;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
-    CertChange, KeyRecoveryConfirmed, RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus,
-    UserConfirmed,
+    ApprovedRequest, CertChange, KeyRecoveryConfirmed, RecordsDiscarded, Refusal, Signer,
+    SignerError, SignerStatus, UserConfirmed,
 };
 use serde_json::Value;
 
@@ -1580,6 +1580,214 @@ async fn test_departure_is_completed_at_the_next_run_from_its_time() {
     let sent = world.sent_docs().len();
     signer.run_due().await.unwrap();
     assert_eq!(world.sent_docs().len(), sent);
+}
+
+/// `app` approved, its claim delivered, and not joined: the Dispatch lists it and holds no
+/// record of it (Dispatch spec 12.1).
+async fn approved_unjoined(signer: &mut Signer, app: &App) -> ApprovedRequest {
+    let review = signer.review(&app.request, &app.auth).unwrap();
+    let approved = signer.approve(review).await.unwrap();
+    signer.claim_delivered(&approved.request).await.unwrap();
+    approved
+}
+
+/// A third app beside [`two_joined`]'s, of the keyed scope `notes`.
+fn newcomer() -> App {
+    App::with_keys(
+        AppKeys::from_secrets([7; 32], [8; 32]),
+        &["notes"],
+        None,
+        [11; 32],
+    )
+}
+
+/// The writes sent since request `from`, each by the end of its path.
+fn writes_since(world: &World, from: usize) -> Vec<String> {
+    let requests = world.transport.requests();
+    let writes = requests[from..].iter().filter(|r| r.method != "GET");
+    writes
+        .map(|r| r.path_and_query[r.path_and_query.rfind('/').unwrap()..].to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn test_departure_rotation_gives_an_app_not_joined_yet_its_keys() {
+    // An app is approved after another left, and the run right after the approval removes the
+    // one that left with a rotation: the new app, which hasn't joined yet, is one that remains
+    // (Dispatch spec 12.2 step 2). It joins later and finds its part stored, with no run of
+    // the signer in between.
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, c) = two_joined(&world, &mut signer).await;
+    let b = newcomer();
+    world.dispatch.leave(a.keys.app_id_bytes()).unwrap();
+    let approved = approved_unjoined(&mut signer, &b).await;
+    let sent = world.transport.requests().len();
+    signer.run_due().await.unwrap();
+    // One batch holds both parts, sent before the version that makes the epoch current
+    // (Dispatch spec 12.2 steps 2 and 3).
+    assert_eq!(writes_since(&world, sent), ["/ops", "/identity"]);
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(doc.data_epoch(), 2);
+    assert!(doc.listed_cert(&b.keys.app_id_bytes()).is_some());
+
+    world.join(&b, &approved);
+    let from_approval = world.approval_keys.lock().unwrap()[&b.keys.app_id_bytes()].clone();
+    assert_eq!(
+        from_approval.get(1, "notes"),
+        Some(world.key.scope_key(1, "notes"))
+    );
+    assert_eq!(from_approval.get(2, "notes"), None);
+    assert!(holds(&world, &opened(&world, &c), 2, "notes"));
+    assert!(!holds(&world, &opened(&world, &a), 2, "notes"));
+    assert!(holds(&world, &opened(&world, &b), 2, "notes"));
+}
+
+#[tokio::test]
+async fn test_revocation_rotation_skips_an_app_not_joined_whose_certificate_expired() {
+    // The Dispatch shows no expiry for an app without a record, so the certificate it would
+    // join with is judged by the Dispatch's time, the device clock a few minutes behind it: just
+    // before its expiry the app gets its part, just past it none (Dispatch wire 3.8).
+    for (past, given) in [(false, true), (true, false)] {
+        let world = World::new();
+        let (mut signer, memory) = world.enrolled().await;
+        let (a, _) = two_joined(&world, &mut signer).await;
+        let b = newcomer();
+        approved_unjoined(&mut signer, &b).await;
+        drop(signer);
+        let now = if past {
+            EXPIRY_MS + 60_000
+        } else {
+            EXPIRY_MS - 60_000
+        };
+        world.clock.set_ms(now);
+        let mut signer = with_device_clock(&world, memory, now - 180_000).await;
+        let removing = signer
+            .revoke(a.keys.app_id_bytes(), None, confirmed())
+            .await
+            .unwrap();
+        assert_eq!(removing.data_epoch(), 2);
+        assert_eq!(
+            holds(&world, &opened(&world, &b), 2, "notes"),
+            given,
+            "past its expiry: {past}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_revoked_app_not_joined_yet_gets_no_keys() {
+    // A revocation asked for that hasn't reached the Dispatch, which still lists the app as
+    // current: the rotation of another app's reduction gives it nothing, nor does its own
+    // removal's once the Dispatch took it (Dispatch spec 12.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, c) = two_joined(&world, &mut signer).await;
+    let b = newcomer();
+    let b_id = b.keys.app_id_bytes();
+    approved_unjoined(&mut signer, &b).await;
+    world.dispatch.fail_next(DispatchFault::Unreachable {
+        path: "/revoke".into(),
+        after: 0,
+    });
+    signer.revoke(b_id, None, confirmed()).await.unwrap_err();
+    let renewing = signer
+        .renew(
+            a.keys.app_id_bytes(),
+            CertChange {
+                scopes: Some(vec!["notes_sync".into()]),
+                expires_at: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renewing.data_epoch(), 2);
+    assert!(renewing.listed_cert(&b_id).is_some());
+    assert!(holds(&world, &opened(&world, &c), 2, "notes"));
+    assert!(world.dispatch.bundle_parts_of(&b_id).is_empty());
+    signer.run_due().await.unwrap();
+    let doc = signer.identity_doc().unwrap().unwrap();
+    assert!(doc.lists_removed(&b_id));
+    assert_eq!(doc.data_epoch(), 3);
+    assert!(holds(&world, &opened(&world, &c), 3, "notes"));
+    assert_eq!(key_bundle_puts(&world, &b_id), 0);
+}
+
+#[tokio::test]
+async fn test_departure_rotation_cut_short_gives_an_app_not_joined_yet_its_keys() {
+    // The rotation stops before its batch, after it with the answer lost, or before its
+    // delivery, and is resumed before or after the new app joins: the signed batch goes again
+    // as it is, and the app holds its keys either way (Dispatch wire 3.5 "Parts").
+    let unreachable = |path: &str| DispatchFault::Unreachable {
+        path: path.into(),
+        after: 0,
+    };
+    let lost = |path: &str| DispatchFault::LoseAnswer { path: path.into() };
+    let cuts = [
+        unreachable("/ops"),
+        lost("/ops"),
+        unreachable("/identity"),
+        lost("/identity"),
+    ];
+    for cut in cuts {
+        for joins_first in [false, true] {
+            let world = World::new();
+            let (mut signer, store) = world.enrolled().await;
+            let (a, c) = two_joined(&world, &mut signer).await;
+            let b = newcomer();
+            world.dispatch.leave(a.keys.app_id_bytes()).unwrap();
+            let approved = approved_unjoined(&mut signer, &b).await;
+            world.dispatch.fail_next(cut.clone());
+            signer.run_due().await.unwrap_err();
+            drop(signer);
+            if joins_first {
+                world.join(&b, &approved);
+            }
+            let mut signer = Signer::open(world.env(store), world.keyring())
+                .await
+                .unwrap();
+            signer.resume().await.unwrap();
+            let doc = signer.identity_doc().unwrap().unwrap();
+            assert_eq!(doc.data_epoch(), 2);
+            if !joins_first {
+                world.join(&b, &approved);
+            }
+            let parts = opened(&world, &b);
+            assert_eq!(parts.len(), 1, "{cut:?}, joins first: {joins_first}");
+            assert_eq!((parts[0].first_epoch, parts[0].last_epoch), (2, 2));
+            assert!(holds(&world, &parts, 2, "notes"));
+            assert!(holds(&world, &opened(&world, &c), 2, "notes"));
+            assert!(!holds(&world, &opened(&world, &a), 2, "notes"));
+            world.assert_no_version_sent_twice();
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_given_up_epoch_completed_gives_an_app_not_joined_yet_its_keys() {
+    // A reduction's rotation was given up, so epoch 2's keys went out while the version stays
+    // at epoch 1, which the new app's approval carries. The next removal completes epoch 2,
+    // then rotates to 3: the app gets a part for each (Dispatch spec 3.2, 3.5).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, c) = two_joined(&world, &mut signer).await;
+    give_up_a_reduction(&world, &mut signer, &c).await;
+    let b = newcomer();
+    let b_id = b.keys.app_id_bytes();
+    let approved = approved_unjoined(&mut signer, &b).await;
+    assert_eq!(signer.identity_doc().unwrap().unwrap().data_epoch(), 1);
+    world.dispatch.leave(a.keys.app_id_bytes()).unwrap();
+    signer.run_due().await.unwrap();
+    assert_eq!(signer.identity_doc().unwrap().unwrap().data_epoch(), 3);
+    world.join(&b, &approved);
+    let parts = opened(&world, &b);
+    let ranges: Vec<_> = parts
+        .iter()
+        .map(|p| (p.first_epoch, p.last_epoch))
+        .collect();
+    assert_eq!(ranges, [(2, 2), (3, 3)]);
+    assert!((2..=3).all(|epoch| holds(&world, &parts, epoch, "notes")));
+    assert_eq!(key_bundle_puts(&world, &b_id), 2);
 }
 
 #[tokio::test]

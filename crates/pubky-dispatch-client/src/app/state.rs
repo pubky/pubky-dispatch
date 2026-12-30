@@ -643,7 +643,11 @@ pub(crate) enum JoinStep {
         #[serde(with = "serde_b64_vec")]
         body: Vec<u8>,
     },
-    /// Registered: the app follows its feed.
+    /// Registered at its first service. Its feed starts at the registration, so before its
+    /// cursor moves it takes the key bundle parts stored for it until then
+    /// ([`super::App::ensure_scope_keys`]).
+    Registered,
+    /// The app follows its feed.
     Done,
 }
 

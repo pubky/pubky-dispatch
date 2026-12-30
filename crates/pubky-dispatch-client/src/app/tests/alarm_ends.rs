@@ -14,6 +14,7 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::Map;
 
+use super::awaiting_key::{approved_cert, store_parts, store_parts_at};
 use super::moves::{
     LossProtocol, NEXT, Router, freeze_for, has, join, join_on, load_loss, lost_world,
     lost_world_beside, next_key, note_at, publish_at,
@@ -928,7 +929,8 @@ impl Next {
 
 /// A first registration never answered ends with its generation: the app registers at the
 /// later one instead and reads on there, stopped on an alarm before or not, and whether or
-/// not the earlier service applied it. What was accepted for it since is received.
+/// not the earlier service applied it. What was accepted for it since is received, and the
+/// key bundle parts stored for it before that registration are taken (Dispatch spec 3.5).
 #[tokio::test]
 async fn test_unanswered_registration_ends_with_its_generation() {
     for next in [Next::Loss, Next::Move, Next::NewKey] {
@@ -944,10 +946,13 @@ async fn test_unanswered_registration_ends_with_its_generation() {
             };
             let waiting = applied.then(|| w.note(me, "before").0);
             let service = next.follow(&w, &router);
+            // A rotation there that isn't delivered yet: the part lies before the registration.
+            store_parts_at(&w, &service, me, app.cert(), 2, 2);
             // As the Homeserver's event stream has the host do.
             app.refresh_identity().await.unwrap();
             let mut events = app.receive_known(None).await.expect(&case).events;
             assert_eq!(app.state.join, JoinStep::Done, "{case}");
+            assert!(app.scope_key(2, "sample-a").is_some(), "{case}");
             assert_eq!(app.cursor().generation, 2, "{case}");
             assert!(service.app(&me).record.is_some(), "{case}");
             let after = note_at(&w, &service, me, "after");
@@ -983,6 +988,27 @@ async fn test_unanswered_registration_ends_with_its_generation() {
             );
         }
     }
+}
+
+/// An app that registered and followed a move before its first read: its feed goes on from the
+/// registration at the earlier service, past the part stored for it there, which it still
+/// takes before its cursor moves (Dispatch spec 3.5).
+#[tokio::test]
+async fn test_move_before_the_first_read_keeps_the_parts_to_take() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let cert = approved_cert(&request);
+    store_parts(&w, cert.app_id(), &cert, 2, 2);
+    let env = router.env(&w, Arc::clone(&w.store) as Arc<dyn StateStore>);
+    let mut app = App::join(env, w.protocol.clone(), World::config(), request)
+        .await
+        .unwrap();
+    Next::Move.follow(&w, &router);
+    app.refresh_identity().await.unwrap();
+    app.receive_known(None).await.unwrap();
+    assert_eq!(app.cursor().generation, 2);
+    assert!(app.scope_key(2, "sample-a").is_some());
 }
 
 /// An account frozen before the first registration arrived refuses it: the app waits for
