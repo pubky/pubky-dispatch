@@ -411,7 +411,8 @@ pub(super) enum RecordAnswer {
     NotHosted(Box<ClientError>),
 }
 
-/// What one read of a record made beside others is asked with ([`App::read_at_once`]).
+/// What one read of a record made beside others is asked with ([`App::read_at_once`],
+/// [`App::read_record_claim_and_identity`]).
 pub(super) struct RecordAsked {
     pub(super) key: [u8; 32],
     /// The uploads its answer has to cover ([`App::record_uploads`]).
@@ -2778,7 +2779,7 @@ impl App {
     }
 
     /// [`Self::read_record_fresh_with_head`] from the answer that `asked` got beside other
-    /// reads ([`Self::read_at_once`]).
+    /// reads ([`Self::read_at_once`], [`Self::read_record_claim_and_identity`]).
     pub(super) async fn take_record_beside(
         &mut self,
         target: &RecordTarget,
