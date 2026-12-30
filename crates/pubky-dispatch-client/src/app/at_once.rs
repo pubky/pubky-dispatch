@@ -1,5 +1,5 @@
-//! Requests to the own Dispatch made at the same time: reads (Dispatch wire 7.4.6, 7.4.9), and
-//! batches that write entries of the admission lists (Dispatch wire 6.4).
+//! Requests to the own Dispatch made at the same time: reads (Dispatch wire 7.4.6, 7.4.8, 7.4.9),
+//! and batches that write entries of the admission lists (Dispatch wire 6.4).
 //!
 //! Each request goes through a client of its own, so what one answer shows of the service
 //! doesn't take the place of what another showed. The answers are taken one after the other, each
@@ -7,16 +7,19 @@
 //! all of them have ended. Until then the app keeps only the service times of a read's answer.
 
 use std::future::{Future, poll_fn};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::task::Poll;
 
-use futures_util::future::maybe_done;
+use futures_util::future::{Either, FutureExt, maybe_done, select};
 use pubky_dispatch_core::scopes::Permission;
 
 use super::batch::New;
 use super::records::RecordAsked;
-use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget, Refusal};
+use super::{
+    App, AppError, ClaimLookup, ClaimRead, FeedPosition, IdentityRefresh, OpBatch, RecordRead,
+    RecordTarget, Refusal,
+};
 use crate::client::answers::AllowList;
 use crate::client::{DispatchClient, Submitted, Together};
 
@@ -65,16 +68,10 @@ impl App {
             if lists {
                 self.need(Permission::ListsRead).await?;
             }
-            let highest = self.held_service_time().map_or(0, |held| held.highest_ms);
-            let together = Arc::new(Together::new(highest));
+            let together = self.together();
             let mut asked = Vec::with_capacity(targets.len());
             for target in targets {
-                let key = self.record_key(target)?;
-                asked.push(RecordAsked {
-                    key,
-                    uploads: self.record_uploads(&key, &target.collection).await?,
-                    client: self.client_beside(&together)?,
-                });
+                asked.push(self.record_beside(target, &together).await?);
             }
             let lists_client = lists.then(|| self.client_beside(&together)).transpose()?;
             // The lists first: a caller that needs a record no older than them reads it again less
@@ -120,6 +117,119 @@ impl App {
                 return Err(AppError::Alarm(alarm.clone()));
             }
             Ok((reads, list))
+        })
+        .await
+    }
+
+    /// Read a record ([`App::read_record_fresh`]), and a claim with the own `identity.json` from
+    /// the Homeserver ([`App::read_claim_and_identity`]), at the same time: for an attempt that a
+    /// record is judged before, where neither needs the other's answer.
+    ///
+    /// Each is asked once. The record's answer is taken first, then the claim's, then the
+    /// identity's, whichever comes first, so the caller judges the record before the claim, and the
+    /// claim before what the Homeserver answered. The first result is the record's. The second is
+    /// what [`App::read_claim_and_identity`] would return, so a claim that can't be read has the
+    /// call wait for no answer of the Homeserver, while a record that can't be read says nothing of
+    /// the claim.
+    ///
+    /// `goes_on` says of the record's result whether the attempt goes on after it. Where it doesn't,
+    /// as for a record that shows the attempt's work done, the call waits for no answer of the
+    /// Homeserver either, which may be silent for as long as the host lets it: the identity's result
+    /// is `None` unless its answer was there by then, and an attempt made all the same reads the
+    /// identity again. It is asked only before such a wait, so at most once: not where the
+    /// Homeserver's answer is there already, nor beside a claim that can't be read.
+    ///
+    /// A Dispatch that answers that it doesn't host the account has the app read its own
+    /// `identity.json` once more, as after a record read alone (Dispatch spec 12.6), also where the
+    /// answer to the read made beside is there already.
+    ///
+    /// An alarm stops the app and is the result of the read that showed it. A service time that went
+    /// back (Dispatch spec 10.1) ends both requests to the Dispatch and is the record's result,
+    /// whichever answer showed it. The answers after an alarm aren't taken, but for one of the
+    /// Homeserver, as beside a claim that can't be read. A call dropped before the Dispatch answered
+    /// both takes no answer, as [`App::read_at_once`].
+    ///
+    /// # Errors
+    ///
+    /// What refuses a read before it asks, such as a stopped app: nothing is asked then.
+    #[allow(clippy::type_complexity)]
+    pub async fn read_record_claim_and_identity(
+        &mut self,
+        target: &RecordTarget,
+        claim_key: &[u8; 32],
+        goes_on: impl FnOnce(&Result<RecordRead, AppError>) -> bool + Send,
+    ) -> Result<
+        (
+            Result<RecordRead, AppError>,
+            Result<(Option<ClaimRead>, Option<Result<IdentityRefresh, AppError>>), AppError>,
+        ),
+        AppError,
+    > {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let together = self.together();
+            let asked = self.record_beside(target, &together).await?;
+            let claim_client = self.client_beside(&together)?;
+            let mut record = Box::pin(maybe_done(asked.client.record_with_head(&asked.key)));
+            let mut claim = Box::pin(maybe_done(claim_client.claim(claim_key)));
+            let (record, claim, answer) = {
+                let identity = pin!(self.ask_own_identity());
+                // The Homeserver's request goes on while the answers are taken: that can read the
+                // same file once more, and a host may read one at a time for an identity.
+                let own = pin!(async {
+                    let mut all: Vec<Asked<'_, ()>> = vec![
+                        (0, &asked.client, record.as_mut()),
+                        (1, &claim_client, claim.as_mut()),
+                    ];
+                    let ahead_of_the_store = self.guard_step();
+                    while self.next_ended(&mut all).await.is_some() {}
+                    drop(all);
+                    ahead_of_the_store.done();
+                    let record = match (self.alarm().cloned(), record.as_mut().take_output()) {
+                        (None, Some(answer)) => self
+                            .take_record_beside(target, &asked, answer)
+                            .await
+                            .map(|(read, _)| read),
+                        (None, None) => Err(Refusal::Stopped.into()),
+                        (Some(alarm), _) => Err(self.raise(alarm).await),
+                    };
+                    // Before the app's client takes the answer over, which leaves this time behind.
+                    let claim_time = claim_client.latest_compared_time();
+                    let claim = match (
+                        self.next_answer_of(&claim_client).await,
+                        claim.as_mut().take_output(),
+                    ) {
+                        (Ok(()), Some(answer)) => self
+                            .take_claim_answer(claim_key, answer, claim_time)
+                            .await
+                            .map(ClaimLookup::into_read),
+                        (Ok(()), None) => Err(Refusal::Stopped.into()),
+                        (Err(error), _) => Err(error),
+                    };
+                    (record, claim)
+                });
+                match select(own, identity).await {
+                    Either::Left(((record, claim), mut identity)) => {
+                        match (&mut identity).now_or_never() {
+                            Some(answer) => (record, claim, answer),
+                            None if claim.is_ok() && goes_on(&record) => {
+                                (record, claim, identity.await)
+                            }
+                            None => return Ok((record, claim.map(|claim| (claim, None)))),
+                        }
+                    }
+                    Either::Right((answer, own)) => {
+                        let (record, claim) = own.await;
+                        (record, claim, answer)
+                    }
+                }
+            };
+            let claim = self.take_identity_beside(claim, answer).await;
+            Ok((
+                record,
+                claim.map(|(claim, identity)| (claim, Some(identity))),
+            ))
         })
         .await
     }
@@ -201,8 +311,7 @@ impl App {
         self.check_own_key().await?;
         let unsent: Vec<_> = new.iter().map(|one| (&one.id, &one.pending)).collect();
         let stamped = self.stamp_first_sends(&unsent).await?;
-        let highest = self.held_service_time().map_or(0, |held| held.highest_ms);
-        let together = Arc::new(Together::new(highest));
+        let together = self.together();
         let mut asked = Vec::with_capacity(new.len());
         for one in new {
             let key = self.before_submit(&one.signed).await?;
@@ -295,6 +404,26 @@ impl App {
             Poll::Ready(None)
         })
         .await
+    }
+
+    /// What requests made at the same time to the own Dispatch share.
+    fn together(&self) -> Arc<Together> {
+        let highest = self.held_service_time().map_or(0, |held| held.highest_ms);
+        Arc::new(Together::new(highest))
+    }
+
+    /// What the read of `target` is asked with beside others, which share `together`.
+    async fn record_beside(
+        &self,
+        target: &RecordTarget,
+        together: &Arc<Together>,
+    ) -> Result<RecordAsked, AppError> {
+        let key = self.record_key(target)?;
+        Ok(RecordAsked {
+            key,
+            uploads: self.record_uploads(&key, &target.collection).await?,
+            client: self.client_beside(together)?,
+        })
     }
 
     /// A client for one of several requests made at the same time to the own Dispatch, which share
