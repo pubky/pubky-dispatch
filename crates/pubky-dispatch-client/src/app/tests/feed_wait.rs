@@ -2832,7 +2832,7 @@ async fn test_flush_outbox_asks_a_silent_own_dispatch_once() {
         s.w.clock.advance_ms(1);
         let signed = app.sign_message(note_to_bob(&s, &format!("n{n}"))).unwrap();
         ids.push(
-            app.queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+            app.queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                 .await
                 .unwrap(),
         );

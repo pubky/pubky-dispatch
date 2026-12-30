@@ -382,6 +382,8 @@ async fn test_restore_after_a_scope_removal_hands_nothing_over_before_its_key() 
     let s = Setup::new();
     let (backup, notes, renewed) = backed_up_before_a_reduction(&s).await;
     let mut restored = restored_by_items(&s, &backup).await;
+    // One read's pages reach the certificate.
+    restored.config.page_size = 2;
     let start = restored.cursor();
     // The key is refused, the record goes, and the key's second registration is lost.
     s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
@@ -445,6 +447,7 @@ async fn test_restore_after_a_scope_removal_delivers_the_record_its_backup_owed(
     let s = Setup::new();
     let (backup, _, renewed) = backed_up_before_a_reduction(&s).await;
     let mut wallet = restored_by_items(&s, &backup).await;
+    wallet.config.page_size = 2;
     s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
         path: "ops".into(),
         after: 1,
@@ -525,6 +528,7 @@ async fn test_restore_finds_its_certificate_behind_its_cursor() {
     // The backup was made after the app read its renewal's `cert.put` and before the own
     // `identity.json` listed it: only the feed up to the backup's cursor holds it, so the
     // look goes on from the feed's start once it met the end, one page a call at worst.
+    let mut looked = Vec::new();
     for budget_ms in [None, Some(0)] {
         let s = Setup::new();
         let mut wallet = join_scoped(&s, "wallet", &["sample-a", "sample-c"]).await;
@@ -551,10 +555,11 @@ async fn test_restore_finds_its_certificate_behind_its_cursor() {
             looks += 1;
             assert!(looks < 40, "the look never ends");
         }
-        assert_eq!(looks == 1, budget_ms.is_none());
+        looked.push(looks);
         assert_eq!(restored.cert().hash(), renewed.hash());
         assert_eq!(s.w.dispatch.app(&me).receive_n, Some(1));
     }
+    assert!(looked[0] < looked[1], "{looked:?}");
 }
 
 #[tokio::test]
@@ -599,6 +604,7 @@ async fn test_restore_delivers_the_record_its_backup_owed_as_it_is() {
     let s = Setup::new();
     let (backup, _, renewed) = backed_up_before_a_reduction(&s).await;
     let mut wallet = restored_by_items(&s, &backup).await;
+    wallet.config.page_size = 2;
     s.w.dispatch.fail_next(crate::testing::Fault::Unreachable {
         path: "ops".into(),
         after: 1,

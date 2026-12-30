@@ -714,7 +714,7 @@ async fn test_delivery_view_uses_original_signed_bytes_and_exact_local_fact() {
         );
         assert_ne!(pretty.hash(), signed.hash());
         wallet
-            .queue_stored(&pretty, ReplyGrantOnRelease::IfOwed)
+            .queue_stored(&pretty, ReplyGrantOnRelease::IfOwed, true)
             .await
             .unwrap();
         let correct = delivery_fact(&wallet, &pretty);
@@ -888,7 +888,7 @@ async fn test_delivery_view_kept_local_state_and_restored_original_bytes() {
             let fact = delivery_fact(&wallet, signed.plaintext());
             if origin == DeliveryOrigin::Reconstructed {
                 wallet
-                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                     .await
                     .unwrap();
             }
@@ -941,7 +941,7 @@ async fn test_delivery_view_kept_local_state_and_restored_original_bytes() {
             // keeps its origin and unanswered batch; it adds no backup scope.
             let pending = wallet.kept_batches().await.unwrap().len();
             wallet
-                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                 .await
                 .unwrap();
             assert_eq!(wallet.kept_batches().await.unwrap().len(), pending);
@@ -1070,7 +1070,7 @@ async fn test_delivery_origin_overlapping_copies_refuse_before_effects() {
             let signed = wallet.sign_message(Pair::note(&p.bob, "overlap")).unwrap();
             kept_with(&p, &mut wallet, &signed).await;
             wallet
-                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                 .await
                 .unwrap();
             let (id, _) = wallet.kept_batches().await.unwrap().pop().unwrap();
@@ -1102,7 +1102,7 @@ async fn test_delivery_origin_overlapping_copies_refuse_before_effects() {
             assert_corrupt(wallet.hold_message("sample", signed.msg_id()).await);
             assert_corrupt(
                 wallet
-                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                     .await,
             );
             assert_corrupt(wallet.queue_signed(signed.clone()).await);
@@ -1155,7 +1155,7 @@ async fn test_delivery_origin_authenticated_same_id_different_bytes_refuses() {
             let before = wallet.reader().scan_raw("").await.unwrap();
             assert_corrupt(
                 wallet
-                    .queue_stored(&changed, ReplyGrantOnRelease::IfOwed)
+                    .queue_stored(&changed, ReplyGrantOnRelease::IfOwed, true)
                     .await,
             );
             assert_eq!(wallet.reader().scan_raw("").await.unwrap(), before);
@@ -1297,7 +1297,7 @@ async fn test_owed_messages_lists_all_without_a_read_for_each() {
         let both = wallet.sign_message(Pair::note(&p.bob, "both")).unwrap();
         kept_with(&p, &mut wallet, &both).await;
         wallet
-            .queue_stored(both.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .queue_stored(both.plaintext(), ReplyGrantOnRelease::IfOwed, true)
             .await
             .unwrap();
         p.clock.advance_ms(1);
@@ -1554,7 +1554,7 @@ async fn queue_origin(wallet: &mut App, signed: &SignedMessage, origin: Delivery
     match origin {
         DeliveryOrigin::Original => wallet.queue_signed(signed.clone()).await.unwrap(),
         DeliveryOrigin::Reconstructed => wallet
-            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
             .await
             .unwrap(),
     };
@@ -1645,7 +1645,7 @@ async fn test_delivery_origin_kept_materialization_and_reconstructed_idempotence
         let signed = wallet.sign_message(Pair::note(&p.bob, "kept")).unwrap();
         if origin == DeliveryOrigin::Reconstructed {
             wallet
-                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                 .await
                 .unwrap();
         }
@@ -1658,7 +1658,7 @@ async fn test_delivery_origin_kept_materialization_and_reconstructed_idempotence
         );
         let batches = wallet.reader().scan_raw("opq/").await.unwrap();
         wallet
-            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
             .await
             .unwrap();
         wallet.queue_signed(signed.clone()).await.unwrap();
@@ -1715,7 +1715,7 @@ async fn test_delivery_origin_sent_cache_resends_keep_origin() {
             let signed = wallet.sign_message(Pair::note(&p.bob, "resend")).unwrap();
             if origin == DeliveryOrigin::Reconstructed {
                 wallet
-                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                     .await
                     .unwrap();
             } else {
@@ -1726,7 +1726,7 @@ async fn test_delivery_origin_sent_cache_resends_keep_origin() {
             assert!(wallet.outbox_record(signed.msg_id()).await.is_none());
             let before = wallet.reader().scan_raw("").await.unwrap();
             wallet
-                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                 .await
                 .unwrap();
             assert_eq!(
@@ -2125,7 +2125,7 @@ async fn test_delivery_origin_queue_commit_failure_keeps_origin_atomic() {
                     DeliveryOrigin::Original => wallet.queue_signed(signed.clone()).await,
                     DeliveryOrigin::Reconstructed => {
                         wallet
-                            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                            .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                             .await
                     }
                 };
@@ -2173,7 +2173,7 @@ async fn test_delivery_origin_kept_settlement_commits_local_and_origin_together(
                     .unwrap();
                 if origin == DeliveryOrigin::Reconstructed {
                     wallet
-                        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                        .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                         .await
                         .unwrap();
                 }
@@ -3041,7 +3041,7 @@ async fn test_delivery_view_unaccepted_retries_preserve_attempt_kind() {
                 wallet.queue_signed(signed.clone()).await.unwrap();
             } else {
                 wallet
-                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed)
+                    .queue_stored(signed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
                     .await
                     .unwrap();
             }
