@@ -769,6 +769,16 @@ impl App {
         })
     }
 
+    /// Whether a batch from an earlier call is still kept. Its answer isn't known, so what the
+    /// lists or a record show now may not be what it leaves.
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn keeps_batches(&self) -> Result<bool, AppError> {
+        Ok(self.kept_ahead().await?.is_some())
+    }
+
     /// The checks of an own `attempt` the protocol sent another way (Dispatch wire 6.5
     /// "Binding", 6.8 "Deadline"), from the exact bytes of the signed operation and of its
     /// transition proof ([`SignedOp::signed`], [`TransitionProof::signed`]). The operation

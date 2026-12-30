@@ -395,6 +395,26 @@ impl App {
             && observations::verified_row(&reader, true, pubky).await?)
     }
 
+    /// What the app knows `pubky` to be on the allow list for, by its own copy of the lists, also
+    /// while `pubky` is denied. It asks the Dispatch nothing. A row a restore brought back counts
+    /// only once something verifies it, as for [`App::admits`].
+    ///
+    /// Right after [`App::allow_list`] this is what the Dispatch holds, unless a batch of an
+    /// earlier call is kept ([`App::keeps_batches`]).
+    ///
+    /// # Errors
+    ///
+    /// A store failure.
+    pub async fn allow_reasons(&self, pubky: &[u8; 32]) -> Result<Vec<PeerReason>, AppError> {
+        let (reader, mut reasons) = (self.reader(), Vec::new());
+        for (kept, reason) in [(true, PeerReason::Kept), (false, PeerReason::Reply)] {
+            if observations::verified_row(&reader, kept, pubky).await? {
+                reasons.push(reason);
+            }
+        }
+        Ok(reasons)
+    }
+
     /// Whether the app's copy of the lists denies `pubky`. A provider loss's own deny entries
     /// deny until a list read after their upload.
     async fn is_denied(&self, reader: &Reader, pubky: &[u8; 32]) -> Result<bool, AppError> {
