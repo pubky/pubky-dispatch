@@ -21,56 +21,79 @@ use crate::store::{Fault as StoreFault, FaultStore, StoreHandle};
 use crate::testing::Fault;
 use crate::transport::{BoxFuture, Request, Response, Transport};
 
-/// One of the two requests.
+/// One of the requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Side {
+pub(super) enum Side {
+    Record,
     Claim,
     Identity,
 }
 
 const BOTH: [Side; 2] = [Side::Claim, Side::Identity];
 
-/// Sets the order in which the two answers arrive. Before a test arms it, every request goes
+/// Sets the order in which the answers arrive. Before a test arms it, every request goes
 /// through at once.
 #[derive(Default)]
-struct Arrivals {
-    /// The answer that comes first. Neither comes before both requests are under way.
-    first: Mutex<Option<Side>>,
-    /// The Homeserver never answers.
-    silent: Mutex<bool>,
+pub(super) struct Arrivals {
+    /// The order the answers come in. None comes before all of these requests are under way.
+    order: Mutex<Vec<Side>>,
+    /// The one that is never answered.
+    pub(super) silent: Mutex<Option<Side>>,
     asked: Mutex<BTreeMap<Side, u32>>,
-    /// Requests to the own service for anything but the claim.
-    others: Mutex<u32>,
+    /// Requests to the own service for anything but the claim and a record.
+    pub(super) others: Mutex<u32>,
     answered: Mutex<BTreeSet<Side>>,
+    /// What happens right before an answer is given.
+    before: Mutex<BTreeMap<Side, Box<dyn FnOnce() + Send>>>,
 }
 
 impl Arrivals {
+    /// The answers to the claim and the identity come `first` and then the other.
     fn arm(&self, first: Side) {
-        *self.first.lock().unwrap() = Some(first);
+        let other = BOTH.into_iter().filter(|side| *side != first);
+        self.arm_all(&[first].into_iter().chain(other).collect::<Vec<_>>());
+    }
+
+    pub(super) fn arm_all(&self, order: &[Side]) {
+        *self.order.lock().unwrap() = order.to_vec();
         self.asked.lock().unwrap().clear();
         *self.others.lock().unwrap() = 0;
         self.answered.lock().unwrap().clear();
     }
 
-    fn asked(&self, side: Side) -> u32 {
+    pub(super) fn asked(&self, side: Side) -> u32 {
         self.asked.lock().unwrap().get(&side).copied().unwrap_or(0)
+    }
+
+    /// Do `change` right before the next answer to `side` is given.
+    pub(super) fn before(&self, side: Side, change: impl FnOnce() + Send + 'static) {
+        self.before.lock().unwrap().insert(side, Box::new(change));
     }
 
     /// Whether the answer to `side` has to wait.
     fn waits(&self, side: Side) -> bool {
-        if side == Side::Identity && *self.silent.lock().unwrap() {
+        if *self.silent.lock().unwrap() == Some(side) {
             return true;
         }
-        self.first.lock().unwrap().is_some_and(|first| {
-            BOTH.iter().any(|side| self.asked(*side) == 0)
-                || side != first && !self.answered.lock().unwrap().contains(&first)
-        })
+        let order = self.order.lock().unwrap();
+        let before = order.iter().take_while(|one| **one != side);
+        order.contains(&side)
+            && (order.iter().any(|one| self.asked(*one) == 0)
+                || !self
+                    .answered
+                    .lock()
+                    .unwrap()
+                    .is_superset(&before.copied().collect()))
     }
 
     async fn pass<T>(&self, side: Side, answer: impl Future<Output = T>) -> T {
         *self.asked.lock().unwrap().entry(side).or_default() += 1;
         while self.waits(side) {
             tokio::task::yield_now().await;
+        }
+        let change = self.before.lock().unwrap().remove(&side);
+        if let Some(change) = change {
+            change();
         }
         let answer = answer.await;
         self.answered.lock().unwrap().insert(side);
@@ -89,11 +112,18 @@ impl Transport for Own {
     }
 
     fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
-        if !request.path_and_query.contains("/claims/") {
-            *self.arrivals.others.lock().unwrap() += 1;
-            return self.inner.send(request);
-        }
-        Box::pin(self.arrivals.pass(Side::Claim, self.inner.send(request)))
+        let is_for = |part| request.path_and_query.contains(part);
+        let side = match (is_for("/claims/"), is_for("/records/")) {
+            (true, _) => Side::Claim,
+            (_, true) => Side::Record,
+            _ => {
+                *self.arrivals.others.lock().unwrap() += 1;
+                return self.inner.send(request);
+            }
+        };
+        // The Dispatch answers when the answer is let go, not when it is asked.
+        let answer = async move { self.inner.send(request).await };
+        Box::pin(self.arrivals.pass(side, answer))
     }
 }
 
@@ -123,7 +153,10 @@ impl HomeserverReader for Home {
 /// The wallet, its requests under `Arrivals`, and the claim another own app settled or left
 /// open, which the wallet has read once.
 async fn setup(settled: bool) -> (World, App, Arc<Arrivals>) {
-    let w = World::new();
+    setup_in(World::new(), settled).await
+}
+
+pub(super) async fn setup_in(w: World, settled: bool) -> (World, App, Arc<Arrivals>) {
     let arrivals = Arc::new(Arrivals::default());
     let transport = Own {
         inner: w.dispatch.transport(),
@@ -154,12 +187,12 @@ async fn setup(settled: bool) -> (World, App, Arc<Arrivals>) {
 }
 
 /// The claim's evidence is with the app, and its service shows nothing for it: a rollback.
-fn forget_claim(w: &World) {
+pub(super) fn forget_claim(w: &World) {
     w.dispatch.lock().shared.delete_claim(&CLAIM);
 }
 
 /// Another body at the version the app holds, on the Homeserver: equivocation.
-fn publish_another_body(w: &World, app: &App) {
+pub(super) fn publish_another_body(w: &World, app: &App) {
     let mut body = app.own_identity().body().clone();
     body.data_epoch += 1;
     let other = IdentityDoc::sign(&w.alice, body).unwrap();
@@ -167,7 +200,7 @@ fn publish_another_body(w: &World, app: &App) {
 }
 
 /// A newer document the app hasn't read: on the Homeserver alone.
-fn publish_newer(w: &World, app: &App) -> u64 {
+pub(super) fn publish_newer(w: &World, app: &App) -> u64 {
     let mut body = app.own_identity().body().clone();
     body.version += 1;
     let newer = IdentityDoc::sign(&w.alice, body).unwrap();
@@ -204,14 +237,14 @@ async fn test_identity_beside_claim_takes_both_in_either_order() {
 #[tokio::test]
 async fn test_identity_beside_claim_confirms_at_the_start_of_the_read() {
     let (w, mut app, arrivals) = setup(false).await;
-    *arrivals.silent.lock().unwrap() = true;
+    *arrivals.silent.lock().unwrap() = Some(Side::Identity);
     let clock = Arc::clone(&w.clock);
     let (read, ()) = futures_util::future::join(app.read_claim_and_identity(&CLAIM), async {
         while arrivals.asked(Side::Identity) == 0 {
             tokio::task::yield_now().await;
         }
         clock.advance_ms(REVALIDATION_MS);
-        *arrivals.silent.lock().unwrap() = false;
+        *arrivals.silent.lock().unwrap() = None;
     })
     .await;
     assert_eq!(read.unwrap().1.unwrap().confirmed_at(), Some(START));
@@ -221,14 +254,14 @@ async fn test_identity_beside_claim_confirms_at_the_start_of_the_read() {
 #[tokio::test]
 async fn test_identity_beside_claim_clock_moved_back_confirms_nothing() {
     let (w, mut app, arrivals) = setup(false).await;
-    *arrivals.silent.lock().unwrap() = true;
+    *arrivals.silent.lock().unwrap() = Some(Side::Identity);
     let clock = Arc::clone(&w.clock);
     let (read, ()) = futures_util::future::join(app.read_claim_and_identity(&CLAIM), async {
         while arrivals.asked(Side::Identity) == 0 {
             tokio::task::yield_now().await;
         }
         clock.set_ms(START - 1);
-        *arrivals.silent.lock().unwrap() = false;
+        *arrivals.silent.lock().unwrap() = None;
     })
     .await;
     assert_eq!(
@@ -456,7 +489,7 @@ async fn test_identity_beside_claim_failed_claim_ends_the_erasure_wait() {
 async fn test_identity_beside_claim_failed_claim_leaves_an_answer_under_way() {
     let (w, mut app, arrivals) = setup(false).await;
     publish_another_body(&w, &app);
-    *arrivals.silent.lock().unwrap() = true;
+    *arrivals.silent.lock().unwrap() = Some(Side::Identity);
     fail_claim(&w);
     arrivals.arm(Side::Claim);
     let read = app.read_claim_and_identity(&CLAIM);
@@ -499,7 +532,7 @@ async fn test_identity_beside_claim_failed_claim_asks_nothing_again() {
 #[tokio::test]
 async fn test_identity_beside_claim_failed_claim_waits_for_no_homeserver() {
     let (w, mut app, arrivals) = setup(false).await;
-    *arrivals.silent.lock().unwrap() = true;
+    *arrivals.silent.lock().unwrap() = Some(Side::Identity);
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/claims/".into(),
         after: 0,
@@ -507,7 +540,7 @@ async fn test_identity_beside_claim_failed_claim_waits_for_no_homeserver() {
     let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
     assert!(matches!(error, AppError::Transport(_)), "{error:?}");
     // Both down, the identity's failure first: still the claim's error.
-    *arrivals.silent.lock().unwrap() = false;
+    *arrivals.silent.lock().unwrap() = None;
     w.homeserver.set_down(true);
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/claims/".into(),

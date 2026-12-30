@@ -35,6 +35,7 @@ pub(super) mod providers;
 mod push;
 mod reads_at_once;
 mod received_position;
+mod record_beside_claim;
 mod rest_of_page;
 mod restore_again;
 mod restore_duties;
