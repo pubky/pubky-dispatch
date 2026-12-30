@@ -41,7 +41,7 @@ struct Outage {
 #[derive(Debug, PartialEq, Eq)]
 enum OutageAction {
     CheckGeneration(u64),
-    ConfirmService,
+    ConfirmService { counts: bool },
     Keep,
     Clear,
     Count,
@@ -56,7 +56,8 @@ fn outage_action(answer: OwnAnswer, generation: u64) -> OutageAction {
         OwnAnswer::Success(Some(seen)) if seen > generation => OutageAction::CheckGeneration(seen),
         // An older head is stale, but a recovery refusal still counts as an answer.
         OwnAnswer::Success(Some(seen)) if seen < generation => OutageAction::Keep,
-        OwnAnswer::NotHosted => OutageAction::ConfirmService,
+        OwnAnswer::NotHosted => OutageAction::ConfirmService { counts: true },
+        OwnAnswer::NotHostedCounted => OutageAction::ConfirmService { counts: false },
         OwnAnswer::Unavailable => OutageAction::Count,
         OwnAnswer::Notice { .. } | OwnAnswer::Success(_) | OwnAnswer::Answered => {
             OutageAction::Clear
@@ -281,8 +282,8 @@ impl App {
             OutageAction::CheckGeneration(seen) => {
                 Box::pin(self.read_provider_document(Some(seen))).await?;
             }
-            OutageAction::ConfirmService => {
-                if Box::pin(self.read_provider_document(None)).await? {
+            OutageAction::ConfirmService { counts } => {
+                if Box::pin(self.read_provider_document(None)).await? && counts {
                     next.count_failure(now);
                 }
             }
@@ -364,7 +365,11 @@ mod tests {
             (OwnAnswer::Success(None), Clear),
             (notice(None), Clear),
             (OwnAnswer::Answered, Clear),
-            (OwnAnswer::NotHosted, ConfirmService),
+            (OwnAnswer::NotHosted, ConfirmService { counts: true }),
+            (
+                OwnAnswer::NotHostedCounted,
+                ConfirmService { counts: false },
+            ),
             (OwnAnswer::Unavailable, Count),
         ] {
             assert_eq!(outage_action(answer, 2), expected, "{answer:?}");
@@ -393,6 +398,7 @@ mod tests {
         for (answer, down, lookups, expected) in [
             (OwnAnswer::NotHosted, true, 1, Some(first)),
             (OwnAnswer::NotHosted, false, 1, Some(second)),
+            (OwnAnswer::NotHostedCounted, false, 1, Some(first)),
             (OwnAnswer::Success(Some(2)), false, 1, Some(first)),
             (OwnAnswer::Success(Some(0)), false, 0, Some(first)),
             (OwnAnswer::Success(Some(1)), false, 0, None),

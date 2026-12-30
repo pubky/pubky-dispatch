@@ -577,6 +577,9 @@ pub(crate) enum OwnAnswer {
     Unavailable,
     /// A signed refusal saying this service doesn't host the account.
     NotHosted,
+    /// As [`Self::NotHosted`], but the try counts already, by a request made at the same time
+    /// ([`DispatchClient::count_absence_once`]).
+    NotHostedCounted,
 }
 
 impl OwnAnswer {
@@ -878,6 +881,14 @@ impl DispatchClient {
             .compared
     }
 
+    /// The app keeps what [`Self::compared_times`] gave: each time counts once.
+    pub(crate) fn compared_times_kept(&self) {
+        self.call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .compared = None;
+    }
+
     /// The generation the verified head names on the refusal of this client's latest call to
     /// its own account. `None` for a refusal without the head, for any other outcome and after
     /// a public read.
@@ -975,20 +986,33 @@ impl DispatchClient {
     }
 
     /// Of `clients`, in the order their answers are taken, have those that show the service absent
-    /// in the same way one after the other count once (Dispatch spec 12.6): requests made at the
-    /// same time are one try.
+    /// count once, up to one that shows it there (Dispatch spec 12.6): requests made at the same
+    /// time are one try. Where one got no answer, that counts, whatever the own `identity.json` says
+    /// about a refusal beside it.
     pub(crate) fn count_absence_once<'a>(clients: impl IntoIterator<Item = &'a Self>) {
-        let mut before = None;
+        let times = |client: &'a Self| {
+            let times = client.call_times.lock();
+            times.unwrap_or_else(PoisonError::into_inner)
+        };
+        let (mut unanswered, mut refused) = (false, None);
         for client in clients {
-            let mut times = client
-                .call_times
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            match times.own {
-                Some(OwnAnswer::Unavailable | OwnAnswer::NotHosted) if times.own == before => {
-                    times.own = None;
+            let own = times(client).own;
+            match own {
+                Some(OwnAnswer::Unavailable) if unanswered => times(client).own = None,
+                Some(OwnAnswer::Unavailable) => {
+                    unanswered = true;
+                    if let Some(refused) = refused {
+                        times(refused).own = Some(OwnAnswer::NotHostedCounted);
+                    }
                 }
-                Some(_) => before = times.own,
+                Some(OwnAnswer::NotHosted) if refused.is_some() => times(client).own = None,
+                Some(OwnAnswer::NotHosted) => {
+                    refused = Some(client);
+                    if unanswered {
+                        times(client).own = Some(OwnAnswer::NotHostedCounted);
+                    }
+                }
+                Some(_) => (unanswered, refused) = (false, None),
                 None => {}
             }
         }

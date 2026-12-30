@@ -1,15 +1,19 @@
 //! Records and the signed lists read at the same time ([`App::read_at_once`]): one round, each
 //! asked once, and each answer judged as if it had been read alone, whichever comes first.
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Wake, Waker};
 
 use futures_util::FutureExt;
 use pubky_dispatch_core::enc::b64;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::records::CLOCK_TOLERANCE_MS;
 
 use super::shared_flows::{items, value};
 use super::*;
-use crate::app::{Alarm, AppError, OpBatch, RecordContent, RecordRead, RecordTarget, Refusal};
+use crate::app::{
+    Alarm, AppError, OpBatch, RecordContent, RecordRead, RecordTarget, Refusal, WaitingCalls,
+};
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore, KeyValue};
 use crate::testing::Fault;
@@ -39,6 +43,8 @@ struct Arrivals {
     between: Mutex<Option<(usize, Between)>>,
     /// How long an answer takes: [`STEP_MS`] unless a test says otherwise.
     step_ms: AtomicU64,
+    /// Nothing is ever answered, and no request wakes its caller to look again.
+    silent: AtomicBool,
 }
 
 impl Arrivals {
@@ -71,6 +77,9 @@ impl Transport for Arrivals {
         Box::pin(async move {
             let path = request.path_and_query.clone();
             self.asked.lock().unwrap().push(path.clone());
+            if self.silent.load(Ordering::SeqCst) {
+                return std::future::pending().await;
+            }
             let place = {
                 let order = self.order.lock().unwrap();
                 order.iter().position(|end| path.ends_with(end.as_str()))
@@ -133,6 +142,7 @@ impl Setup {
             until: Mutex::new(usize::MAX),
             between: Mutex::default(),
             step_ms: AtomicU64::new(STEP_MS),
+            silent: AtomicBool::default(),
         });
         let env = w
             .signer
@@ -176,10 +186,15 @@ impl Setup {
     /// Before the request at `place` in the order is answered, set the clock of the Dispatch, which
     /// is the device's, to `now_ms`, also where it goes back.
     fn set_clock_before(&self, place: usize, now_ms: u64) {
+        self.set_times_before(place, now_ms, now_ms);
+    }
+
+    /// As [`Self::set_clock_before`], with `stamped_ms` as the last time the Dispatch stamped.
+    fn set_times_before(&self, place: usize, now_ms: u64, stamped_ms: u64) {
         let (clock, dispatch) = (Arc::clone(&self.w.clock), Arc::clone(&self.w.dispatch));
         let work = move || {
             clock.set_ms(now_ms);
-            dispatch.lock().stamped_ms = now_ms;
+            dispatch.lock().stamped_ms = stamped_ms;
         };
         *self.arrivals.between.lock().unwrap() = Some((place, Box::new(work)));
     }
@@ -461,6 +476,36 @@ async fn test_reads_at_once_count_one_try_at_an_absent_service() {
     assert_eq!(s.app.state.health, apart.app.state.health);
 }
 
+/// One that got no answer and one refused as for an identity the service doesn't host are one try
+/// too, in either order.
+#[tokio::test]
+async fn test_reads_at_once_count_one_try_at_a_service_absent_in_two_ways() {
+    for (unanswered, refused, names) in [(0, 1, 2), (1, 0, 2), (0, 2, 1), (2, 0, 1)] {
+        let mut s = Setup::new(&Permission::ALL).await;
+        let unreachable = |place: usize| Fault::Unreachable {
+            path: s.paths[place].clone(),
+            after: 0,
+        };
+        s.w.dispatch.fail_next(unreachable(unanswered));
+        s.w.dispatch.fail_next(Fault::Error {
+            path: s.paths[refused].clone(),
+            code: ErrorCode::NotFound,
+            current: pubky_dispatch_core::http::not_hosted_current(),
+        });
+        s.app
+            .read_at_once(&both()[..names], names == 1)
+            .await
+            .unwrap();
+        let once = s.app.state.health;
+
+        let mut alone = Setup::new(&Permission::ALL).await;
+        alone.w.dispatch.fail_next(unreachable(0));
+        alone.app.read_record_fresh(&target("a")).await.unwrap();
+        assert!(once.unanswered(), "{unanswered}, {refused}");
+        assert_eq!(once, alone.app.state.health, "{unanswered}, {refused}");
+    }
+}
+
 /// An alarm in one answer stops the app and is what the call returns, also when an answer taken
 /// before it had failed.
 #[tokio::test]
@@ -581,21 +626,57 @@ async fn test_reads_at_once_dropped_take_no_answer() {
     }
 }
 
-/// A time that went back stops the app also when the call is dropped with other requests under
-/// way. The next call keeps the alarm, and asks nothing.
+/// The time of a refusal for a stale timestamp counts as its answer comes, also when the call is
+/// dropped before the other try is answered.
 #[tokio::test]
-async fn test_reads_at_once_dropped_keep_a_time_that_went_back() {
+async fn test_reads_at_once_dropped_keep_the_time_of_a_refusal_tried_again() {
     let mut s = Setup::new(&Permission::ALL).await;
-    let held = s.app.highest_service_time().unwrap();
+    let later = s.app.highest_service_time().unwrap() + 2 * CLOCK_TOLERANCE_MS;
     s.arm([0, 1, 2]);
-    s.set_clock_before(0, held - 1);
+    s.set_clock_before(0, later);
     s.read_and_drop(1).await;
-    let alarm = s.app.alarm().cloned();
-    assert!(
-        matches!(alarm, Some(Alarm::ServiceTimeBackwards { highest, signed })
-            if highest == held && signed == held - 1),
-        "{alarm:?}"
+    assert_eq!(
+        s.arrivals.asked().len(),
+        4,
+        "asked again: {:?}",
+        s.arrivals.asked()
     );
+    assert_eq!(s.app.highest_service_time(), Some(later));
+}
+
+/// A time that went back stops the app at once, with the other requests under way, also where its
+/// own request would be tried again. No request that wasn't made yet goes out, and the next call
+/// asks nothing.
+#[tokio::test]
+async fn test_reads_at_once_time_that_went_back_ends_the_others() {
+    let at_the_first = Setup::new(&Permission::ALL).await;
+    at_the_first.arrivals.arm(&[]);
+    let held = at_the_first.app.highest_service_time().unwrap();
+    let dispatch = &at_the_first.w.dispatch;
+    at_the_first.w.clock.set_ms(held - 1);
+    dispatch.lock().stamped_ms = held - 1;
+    let beside = Setup::new(&Permission::ALL).await;
+    beside.arm([0, 1, 2]);
+    beside.set_clock_before(0, held - 1);
+    let tried_again = Setup::new(&Permission::ALL).await;
+    tried_again.arm([0, 1, 2]);
+    tried_again.set_times_before(0, held + 2 * CLOCK_TOLERANCE_MS, held - 1);
+    for (mut s, asked) in [(at_the_first, 1), (beside, 3), (tried_again, 4)] {
+        assert_eq!(s.app.highest_service_time(), Some(held));
+        *s.arrivals.until.lock().unwrap() = 1;
+        let error = s.app.read_at_once(&both(), true).await.unwrap_err();
+        assert!(
+            matches!(error, AppError::Alarm(Alarm::ServiceTimeBackwards { highest, signed })
+                if highest == held && signed == held - 1),
+            "{asked}: {error:?}"
+        );
+        assert_eq!(s.arrivals.asked().len(), asked, "{:?}", s.arrivals.asked());
+        assert_next_asks_nothing(&mut s).await;
+    }
+}
+
+async fn assert_next_asks_nothing(s: &mut Setup) {
+    let alarm = s.app.alarm().cloned();
     s.arm([0, 1, 2]);
     let error = s.app.read_at_once(&both(), true).await.unwrap_err();
     assert!(
@@ -605,6 +686,38 @@ async fn test_reads_at_once_dropped_keep_a_time_that_went_back() {
     assert_eq!(s.arrivals.asked(), Vec::<String>::new());
     let loaded = s.w.load(s.app.app_id()).await;
     assert_eq!(loaded.alarm(), alarm.as_ref());
+}
+
+/// A call that comes wakes the reads and ends all of them, however many there are.
+#[tokio::test]
+async fn test_reads_at_once_all_give_way_to_a_waiting_call() {
+    struct Woke(AtomicBool);
+    impl Wake for Woke {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let mut s = Setup::new(&Permission::ALL).await;
+    let many: Vec<_> = (0..40).map(|n| target(&format!("n{n}"))).collect();
+    let calls = WaitingCalls::default();
+    let _reads = s.app.reads_give_way_to(&calls);
+    s.arrivals.arm(&[]);
+    s.arrivals.silent.store(true, Ordering::SeqCst);
+    let woke = Arc::new(Woke(AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&woke));
+    let mut cx = Context::from_waker(&waker);
+    let (reads, lists) = {
+        let mut read = std::pin::pin!(s.app.read_at_once(&many, true));
+        assert!(read.as_mut().poll(&mut cx).is_pending());
+        woke.0.store(false, Ordering::SeqCst);
+        let _waiting = calls.add();
+        assert!(woke.0.load(Ordering::SeqCst));
+        read.as_mut().now_or_never().unwrap().unwrap()
+    };
+    assert_eq!(s.arrivals.asked().len(), 41);
+    assert!(reads.len() == 40 && !reads.iter().any(|read| is_fresh(read, b"n0")));
+    let gave_way = AppError::from(TransportError::GaveWay);
+    assert_eq!(lists.unwrap().unwrap_err(), gave_way);
 }
 
 /// What refuses the call refuses it before anything is asked.
