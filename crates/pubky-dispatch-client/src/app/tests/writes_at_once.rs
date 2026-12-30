@@ -869,16 +869,23 @@ async fn test_writes_at_once_failed_save_sends_nothing() {
     }
 }
 
-/// The commit that settles one answer fails: no answer after it is taken, as what it told of the
-/// chain is lost, and its batch goes again with those behind it, in their order.
+/// The store fails to settle one answer, in the commit or in a read before it: no answer after it is
+/// taken, and its batch goes again with those behind it, in their order.
 #[tokio::test]
 async fn test_writes_at_once_failed_settlement_ends_the_others() {
     let before = {
         let (_, store) = on(StoreFault::None).await;
         store.commits()
     };
-    for of in 1..=3 {
-        let (mut s, _) = on(StoreFault::FailBefore(before + 2 + u64::from(of))).await;
+    for (of, commit) in [(1, true), (2, true), (3, true), (1, false)] {
+        let fault = match commit {
+            true => StoreFault::FailBefore(before + 2 + u64::from(of)),
+            false => StoreFault::None,
+        };
+        let (mut s, store) = on(fault).await;
+        if !commit {
+            store.fail_get(b"lc/list_position", 0);
+        }
         let answers = s.app.submit_at_once(three()).await.unwrap();
         for (batch, answer) in (1..).zip(&answers) {
             assert_eq!(answer.is_err(), batch >= of, "{of}: {answers:?}");

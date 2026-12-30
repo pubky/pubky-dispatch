@@ -232,13 +232,14 @@ impl App {
                 }
                 Err(error) => Err(error),
             };
-            // The store failed: what this answer told of the chain is lost with the state that is
-            // loaded again, and the next answer couldn't be held against it. So the call ends as if
-            // it was dropped here, and the batches left go again in their order, one by one.
+            // The store failed, in a read or in the commit: after a failed commit what this answer
+            // told of the chain is lost with the state that is loaded again, and the next answer
+            // couldn't be held against it. So the call ends as if it was dropped here, and the
+            // batches left go again in their order, one by one.
             failed = settled
                 .as_ref()
                 .err()
-                .filter(|_| self.needs_reload())
+                .filter(|error| matches!(error, AppError::Store(_)) || self.needs_reload())
                 .cloned();
             results[place] = settled;
             if failed.is_some() {

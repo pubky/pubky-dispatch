@@ -54,8 +54,10 @@ use crate::error::ClientError;
 /// The prefix of the kept batches.
 pub(super) const PENDING_PREFIX: &str = "opq/";
 
-/// The most bytes the batches kept unanswered (`opq/`) take together, as stored:
-/// [`App::submit_batch`] keeps no batch past it. A provider change carries those batches
+/// The most bytes the batches kept unanswered (`opq/`) take together, as stored when each is kept:
+/// [`App::submit_batch`] and [`App::submit_at_once`] keep no batch past it. The time of its first
+/// send then adds 24 bytes to each, under a twentieth of the smallest batch, which the room left
+/// below covers. A provider change carries those batches
 /// in its lifecycle commit, signed again or settled (Dispatch spec 12.5 "Kept batches").
 /// This bounds retained batch data, not the entire lifecycle transaction, which also
 /// writes provider records and retained receive keys. A known-applied received effect is
