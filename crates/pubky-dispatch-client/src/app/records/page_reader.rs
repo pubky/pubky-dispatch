@@ -32,9 +32,8 @@ struct RenewalSearch {
     cert: [u8; 32],
     after: u64,
     from_start: bool,
-    /// The last chain item verified on its pages, which the next page goes on from. A search
-    /// kept without it begins again.
-    verified: Option<LookedTo>,
+    /// The last chain item verified on its pages, which the next page goes on from.
+    verified: LookedTo,
 }
 
 impl App {
@@ -195,12 +194,9 @@ impl App {
         };
         let prior = self.reader().get::<RenewalSearch>(READER_RENEWAL).await?;
         let prior = prior.filter(|search| {
-            search.service == service
-                && search.generation == generation
-                && search.cert == cert
-                && search.verified.is_some()
+            search.service == service && search.generation == generation && search.cert == cert
         });
-        let verified = prior.as_ref().and_then(|search| search.verified);
+        let verified = prior.as_ref().map(|search| search.verified);
         let (after, from_start) = prior.map_or((delivered, delivered == 0), |search| {
             let from = if search.from_start { 0 } else { delivered };
             (search.after.max(from), search.from_start)
@@ -288,7 +284,7 @@ impl App {
                     0
                 },
                 from_start: from_start || !ahead,
-                verified: Some(verified),
+                verified,
             };
             tx.put(READER_RENEWAL, &search)?;
             self.commit(tx).await?;

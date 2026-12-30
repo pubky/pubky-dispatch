@@ -3251,7 +3251,7 @@ async fn test_own_record_look_that_fails_lets_the_read_go_on() {
 /// removes the app, or names another service. The read stops at that document, before its feed,
 /// and hands nothing over. A removed app asks for no key of the new epoch, which the service would
 /// refuse it. One that follows the identity asks, and goes on to the other service all the same when
-/// this one doesn't answer.
+/// this one doesn't answer: a request to that service follows the unanswered one.
 #[tokio::test]
 async fn test_take_listed_renewal_stops_the_read_at_a_document_with_an_epoch_rise() {
     for moves in [false, true] {
@@ -3261,7 +3261,14 @@ async fn test_take_listed_renewal_stops_the_read_at_a_document_with_an_epoch_ris
 
 async fn stops_at_a_document_with_an_epoch_rise(moves: bool) {
     let w = World::new();
-    let mut app = w.join_publishing("wallet").await;
+    // Requests go by origin, and are logged. Nothing is routed to the next service.
+    let router = super::moves::Router::of(&w);
+    let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let env = router.env(&w, w.store.clone());
+    let mut app = App::join(env, w.protocol.clone(), publishing(), request)
+        .await
+        .unwrap();
+    w.clock.advance_ms(1);
     let id = app.app_id();
     app.receive(None).await.unwrap();
     let old = app.cert().clone();
@@ -3323,6 +3330,7 @@ async fn stops_at_a_document_with_an_epoch_rise(moves: bool) {
         after: 0,
     });
     let reads = w.dispatch.lock().feed_reads;
+    let sent = router.log().len();
     let read = app.receive(None).await;
     let left: Vec<String> = w
         .dispatch
@@ -3344,6 +3352,18 @@ async fn stops_at_a_document_with_an_epoch_rise(moves: bool) {
     );
     if moves {
         // It went on to the next service, where nothing answers.
+        let log = router.log().split_off(sent);
+        let old = crate::testing::DISPATCH_ORIGIN;
+        let keys = log
+            .iter()
+            .position(|line| line.contains(old) && line.ends_with("/keys"))
+            .expect("the old service is asked for keys");
+        assert!(
+            log[keys + 1..]
+                .iter()
+                .any(|line| line.contains(super::moves::NEXT)),
+            "no request to the next service after the keys: {log:?}"
+        );
         assert!(read.unwrap_err().refused_or_failed());
         return;
     }

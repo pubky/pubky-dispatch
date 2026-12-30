@@ -370,6 +370,8 @@ pub(crate) struct Inner {
     /// It shows its directory to an app that isn't current too, against Dispatch wire 7.2: the
     /// app then meets the document that removes it there.
     pub(crate) directory_to_removed: bool,
+    /// It serves its feed to an app that isn't current too: the page then carries the removal.
+    pub(crate) feed_to_removed: bool,
     next_erasure_outcome: Option<ErasureOutcome>,
     /// Every operation applied, in order, for counting effects.
     pub(crate) applied: Vec<SignedOp>,
@@ -544,6 +546,7 @@ impl Inner {
             faults: VecDeque::new(),
             skip_shape_once: false,
             directory_to_removed: false,
+            feed_to_removed: false,
             next_erasure_outcome: None,
             applied: Vec::new(),
             record_writes_sent: 0,
@@ -2972,7 +2975,10 @@ impl Inner {
         // renewed one once the newest `identity.json` lists it (Dispatch wire 3.8, 7.5).
         let cert = match self.own_call(&app) {
             Ok(cert) => cert,
-            Err(refusal) => return batch::refused(&refusal),
+            Err(refusal) => match self.checked_cert(&app) {
+                Some(cert) if self.feed_to_removed => cert,
+                _ => return batch::refused(&refusal),
+            },
         };
         if self
             .feed_limit
