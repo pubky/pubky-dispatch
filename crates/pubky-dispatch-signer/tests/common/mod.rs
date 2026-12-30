@@ -429,6 +429,38 @@ impl Protocol for NotesGiving {
     }
 }
 
+/// A second protocol, `chat`, with one keyed scope.
+pub struct Chat;
+
+impl Protocol for Chat {
+    fn name(&self) -> &str {
+        "chat"
+    }
+    fn scopes(&self) -> Vec<ScopeDef> {
+        vec![ScopeDef::keyed("chat")]
+    }
+    fn check_scopes(&self, _: &[&str]) -> Result<(), String> {
+        Ok(())
+    }
+    fn permissions(&self, _: &[&str]) -> Vec<Permission> {
+        Vec::new()
+    }
+}
+
+/// A signer for `world` on `store` whose protocols own `notes` and `chat`, enrolled.
+pub async fn notes_and_chat(world: &World, store: Arc<MemoryStore>) -> Signer {
+    let both = Protocols::new(vec![Arc::new(Notes), Arc::new(Chat)]).unwrap();
+    let mut signer = Signer::create(
+        world.env_with(store, both),
+        world.keyring(),
+        DISPATCH_ORIGIN,
+    )
+    .await
+    .unwrap();
+    signer.resume().await.unwrap();
+    signer
+}
+
 /// One identity, its Dispatch, its Homeserver and an install's store.
 pub struct World {
     pub key: IdentityKey,

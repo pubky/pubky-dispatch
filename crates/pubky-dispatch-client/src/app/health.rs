@@ -335,7 +335,8 @@ impl App {
                 },
             )?;
         }
-        if self.state.join != JoinStep::Done {
+        let unanswered = matches!(self.state.join, JoinStep::Registering { .. });
+        if unanswered {
             tx.put(super::key::JOIN, &JoinStep::Done)?;
         }
         if let Some(old) = self.state.health.notice {
@@ -352,7 +353,9 @@ impl App {
         }
         self.commit(tx).await?;
         self.state.alarm = None;
-        self.state.join = JoinStep::Done;
+        if unanswered {
+            self.state.join = JoinStep::Done;
+        }
         self.state.health = ServiceHealth::default();
         self.state.display_read = None;
         self.pending_health = None;

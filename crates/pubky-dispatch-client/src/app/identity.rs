@@ -510,6 +510,27 @@ impl App {
         also: impl FnOnce(&mut Tx) -> Result<(), AppError>,
     ) -> Result<bool, AppError> {
         let version = self.state.own_doc.version();
+        let epoch_rose = self.commit_own_copy(doc, at, also).await?;
+        // Only a verified answer from a later generation precludes the ordinary key read.
+        // A published identity can change before the service followed has changed. A stopped
+        // app reads the keys where it goes on (Dispatch spec 10.1).
+        if epoch_rose
+            && self.state.alarm.is_none()
+            && serving_generation.is_none_or(|g| g <= self.state.meta.generation)
+        {
+            self.fetch_key_bundle().await?;
+        }
+        Ok(self.state.own_doc.version() > version)
+    }
+
+    /// Take an own copy outside the feed, commit what it changed, with `also`, and say whether
+    /// the data epoch rose, whose keys are the caller's to read.
+    pub(crate) async fn commit_own_copy(
+        &mut self,
+        doc: IdentityDoc,
+        at: Option<(u64, u64)>,
+        also: impl FnOnce(&mut Tx) -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
         // A published `identity.json`: the erasure wait starts over (Dispatch spec 12.7).
         self.clear_erasing().await?;
         let mut tx = self.tx()?;
@@ -521,16 +542,7 @@ impl App {
             .and_then(|_| also(&mut tx));
         guard.finish(result)?;
         self.commit(tx).await?;
-        // Only a verified answer from a later generation precludes the ordinary key read.
-        // A published identity can change before the service followed has changed. A stopped
-        // app reads the keys where it goes on (Dispatch spec 10.1).
-        if copies.epoch_rose
-            && self.state.alarm.is_none()
-            && serving_generation.is_none_or(|g| g <= self.state.meta.generation)
-        {
-            self.fetch_key_bundle().await?;
-        }
-        Ok(self.state.own_doc.version() > version)
+        Ok(copies.epoch_rose)
     }
 
     /// [`App::take_own_copy`] while the service doesn't answer. The keys of a later data epoch

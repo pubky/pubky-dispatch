@@ -41,7 +41,7 @@ impl App {
                 .await?
                 .ok_or_else(super::missing)?;
             super::check_protocol_names(&names, &self.protocols)?;
-            if self.state.join != JoinStep::Done
+            if matches!(self.state.join, JoinStep::Registering { .. })
                 || self.reconcile_mode()
                 || self.loss_record().await?.is_some_and(|loss| !loss.done())
                 || reader.exists(super::provider::keys::MOVE).await?

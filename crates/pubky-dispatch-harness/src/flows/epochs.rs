@@ -2,10 +2,14 @@
 //! record sealed at each epoch, and what an app that joins at the third epoch reads of
 //! them.
 
-use pubky_dispatch_client::app::{App, LeaveMode, RecordTarget};
+use std::sync::Arc;
+
+use pubky_dispatch_client::app::{App, AppConfig, LeaveMode, RecordTarget};
+use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_signer::{Alert, CertChange, Signer, UserConfirmed};
 use serde_json::json;
 
+use super::awaiting::key_calls;
 use super::enrollment::{enroll, status};
 use super::join::app_status;
 use super::messaging::{joined_as, joined_with_records};
@@ -13,7 +17,8 @@ use super::records::shown;
 use super::removal::follow;
 use super::{ORIGIN, STEP_MS};
 use crate::parties::{
-    Asking, NOTES, NOTES_JOURNAL, notes_collection, notes_protocol_with_both_collections,
+    Asking, NOTES, NOTES_JOURNAL, NOTES_READER, notes_collection,
+    notes_protocol_with_both_collections, notes_protocol_with_records,
 };
 use crate::{FlowResult, World};
 
@@ -189,6 +194,124 @@ pub async fn epochs_three_readers(world: &World) -> FlowResult {
     }
     signer.run_due().await?;
     world.outcome("signer ran what is due", &status(&signer)?);
+    Ok(())
+}
+
+/// A signer stopped in the run after an approval, as when the system suspends its host
+/// (Dispatch spec 12.2). alice's phone leaves, her desk is approved, and the signer's run that
+/// would remove the phone stops before it sent anything. The desk joins at once with the keys
+/// its approval gave it: it opens the wallet's record and writes one. The signer opens again
+/// and runs, and the desk's next read brings it the second epoch. Then her tablet leaves, her
+/// pad is approved, and the run stops once the parts are stored, before the version is
+/// delivered: the pad works at the second epoch, and holds the third after the signer's next
+/// run. At last the certificate of her watch is renewed without its keyed scope, which stops at
+/// the same place: every app the document lists is there, so nothing shows the rotation (Dispatch
+/// spec 3.2) to her console, which joins then, and holds the fourth epoch after the signer's
+/// next run. None asks for a full bundle.
+///
+/// Calls: `POST /v1/{id}/ops` and `PUT /v1/{id}/identity` that never arrive, each sent by the
+/// signer's next run; `GET /v1/{id}/apps/{app_id}/keys` by apps that joined in between.
+///
+/// # Errors
+///
+/// When a step that should succeed against any Dispatch fails, or an app that joined can't
+/// work with the keys it holds, asks for a full bundle or misses the later keys.
+pub async fn joined_in_a_stopped_rotation(world: &World) -> FlowResult {
+    let alice = world.identity("alice")?;
+    world.add_dispatch(ORIGIN, &[&alice]).await?;
+    let store = Arc::new(MemoryStore::new());
+    let env = || world.signer_env(&alice, store.clone());
+    let mut signer = Signer::create(env()?, world.keyring(&alice)?, ORIGIN).await?;
+    signer.resume().await?;
+    world.outcome("enrolled", &status(&signer)?);
+    world.advance_ms(STEP_MS);
+    let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+    let (phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
+    let (tablet, _) = joined_with_records(world, &alice, &mut signer, "tablet").await?;
+    let (watch, _) = joined_with_records(world, &alice, &mut signer, "watch").await?;
+    write(world, &mut wallet, "first").await?;
+
+    let delivery = ("PUT", "/identity");
+    let stops = [
+        (Some(phone), "desk", ("POST", "/ops"), Some("second")),
+        (Some(tablet), "pad", delivery, Some("third")),
+        (None, "console", delivery, None),
+    ];
+    for (epoch, (leaving, name, (method, path), written)) in (1..).zip(stops) {
+        let reduces = leaving.is_none();
+        if let Some(mut leaving) = leaving {
+            let left = leaving.leave(LeaveMode::TwoStep).await?;
+            world.outcome("an app left", &json!({ "report": format!("{left:?}") }));
+            world.advance_ms(STEP_MS);
+        }
+        let asking = Asking::new(world.app_keys(&alice, name)?)?;
+        let review = signer.review(asking.request.signed(), &asking.auth)?;
+        let approved = signer.approve(review).await?;
+        signer.claim_delivered(&approved.request).await?;
+        world.advance_ms(STEP_MS);
+        world.unreachable(method, path);
+        let stopped = if reduces {
+            let reduced = CertChange {
+                scopes: Some(vec![NOTES_READER.to_owned()]),
+                expires_at: None,
+            };
+            signer.renew(watch.app_id(), reduced).await.is_err()
+        } else {
+            signer.run_due().await.is_err()
+        };
+        if !stopped || world.faults_left() != 0 {
+            return Err("the signer's run wasn't stopped".into());
+        }
+        world.outcome("the signer's run stopped", &status(&signer)?);
+        drop(signer);
+        world.advance_ms(STEP_MS);
+
+        let from = world.trace_len();
+        let mut app = App::join(
+            world.app_env(Arc::new(MemoryStore::new())),
+            notes_protocol_with_records(),
+            AppConfig::default(),
+            asking.join_request(alice.public(), &approved)?,
+        )
+        .await?;
+        app.receive_and_look_up(None).await?;
+        world.outcome(&format!("the {name} joined"), &app_status(&mut app));
+        let held = app.keys_through();
+        let opened = opens(world, &mut app, &format!("the {name}")).await?;
+        if held != epoch || !opened[0] {
+            return Err(format!("the {name} holds epoch {held} and opens {opened:?}").into());
+        }
+        // Its cursor moves, with what it writes or alone.
+        match written {
+            Some(written) => write(world, &mut app, written).await?,
+            None => app.flush_cursor().await?,
+        }
+
+        signer = Signer::open(env()?, world.keyring(&alice)?).await?;
+        signer.run_due().await?;
+        world.outcome("the signer ran again", &status(&signer)?);
+        world.advance_ms(STEP_MS);
+        app.receive_and_look_up(None).await?;
+        world.outcome(
+            &format!("the {name} after the rotation"),
+            &app_status(&mut app),
+        );
+        world.advance_ms(STEP_MS);
+        let (_, asked) = key_calls(world, from);
+        if (app.keys_through(), asked) != (epoch + 1, 0) {
+            return Err(format!(
+                "the {name} holds keys through epoch {} and asked for a full bundle {asked} \
+                 times",
+                app.keys_through()
+            )
+            .into());
+        }
+        follow(world, &mut wallet, "the wallet after the rotation").await?;
+    }
+    let opened = opens(world, &mut wallet, "the wallet").await?;
+    if opened != [true, true, true] {
+        return Err(format!("the wallet opens {opened:?}").into());
+    }
     Ok(())
 }
 
@@ -368,4 +491,123 @@ pub async fn rotation_given_up(world: &World) -> FlowResult {
         .into());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Backend;
+
+    /// Where the signer's run falls while an app leaves and a new one connects in its place.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Run {
+        BeforeApproval,
+        BeforeJoin,
+        BeforeRead,
+        AfterRead,
+    }
+
+    #[tokio::test]
+    async fn test_app_joining_beside_the_signers_run_holds_the_current_keys_scripted() {
+        check_joining_beside_a_run(Backend::Scripted).await;
+    }
+
+    #[tokio::test]
+    async fn test_app_joining_beside_the_signers_run_holds_the_current_keys_service() {
+        check_joining_beside_a_run(Backend::Service).await;
+    }
+
+    async fn check_joining_beside_a_run(backend: Backend) {
+        let runs = [
+            Run::BeforeApproval,
+            Run::BeforeJoin,
+            Run::BeforeRead,
+            Run::AfterRead,
+        ];
+        let mut failed = Vec::new();
+        for at in runs {
+            // Alone, the app that left was the identity's only one: no record, no other app.
+            for alone in [true, false] {
+                let result = Box::pin(crate::run_here(backend, async |world: &World| {
+                    Box::pin(joining_beside_a_run(world, at, alone)).await
+                }))
+                .await;
+                if let Err(error) = result {
+                    let shown = error.to_string();
+                    let line = shown.lines().next().unwrap_or_default();
+                    failed.push(format!("{at:?} alone={alone}: {line}"));
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{failed:#?}");
+    }
+
+    /// alice's phone leaves and her desk connects, with one run of her signer `at` some point
+    /// of that. The desk then holds the second epoch's key with no other run, asks for no full
+    /// bundle, and works on after its cursor moved.
+    async fn joining_beside_a_run(world: &World, at: Run, alone: bool) -> FlowResult {
+        let alice = world.identity("alice")?;
+        world.add_dispatch(ORIGIN, &[&alice]).await?;
+        let mut signer = enroll(world, &alice, ORIGIN).await?;
+        if !alone {
+            let (mut wallet, _) = joined_with_records(world, &alice, &mut signer, "wallet").await?;
+            write(world, &mut wallet, "first").await?;
+        }
+        let (mut phone, _) = joined_with_records(world, &alice, &mut signer, "phone").await?;
+        phone.leave(LeaveMode::TwoStep).await?;
+        world.advance_ms(STEP_MS);
+
+        if at == Run::BeforeApproval {
+            signer.run_due().await?;
+        }
+        let asking = Asking::new(world.app_keys(&alice, "desk")?)?;
+        let review = signer.review(asking.request.signed(), &asking.auth)?;
+        let approved = signer.approve(review).await?;
+        signer.claim_delivered(&approved.request).await?;
+        world.advance_ms(STEP_MS);
+        if at == Run::BeforeJoin {
+            signer.run_due().await?;
+        }
+        let from = world.trace_len();
+        let mut desk = App::join(
+            world.app_env(Arc::new(MemoryStore::new())),
+            notes_protocol_with_records(),
+            AppConfig::default(),
+            asking.join_request(alice.public(), &approved)?,
+        )
+        .await?;
+        if at == Run::BeforeRead {
+            signer.run_due().await?;
+        }
+        desk.receive_and_look_up(None).await?;
+        if at == Run::AfterRead {
+            signer.run_due().await?;
+            world.advance_ms(STEP_MS);
+            desk.receive_and_look_up(None).await?;
+        }
+        let holds = |desk: &App| {
+            let (_, asked) = key_calls(world, from);
+            if asked != 0 || desk.scope_key(2, NOTES).is_none() {
+                return Err(format!(
+                    "holds keys through epoch {}, full bundles asked: {asked}",
+                    desk.keys_through()
+                ));
+            }
+            Ok(())
+        };
+        holds(&desk)?;
+        // Its cursor moves at a later read, and the service drops the part.
+        world.advance_ms(11_000);
+        desk.receive_and_look_up(None).await?;
+        holds(&desk)?;
+        write(world, &mut desk, "second").await?;
+        holds(&desk)?;
+        if (desk.own_identity().data_epoch(), desk.keys_through()) != (2, 2) {
+            return Err("the desk didn't write at the second epoch".into());
+        }
+        if phone.scope_key(2, NOTES).is_some() {
+            return Err("the app that left holds the second epoch's key".into());
+        }
+        Ok(())
+    }
 }

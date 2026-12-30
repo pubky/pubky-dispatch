@@ -851,8 +851,9 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
             // The call `tasks` fails, and owes, at a read of its own.
             let now = p.w.clock.now_ms();
             p.w.dispatch.push_missed(3, now, now);
-            app.receive_known(None).await.unwrap();
         }
+        // The first read after a join fetches the keys before any page.
+        app.receive_known(None).await.unwrap();
         let seq = p.send(me, "tasks.item");
         // The hold's cause, for two reads.
         let error = |path: &str, code| Fault::Error {

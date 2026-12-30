@@ -540,6 +540,7 @@ impl Rotation {
 /// A correction sends no keys, so only its document is checked (Dispatch spec 3.2, 3.5, 12.2,
 /// 12.3, wire 7.4.12).
 fn confirm_rotation(
+    left_out: &[[u8; 16]],
     state: &SignerState,
     backup: &BackupView,
     successor: &IdentityDoc,
@@ -701,27 +702,33 @@ fn confirm_rotation(
         {
             return Err(Refusal::FlowInProgress.into());
         }
-        // Approval lists the app before it joins. The removal sends no rotation bundle
-        // to an app for which the service has never taken a record (wire 3.5, 7.4.12).
-        if rotation == Rotation::Removal && status.record_cert.is_none() {
+        // Approval lists the app before it joins: the service has never taken a record of it
+        // (wire 7.4.12). The rotation gives it its part like the others (spec 3.2, 12.2 step
+        // 2).
+        if status.record_cert.is_none() {
             if status.record_at.is_some()
                 || status.last_seen.is_some()
                 || status.full_bundle_requested.is_some()
-                || !status.bundle_ranges.is_empty()
                 || status.keys_through.is_some_and(|held| held >= epoch)
-                || batches
-                    .iter()
-                    .flat_map(|b| &b.parts)
-                    .chain(&state.bundle_parts)
-                    .chain(&backup.bundle_parts)
-                    .any(|part| part.app_id == listed.app_id)
             {
                 return Err(Refusal::FlowInProgress.into());
             }
-            continue;
-        }
-        if status.record_cert != Some(listed.cert) {
+        } else if status.record_cert != Some(listed.cert) {
             return Err(Refusal::FlowInProgress.into());
+        }
+        // The rotation gave it no part on purpose, as one whose certificate had expired. Where
+        // the records show a part of the epoch for it all the same, as one stored by a rotation
+        // given up before, that part is required.
+        let given = batches
+            .iter()
+            .flat_map(|batch| &batch.parts)
+            .chain(&state.bundle_parts)
+            .chain(&backup.bundle_parts)
+            .any(|part| {
+                part.app_id == listed.app_id && part.cert == listed.cert && part.last_epoch >= epoch
+            });
+        if !given && left_out.contains(&listed.app_id) {
+            continue;
         }
         let (held, mut parts) =
             super::renewal::listed_bundle_ranges(&state.bundle_parts, listed, status);
@@ -1006,6 +1013,7 @@ impl Signer {
             doc,
             batches,
             sent,
+            left_out,
         } = flow
         else {
             return Err(Refusal::FlowInProgress.into());
@@ -1090,7 +1098,7 @@ impl Signer {
             if newest.prev != view.prev || !epoch_kept {
                 return Err(Refusal::FlowInProgress.into());
             }
-            confirm_rotation(state, &view, &successor, batches, *sent, &answer)?;
+            confirm_rotation(left_out, state, &view, &successor, batches, *sent, &answer)?;
         }
         let (_, verified) = self
             .check_restore(&view, answer.identity.as_ref(), Some(&local), None)

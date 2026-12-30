@@ -60,7 +60,9 @@ pub use connect::{
     connect_request_recovered_in_place, connect_request_turned_off,
 };
 pub use enrollment::enrollment;
-pub use epochs::{epochs_three_readers, rotation_given_up, third_epoch};
+pub use epochs::{
+    epochs_three_readers, joined_in_a_stopped_rotation, rotation_given_up, third_epoch,
+};
 pub use erasure::{
     erasure, erasure_answer_lost, erasure_enrolled_again, erasure_outcome,
     erasure_outcome_answer_lost, erasure_unavailable_before_authorization,
@@ -242,6 +244,10 @@ pub const FLOWS: &[(&str, Flow)] = &[
     ("third epoch, three readers", |world| {
         Box::pin(epochs_three_readers(world))
     }),
+    (
+        "rotation stopped, an app joins before it goes on",
+        |world| Box::pin(joined_in_a_stopped_rotation(world)),
+    ),
     ("rotation given up, its epoch completed", |world| {
         Box::pin(rotation_given_up(world))
     }),
