@@ -136,7 +136,8 @@ pub(super) const KEPT_NEXT: &str = "keptn";
 /// The order kept batches go in, so no write overtakes an earlier one: the order the calls
 /// kept them in, by their creation number ([`PendingBatch::queued_n`]), whether or not they
 /// were sent before. A batch's creation number never changes, so its place holds through a
-/// first send, a signing again and a provider change.
+/// first send, a signing again and a provider change. Only those of one [`App::submit_at_once`]
+/// may be applied in another order, and no two of them write the same entry.
 fn kept_order((id, pending): &([u8; 16], PendingBatch)) -> (u64, [u8; 16]) {
     (pending.queued_n, *id)
 }
@@ -403,7 +404,7 @@ impl OpBatch {
     }
 
     /// Whether [`OpBatch::may_wait`] counts: never for a batch with an own `attempt`.
-    fn waits(&self) -> bool {
+    pub(super) fn waits(&self) -> bool {
         self.may_wait
             && !self
                 .ops
@@ -453,6 +454,36 @@ impl OpBatch {
         self.ops.is_empty()
     }
 
+    /// Whether it writes entries of the admission lists ([`OpKind::AllowPut`],
+    /// [`OpKind::AllowDelete`]) and holds nothing else, as [`App::submit_at_once`] takes it.
+    fn only_admits(&self) -> bool {
+        let Self {
+            first_send_before_ms: None,
+            ops,
+            invites,
+            deadlines,
+            local,
+            queued,
+            protocol: None,
+            kept_id_keys,
+            may_wait: _,
+            gives_way_to: None,
+            moves_records: false,
+        } = self
+        else {
+            return false;
+        };
+        invites.is_empty()
+            && deadlines.is_empty()
+            && local.is_empty()
+            && queued.is_empty()
+            && kept_id_keys.is_empty()
+            && ops.iter().all(|(conditions, kind)| {
+                conditions.is_empty()
+                    && matches!(kind, OpKind::AllowPut { .. } | OpKind::AllowDelete { .. })
+            })
+    }
+
     fn check_entries(&self) -> Result<(), Refusal> {
         if self.ops.is_empty() || self.ops.len() > MAX_BATCH_ENTRIES {
             return Err(Refusal::Usage(
@@ -471,6 +502,13 @@ impl OpBatch {
     pub fn ops(&self) -> &[(Vec<Condition>, OpKind)] {
         &self.ops
     }
+}
+
+/// A new batch as it was kept, not sent yet.
+pub(super) struct New {
+    pub(super) id: [u8; 16],
+    pub(super) pending: PendingBatch,
+    pub(super) signed: Batch,
 }
 
 /// A batch signed and kept before it is first sent: its exact body and what its answer
@@ -767,6 +805,60 @@ impl App {
             }
             Err(error) => return Err(error),
         })
+    }
+
+    /// What [`App::submit_at_once`] refuses before anything is signed. The Dispatch may apply the
+    /// batches in any order, so no two operations of the call may be on the same entry.
+    pub(super) fn check_at_once(batches: &[OpBatch]) -> Result<(), Refusal> {
+        let mut entries = std::collections::HashSet::new();
+        for batch in batches {
+            batch.check_entries()?;
+            if !batch.only_admits() {
+                return Err(Refusal::Usage(
+                    "batches sent at the same time only put and delete allow list entries".into(),
+                ));
+            }
+            for (_, kind) in &batch.ops {
+                if let OpKind::AllowPut { pubky, reason } | OpKind::AllowDelete { pubky, reason } =
+                    kind
+                    && !entries.insert((*pubky, *reason))
+                {
+                    return Err(Refusal::Usage(
+                        "batches sent at the same time write each allow list entry once".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Sign each of `batches` for [`App::submit_at_once`] and write them all to one transaction,
+    /// kept in their order. None of them moves the feed cursor.
+    pub(super) async fn stage_new(
+        &mut self,
+        batches: Vec<OpBatch>,
+    ) -> Result<(Vec<New>, Tx), AppError> {
+        let mut tx = self.tx()?;
+        let (mut kept, next) = self.kept_room(&tx).await?;
+        let mut new = Vec::with_capacity(batches.len());
+        for (n, batch) in (0..).zip(batches) {
+            let signed = self.sign_ops(batch.ops, None)?;
+            let id = signed
+                .id()
+                .ok_or_else(|| AppError::InvalidData("a batch of operations has an ID".into()))?;
+            let pending = PendingBatch {
+                body: signed.body().to_vec(),
+                queued_n: next.saturating_add(n),
+                ..PendingBatch::default()
+            };
+            Self::stage_signed_batch(&id, &pending, &signed, &mut kept, &mut tx)?;
+            new.push(New {
+                id,
+                pending,
+                signed,
+            });
+        }
+        Ok((new, tx))
     }
 
     /// Whether a batch from an earlier call is still kept. Its answer isn't known, so what the

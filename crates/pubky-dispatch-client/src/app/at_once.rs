@@ -1,9 +1,10 @@
-//! Reads of the own Dispatch made at the same time (Dispatch wire 7.4.6, 7.4.9).
+//! Requests to the own Dispatch made at the same time: reads (Dispatch wire 7.4.6, 7.4.9), and
+//! batches that write entries of the admission lists (Dispatch wire 6.4).
 //!
 //! Each request goes through a client of its own, so what one answer shows of the service
 //! doesn't take the place of what another showed. While they are under way the app keeps only the
 //! service times of the answers that came. Once all of them have ended, the answers are taken one
-//! after the other, each through every check of a read made alone.
+//! after the other, each through every check of a request made alone.
 
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
@@ -13,10 +14,11 @@ use std::task::Poll;
 use futures_util::future::maybe_done;
 use pubky_dispatch_core::scopes::Permission;
 
+use super::batch::New;
 use super::records::RecordAsked;
-use super::{App, AppError, FeedPosition, RecordRead, RecordTarget};
+use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget};
 use crate::client::answers::AllowList;
-use crate::client::{DispatchClient, Together};
+use crate::client::{DispatchClient, Submitted, Together};
 
 /// One of the requests, with the client it goes through.
 type Asked<'a> = (
@@ -119,6 +121,129 @@ impl App {
             Ok((reads, list))
         })
         .await
+    }
+
+    /// Submit several batches that only put and delete entries of the admission lists
+    /// ([`pubky_dispatch_core::ops::OpKind::AllowPut`],
+    /// [`pubky_dispatch_core::ops::OpKind::AllowDelete`]), at the same time, for a change of more
+    /// entries than one batch holds. Each batch applies whole or not at all, and one that is
+    /// refused changes nothing in the others.
+    ///
+    /// Batches kept from earlier calls go first, as before [`App::submit_batch`], and none of these
+    /// is sent while one is left. All of them are saved before the first is sent, in the order
+    /// given. The Dispatch may apply them in any order, and one kept without an answer goes again
+    /// after others of the call were applied, so an entry is written once in the call.
+    ///
+    /// Returns each batch's own result, in the order given: what [`App::submit_batch`] would answer
+    /// for it. One without an answer is [`AppError::Kept`] and goes again by itself, after those
+    /// before it. The call returns once every request has ended. An alarm ends them all: the
+    /// batches whose answers weren't taken by then stay kept.
+    ///
+    /// [`OpBatch::may_wait`] counts where each batch has it.
+    ///
+    /// # Errors
+    ///
+    /// With nothing of the call saved or sent: [`super::Refusal::Usage`] for an empty batch, one of
+    /// more than 8 entries, an entry written twice, or a batch that holds anything else, such as a
+    /// condition, a local write, a protocol or a deadline; and what refuses any write before it is
+    /// saved, such as [`AppError::Ahead`] or a stopped app.
+    pub async fn submit_at_once(
+        &mut self,
+        batches: Vec<OpBatch>,
+    ) -> Result<Vec<Result<Submitted, AppError>>, AppError> {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            self.may_write_own()?;
+            Self::check_at_once(&batches)?;
+            self.refuse_before_upload().await?;
+            if batches.is_empty() {
+                return Ok(Vec::new());
+            }
+            let waits = batches.iter().all(OpBatch::waits);
+            let behind = self.kept_go_first(waits).await?;
+            // The answer to one of those may have changed what the app may write.
+            self.may_write_own()?;
+            let (new, tx) = self.stage_new(batches).await?;
+            // From this commit on, a failure says of each batch whether it is kept: a commit
+            // answered `StoreError::Unknown` may have kept them too.
+            let sent = match (self.commit(tx).await, behind) {
+                (Ok(()), None) => self.send_at_once(&new).await,
+                (Ok(()), Some(error)) | (Err(error), _) => Err(error),
+            };
+            let error = match sent {
+                Ok(answers) => return Ok(answers),
+                Err(error) => error,
+            };
+            let mut answers = Vec::with_capacity(new.len());
+            for one in &new {
+                answers.push(Err(self.kept_or_dropped(one.id, error.clone()).await));
+            }
+            Ok(answers)
+        })
+        .await
+    }
+
+    /// Send the kept batches `new` at the same time, each for the first time, and settle their
+    /// answers one after the other. An error says that no answer was taken.
+    async fn send_at_once(
+        &mut self,
+        new: &[New],
+    ) -> Result<Vec<Result<Submitted, AppError>>, AppError> {
+        // New writes run to their end, with the requests that go before their own.
+        let _to_its_end = self.client.to_its_end();
+        self.check_own_key().await?;
+        let unsent: Vec<_> = new.iter().map(|one| (&one.id, &one.pending)).collect();
+        let stamped = self.stamp_first_sends(&unsent).await?;
+        let highest = self.held_service_time().map_or(0, |held| held.highest_ms);
+        let together = Arc::new(Together::new(highest));
+        let mut asked = Vec::with_capacity(new.len());
+        for one in new {
+            let key = self.before_submit(&one.signed).await?;
+            asked.push((self.client_beside(&together)?, key));
+        }
+        let mut calls: Vec<_> = new
+            .iter()
+            .zip(&asked)
+            .map(|(one, (client, key))| {
+                Box::pin(maybe_done(client.submit_before(&one.signed, key, None)))
+            })
+            .collect();
+        let mut all: Vec<Asked<'_>> = Vec::with_capacity(new.len());
+        for ((client, _), call) in asked.iter().zip(&mut calls) {
+            all.push((client, call.as_mut()));
+        }
+        let ahead_of_the_store = self.guard_step();
+        self.end_all(&mut all).await;
+        drop(all);
+        ahead_of_the_store.done();
+        if let Some(alarm) = self.alarm().cloned() {
+            return Err(self.raise(alarm).await);
+        }
+        let answers: Vec<_> = calls
+            .iter_mut()
+            .filter_map(|call| call.as_mut().take_output())
+            .collect();
+        let mut results = Vec::with_capacity(new.len());
+        for (((one, pending), (client, _)), answer) in
+            new.iter().zip(&stamped).zip(&asked).zip(answers)
+        {
+            let settled = match self.next_answer_of(client).await {
+                Ok(()) => {
+                    let answer = self.take_submitted(&one.signed, answer).await;
+                    let unsent = Some(&one.pending);
+                    self.settle_answer(&one.id, unsent, pending, &one.signed, false, answer)
+                        .await
+                }
+                // An answer before it stopped the app, or left it without its stored state.
+                Err(error) => Err(self.alarm().cloned().map_or(error, AppError::Alarm)),
+            };
+            results.push(match settled {
+                Ok(submitted) => Ok(submitted),
+                Err(error) => Err(self.kept_or_dropped(one.id, error).await),
+            });
+        }
+        Ok(results)
     }
 
     /// Make the requests of `all` until each has ended or an answer stopped the app.

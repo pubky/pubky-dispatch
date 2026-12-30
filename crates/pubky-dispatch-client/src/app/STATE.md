@@ -55,6 +55,13 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   `App::kept_batch` name the first one; the wire ID is in the record's body. The commit
   that applies or drops it writes its end (`kb/<batch_id>`, `kbt/`) with that change, so
   no crash leaves a batch neither kept nor ended.
+- **Batches sent at the same time are each a kept batch of its own** (`App::submit_at_once`).
+  One commit keeps all of them, in the order given, and one stamps them, before the first
+  request leaves. Then each answer is settled in a commit of its own, as a single batch's
+  is, so a crash leaves exactly those kept whose answer wasn't settled, and they go again
+  one by one. The service may have applied a later one of them before an earlier one that is
+  still kept: they only put and delete entries of the admission lists, and no entry is in
+  two operations of a call.
 - **A passed entry keeps nothing** (`Outcome::Pass`): the cursor moves past it as past a
   processed one, or `seen/<seq>` marks it past a held one, and nothing else is written: no
   `proc/` or `proct/` pair, so a re-send of the message is delivered again (Dispatch spec

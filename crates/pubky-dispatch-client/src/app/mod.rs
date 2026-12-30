@@ -3717,7 +3717,7 @@ impl App {
 
     /// The checks and notes right before `batch` is sent. Returns the key its proofs are checked
     /// with.
-    async fn before_submit(&mut self, batch: &Batch) -> Result<[u8; 32], AppError> {
+    pub(super) async fn before_submit(&mut self, batch: &Batch) -> Result<[u8; 32], AppError> {
         self.refuse_before_upload_of(Some(batch)).await?;
         if batch
             .ops()
@@ -3737,7 +3737,7 @@ impl App {
     }
 
     /// Take the answer to `batch`, that of the client's last call.
-    async fn take_submitted(
+    pub(super) async fn take_submitted(
         &mut self,
         batch: &Batch,
         answer: Result<Submitted, CallError>,
