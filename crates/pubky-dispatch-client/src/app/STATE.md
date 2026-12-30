@@ -71,6 +71,13 @@ are zero-padded to 20 digits so keys sort numerically. The record types are in `
   registration (Dispatch spec 3.6).
 - **Any commit carries everything read before it.** A page's writes go in the next commit
   point, so no commit records a cursor past items whose writes it lacks.
+- **A wait can start past entries that the state doesn't cover yet** (`App::feed_wait`, Dispatch
+  wire 7.4.4, "Passing own writes"). Once the outcome of a read's effect is committed, the app
+  notes in memory which feed positions the effect's record writes and claim entries took by their
+  proofs. Only the wait passes them, where they directly follow what the read was shown. The
+  cursor and the verified chain stay before them, and the next read, at most `UPKEEP_READ_MS`
+  later, takes and checks them like any other entry. A restarted app has no such note: its wait
+  starts at the cursor.
 - **After a failed commit the app reloads** from the store before its next call. A
   pending alarm and verified service-time evidence are first retried in one commit;
   a failed or unknown outcome leaves them held in memory and stops the call. Every app

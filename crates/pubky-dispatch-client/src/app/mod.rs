@@ -1024,6 +1024,9 @@ pub struct App {
     /// Where a wait for the feed starts, as the last read left it ([`App::feed_wait`]). In
     /// memory only: a restart waits from the cursor.
     next_wait: wait::NextWait,
+    /// The newest writes of the reads' effects, which that wait passes. In memory only: a
+    /// restarted app waits from the cursor, and they wake it.
+    effect_writes: Option<wait::EffectWrites>,
     /// The device time the last read that succeeded ended, in memory only: a quiet wait
     /// past [`UPKEEP_READ_MS`] after it is a read ([`App::feed_wait`]).
     read_done_ms: Option<u64>,
@@ -1177,6 +1180,7 @@ impl App {
             renewal_looked_ms: None,
             renewal_sought_ms: None,
             next_wait: wait::NextWait::Cursor,
+            effect_writes: None,
             read_done_ms: None,
             peer_rereads: HashMap::new(),
             refused: HashMap::new(),
