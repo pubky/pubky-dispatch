@@ -230,10 +230,15 @@ impl App {
                         .await
                 }
                 // The store fails. An answer that contradicts itself or the chain the app holds
-                // stops the app all the same, and the alarm is saved once the store can.
+                // stops the app all the same, and the alarm is saved once the store can. One of a
+                // later generation says nothing before the app follows it (Dispatch wire 7.1).
                 Err(error) if self.alarm().is_none() => {
+                    let followed = self.state.meta.generation;
                     let alarm = match answer.map_err(ClientError::from) {
-                        Ok(answer) => self.note_answer_head(answer.head, &answer.proofs).err(),
+                        Ok(answer) if answer.head.generation <= followed => {
+                            self.note_answer_head(answer.head, &answer.proofs).err()
+                        }
+                        Ok(_) => None,
                         Err(ClientError::Chain(why)) => Some(Alarm::Rollback {
                             reason: why.to_string(),
                         }),

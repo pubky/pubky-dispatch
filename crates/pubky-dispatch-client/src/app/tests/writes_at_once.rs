@@ -571,57 +571,91 @@ async fn test_writes_at_once_contradiction_ends_the_others() {
     }
 }
 
-/// It stops the app also where the store has failed since the answer before it, whether the answer
-/// contradicts itself or what the app holds: the alarm is held, and saved once the store can.
-#[tokio::test]
-async fn test_writes_at_once_contradiction_on_a_failing_store_stops_the_app() {
+/// What [`three`] come to where the store fails from the commit on that settles the answer to the
+/// second batch, the first to come, with `first` for that answer and `next` for the one after it,
+/// the first batch's.
+async fn on_a_failing_store(
+    first: impl FnOnce(&Setup) -> Option<Fault>,
+    next: impl FnOnce(&Setup) -> Option<Fault>,
+) -> (Setup, Arc<FaultStore>, Answers) {
     let before = {
         let (_, store) = on(StoreFault::None).await;
         store.commits()
     };
-    for (alone, case) in [(true, "contradicts itself"), (false, "names another hash")] {
-        // From the commit that settles the first answer on.
-        let (mut s, store) = on(StoreFault::FailBefore(before + 3)).await;
-        arm(&s, [1, 0, 2]);
-        if !alone {
-            // The head of the first answer tells of what the second one gets another hash for.
-            s.w.dispatch.fail_next(Fault::Replace {
-                path: ops_path(),
-                member: "head".into(),
-                value: head_of_another_chain(&s, 2 * u64::from(ENTRIES)),
-            });
+    let (mut s, store) = on(StoreFault::FailBefore(before + 3)).await;
+    arm(&s, [1, 0, 2]);
+    if let Some(fault) = first(&s) {
+        s.w.dispatch.fail_next(fault);
+    }
+    let fault = next(&s);
+    let (dispatch, failing) = (Arc::clone(&s.w.dispatch), Arc::clone(&store));
+    s.before(1, move || {
+        failing.refuse_puts_as_too_large(Some(b""));
+        if let Some(fault) = fault {
+            dispatch.fail_next(fault);
         }
-        let (dispatch, failing) = (Arc::clone(&s.w.dispatch), Arc::clone(&store));
-        s.before(1, move || {
-            failing.refuse_puts_as_too_large(Some(b""));
-            if alone {
-                dispatch.fail_next(Fault::Replace {
-                    path: ops_path(),
-                    member: "proofs".into(),
-                    value: Value::Array(Vec::new()),
-                });
-            }
-        });
-        let answers = s.app.submit_at_once(three()).await.unwrap();
-        let settled = answers[1].as_ref().unwrap_err();
-        assert!(
-            matches!(settled.unkept(), AppError::Store(_)),
-            "{case}: {settled:?}"
-        );
+    });
+    let answers = s.app.submit_at_once(three()).await.unwrap();
+    assert_store_failed(&answers[1..2]);
+    let all = [(1, true), (2, true), (3, true)];
+    assert_eq!(kept(&reopen(&s).await).await, all);
+    assert!(reopen(&s).await.alarm().is_none(), "nothing could be saved");
+    (s, store, answers)
+}
+
+fn assert_store_failed(answers: &[Result<Submitted, AppError>]) {
+    for answer in answers {
+        let error = answer.as_ref().unwrap_err();
+        assert!(matches!(error.unkept(), AppError::Store(_)), "{error:?}");
+    }
+}
+
+fn ops_member(member: &str, value: Value) -> Fault {
+    Fault::Replace {
+        path: ops_path(),
+        member: member.into(),
+        value,
+    }
+}
+
+/// It stops the app also where the store has failed since the answer before it, whether the answer
+/// contradicts itself or what the app holds: the alarm is held, and saved once the store can.
+#[tokio::test]
+async fn test_writes_at_once_contradiction_on_a_failing_store_stops_the_app() {
+    let none = |_: &Setup| Some(ops_member("proofs", Value::Array(Vec::new())));
+    // The head of the first answer tells of what the next one gets another hash for.
+    let ahead = |s: &Setup| {
+        let head = head_of_another_chain(s, 2 * u64::from(ENTRIES));
+        Some(ops_member("head", head))
+    };
+    for (case, ended) in [
+        ("itself", on_a_failing_store(|_| None, none).await),
+        ("the chain", on_a_failing_store(ahead, |_| None).await),
+    ] {
+        let (mut s, store, answers) = ended;
         assert_alarmed(&answers[..1], case);
         assert_alarmed(&answers[2..], case);
-        assert_eq!(
-            kept(&reopen(&s).await).await,
-            [(1, true), (2, true), (3, true)],
-            "{case}"
-        );
-        assert!(
-            reopen(&s).await.alarm().is_none(),
-            "{case}: nothing could be saved"
-        );
         store.refuse_puts_as_too_large(None);
         assert_stopped(&mut s).await;
     }
+}
+
+/// An answer of a later generation is none before the app follows it (Dispatch wire 7.1): on a
+/// failing store too, its head raises no alarm.
+#[tokio::test]
+async fn test_writes_at_once_later_generation_on_a_failing_store_raises_no_alarm() {
+    let later = |s: &Setup| {
+        let service = SigningKey::from_bytes(&identity("alice").service_secret());
+        let mut tip = *s.w.dispatch.lock().tips.last().unwrap();
+        tip.generation += 1;
+        tip.seq += u64::from(ENTRIES);
+        tip.chain_hash = [0x55; 32];
+        let head = SignedHead::sign(&service, &s.w.alice.public(), &tip);
+        Some(ops_member("head", head.to_value()))
+    };
+    let (s, _, answers) = on_a_failing_store(|_| None, later).await;
+    assert_store_failed(&answers);
+    assert_eq!(s.app.alarm(), None);
 }
 
 /// Two answers name another chain hash for the same place in the feed, both of one call, or the
