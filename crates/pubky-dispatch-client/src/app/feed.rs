@@ -3031,6 +3031,7 @@ impl App {
         };
         self.commit_effect(&pending, batch, &submitted.proofs, None)
             .await?;
+        self.note_effect_writes(batch, &submitted.proofs);
         self.check_attempts_of(batch, &submitted).await?;
         Ok(Sent::Applied)
     }

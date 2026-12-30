@@ -78,6 +78,10 @@ pub(crate) struct ItemsProtocol {
     /// Whether a delete goes back on what was seen, as for a protocol whose seen records
     /// are never let go.
     pub(crate) deletes_regress: std::sync::atomic::AtomicBool,
+    /// Whether a note is filed ([`ItemsProtocol::file`]).
+    pub(crate) files_notes: std::sync::atomic::AtomicBool,
+    /// What happens while each of the next notes is filed, before its effect is sent.
+    pub(crate) while_filing: Mutex<std::collections::VecDeque<Box<dyn FnOnce() + Send>>>,
     qualify_items: std::sync::atomic::AtomicBool,
     append_item_on_note: std::sync::atomic::AtomicBool,
     observe_values: std::sync::atomic::AtomicBool,
@@ -168,6 +172,42 @@ fn kept_beside(key: &[u8; 32]) -> Vec<u8> {
     [b"beside/".as_slice(), key].concat()
 }
 
+impl ItemsProtocol {
+    /// File a note: one effect with a record for it and, but in reconcile mode, an attempt on a
+    /// claim of its own. One that says `after` waits until another was filed.
+    fn file(&self, message: &ReceivedMessage, cx: &mut crate::app::ReceiveContext<'_>) -> Outcome {
+        if let Some(happens) = self.while_filing.lock().unwrap().pop_front() {
+            happens();
+        }
+        let id = message.message.msg_id.as_str();
+        if message.message.body["text"] == "after" && cx.local_get(b"filed").unwrap().is_none() {
+            return Outcome::AwaitAdmission;
+        }
+        cx.put_record(
+            &RecordTarget::new(items(), id.as_bytes()),
+            &value(&[id]),
+            vec![],
+        )
+        .unwrap();
+        if !cx.reconcile_mode() {
+            let mut claim = [7; 32];
+            claim[..8].copy_from_slice(&message.seq.to_be_bytes());
+            cx.claim(
+                crate::app::ClaimOp::attempt(claim, 0, [4; 16], 3600, None),
+                vec![],
+                crate::app::ObligationDeadline::NoDeadline,
+            )
+            .unwrap();
+        }
+        cx.local(LocalWrite::Put {
+            key: b"filed".to_vec(),
+            value: id.as_bytes().to_vec(),
+        })
+        .unwrap();
+        Outcome::Apply(Effect::default())
+    }
+}
+
 impl Protocol for ItemsProtocol {
     fn name(&self) -> String {
         "sample".into()
@@ -211,6 +251,9 @@ impl Protocol for ItemsProtocol {
         message: &ReceivedMessage,
         cx: &mut crate::app::ReceiveContext<'_>,
     ) -> Outcome {
+        if self.files_notes.load(std::sync::atomic::Ordering::Relaxed) {
+            return self.file(message, cx);
+        }
         if let Some(key) = &*self.asks_moved.lock().unwrap() {
             let told = cx.moved(&items().name, &items().policy, key, 0).unwrap();
             self.told_moved.lock().unwrap().push(told);
