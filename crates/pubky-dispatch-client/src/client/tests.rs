@@ -2540,7 +2540,8 @@ fn test_response_malformed_time_preserves_binding_rejections() {
         (false, 413, Some("too_large"), Some(valid_head.as_str())),
         (false, 413, Some("too_large"), Some("not a head")),
     ] {
-        for time in [rfc3339(NOW), "not-a-time".into()] {
+        for time in [rfc3339(NOW), "not-a-time".into(), "not\tprintable".into()] {
+            let printable = !time.contains('\t');
             let body = match code {
                 Some(code) => json!({"code": code, "message": "m"})
                     .to_string()
@@ -2586,10 +2587,14 @@ fn test_response_malformed_time_preserves_binding_rejections() {
                 other => panic!("unexpected result: {other:?}"),
             };
             // A head verified with the answer stays with it, whatever its time says.
-            assert_eq!(kept, read && head == Some(valid_head.as_str()), "{time}");
+            let verified = read && printable && head == Some(valid_head.as_str());
+            assert_eq!(kept, verified, "{time}");
             actual.push(observed);
             expected.push(
-                if head == Some("not a head") || (!read && (status == 200 || head.is_some())) {
+                if !printable
+                    || head == Some("not a head")
+                    || (!read && (status == 200 || head.is_some()))
+                {
                     "unauthenticated"
                 } else if !read {
                     "unread"

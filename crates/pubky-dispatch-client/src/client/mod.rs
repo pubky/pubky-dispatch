@@ -386,18 +386,23 @@ pub(crate) fn check_response_with_head(
 ) -> Result<CheckedResponse, CallError> {
     let status = response.status;
     let unauthenticated = ClientError::BadServiceSignature { status };
-    // Each header the signature decides on comes once at most (Dispatch wire 7.1).
-    let repeated = [header::SERVICE_SIGNATURE, header::SERVER_TIME, header::HEAD]
+    // Each header the signature decides on comes once at most, in printable ASCII (Dispatch
+    // wire 7.1).
+    let unreadable = [header::SERVICE_SIGNATURE, header::SERVER_TIME, header::HEAD]
         .iter()
         .any(|name| {
-            response
+            let mut found = response
                 .headers
                 .iter()
-                .filter(|header| header.name.eq_ignore_ascii_case(name))
-                .count()
-                > 1
+                .filter(|header| header.name.eq_ignore_ascii_case(name));
+            let first = found.next();
+            found.next().is_some()
+                || first.is_some_and(|header| {
+                    let mut bytes = header.value.bytes();
+                    !bytes.all(|byte| (0x20..=0x7e).contains(&byte))
+                })
         });
-    if repeated {
+    if unreadable {
         return Err(unauthenticated.into());
     }
     let signature = response
@@ -878,9 +883,9 @@ impl DispatchClient {
             .compared
     }
 
-    /// The generation the verified head names on the refusal of this client's latest call to
-    /// its own account. `None` for a refusal without the head, for any other outcome and after
-    /// a public read.
+    /// The generation the verified head names on the answer that failed this client's latest
+    /// call to its own account, such as a refusal. `None` for one without the head, for any
+    /// other outcome and after a public read.
     pub(crate) fn refused_at(&self) -> Option<u64> {
         self.call_times
             .lock()
