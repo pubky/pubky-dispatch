@@ -6070,6 +6070,42 @@ async fn test_erased_account_seen_alive_again_comes_back() {
     assert_ne!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
 }
 
+/// The account is at another service, under a later data epoch. The one the app follows says that
+/// it doesn't host the account, or can't be reached, so the keys of that epoch aren't there to
+/// fetch. The app follows the move in the same call all the same, and one that took the account
+/// as erased says that it is back, which nothing would say a second time.
+#[tokio::test]
+async fn test_account_at_another_service_is_followed_without_the_keys_of_the_old_one() {
+    for (erased, unreachable) in [(false, false), (true, false), (true, true)] {
+        let case = format!("erased {erased}, unreachable {unreachable}");
+        let w = World::new();
+        let router = Router::of(&w);
+        let mut app = join(&w, &router).await;
+        let n_key = next_key();
+        let next = w.dispatch.import_into_at(n_key.to_bytes(), NEXT);
+        router.add(NEXT, &next);
+        signer_erases(&w).await;
+        if erased {
+            w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
+            app.receive(None).await.unwrap();
+            assert_eq!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
+        }
+        if unreachable {
+            router.remove(ORIGIN);
+        }
+        let moved = w.signer.sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(NEXT, n_key.verifying_key().to_bytes());
+            body.data_epoch += 1;
+        });
+        next.deliver_identity(&moved.unwrap()).unwrap();
+        let report = app.receive(None).await.unwrap();
+        let back = has(&report.events, |e| matches!(e, AppEvent::AccountBack));
+        assert_eq!(back, erased, "{case}: {:?}", report.events);
+        assert_eq!(app.cursor().generation, 2, "{case}");
+    }
+}
+
 /// An `AccountGone` the host took but didn't acknowledge, and the account seen alive again
 /// (`AccountBack`): the event no longer holds, so it goes in the commit that brings the
 /// account back, and no later load delivers it for a live account.
