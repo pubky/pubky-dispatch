@@ -8,6 +8,13 @@
 //! other calls while the read is held. [`WaitPace`] paces the host's loop, so a state in
 //! which reads and waits end at once never makes it spin.
 //!
+//! The wait starts where the last read ended, and also passes what the app wrote for the messages
+//! of its reads, when nothing came in between: these entries tell the app nothing that the answers
+//! to its writes didn't, so they alone are no reason to read (Dispatch wire 7.4.4, "Passing own
+//! writes").
+//! The next read still reads and checks them. A wait passes only record writes and claim entries,
+//! and nothing while a read is owed for another reason ([`App::feed_wait`]).
+//!
 //! The handle signs with a copy of the app's keys and its certificate, as current when it
 //! was taken. The keys are the app's signing key and the X25519 secret that opens the key
 //! bundles addressed to the app (Dispatch spec 3.5); the handle only signs with them. The
@@ -19,12 +26,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::{Either, select};
-use pubky_dispatch_core::ops::Position;
+use pubky_dispatch_core::chain::TransitionProof;
+use pubky_dispatch_core::ops::{OpKind, Position};
 
 use super::App;
 use super::peer::WaitEnd;
-use crate::client::DispatchClient;
 use crate::client::answers::FeedQuery;
+use crate::client::{Batch, DispatchClient};
 
 /// The longest one wait holds its read, in seconds (Dispatch wire 7.4.4).
 pub const MAX_WAIT_SECONDS: u32 = 25;
@@ -97,6 +105,15 @@ pub(crate) struct WaitFrom {
     /// The read left work that comes due with time alone, such as entries held behind the
     /// cursor: a quiet wait is [`Woken::ReadNow`].
     pub(crate) again: bool,
+}
+
+/// Feed entries one directly after another, each a record write or a claim entry that a read's
+/// effect sent, by the proofs in the answers ([`App::note_effect_writes`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EffectWrites {
+    pub(crate) generation: u64,
+    pub(crate) first: u64,
+    pub(crate) last: u64,
 }
 
 /// A wait for the feed, taken with [`App::feed_wait`]: owned, `Send` and `'static`, so a
@@ -281,6 +298,12 @@ impl App {
     /// 7.4.4). It waits from the position the last read was shown through, past the
     /// entries the cursor stays before, or from the cursor.
     ///
+    /// Record writes and claim entries that reads sent for their messages end no wait where they
+    /// directly follow that position. It is [`Woken::Ready`] at once for them all the same while
+    /// the next read has more to do: a held or stored entry to try again, reconcile mode, a
+    /// restored app that hasn't yet read to the feed's end after a cursor move, or a cursor
+    /// shared with the app's other devices.
+    ///
     /// A handle taken when no wait can tell anything sends nothing. It is [`Woken::Ready`] at
     /// once when a sender's document came that the next read judges an entry by. It is
     /// [`Woken::ReadNow`] at once after a failed call, whose state the next read loads
@@ -329,7 +352,11 @@ impl App {
             NextWait::Later => return Err(Woken::ReadLater),
             NextWait::From(from) if from.position.generation == cursor.generation => {
                 let seq = from.position.seq.max(cursor.seq);
-                (Position { seq, ..cursor }, from.again)
+                let read_through = Position { seq, ..cursor };
+                (
+                    self.past_effect_writes(read_through, from.again),
+                    from.again,
+                )
             }
             NextWait::From(_) | NextWait::Cursor => (cursor, false),
         };
@@ -351,6 +378,66 @@ impl App {
             seconds,
             read_after: again || cut || upkeep || kept || !self.lanes.waits_over(ends).is_empty(),
         })
+    }
+
+    /// Take note of the applied `batch` of a read's effect, for the next wait to pass. Only a
+    /// record write or a claim entry counts: any other operation leaves a gap, which ends a wait.
+    pub(crate) fn note_effect_writes(&mut self, batch: &Batch, proofs: &[TransitionProof]) {
+        for (op, proof) in batch.ops().iter().zip(proofs) {
+            if !matches!(op.body().kind, OpKind::RecordPut(_) | OpKind::Claim(_)) {
+                continue;
+            }
+            let (generation, seq) = (proof.envelope().generation, proof.envelope().seq);
+            let first = match self.effect_writes {
+                Some(run)
+                    if run.generation == generation && run.last.checked_add(1) == Some(seq) =>
+                {
+                    run.first
+                }
+                _ => seq,
+            };
+            self.effect_writes = Some(EffectWrites {
+                generation,
+                first,
+                last: seq,
+            });
+        }
+    }
+
+    /// Where a wait after a read that was shown through `read_through` starts: past the writes of
+    /// the reads' effects that directly follow it (Dispatch wire 7.4.4, "Passing own writes"),
+    /// unless the read that they would wake has something else to do. Such a read tries held
+    /// (`again`) and stored entries again, goes on with a reconciliation, or ends the time after a
+    /// restore in which missing chain stubs count as no rollback. A device that shares its cursor
+    /// always reads: another device may write for the same messages.
+    fn past_effect_writes(&self, read_through: Position, again: bool) -> Position {
+        let read_owed = again
+            || self
+                .state
+                .parked
+                .values()
+                .any(|entry| entry.reason.tried_again())
+            || self.reconcile_mode()
+            || self
+                .state
+                .chain
+                .as_ref()
+                .is_some_and(|chain| chain.restore.is_some())
+            || self.state.device.multi_device;
+        match self.effect_writes {
+            Some(run)
+                if !read_owed
+                    && run.generation == read_through.generation
+                    && run.first <= read_through.seq.saturating_add(1) =>
+            {
+                let seq = run.last.max(read_through.seq);
+                Position {
+                    seq,
+                    ..read_through
+                }
+            }
+            _ => read_through,
+        }
     }
 
     /// The long poll of a read asked to wait `seconds`: at most [`MAX_WAIT_SECONDS`], and
