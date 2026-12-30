@@ -1901,7 +1901,7 @@ async fn test_peers_page_is_dropped_by_an_alarm() {
             app.state.alarm = None;
         }
         app.peer_requests.read_begins(None);
-        app.reads_begun += 1;
+        app.feed.advance_reads_begun();
         let taken = app.take_page(app.cursor().seq).await.unwrap();
         assert_eq!(taken.is_none(), alarm, "the rest of a page: {rest}");
     }

@@ -257,7 +257,7 @@ async fn test_rest_of_a_page_too_old_is_asked_for_anew() {
 async fn test_rest_of_a_page_counts_for_the_next_read_alone() {
     // A read that began and never got to the feed came between.
     let (s, mut app, notes) = stopped(4).await;
-    app.reads_begun += 1;
+    app.feed.advance_reads_begun();
     assert!(!goes_on_in(&s, &mut app, &notes, notes[2]).await);
 }
 
@@ -505,7 +505,7 @@ async fn test_rest_of_a_page_isnt_taken_once_one_thing_changed() {
     ] {
         let (s, mut app, _) = stopped(3).await;
         app.peer_requests.read_begins(None);
-        app.reads_begun += 1;
+        app.feed.advance_reads_begun();
         let mut after = app.cursor().seq;
         let check = |verdict| RestoreCursor {
             generation: 1,

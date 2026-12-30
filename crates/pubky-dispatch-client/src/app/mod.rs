@@ -946,9 +946,8 @@ pub struct App {
     events: duty_delivery::EventDelivery,
     /// Progress and outstanding prerequisites for ordered handovers (Dispatch spec 8.3).
     order: order::ProtocolOrder,
-    /// How many reads in a row stopped at an owed call or deny list gap the protocol didn't
-    /// take ([`AppEvent::OwedCallHeld`]). In memory only.
-    owed_held_reads: u32,
+    /// Receive scheduling, active-read tracking, owed-call backoff and wait handoff.
+    feed: feed::FeedSchedule,
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
@@ -982,8 +981,6 @@ pub struct App {
     /// only.
     /// On the heap: every caller that holds the app by value has its size on the stack.
     peer_requests: Box<peer::PeerRequests>,
-    /// How many reads ([`App::receive`]) this app began since it was loaded.
-    reads_begun: u64,
     last_collection_read: Option<Arc<feed::ReadCoverage>>,
     /// The answer of the app's own list read ([`App::allow_list`]) whose gap no read has told
     /// yet ([`App::take_own_lists`]). In memory only: an app loaded again reads the lists
@@ -995,19 +992,10 @@ pub struct App {
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
     /// a page that isn't ahead. In memory only.
     held_ahead_told: Option<(u64, u64)>,
-    /// How many times an owed reopening failed in the read under way ([`App::receive`]):
-    /// after [`records::REOPEN_TRIES_PER_READ`], it is left for the next read. In memory
-    /// only. Outside a read every fetch can try again.
-    reopen_failures: Option<u32>,
     /// The earliest list position kept ahead of the cursor, once known; `Some(None)` when
     /// none is kept. A commit that only advances the cursor scans the kept positions once the
     /// cursor reaches it (Dispatch spec 7, 8.3).
     retained_floor: Option<Option<FeedPosition>>,
-    /// Set by a read that stops short of its feed for what the next read ends, not a
-    /// protocol: a deny gap's list read or a deny change's check that failed for now, a gap
-    /// in the feed's history, a deny change that can't be checked or an upload that added to
-    /// the lists, each told at the next read, a freeze, or the app's own removal. Its list step waits for a read that reads on.
-    read_short: bool,
     /// The device-clock time and signature of the accepted record last confirmed published.
     published_check: Option<(u64, String)>,
     /// When this app last asked for its full key bundle, device clock (`keys.rs`,
@@ -1021,12 +1009,6 @@ pub struct App {
     /// When a waiting listing last looked for the listed certificate in the feed without taking
     /// it, device clock ([`App::take_listed_cert_to_list`]). In memory only.
     renewal_sought_ms: Option<u64>,
-    /// Where a wait for the feed starts, as the last read left it ([`App::feed_wait`]). In
-    /// memory only: a restart waits from the cursor.
-    next_wait: wait::NextWait,
-    /// The device time the last read that succeeded ended, in memory only: a quiet wait
-    /// past [`UPKEEP_READ_MS`] after it is a read ([`App::feed_wait`]).
-    read_done_ms: Option<u64>,
 }
 
 /// What [`App::from_parts`] makes an app from.
@@ -1167,7 +1149,7 @@ impl App {
             directory_failed_ms: None,
             events: duty_delivery::EventDelivery::default(),
             order: order::ProtocolOrder::default(),
-            owed_held_reads: 0,
+            feed: feed::FeedSchedule::default(),
             time_fresh_at: None,
             histories: history::Histories::default(),
             kept_wait: None,
@@ -1176,22 +1158,17 @@ impl App {
             bundle_asked_ms: None,
             renewal_looked_ms: None,
             renewal_sought_ms: None,
-            next_wait: wait::NextWait::Cursor,
-            read_done_ms: None,
             peer_rereads: HashMap::new(),
             refused: HashMap::new(),
             lanes: lane::Lanes::default(),
             places: turns::Places::default(),
             failed_reads: directory::FailedReads::default(),
             peer_requests: Box::default(),
-            reads_begun: 0,
             last_collection_read: None,
             own_lists: None,
             record_page_reader: None,
             held_ahead_told: None,
-            reopen_failures: None,
             retained_floor: None,
-            read_short: false,
         }
     }
 
@@ -3454,7 +3431,7 @@ impl App {
     /// [`App::ready_local`] where the state in memory, or a protocol's position in it, isn't
     /// what the store holds: a reload can fail after the state, before the positions.
     async fn reload_if_needed(&mut self) -> Result<(), AppError> {
-        if self.needs_reload() || self.order.positions.needs_load() {
+        if self.needs_reload() || self.order.needs_load() {
             Box::pin(self.ready_local()).await?;
         }
         Ok(())
@@ -3465,7 +3442,7 @@ impl App {
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
         if self.needs_reload() {
-            self.order.positions.invalidate();
+            self.order.invalidate();
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
@@ -3490,7 +3467,7 @@ impl App {
         self.keep_read_decisions().await?;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));
-        if self.order.positions.needs_load() {
+        if self.order.needs_load() {
             self.load_told().await?;
         }
         Ok(())

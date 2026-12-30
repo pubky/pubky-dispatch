@@ -1336,7 +1336,7 @@ mod tests {
             Some(app.state.cursor)
         );
         assert_eq!(callback.told_of(collection).unwrap(), saved);
-        let feed = step.told(&app.order.positions).records();
+        let feed = step.told(app.order.positions()).records();
         assert_eq!(feed.found_absent(collection, &key), None);
         assert_eq!(feed.told_of(collection).unwrap(), working);
     }

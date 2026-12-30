@@ -312,7 +312,7 @@ fn test_identity_beside_claim_stopped_app_with_a_slow_store_asks_nothing() {
             arrivals.arm(Side::Claim);
             // Make ready_local read the stored positions. Hold the only blocking
             // thread until the first poll so the store cannot answer at once.
-            app.order.positions.invalidate();
+            app.order.invalidate();
             app.env.store = crate::store::StoreHandle::blocking(w.store.clone());
             let (release, wait) = tokio::sync::oneshot::channel();
             let held = tokio::task::spawn_blocking(move || wait.blocking_recv());

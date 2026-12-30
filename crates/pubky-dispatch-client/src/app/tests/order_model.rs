@@ -321,7 +321,7 @@ fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
             let _step = b.app.guard_step();
             advance(&mut b.app);
             let mut tx = b.app.tx().unwrap();
-            b.app.order.positions.stage(&mut tx).unwrap();
+            b.app.order.stage(&mut tx).unwrap();
             assert_eq!(tx.pending_put_keys("told/"), ["chat"]);
             // The step ends without committing or disarming its guard.
         }
@@ -330,10 +330,10 @@ fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
         assert_eq!(b.app.told("chat"), original);
         assert!(b.app.may_tell("tasks"));
         let mut retry = b.app.tx().unwrap();
-        b.app.order.positions.stage(&mut retry).unwrap();
+        b.app.order.stage(&mut retry).unwrap();
         assert!(retry.pending_put_keys("told/").is_empty());
         advance(&mut b.app);
-        b.app.order.positions.stage(&mut retry).unwrap();
+        b.app.order.stage(&mut retry).unwrap();
         assert_eq!(retry.pending_put_keys("told/"), ["chat"]);
     });
 }

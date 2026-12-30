@@ -312,7 +312,7 @@ impl App {
         }
         if self.refuse_when_stopped().is_err()
             || self.not_current_here().is_some()
-            || self.next_wait == NextWait::Later
+            || self.feed.waits_later()
         {
             return Err(Woken::ReadLater);
         }
@@ -324,32 +324,17 @@ impl App {
         }
         // Never from behind the cursor: a read records a position at or past it, and a
         // position that isn't is passed over for the cursor.
-        let cursor = self.cursor();
-        let (after, again) = match self.next_wait {
-            NextWait::Later => return Err(Woken::ReadLater),
-            NextWait::From(from) if from.position.generation == cursor.generation => {
-                let seq = from.position.seq.max(cursor.seq);
-                (Position { seq, ..cursor }, from.again)
-            }
-            NextWait::From(_) | NextWait::Cursor => (cursor, false),
-        };
+        let (after, again) = self.feed.wait_from(self.cursor())?;
         let (seconds, cut) = self.long_poll_seconds(seconds.max(1));
-        // A quiet wait past the upkeep interval is a read; so is one when no read has
-        // ended since the app was loaded.
         let ends = self.now().saturating_add(u64::from(seconds) * 1000);
-        let upkeep = self
-            .read_done_ms
-            .is_none_or(|done| ends >= done.saturating_add(UPKEEP_READ_MS));
-        // So is one that ends when a refused kept batch may go again, unless a read came since.
-        let kept = self.kept_wait.as_ref().is_some_and(|(_, until, _)| {
-            *until <= ends && self.read_done_ms.is_none_or(|done| done < *until)
-        });
+        let kept_until = self.kept_wait.as_ref().map(|(_, until, _)| *until);
+        let due = self.feed.read_due_by(ends, kept_until);
         let client = self.own_read_client().map_err(|_| Woken::ReadNow)?;
         Ok(Held {
             client,
             after,
             seconds,
-            read_after: again || cut || upkeep || kept || !self.lanes.waits_over(ends).is_empty(),
+            read_after: again || cut || due || !self.lanes.waits_over(ends).is_empty(),
         })
     }
 
