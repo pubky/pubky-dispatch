@@ -35,6 +35,7 @@ pub(super) struct FakeRelay {
     answer: Mutex<Option<String>>,
     wait: bool,
     yield_once: bool,
+    unavailable: bool,
 }
 
 impl FakeRelay {
@@ -61,6 +62,15 @@ impl PushRelay for FakeRelay {
             .clone()
             .unwrap_or_else(|| format!("handle-{}", taken.len()));
         taken.push((relay_url, device_token, push_key, handle.clone()));
+        if self.unavailable {
+            return Box::pin(async {
+                Err(PushRelayError::Unavailable {
+                    status: Some(503),
+                    retry_after: None,
+                    reason: "unavailable".into(),
+                })
+            });
+        }
         if self.wait {
             return Box::pin(std::future::pending());
         }
@@ -272,31 +282,38 @@ async fn test_push_dropped_between_two_turns_resumes() {
     }
 }
 
-#[tokio::test]
-async fn test_push_removed_while_the_relay_answers_stays_removed() {
-    for (registered, call) in [
-        (false, PushCall::register(RELAY, "device-1")),
-        (true, PushCall::register(RELAY, "device-2")),
-        (true, PushCall::register(OTHER_RELAY, "device-1")),
-        (true, PushCall::rotate()),
-    ] {
-        let (w, _router, mut app) = join_with_world_store().await;
-        let me = app.app_id();
-        let relay = FakeRelay::default();
-        if registered {
-            app.register_push(&relay, RELAY, "device-1").await.unwrap();
-        }
-        let ask = until_relay(&mut app, call).await;
-        app.take_events();
-        app.unregister_push().await.unwrap();
-        assert!(has(&app.take_events(), |e| matches!(
-            e,
-            AppEvent::PushRemoved
-        )));
+/// The user turns pushes off while the relay is asked, and it answers or fails afterwards. A
+/// removal made again, as after any call that was interrupted, leaves it at that.
+async fn removed_while_the_relay_answers(registered: bool, call: PushCall, fails: bool) {
+    let (w, _router, mut app) = join_with_world_store().await;
+    let me = app.app_id();
+    let relay = FakeRelay::default();
+    if registered {
+        app.register_push(&relay, RELAY, "device-1").await.unwrap();
+    }
+    let ask = until_relay(&mut app, call).await;
+    app.take_events();
+    app.unregister_push().await.unwrap();
+    assert!(has(&app.take_events(), |e| matches!(
+        e,
+        AppEvent::PushRemoved
+    )));
 
+    if fails {
+        let relay = FakeRelay {
+            unavailable: true,
+            ..FakeRelay::default()
+        };
+        assert!(matches!(
+            ask.ask(&relay).await,
+            Err(AppError::PushRelay(PushRelayError::Unavailable { .. }))
+        ));
+    } else {
         let late = ask.ask(&relay).await.unwrap();
         let result = last_turns(&mut app, late).await;
         assert!(was_overtaken(&result), "{result:?}");
+    }
+    for _ in 0..2 {
         assert!(app.push_record().await.unwrap().is_none());
         assert!(app.reregister_push(&relay).await.unwrap().is_none());
         assert!(w.dispatch.push_of(&me).unwrap().2.is_empty());
@@ -304,6 +321,21 @@ async fn test_push_removed_while_the_relay_answers_stays_removed() {
             e,
             AppEvent::PushRegistered { .. }
         )));
+        app.unregister_push().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn test_push_removed_while_the_relay_answers_stays_removed() {
+    for fails in [false, true] {
+        for (registered, call) in [
+            (false, PushCall::register(RELAY, "device-1")),
+            (true, PushCall::register(RELAY, "device-2")),
+            (true, PushCall::register(OTHER_RELAY, "device-1")),
+            (true, PushCall::rotate()),
+        ] {
+            removed_while_the_relay_answers(registered, call, fails).await;
+        }
     }
 }
 

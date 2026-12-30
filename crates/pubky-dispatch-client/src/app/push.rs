@@ -579,9 +579,10 @@ const MAX_STARTS: usize = 4;
 /// between two steps and while the push relay is asked. The host holds it between two turns.
 ///
 /// Each turn saves what it did, so a call can be dropped between two turns. If a push call was
-/// interrupted, call [`App::register_push`] with the current device token. It finishes a
-/// registration and a rotation alike; a rotation that had changed nothing yet isn't made, and the
-/// push key stays. Only an interrupted [`App::unregister_push`] is called again itself.
+/// interrupted or the relay failed, and the user still wants alerts, call [`App::register_push`]
+/// with the current device token. It finishes a registration and a rotation alike. If the user
+/// turned alerts off, call [`App::unregister_push`] until it succeeds, whichever call was
+/// interrupted.
 ///
 /// The call holds the device token, which its `Debug` doesn't show.
 pub struct PushCall {
@@ -714,8 +715,7 @@ impl PushAsk {
     /// # Errors
     ///
     /// The relay's failure ([`AppError::PushRelay`]), and [`Refusal::Usage`] for a handle the
-    /// app doesn't keep. The call is over then, and [`App::register_push`] with the current
-    /// device token resumes it.
+    /// app doesn't keep. The call is over then: [`PushCall`] says how to go on.
     pub async fn ask(self, relay: &dyn PushRelay) -> Result<PushCall, AppError> {
         let relay_url = self.record.relay_url.clone();
         let device_token = self.record.device_token.clone();
@@ -787,8 +787,8 @@ impl App {
     ///
     /// [`Refusal::Usage`] for a relay URL that isn't `https://` on port 443 without user
     /// info, an empty device token, or a handle the app doesn't keep; a failed call or
-    /// commit, after which this call with the current device token goes on with it.
-    /// [`Refusal::NotNow`] until a restored app registers its receive key.
+    /// commit, after which [`PushCall`] says how to go on. [`Refusal::NotNow`] until a restored
+    /// app registers its receive key.
     pub async fn register_push(
         &mut self,
         relay: &dyn PushRelay,
@@ -802,7 +802,8 @@ impl App {
 
     /// Rotate the push key: a start naming the current one, then the relay and the handles
     /// again (Dispatch spec 9 step 1). Each call replaces the key and drops the handles set under
-    /// it, so finish an interrupted one with [`App::register_push`] ([`PushCall`]).
+    /// it, so don't repeat an interrupted one: [`PushCall`] says how to go on. One that had
+    /// changed nothing yet leaves the key as it was.
     ///
     /// # Errors
     ///
@@ -820,7 +821,7 @@ impl App {
     /// Register again with the setting the app keeps when its registration isn't set at
     /// its current service, such as after a provider change (Dispatch spec 9 "Relay rules").
     /// `None` without a setting. The setting kept may be an earlier one if a registration was
-    /// interrupted: finish that with [`App::register_push`] ([`PushCall`]).
+    /// interrupted: [`PushCall`] says how to go on then.
     ///
     /// # Errors
     ///
