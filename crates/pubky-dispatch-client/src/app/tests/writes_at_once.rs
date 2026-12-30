@@ -570,6 +570,43 @@ async fn test_writes_at_once_contradiction_ends_the_others() {
     }
 }
 
+/// It stops the app also where the store has failed since the answer before it: the alarm is held,
+/// and saved once the store can.
+#[tokio::test]
+async fn test_writes_at_once_contradiction_on_a_failing_store_stops_the_app() {
+    let before = {
+        let (_, store) = on(StoreFault::None).await;
+        store.commits()
+    };
+    // From the commit that settles the first answer on.
+    let (mut s, store) = on(StoreFault::FailBefore(before + 3)).await;
+    arm(&s, [1, 0, 2]);
+    let (dispatch, failing) = (Arc::clone(&s.w.dispatch), Arc::clone(&store));
+    s.before(1, move || {
+        failing.refuse_puts_as_too_large(Some(b""));
+        dispatch.fail_next(Fault::Replace {
+            path: ops_path(),
+            member: "proofs".into(),
+            value: Value::Array(Vec::new()),
+        });
+    });
+    let answers = s.app.submit_at_once(three()).await.unwrap();
+    let settled = answers[1].as_ref().unwrap_err();
+    assert!(
+        matches!(settled.unkept(), AppError::Store(_)),
+        "{settled:?}"
+    );
+    assert_alarmed(&answers[..1], "contradicts itself");
+    assert_alarmed(&answers[2..], "not taken");
+    assert_eq!(
+        kept(&reopen(&s).await).await,
+        [(1, true), (2, true), (3, true)]
+    );
+    assert!(reopen(&s).await.alarm().is_none(), "nothing could be saved");
+    store.refuse_puts_as_too_large(None);
+    assert_stopped(&mut s).await;
+}
+
 /// Two answers name another chain hash for the same place in the feed, both of one call, or the
 /// second to a read made after the call was dropped with the first one there: the app stops.
 #[tokio::test]

@@ -16,9 +16,10 @@ use pubky_dispatch_core::scopes::Permission;
 
 use super::batch::New;
 use super::records::RecordAsked;
-use super::{App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget, Refusal};
+use super::{Alarm, App, AppError, FeedPosition, OpBatch, RecordRead, RecordTarget, Refusal};
 use crate::client::answers::AllowList;
 use crate::client::{DispatchClient, Submitted, Together};
+use crate::error::ClientError;
 
 /// One of the requests under way: its place among them, the client it goes through, and itself.
 type Asked<'a, T> = (
@@ -189,7 +190,8 @@ impl App {
     }
 
     /// Send the kept batches `new` at the same time, each for the first time, and settle each answer
-    /// as it comes, before the next is looked at. An error says that none was sent.
+    /// as it comes, before the next is looked at. An error says that none was sent, also where they
+    /// are marked as sent by then: those are kept as batches that may have been.
     async fn send_at_once(
         &mut self,
         new: &[New],
@@ -227,7 +229,15 @@ impl App {
                     self.settle_answer(&one.id, unsent, pending, &one.signed, false, answer)
                         .await
                 }
-                Err(error) => Err(error),
+                // The store fails. An answer that contradicts itself stops the app all the same,
+                // and the alarm is saved once the store can.
+                Err(error) => match answer.map_err(ClientError::from) {
+                    Err(ClientError::Chain(why)) => {
+                        let reason = why.to_string();
+                        Err(self.raise(Alarm::Rollback { reason }).await)
+                    }
+                    _ => Err(error),
+                },
             };
         }
         if let Some(alarm) = self.alarm().cloned() {
