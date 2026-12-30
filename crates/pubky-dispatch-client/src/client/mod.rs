@@ -577,9 +577,6 @@ pub(crate) enum OwnAnswer {
     Unavailable,
     /// A signed refusal saying this service doesn't host the account.
     NotHosted,
-    /// As [`Self::NotHosted`], but the try counts already, by a request made at the same time
-    /// ([`DispatchClient::count_absence_once`]).
-    NotHostedCounted,
 }
 
 impl OwnAnswer {
@@ -619,8 +616,45 @@ impl OwnAnswer {
     }
 }
 
+/// What calls to the own service made at the same time share.
+#[derive(Debug)]
+pub(crate) struct Together {
+    /// The highest service time any of them verified, or that was verified before them.
+    highest: AtomicU64,
+    absence: Mutex<Absence>,
+}
+
+/// What one try at the service has shown of its absence so far (Dispatch spec 12.6). Calls made
+/// at the same time are one try.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Absence {
+    /// The try failed, and counts already.
+    pub(crate) counted: bool,
+    /// Whether the own `identity.json` names the service, once a refusal had it read.
+    pub(crate) named: Option<bool>,
+}
+
+impl Together {
+    pub(crate) fn new(highest: u64) -> Self {
+        Self {
+            highest: AtomicU64::new(highest),
+            absence: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn absence(&self) -> Absence {
+        *self.absence.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn keep_absence(&self, absence: Absence) {
+        *self.absence.lock().unwrap_or_else(PoisonError::into_inner) = absence;
+    }
+}
+
 #[derive(Default)]
 struct CallTimes {
+    /// What this call shares with those made at the same time, once the app judges it.
+    together: Option<Arc<Together>>,
     own: Option<OwnAnswer>,
     refused_at: Option<u64>,
     latest: Option<u64>,
@@ -688,8 +722,8 @@ pub struct DispatchClient {
     last_server_time: Mutex<Option<u64>>,
     latest_server_time: Mutex<Option<u64>>,
     call_times: Mutex<CallTimes>,
-    /// Shared with the calls made at the same time ([`Self::compare_beside`]).
-    beside: Option<Arc<AtomicU64>>,
+    /// Shared with the calls made at the same time ([`Self::call_together`]).
+    together: Option<Arc<Together>>,
     own_hold: Option<u64>,
     pub(crate) own_reads: Option<Arc<own::OwnReads>>,
     /// The calls the requests give way to, for as long as whoever set them holds them.
@@ -755,7 +789,7 @@ impl DispatchClient {
             last_server_time: Mutex::new(None),
             latest_server_time: Mutex::new(None),
             call_times: Mutex::new(CallTimes::default()),
-            beside: None,
+            together: None,
             own_hold: None,
             own_reads: None,
             gives_way_to: Arc::default(),
@@ -978,44 +1012,20 @@ impl DispatchClient {
             .take()
     }
 
-    /// Hold each answer of this client's calls, made at the same time as others that share
-    /// `highest`, against the highest service time any of them had verified when its own request
-    /// went out (Dispatch spec 10.1). Answers to requests under way together may come in any order.
-    pub(crate) fn compare_beside(&mut self, highest: Arc<AtomicU64>) {
-        self.beside = Some(highest);
+    /// This client's calls are made at the same time as others that share `together`. Each answer
+    /// is held against the highest service time any of them had verified when its own request went
+    /// out (Dispatch spec 10.1): those to requests under way together may come in any order.
+    pub(crate) fn call_together(&mut self, together: Arc<Together>) {
+        self.together = Some(together);
     }
 
-    /// Of `clients`, in the order their answers are taken, have those that show the service absent
-    /// count once, up to one that shows it there (Dispatch spec 12.6): requests made at the same
-    /// time are one try. Where one got no answer, that counts, whatever the own `identity.json` says
-    /// about a refusal beside it.
-    pub(crate) fn count_absence_once<'a>(clients: impl IntoIterator<Item = &'a Self>) {
-        let times = |client: &'a Self| {
-            let times = client.call_times.lock();
-            times.unwrap_or_else(PoisonError::into_inner)
-        };
-        let (mut unanswered, mut refused) = (false, None);
-        for client in clients {
-            let own = times(client).own;
-            match own {
-                Some(OwnAnswer::Unavailable) if unanswered => times(client).own = None,
-                Some(OwnAnswer::Unavailable) => {
-                    unanswered = true;
-                    if let Some(refused) = refused {
-                        times(refused).own = Some(OwnAnswer::NotHostedCounted);
-                    }
-                }
-                Some(OwnAnswer::NotHosted) if refused.is_some() => times(client).own = None,
-                Some(OwnAnswer::NotHosted) => {
-                    refused = Some(client);
-                    if unanswered {
-                        times(client).own = Some(OwnAnswer::NotHostedCounted);
-                    }
-                }
-                Some(_) => (unanswered, refused) = (false, None),
-                None => {}
-            }
-        }
+    /// What this client's latest call shares with the calls made at the same time, if any were.
+    pub(crate) fn answered_together(&self) -> Option<Arc<Together>> {
+        self.call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .together
+            .clone()
     }
 
     /// Take over what the answer to the last call of `client` showed beside its times, which the
@@ -1028,6 +1038,7 @@ impl DispatchClient {
                 .unwrap_or_else(PoisonError::into_inner),
         );
         (answer.latest, answer.compared) = (None, None);
+        answer.together.clone_from(&client.together);
         self.set_latest(client.latest_server_time());
         *self
             .call_times
@@ -1153,8 +1164,8 @@ impl DispatchClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .observe(compared, beside);
-        if let (Some(highest), Some(time)) = (&self.beside, compared) {
-            highest.fetch_max(time, Ordering::SeqCst);
+        if let (Some(together), Some(time)) = (&self.together, compared) {
+            together.highest.fetch_max(time, Ordering::SeqCst);
         }
         self.set_latest(time);
         if let Some(time) = time {
@@ -1626,7 +1637,10 @@ impl DispatchClient {
             None
         };
         // What an answer to this request can't be from before.
-        let beside = self.beside.as_ref().map(|at| at.load(Ordering::SeqCst));
+        let beside = self
+            .together
+            .as_ref()
+            .map(|together| together.highest.load(Ordering::SeqCst));
         let response = match self.send_response_before(signed.request, first).await {
             // The app ended this one itself, which tells nothing of the service.
             Err(error @ ClientError::Transport(TransportError::GaveWay)) => {

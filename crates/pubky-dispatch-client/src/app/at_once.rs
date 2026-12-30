@@ -8,7 +8,6 @@
 use std::future::{Future, poll_fn};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::task::Poll;
 
 use futures_util::future::maybe_done;
@@ -16,8 +15,8 @@ use pubky_dispatch_core::scopes::Permission;
 
 use super::records::RecordAsked;
 use super::{App, AppError, FeedPosition, RecordRead, RecordTarget};
-use crate::client::DispatchClient;
 use crate::client::answers::AllowList;
+use crate::client::{DispatchClient, Together};
 
 /// One of the requests, with the client it goes through.
 type Asked<'a> = (
@@ -64,17 +63,17 @@ impl App {
                 self.need(Permission::ListsRead).await?;
             }
             let highest = self.held_service_time().map_or(0, |held| held.highest_ms);
-            let highest = Arc::new(AtomicU64::new(highest));
+            let together = Arc::new(Together::new(highest));
             let mut asked = Vec::with_capacity(targets.len());
             for target in targets {
                 let key = self.record_key(target)?;
                 asked.push(RecordAsked {
                     key,
                     uploads: self.record_uploads(&key, &target.collection).await?,
-                    client: self.client_beside(&highest)?,
+                    client: self.client_beside(&together)?,
                 });
             }
-            let lists_client = lists.then(|| self.client_beside(&highest)).transpose()?;
+            let lists_client = lists.then(|| self.client_beside(&together)).transpose()?;
             // The lists first: a caller that needs a record no older than them reads it again less
             // often.
             let lists_client = lists_client.as_ref();
@@ -97,8 +96,6 @@ impl App {
             if let Some(alarm) = self.alarm().cloned() {
                 return Err(self.raise(alarm).await);
             }
-            let clients = asked.iter().map(|one| &one.client).chain(lists_client);
-            DispatchClient::count_absence_once(clients);
             let records: Vec<_> = records
                 .iter_mut()
                 .filter_map(|read| read.as_mut().take_output())
@@ -151,11 +148,11 @@ impl App {
     }
 
     /// A client for one of several requests made at the same time to the own Dispatch, which share
-    /// `highest`, the highest service time verified.
-    fn client_beside(&self, highest: &Arc<AtomicU64>) -> Result<DispatchClient, AppError> {
+    /// `together`.
+    fn client_beside(&self, together: &Arc<Together>) -> Result<DispatchClient, AppError> {
         let mut client = self.own_read_client()?;
         client.keep_reads_giving_way(&self.client);
-        client.compare_beside(Arc::clone(highest));
+        client.call_together(Arc::clone(together));
         Ok(client)
     }
 

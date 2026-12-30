@@ -477,32 +477,33 @@ async fn test_reads_at_once_count_one_try_at_an_absent_service() {
 }
 
 /// One that got no answer and one refused as for an identity the service doesn't host are one try
-/// too, in either order.
+/// too, in either order. The next call is another.
 #[tokio::test]
 async fn test_reads_at_once_count_one_try_at_a_service_absent_in_two_ways() {
     for (unanswered, refused, names) in [(0, 1, 2), (1, 0, 2), (0, 2, 1), (2, 0, 1)] {
         let mut s = Setup::new(&Permission::ALL).await;
-        let unreachable = |place: usize| Fault::Unreachable {
-            path: s.paths[place].clone(),
-            after: 0,
-        };
-        s.w.dispatch.fail_next(unreachable(unanswered));
-        s.w.dispatch.fail_next(Fault::Error {
-            path: s.paths[refused].clone(),
-            code: ErrorCode::NotFound,
-            current: pubky_dispatch_core::http::not_hosted_current(),
-        });
-        s.app
-            .read_at_once(&both()[..names], names == 1)
-            .await
-            .unwrap();
-        let once = s.app.state.health;
-
         let mut alone = Setup::new(&Permission::ALL).await;
-        alone.w.dispatch.fail_next(unreachable(0));
-        alone.app.read_record_fresh(&target("a")).await.unwrap();
-        assert!(once.unanswered(), "{unanswered}, {refused}");
-        assert_eq!(once, alone.app.state.health, "{unanswered}, {refused}");
+        for call in 1..=2 {
+            let unreachable = |place: usize| Fault::Unreachable {
+                path: s.paths[place].clone(),
+                after: 0,
+            };
+            s.w.dispatch.fail_next(unreachable(unanswered));
+            s.w.dispatch.fail_next(Fault::Error {
+                path: s.paths[refused].clone(),
+                code: ErrorCode::NotFound,
+                current: pubky_dispatch_core::http::not_hosted_current(),
+            });
+            alone.w.dispatch.fail_next(unreachable(0));
+            s.app
+                .read_at_once(&both()[..names], names == 1)
+                .await
+                .unwrap();
+            alone.app.read_record_fresh(&target("a")).await.unwrap();
+            let (health, expected) = (s.app.state.health, alone.app.state.health);
+            assert!(health.unanswered(), "{unanswered}, {refused}, call {call}");
+            assert_eq!(health, expected, "{unanswered}, {refused}, call {call}");
+        }
     }
 }
 

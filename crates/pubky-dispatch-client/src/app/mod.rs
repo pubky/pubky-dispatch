@@ -3621,7 +3621,7 @@ impl App {
     /// (Dispatch spec 10.1). The first backward answer of an internal retry also counts. The
     /// answers are those of the app's last call, or of the call of `beside`, made at the same
     /// time as others. Those are compared already, with what was verified before their requests
-    /// ([`DispatchClient::compare_beside`]), and one overtaken by an answer stamped later measures
+    /// ([`DispatchClient::call_together`]), and one overtaken by an answer stamped later measures
     /// no clock.
     fn note_service_time(&mut self, beside: Option<&DispatchClient>) -> Option<Alarm> {
         let client = beside.unwrap_or(&self.client);
