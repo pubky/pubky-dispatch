@@ -132,6 +132,10 @@ impl App {
     /// call wait for no answer of the Homeserver, while a record that can't be read says nothing of
     /// the claim.
     ///
+    /// A Dispatch that answers that it doesn't host the account has the app read its own
+    /// `identity.json` once more, as after a record read alone (Dispatch spec 12.6), also where the
+    /// answer to the read made beside is there already.
+    ///
     /// An alarm stops the app and is the result of the read that showed it. A service time that went
     /// back (Dispatch spec 10.1) ends both requests to the Dispatch and is the record's result,
     /// whichever answer showed it. The answers after an alarm aren't taken, but for one of the

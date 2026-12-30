@@ -6,19 +6,19 @@
 use std::time::Duration;
 
 use futures_util::FutureExt;
-use pubky_dispatch_core::claims::{ClaimStatus, RECONCILIATION_MS};
+use pubky_dispatch_core::claims::{ClaimStatus, MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
 use pubky_dispatch_core::records::DAY_MS;
 
 use super::identity_beside_claim::{
     Arrivals, Side, forget_claim, publish_another_body, publish_newer, setup_in,
 };
-use super::moves::CLAIM;
+use super::moves::{ATTEMPT, CLAIM};
 use super::reads_at_once::{ORDERS, target};
 use super::shared_flows::{items, value};
 use super::*;
 use crate::app::{
-    Alarm, AppError, ClaimRead, IdentityRefresh, KeptReason, RecordContent, RecordRead, Refusal,
-    WaitingCalls,
+    Alarm, AppError, ClaimOp, ClaimRead, IdentityRefresh, KeptReason, RecordContent, RecordRead,
+    Refusal, WaitingCalls,
 };
 use crate::error::TransportError;
 use crate::store::{Fault as StoreFault, FaultStore, KeyValue, StoreHandle};
@@ -350,6 +350,88 @@ async fn test_record_beside_claim_time_that_went_back_is_told_first() {
     assert_eq!(app.own_identity().version(), newer);
     assert_stopped(&mut app, &arrivals, "time").await;
     assert!(w.load(app.app_id()).await.alarm().is_some());
+}
+
+/// The answer to `side` is stamped `at_ms`, also where the one given before it is stamped later.
+/// The requests go out within 5 minutes of it, so none is sent again.
+fn stamp(w: &World, arrivals: &Arrivals, side: Side, at_ms: u64) {
+    let (clock, dispatch) = (Arc::clone(&w.clock), Arc::clone(&w.dispatch));
+    arrivals.before(side, move || {
+        clock.set_ms(at_ms);
+        dispatch.lock().stamped_ms = at_ms;
+    });
+}
+
+/// A claim that is gone is judged by the time of its own answer: 1 ms before the Dispatch may have
+/// deleted it is a rollback, though the record's answer is stamped after that time.
+#[tokio::test]
+async fn test_record_beside_claim_missing_claim_is_judged_by_its_own_time() {
+    let deletable = START + 30 * DAY_MS + RECONCILIATION_MS;
+    for order in orders() {
+        for (at, rollback) in [(deletable - 1, true), (deletable, false)] {
+            let case = format!("{order:?}, {at}");
+            let (w, mut app, arrivals) = setup(true).await;
+            forget_claim(&w);
+            w.clock.set_ms(deletable - 1_000);
+            stamp(&w, &arrivals, Side::Claim, at);
+            stamp(&w, &arrivals, Side::Record, deletable + 1);
+            arrivals.arm_all(&order);
+            let (record, claim) = read(&mut app).await;
+            assert!(is_fresh(&record), "{case}: {record:?}");
+            assert_eq!(app.highest_service_time(), Some(deletable + 1), "{case}");
+            if rollback {
+                assert!(
+                    matches!(claim, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+                    "{case}: {claim:?}"
+                );
+            } else {
+                assert!(matches!(claim, Ok((None, _))), "{case}: {claim:?}");
+                assert_eq!(app.alarm(), None, "{case}");
+            }
+        }
+    }
+}
+
+/// A claim read open is held to the time of its own answer: it may have been finished right after,
+/// before the record's answer was stamped, and is deleted in its time from then.
+#[tokio::test]
+async fn test_record_beside_claim_open_claim_is_noted_at_its_own_time() {
+    const UNPINNED: [u8; 32] = [77; 32];
+    let read_at = START + DAY_MS;
+    let deletable = read_at + MAX_CLAIM_AGE_MS;
+    for order in orders() {
+        for (at, rollback) in [(deletable - 1, true), (deletable, false)] {
+            let case = format!("{order:?}, {at}");
+            let (w, mut app, arrivals) = setup(true).await;
+            let opened = ClaimOp::attempt(UNPINNED, 0, ATTEMPT, 3600, None);
+            w.dispatch
+                .app_op(&app_keys("phone"), opened.kind())
+                .unwrap();
+            w.clock.set_ms(read_at - 1_000);
+            stamp(&w, &arrivals, Side::Claim, read_at);
+            stamp(&w, &arrivals, Side::Record, read_at + 1);
+            arrivals.arm_all(&order);
+            let (record, claim) = app
+                .read_record_claim_and_identity(&target("a"), &UNPINNED)
+                .await
+                .unwrap();
+            assert!(is_fresh(&record), "{case}: {record:?}");
+            assert_eq!(status(&claim), Some(ClaimStatus::Attempting), "{case}");
+            assert_eq!(app.highest_service_time(), Some(read_at + 1), "{case}");
+            w.dispatch.lock().shared.delete_claim(&UNPINNED);
+            w.clock.set_ms(at);
+            let gone = app.read_claim(&UNPINNED).await;
+            if rollback {
+                assert!(
+                    matches!(gone, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+                    "{case}: {gone:?}"
+                );
+            } else {
+                assert_eq!(gone, Ok(None), "{case}");
+                assert_eq!(app.alarm(), None, "{case}");
+            }
+        }
+    }
 }
 
 /// The Dispatch that answers neither the record nor the claim counts as absent once, as after one

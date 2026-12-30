@@ -258,13 +258,13 @@ impl Shown {
             })
     }
 
-    /// The times of a read at `now`, whose view was taken before ([`KeptClaim::take`]).
-    fn note_read(&mut self, read: &ClaimRead, now: u64) {
+    /// The times of a read answered `at`, whose view was taken before ([`KeptClaim::take`]).
+    fn note_read(&mut self, read: &ClaimRead, at: u64) {
         if !finished_or_failed(&read.view) && self.view == read.view.to_value() {
-            self.unresolved_at_ms = self.unresolved_at_ms.max(Some(now));
+            self.unresolved_at_ms = self.unresolved_at_ms.max(Some(at));
         }
         if read.entries.is_empty() {
-            self.observed_at_ms.get_or_insert(now);
+            self.observed_at_ms.get_or_insert(at);
         }
         for entry in &read.entries {
             self.note_entry(entry.at_ms);
@@ -1225,10 +1225,16 @@ impl App {
         claim_key: &[u8; 32],
         answer: Result<ClaimAnswer, ClientError>,
     ) -> Result<ClaimLookup, AppError> {
-        let answer = match self.take(answer).await {
+        let stamped = self.client.latest_server_time();
+        let taken = self.take(answer).await;
+        // By the time of this answer, not the highest one: an answer to a request made at the same
+        // time may be stamped later. Only an answer that carries no stamped time, such as that of a
+        // service that doesn't host the account, is judged by the highest.
+        let at = stamped.unwrap_or_else(|| self.service_now());
+        let answer = match taken {
             Ok(answer) => answer,
             Err(error) if error.code() == Some(ErrorCode::NotFound) => {
-                let deleted = self.check_missing_claim(claim_key).await?;
+                let deleted = self.check_missing_claim(claim_key, at).await?;
                 // Nothing more to read of it: a mark to read it again goes.
                 if self.reader().exists(&reread_key(claim_key)).await? {
                     let mut tx = self.tx()?;
@@ -1247,7 +1253,7 @@ impl App {
             Err(reason) => return Err(self.raise(Alarm::Rollback { reason }).await),
         };
         let mut tx = self.tx()?;
-        self.keep_claim_read(claim_key, &read, &answer.entries, &mut tx)
+        self.keep_claim_read(claim_key, (&read, at), &answer.entries, &mut tx)
             .await?;
         self.commit(tx).await?;
         Ok(ClaimLookup::Found {
@@ -1256,11 +1262,12 @@ impl App {
         })
     }
 
-    /// Keep a checked read of a claim, with the signed `entries` it came with.
+    /// Keep a checked read of a claim, answered `at` that service time, with the signed `entries`
+    /// it came with.
     async fn keep_claim_read(
         &self,
         claim_key: &[u8; 32],
-        read: &ClaimRead,
+        (read, at): (&ClaimRead, u64),
         entries: &[ClaimEntryItem],
         tx: &mut Tx,
     ) -> Result<(), AppError> {
@@ -1269,9 +1276,8 @@ impl App {
         // A kept SETTLED view keeps its times and proof too, while the returned entries and
         // writers are kept either way.
         let generation = self.state.meta.generation;
-        let now = self.service_now();
-        let shown = kept.take(&read.view, now, true, generation, loss.as_mut());
-        let taken = shown.map(|shown| shown.note_read(read, now)).is_some();
+        let shown = kept.take(&read.view, at, true, generation, loss.as_mut());
+        let taken = shown.map(|shown| shown.note_read(read, at)).is_some();
         for (entry, item) in read.entries.iter().zip(entries) {
             // Read before, by the checks of the answer.
             let proof = TransitionProof::peek(&item.proof)?;
@@ -1324,7 +1330,9 @@ impl App {
             let full = std::mem::replace(tx, self.tx()?);
             self.commit(full).await?;
         }
-        self.keep_claim_read(&view.claim_key, &read, &entries, tx)
+        // The page was asked for alone, so the highest time is that of its answer.
+        let at = self.service_now();
+        self.keep_claim_read(&view.claim_key, (&read, at), &entries, tx)
             .await?;
         Ok(Some(ClaimLookup::Found { read, entries }))
     }
@@ -1799,10 +1807,10 @@ impl App {
             .collect())
     }
 
-    /// The Dispatch shows nothing for a claim: a rollback while the app holds evidence and
-    /// the service may not delete the claim yet (Dispatch spec 6.3, 10.2; Dispatch wire 6.8).
-    /// When the service may have deleted the claim honestly, returns the kept
-    /// [`ClaimEvidence`] and leaves it in the store until its own retention bound. A view
+    /// The Dispatch showed nothing for a claim in its answer of `at`: a rollback while the app
+    /// holds evidence and the service may not have deleted the claim by then (Dispatch spec 6.3,
+    /// 10.2; Dispatch wire 6.8). When the service may have deleted the claim honestly, returns the
+    /// kept [`ClaimEvidence`] and leaves it in the store until its own retention bound. A view
     /// that shows an attempt unresolved proves nothing from then on either: an app that was
     /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome. Nor does
     /// any view of a claim no service showed since a provider loss; one that showed it is held
@@ -1810,6 +1818,7 @@ impl App {
     async fn check_missing_claim(
         &mut self,
         claim_key: &[u8; 32],
+        at: u64,
     ) -> Result<Option<ClaimEvidence>, AppError> {
         let Some(mut kept) = self.kept_claim(claim_key).await? else {
             return Ok(None);
@@ -1820,7 +1829,7 @@ impl App {
         let Ok(view) = shown.view() else {
             return Ok(None);
         };
-        let honest = shown.may_have_deleted(&view, self.service_now());
+        let honest = shown.may_have_deleted(&view, at);
         if !honest && !lost {
             return Err(self
                 .raise(Alarm::Rollback {

@@ -43,6 +43,8 @@ pub(super) struct Arrivals {
     /// Requests to the own service for anything but the claim and a record.
     pub(super) others: Mutex<u32>,
     answered: Mutex<BTreeSet<Side>>,
+    /// What happens right before an answer is given.
+    before: Mutex<BTreeMap<Side, Box<dyn FnOnce() + Send>>>,
 }
 
 impl Arrivals {
@@ -61,6 +63,11 @@ impl Arrivals {
 
     pub(super) fn asked(&self, side: Side) -> u32 {
         self.asked.lock().unwrap().get(&side).copied().unwrap_or(0)
+    }
+
+    /// Do `change` right before the next answer to `side` is given.
+    pub(super) fn before(&self, side: Side, change: impl FnOnce() + Send + 'static) {
+        self.before.lock().unwrap().insert(side, Box::new(change));
     }
 
     /// Whether the answer to `side` has to wait.
@@ -83,6 +90,10 @@ impl Arrivals {
         *self.asked.lock().unwrap().entry(side).or_default() += 1;
         while self.waits(side) {
             tokio::task::yield_now().await;
+        }
+        let change = self.before.lock().unwrap().remove(&side);
+        if let Some(change) = change {
+            change();
         }
         let answer = answer.await;
         self.answered.lock().unwrap().insert(side);
@@ -110,7 +121,9 @@ impl Transport for Own {
                 return self.inner.send(request);
             }
         };
-        Box::pin(self.arrivals.pass(side, self.inner.send(request)))
+        // The Dispatch answers when the answer is let go, not when it is asked.
+        let answer = async move { self.inner.send(request).await };
+        Box::pin(self.arrivals.pass(side, answer))
     }
 }
 
