@@ -1554,6 +1554,7 @@ async fn test_records_restore_interrupted_epoch_after_the_bundles_are_stored() {
 #[tokio::test]
 async fn test_records_restore_interrupted_epoch_requires_the_stored_parts() {
     check_interrupted_rotation(RotationCut::MissingParts).await;
+    check_interrupted_rotation(RotationCut::MissingUnjoinedParts).await;
 }
 
 #[tokio::test]
@@ -1845,6 +1846,8 @@ async fn check_pending_removal(case: PendingRemoval) {
 enum RotationCut {
     StoredEpoch,
     MissingParts,
+    /// As [`Self::MissingParts`], those of the app that hasn't joined.
+    MissingUnjoinedParts,
 }
 
 async fn check_interrupted_rotation(cut: RotationCut) {
@@ -1934,10 +1937,15 @@ async fn check_interrupted_rotation(cut: RotationCut) {
             assert_eq!(opened.last_epoch, candidate.data_epoch());
         }
     }
-    if cut == RotationCut::MissingParts {
-        world.dispatch.forget_bundle_parts(&a_id);
+    if cut != RotationCut::StoredEpoch {
+        let lost = if cut == RotationCut::MissingParts {
+            a_id
+        } else {
+            c.keys.app_id_bytes()
+        };
+        world.dispatch.forget_bundle_parts(&lost);
         assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
-        // An app that joined must hold its part also once its certificate expired.
+        // The rotation gave the app its part: it's missing also once the certificate expired.
         world.clock.advance_ms(366 * 86_400_000);
         assert_confirmed_refusal(&world, &store, &damaged, Refusal::FlowInProgress.into()).await;
         return;

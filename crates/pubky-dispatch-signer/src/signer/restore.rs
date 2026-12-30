@@ -714,11 +714,18 @@ fn confirm_rotation(
             {
                 return Err(Refusal::FlowInProgress.into());
             }
-            // The rotation leaves it out by the same rule. An app that joined must hold its
-            // part whatever that rule says now: it may have got one before its certificate
-            // expired.
+            // The rotation leaves it out by the same rule. Where the records show a part of the
+            // epoch for it, or it joined, its part is required whatever the rule says now: the
+            // rotation may have given it before the certificate expired.
+            let given = batches
+                .iter()
+                .flat_map(|batch| &batch.parts)
+                .chain(&state.bundle_parts)
+                .chain(&backup.bundle_parts)
+                .any(|part| part.app_id == listed.app_id && part.last_epoch >= epoch);
             let cert = backup.certs.iter().find(|c| c.hash() == listed.cert);
-            if super::renewal::no_part(protocols, cert, status, answer.server_time).is_some() {
+            let left_out = super::renewal::no_part(protocols, cert, status, answer.server_time);
+            if !given && left_out.is_some() {
                 continue;
             }
         } else if status.record_cert != Some(listed.cert) {
