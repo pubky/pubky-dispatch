@@ -245,7 +245,7 @@ async fn test_limited_message_past_its_deadline_is_given_up() {
     let old = app.sign_message(note_to(contact.pubky, "old")).unwrap();
     s.w.clock.advance_ms(30 * DAY_MS - 1_800_000);
     let old = app
-        .queue_stored(old.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(old.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     app.hold_message("sample", &old).await.unwrap();
@@ -271,7 +271,7 @@ async fn test_limited_flush_gives_up_an_expired_message_first() {
     queue_to(&s, &mut app, &[contact.pubky]).await;
     s.w.clock.advance_ms(1);
     let old = app
-        .queue_stored(old.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(old.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     s.w.clock.advance_ms(1_800_000);

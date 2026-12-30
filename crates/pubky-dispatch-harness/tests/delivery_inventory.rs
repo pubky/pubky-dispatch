@@ -130,7 +130,7 @@ async fn flow(world: &World) -> Vec<(DeliveryOrigin, bool)> {
     let reconstructed = wallet.sign_message(note(&bob, "stored")).unwrap();
     wallet.queue_signed(original.clone()).await.unwrap();
     wallet
-        .queue_stored(reconstructed.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(reconstructed.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     wallet
@@ -397,7 +397,7 @@ async fn message_reply_grant(world: &World) {
 
     let from_record = sender.sign_message(note(&bob, "")).unwrap();
     sender
-        .queue_stored(from_record.plaintext(), ReplyGrantOnRelease::IfOwed)
+        .queue_stored(from_record.plaintext(), ReplyGrantOnRelease::IfOwed, true)
         .await
         .unwrap();
     let batched = sender.sign_message(note(&bob, "")).unwrap();

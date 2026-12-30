@@ -45,7 +45,7 @@ fn futures_are_send(
     assert_send(&app.outbox_delivery(""));
     assert_send(&app.listing_owed());
     assert_send(&app.send(OutgoingMessage::new([0; 32], "sample.note", Map::new())));
-    assert_send(&app.queue_stored(plaintext, ReplyGrantOnRelease::IfOwed));
+    assert_send(&app.queue_stored(plaintext, ReplyGrantOnRelease::IfOwed, true));
     assert_send(&app.hold_queued(&[0; 32]));
     assert_send(&app.release_queued(&[0; 32]));
     assert_send(&app.held_counterparties());
@@ -103,7 +103,7 @@ fn futures_are_sync(
     assert_sync(&app.withdraw_unsent_message("sample", ""));
     assert_sync(&app.forget_processed("sample", [0; 32], "", &[]));
     assert_sync(&app.listing_owed());
-    assert_sync(&app.queue_stored(plaintext, ReplyGrantOnRelease::IfOwed));
+    assert_sync(&app.queue_stored(plaintext, ReplyGrantOnRelease::IfOwed, true));
     assert_sync(&app.hold_queued(&[0; 32]));
     assert_sync(&app.release_queued(&[0; 32]));
     assert_sync(&app.held_counterparties());
