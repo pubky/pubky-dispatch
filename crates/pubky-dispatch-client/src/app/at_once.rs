@@ -229,15 +229,22 @@ impl App {
                     self.settle_answer(&one.id, unsent, pending, &one.signed, false, answer)
                         .await
                 }
-                // The store fails. An answer that contradicts itself stops the app all the same,
-                // and the alarm is saved once the store can.
-                Err(error) => match answer.map_err(ClientError::from) {
-                    Err(ClientError::Chain(why)) => {
-                        let reason = why.to_string();
-                        Err(self.raise(Alarm::Rollback { reason }).await)
+                // The store fails. An answer that contradicts itself or the chain the app holds
+                // stops the app all the same, and the alarm is saved once the store can.
+                Err(error) if self.alarm().is_none() => {
+                    let alarm = match answer.map_err(ClientError::from) {
+                        Ok(answer) => self.note_answer_head(answer.head, &answer.proofs).err(),
+                        Err(ClientError::Chain(why)) => Some(Alarm::Rollback {
+                            reason: why.to_string(),
+                        }),
+                        Err(_) => None,
+                    };
+                    match alarm {
+                        Some(alarm) => Err(self.raise(alarm).await),
+                        None => Err(error),
                     }
-                    _ => Err(error),
-                },
+                }
+                Err(error) => Err(error),
             };
         }
         if let Some(alarm) = self.alarm().cloned() {
