@@ -453,6 +453,15 @@ impl OpBatch {
         self.ops.is_empty()
     }
 
+    fn check_entries(&self) -> Result<(), Refusal> {
+        if self.ops.is_empty() || self.ops.len() > MAX_BATCH_ENTRIES {
+            return Err(Refusal::Usage(
+                "Dispatch wire 6.4: a batch has 1 to 8 entries".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// The operations, as a protocol's [`super::Effect`] carries them.
     pub fn into_ops(self) -> Vec<(Vec<Condition>, OpKind)> {
         self.ops
@@ -651,43 +660,7 @@ impl App {
         let may_wait = batch.waits();
         let outdated = may_wait && self.builds_on_kept(&batch).await?;
         let waits = may_wait && !outdated;
-        // At most one batch kept from an earlier call goes first; with more kept, this
-        // one is kept behind them, so the call sends at most two batches.
-        let resent = if again || waits {
-            Ok(self.kept_ahead().await?.is_some())
-        } else {
-            self.resume_kept(KEPT_RESENDS_PER_WRITE, None).await
-        };
-        let behind = match resent {
-            Ok(false) => None,
-            Ok(true) => self
-                .kept_ahead()
-                .await?
-                .map(|ahead| AppError::Refused(Refusal::KeptBatchesAhead(ahead))),
-            // A frozen account takes no write, but the app queues its writes for the next
-            // service (Dispatch spec 12.5 step 2): the new batch is kept too, unsent behind
-            // the kept batch the freeze refused, and the call reports that `410 moved`. Sent
-            // now, it would overtake that batch should the freeze be called off meanwhile.
-            Err(
-                error @ AppError::Dispatch(ClientError::Dispatch {
-                    code: ErrorCode::Moved,
-                    ..
-                }),
-            ) => self.kept_ahead().await?.map(|_| error),
-            Err(error @ (AppError::Transport(_) | AppError::Dispatch(_))) => {
-                return Err(match self.kept_ahead().await? {
-                    Some(ahead) => AppError::Ahead {
-                        ahead,
-                        error: Box::new(error),
-                    },
-                    None => error,
-                });
-            }
-            Err(AppError::ExpiredUnsent) => {
-                return Err(crate::error::TransportError::FirstSendExpired.into());
-            }
-            Err(error) => return Err(error),
-        };
+        let behind = self.kept_go_first(again || waits).await?;
         // It was built before the write it would have to build on, also when that one has just
         // been applied: kept behind the others, it would be refused in its turn.
         if outdated
@@ -746,6 +719,54 @@ impl App {
             )));
         }
         Ok((submitted, views))
+    }
+
+    /// Before the first send of new batches, the batches kept from earlier calls go: at most one
+    /// of them, or none for new batches that wait behind them (`waits`). Returns why the new ones
+    /// are kept unsent behind those left, `None` where none is left and they go now.
+    ///
+    /// # Errors
+    ///
+    /// Why nothing of the new batches is to be kept, such as [`AppError::Ahead`].
+    pub(super) async fn kept_go_first(
+        &mut self,
+        waits: bool,
+    ) -> Result<Option<AppError>, AppError> {
+        let resent = if waits {
+            Ok(self.kept_ahead().await?.is_some())
+        } else {
+            self.resume_kept(KEPT_RESENDS_PER_WRITE, None).await
+        };
+        Ok(match resent {
+            Ok(false) => None,
+            Ok(true) => self
+                .kept_ahead()
+                .await?
+                .map(|ahead| AppError::Refused(Refusal::KeptBatchesAhead(ahead))),
+            // A frozen account takes no write, but the app queues its writes for the next
+            // service (Dispatch spec 12.5 step 2): the new batch is kept too, unsent behind
+            // the kept batch the freeze refused, and the call reports that `410 moved`. Sent
+            // now, it would overtake that batch should the freeze be called off meanwhile.
+            Err(
+                error @ AppError::Dispatch(ClientError::Dispatch {
+                    code: ErrorCode::Moved,
+                    ..
+                }),
+            ) => self.kept_ahead().await?.map(|_| error),
+            Err(error @ (AppError::Transport(_) | AppError::Dispatch(_))) => {
+                return Err(match self.kept_ahead().await? {
+                    Some(ahead) => AppError::Ahead {
+                        ahead,
+                        error: Box::new(error),
+                    },
+                    None => error,
+                });
+            }
+            Err(AppError::ExpiredUnsent) => {
+                return Err(crate::error::TransportError::FirstSendExpired.into());
+            }
+            Err(error) => return Err(error),
+        })
     }
 
     /// The checks of an own `attempt` the protocol sent another way (Dispatch wire 6.5
@@ -830,11 +851,7 @@ impl App {
         replace: Option<[u8; 16]>,
     ) -> Result<Submitted, AppError> {
         self.may_write_own()?;
-        if batch.ops.is_empty() || batch.ops.len() > MAX_BATCH_ENTRIES {
-            return Err(
-                Refusal::Usage("Dispatch wire 6.4: a batch has 1 to 8 entries".into()).into(),
-            );
-        }
+        batch.check_entries()?;
         // Dropped with this call: nothing that comes after it gives way.
         let gives_way = batch
             .gives_way_to
@@ -1739,33 +1756,61 @@ impl App {
     ) -> Result<Submitted, AppError> {
         // Before the stamp, which says the batch may have been sent.
         self.check_own_key().await?;
-        let stamped;
-        let unsent = pending;
-        let first_send = pending.kept_ms.is_none();
-        let pending = if first_send {
-            self.stamp_service_time().await?;
-            // One that gives way here was never sent, so it isn't stamped. The service time
-            // just read is kept, as the stamp's commit keeps it.
-            if self.client.call_waits() {
-                self.keep_observations().await?;
-                return Err(crate::error::TransportError::GaveWay.into());
-            }
-            stamped = PendingBatch {
-                kept_ms: Some(self.kept_stamp()),
-                ..pending.clone()
-            };
-            let mut tx = self.tx()?;
-            put_kept(&mut tx, id, &stamped)?;
-            self.commit(tx).await?;
-            &stamped
-        } else {
-            pending
+        let stamped = match pending.kept_ms {
+            Some(_) => None,
+            None => self.stamp_first_sends(&[(id, pending)]).await?.pop(),
         };
-        let submitted = match self.submit_pending(id, pending, batch).await {
+        let unsent = stamped.is_some().then_some(pending);
+        let pending = stamped.as_ref().unwrap_or(pending);
+        let answer = self.submit_pending(id, pending, batch).await;
+        self.settle_answer(id, unsent, pending, batch, resent, answer)
+            .await
+    }
+
+    /// Stamp the first send of each of `unsent`, all in one commit, before the first request
+    /// leaves. Returns them as kept then, in the same order.
+    pub(super) async fn stamp_first_sends(
+        &mut self,
+        unsent: &[(&[u8; 16], &PendingBatch)],
+    ) -> Result<Vec<PendingBatch>, AppError> {
+        self.stamp_service_time().await?;
+        // One that gives way here was never sent, so it isn't stamped. The service time
+        // just read is kept, as the stamp's commit keeps it.
+        if self.client.call_waits() {
+            self.keep_observations().await?;
+            return Err(crate::error::TransportError::GaveWay.into());
+        }
+        let kept_ms = Some(self.kept_stamp());
+        let mut stamped = Vec::with_capacity(unsent.len());
+        let mut tx = self.tx()?;
+        for (id, pending) in unsent {
+            let one = PendingBatch {
+                kept_ms,
+                ..(*pending).clone()
+            };
+            put_kept(&mut tx, id, &one)?;
+            stamped.push(one);
+        }
+        self.commit(tx).await?;
+        Ok(stamped)
+    }
+
+    /// Commit what `answer` settles of the kept batch `id`, sent as `pending` ([`App::run_pending`]);
+    /// `unsent` is the batch as it was before the stamp, for a first send.
+    pub(super) async fn settle_answer(
+        &mut self,
+        id: &[u8; 16],
+        unsent: Option<&PendingBatch>,
+        pending: &PendingBatch,
+        batch: &Batch,
+        resent: bool,
+        answer: Result<Submitted, AppError>,
+    ) -> Result<Submitted, AppError> {
+        let submitted = match answer {
             Ok(submitted) => submitted,
             Err(error) => {
                 self.note_kept_wait(&error);
-                if first_send
+                if let Some(unsent) = unsent
                     && matches!(
                         error,
                         AppError::Transport(crate::error::TransportError::FirstSendExpired)
@@ -1779,7 +1824,7 @@ impl App {
                 // A first send the transport never carried leaves a batch never sent: its
                 // stamp is taken back, so it has no window and is never ambiguous. A crash
                 // before this commit leaves it stamped, as one that may have been sent.
-                if first_send && never_left(&error) {
+                if let Some(unsent) = unsent.filter(|_| never_left(&error)) {
                     let mut tx = self.tx()?;
                     put_kept(&mut tx, id, unsent)?;
                     self.commit(tx).await?;

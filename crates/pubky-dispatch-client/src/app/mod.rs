@@ -207,7 +207,7 @@ use self::state::{
     ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration, RestorePending,
     RestoreState, RetryEntry, Rotation, ServiceTime, Tx, UnreadEntry, key,
 };
-use crate::client::{Batch, Credentials, DispatchClient, Submitted};
+use crate::client::{Batch, CallError, Credentials, DispatchClient, Submitted};
 use crate::clock::{AppClock, Clock, ClockSample};
 use crate::error::{ClientError, StoreError};
 use crate::store::{StoreHandle, client_namespace};
@@ -3710,6 +3710,14 @@ impl App {
         batch: &Batch,
         first: Option<&crate::transport::FirstSend>,
     ) -> Result<Submitted, AppError> {
+        let key = self.before_submit(batch).await?;
+        let answer = self.client.submit_before(batch, &key, first).await;
+        self.take_submitted(batch, answer).await
+    }
+
+    /// The checks and notes right before `batch` is sent. Returns the key its proofs are checked
+    /// with.
+    async fn before_submit(&mut self, batch: &Batch) -> Result<[u8; 32], AppError> {
         self.refuse_before_upload_of(Some(batch)).await?;
         if batch
             .ops()
@@ -3724,11 +3732,17 @@ impl App {
             Some(earlier) => self.service_key_of(earlier).await?,
             None => None,
         };
-        let result = match earlier_key.or_else(|| self.client.pinned_key()) {
-            Some(key) => self.client.submit_before(batch, &key, first).await,
-            None => Err(ClientError::Unpinned.into()),
-        };
-        let (result, error_head) = match result {
+        let key = earlier_key.or_else(|| self.client.pinned_key());
+        Ok(key.ok_or(ClientError::Unpinned)?)
+    }
+
+    /// Take the answer to `batch`, that of the client's last call.
+    async fn take_submitted(
+        &mut self,
+        batch: &Batch,
+        answer: Result<Submitted, CallError>,
+    ) -> Result<Submitted, AppError> {
+        let (result, error_head) = match answer {
             Ok(submitted) => (Ok(submitted), None),
             Err(failure) => (Err(failure.error), failure.head),
         };
