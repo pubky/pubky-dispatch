@@ -130,8 +130,8 @@ pub use protocols::ProtocolSet;
 pub use provider::{KEPT_BATCH_ANSWER_MS, KEPT_BATCH_MARGIN_MS, ProviderStatus};
 pub use push::{
     ApnsEnv, HttpPushRelay, MAX_DEVICE_TOKEN_BYTES, MAX_HANDLE_BYTES, MAX_HANDLES,
-    MAX_RELAY_RESPONSE_BYTES, PushHandles, PushPlatform, PushRegistration, PushRelay,
-    PushRelayError,
+    MAX_RELAY_RESPONSE_BYTES, PushAsk, PushCall, PushHandles, PushPlatform, PushRegistration,
+    PushRelay, PushRelayError, PushTurn,
 };
 pub use record_members::{HeldRecordEdit, ProtocolRecord};
 pub use recovery::inventory::{

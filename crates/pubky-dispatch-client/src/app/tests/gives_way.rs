@@ -35,7 +35,7 @@ use crate::transport::{BoxFuture, FirstSend, Request, Response, Transport};
 const LOOKS: usize = 5_000;
 
 /// The app's own Dispatch, which holds the next request of a chosen kind.
-struct Holding {
+pub(super) struct Holding {
     inner: Arc<dyn Transport>,
     /// A part of the path and query of the request to hold.
     next: Mutex<Option<&'static str>>,
@@ -56,7 +56,7 @@ impl Holding {
         holding
     }
 
-    fn before(inner: Arc<dyn Transport>) -> Arc<Self> {
+    pub(super) fn before(inner: Arc<dyn Transport>) -> Arc<Self> {
         Arc::new(Self {
             inner,
             next: Mutex::default(),
@@ -66,7 +66,7 @@ impl Holding {
         })
     }
 
-    fn hold(&self, path: &'static str) {
+    pub(super) fn hold(&self, path: &'static str) {
         *self.next.lock().unwrap() = Some(path);
         self.held.store(false, Ordering::SeqCst);
         self.go_on.store(false, Ordering::SeqCst);
