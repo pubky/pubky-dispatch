@@ -685,6 +685,10 @@ mod tests {
     use pubky_dispatch_client::app::{AppError, OpBatch, server_time_in};
 
     async fn guarded_claim(world: &World) -> FlowResult {
+        use std::time::Duration;
+        use tokio::time::{sleep, timeout};
+
+        const LIMIT: Duration = Duration::from_secs(15);
         let alice = world.identity("alice")?;
         world.add_dispatch(ORIGIN, &[&alice]).await?;
         let mut signer = enroll(world, &alice, ORIGIN).await?;
@@ -699,13 +703,20 @@ mod tests {
         };
         world.hold_back("POST", "/ops");
         let mut pending = Box::pin(wallet.submit_batch(batch(world.now_ms() + 60_000)));
-        tokio::select! {
-            result = &mut pending => return Err(format!("batch ended before the hold: {result:?}").into()),
-            () = async { while world.held_back_now() == 0 { tokio::task::yield_now().await; } } => {}
-        }
-        world.advance_ms(60_000);
+        let held = tokio::select! {
+            result = &mut pending => Err(format!("batch ended before the hold: {result:?}")),
+            () = sleep(LIMIT) => Err("POST /ops did not reach the hold".to_owned()),
+            () = async { while world.held_back_now() == 0 { tokio::task::yield_now().await; } } => {
+                world.advance_ms(60_000);
+                Ok(())
+            }
+        };
         world.let_go();
-        assert!(matches!(pending.await, Err(AppError::ExpiredUnsent)));
+        held?;
+        let ended = timeout(LIMIT, pending)
+            .await
+            .map_err(|_| "POST /ops did not finish after release")?;
+        assert!(matches!(ended, Err(AppError::ExpiredUnsent)));
         assert!(wallet.read_claim(&LOST_CLAIM).await?.is_none());
 
         let result = wallet.submit_batch(batch(world.now_ms() + 60_000)).await?;
