@@ -150,7 +150,7 @@ Each case replaces the named part in the accepted export. `entry_proof` replaces
 One inherited example needs a later vector change because correcting it changes published values: the invitation URI names Bob, while Alice's wallet registers the code hash and the HTTP example presents the code to Alice.
 
 ## How the files were generated
-The writer in the core's vector tests rebuilds all twelve files and compares them with the published ones. The core's vector tests read every file and check the published bytes and expected verdicts. The coverage table below identifies the values the core writes. The rebuild test checks which carriers it can reproduce with their published values blanked. The signer's, the client's and the service's tests check their own parts against the same files.
+The core's vector tests check that every JSON file in this directory is registered once. They rebuild each file and check the published bytes and expected verdicts. The coverage table below identifies the values the core writes. The rebuild test checks which carriers it can reproduce with their published values blanked. The signer's, the client's and the service's tests check their own parts against the same files.
 
 `pubky-dispatch-core`, the Dispatch's core crate in this repository, added these cases to the first set, each built from the fixed keys and the files' own values, with the seeds of this README where it seals:
 - `export.json` `claim_rejections`: the `failed` entry signed by the executor under its own certificate, naming the wallet as its writer, and the claim marked `rebuilt` on an account without a provider loss;

@@ -1504,6 +1504,21 @@ fn check_coverage((name, verify, inputs): Fixture) -> BTreeSet<String> {
 }
 
 #[test]
+fn test_vectors_each_published_file_has_one_fixture() {
+    let dir = spec_vectors_dir();
+    let mut published: Vec<_> = fs::read_dir(&dir)
+        .expect("vector directory")
+        .map(|entry| entry.expect("vector directory entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+        .collect();
+    let mut registered: Vec<_> = fixtures().iter().map(|(name, ..)| dir.join(name)).collect();
+    // Compare lists so a duplicate registration fails too. Keep generation order intact.
+    published.sort_unstable();
+    registered.sort_unstable();
+    assert_eq!(registered, published);
+}
+
+#[test]
 fn test_vectors_every_member_is_an_input_or_generated() {
     for &fixture in fixtures() {
         let paths = check_coverage(fixture);
