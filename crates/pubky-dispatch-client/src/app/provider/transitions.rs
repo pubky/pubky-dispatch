@@ -440,18 +440,24 @@ mod tests {
         assert_eq!(mv.step, MoveStep::Seen);
         assert_eq!(move_target(&mv, Some(&freeze_g2), 1), 2);
 
-        // Same freeze or an already-switched move ignores re-delivery.
+        // Same freeze is ignored while pre-switch; once switched, even a different eligible
+        // freeze is ignored and `move_target` stays at the followed generation without a freeze.
         assert_eq!(
             accept_freeze(&freeze_g2, 1, Some(&mv)),
             FreezeAction::Ignore
         );
+        assert_eq!(move_target(&mv, None, 1), 2);
         let mut switched = mv.clone();
         switched.step = MoveStep::Switched;
         assert_eq!(
-            accept_freeze(&freeze_g2, 1, Some(&switched)),
+            accept_freeze(&freeze_g3, 2, Some(&switched)),
             FreezeAction::Ignore
         );
-        assert_eq!(move_target(&switched, Some(&freeze_g2), 2), 2);
+        let switched_without_freeze = MoveRecord {
+            freeze: None,
+            ..switched.clone()
+        };
+        assert_eq!(move_target(&switched_without_freeze, None, 2), 2);
 
         // Matching doc at next generation does not supersede (and does not call provider_superseded);
         // alt inbox, loss, or gen 3 does.
