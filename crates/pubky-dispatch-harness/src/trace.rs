@@ -1229,22 +1229,40 @@ mod tests {
         assert_eq!(fact(2, "fault"), None);
     }
 
+    // The recorder checks its hold before the first await. Leave the request there
+    // while the test sends another request, releases the hold or drops the caller.
+    fn held_post(recorder: &Recorder) -> BoxFuture<'_, Result<Response, TransportError>> {
+        use futures_util::FutureExt as _;
+        let mut held = recorder.send(post("/v1/abc/ops"));
+        assert!(held.as_mut().now_or_never().is_none(), "ops was not held");
+        // A wake without a release must leave the request waiting.
+        assert!(
+            held.as_mut().now_or_never().is_none(),
+            "ops escaped the hold"
+        );
+        assert_eq!(recorder.held_back_now(), 1);
+        held
+    }
+
+    async fn expect_answer(
+        request: BoxFuture<'_, Result<Response, TransportError>>,
+        waiting_for: &str,
+    ) {
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(10), request)
+            .await
+            .expect(waiting_for);
+        assert_eq!(answer.map(|answer| answer.status), Ok(200));
+    }
+
     #[tokio::test]
     async fn test_held_back_request_goes_when_let_go_and_takes_its_place_then() {
         let (recorder, inner) = recorder();
         recorder.hold_back("POST", "/ops");
-        let held = recorder.send(post("/v1/abc/ops"));
-        let other = async {
-            // Another call goes on meanwhile, and nothing of the held one reached the Dispatch.
-            let answered = recorder.send(post("/v1/abc/inbox")).await;
-            let reached = inner.requests().len();
-            recorder.let_go();
-            (answered.map(|answer| answer.status), reached)
-        };
-        let (held, (other, reached)) = futures_util::future::join(held, other).await;
-        assert_eq!(other, Ok(200));
-        assert_eq!(reached, 1, "only the other call had reached the Dispatch");
-        assert_eq!(held.map(|answer| answer.status), Ok(200));
+        let held = held_post(&recorder);
+        expect_answer(recorder.send(post("/v1/abc/inbox")), "inbox during hold").await;
+        assert_eq!(inner.requests().len(), 1, "only the inbox call arrived");
+        recorder.let_go();
+        expect_answer(held, "released ops request").await;
         assert_eq!(inner.requests().len(), 2);
         let labels: Vec<String> = recorder
             .trace()
@@ -1257,73 +1275,44 @@ mod tests {
             ["public POST /v1/abc/inbox", "public POST /v1/abc/ops"].map(String::from)
         );
         // Nothing is held back afterwards.
-        assert!(recorder.send(post("/v1/abc/ops")).await.is_ok());
+        expect_answer(recorder.send(post("/v1/abc/ops")), "ops after release").await;
     }
 
     #[tokio::test]
     async fn test_held_back_after_a_request_lets_the_like_through_before_it() {
         let (recorder, inner) = recorder();
         recorder.hold_back_after(("POST", "/revoke"), "POST", "/ops");
-        assert!(recorder.send(post("/v1/abc/ops")).await.is_ok());
-        assert!(recorder.send(post("/v1/abc/revoke")).await.is_ok());
-        let held = recorder.send(post("/v1/abc/ops"));
-        let other = async {
-            while recorder.held_back_now() == 0 {
-                tokio::task::yield_now().await;
-            }
-            let reached = inner.requests().len();
-            recorder.let_go();
-            reached
-        };
-        let both = futures_util::future::join(held, other);
-        let (held, reached) = tokio::time::timeout(std::time::Duration::from_secs(10), both)
-            .await
-            .expect("the request after the revocation wasn't held");
-        assert_eq!(reached, 2);
-        assert_eq!(held.map(|answer| answer.status), Ok(200));
+        expect_answer(recorder.send(post("/v1/abc/ops")), "ops before revoke").await;
+        expect_answer(recorder.send(post("/v1/abc/revoke")), "revocation").await;
+        let held = held_post(&recorder);
+        assert_eq!(inner.requests().len(), 2);
+        recorder.let_go();
+        expect_answer(held, "released ops after revoke").await;
     }
 
     #[tokio::test]
     async fn test_held_back_next_holds_one_request_and_lets_the_like_through() {
         let (recorder, inner) = recorder();
         recorder.hold_back_next("POST", "/ops");
-        let first = recorder.send(post("/v1/abc/ops"));
-        let second = async {
-            // The first is waiting; another of its kind goes through.
-            while recorder.held_back_now() == 0 {
-                tokio::task::yield_now().await;
-            }
-            let answered = recorder.send(post("/v1/xyz/ops")).await;
-            let reached: Vec<String> = inner
-                .requests()
-                .iter()
-                .map(|request| request.path_and_query.clone())
-                .collect();
-            recorder.let_go();
-            (answered.map(|answer| answer.status), reached)
-        };
-        // A recorder that held the second too would wait for good.
-        let both = futures_util::future::join(first, second);
-        let (first, (second, reached)) =
-            tokio::time::timeout(std::time::Duration::from_secs(10), both)
-                .await
-                .expect("the request after the held one was held as well");
-        assert_eq!(second, Ok(200));
+        let first = held_post(&recorder);
+        expect_answer(recorder.send(post("/v1/xyz/ops")), "second ops during hold").await;
+        let reached: Vec<String> = inner
+            .requests()
+            .iter()
+            .map(|request| request.path_and_query.clone())
+            .collect();
         assert_eq!(reached, ["/v1/xyz/ops"], "the held one hadn't arrived");
-        assert_eq!(first.map(|answer| answer.status), Ok(200));
+        recorder.let_go();
+        expect_answer(first, "first ops after release").await;
         assert_eq!(recorder.held_back_now(), 0);
         assert_eq!(inner.requests().len(), 2);
     }
 
     #[tokio::test]
     async fn test_held_back_request_its_caller_gives_up_is_not_counted() {
-        use futures_util::FutureExt as _;
         let (recorder, inner) = recorder();
         recorder.hold_back("POST", "/ops");
-        let mut held = recorder.send(post("/v1/abc/ops"));
-        assert!(held.as_mut().now_or_never().is_none());
-        assert_eq!(recorder.held_back_now(), 1);
-        drop(held);
+        drop(held_post(&recorder));
         assert_eq!(recorder.held_back_now(), 0);
         assert!(inner.requests().is_empty());
     }
