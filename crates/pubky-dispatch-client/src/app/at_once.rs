@@ -191,12 +191,14 @@ impl App {
                 (None, None) => Err(Refusal::Stopped.into()),
                 (Some(alarm), _) => Err(self.raise(alarm).await),
             };
+            // Before the app's client takes the answer over, which leaves this time behind.
+            let claim_time = claim_client.latest_compared_time();
             let claim = match (
                 self.next_answer_of(&claim_client).await,
                 claim.as_mut().take_output(),
             ) {
                 (Ok(()), Some(answer)) => self
-                    .take_claim_answer(claim_key, answer)
+                    .take_claim_answer(claim_key, answer, claim_time)
                     .await
                     .map(ClaimLookup::into_read),
                 (Ok(()), None) => Err(Refusal::Stopped.into()),

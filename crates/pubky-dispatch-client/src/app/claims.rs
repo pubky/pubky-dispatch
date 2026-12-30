@@ -1215,22 +1215,25 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         let answer = self.client.claim(claim_key).await;
-        self.take_claim_answer(claim_key, answer).await
+        let time = self.client.latest_compared_time();
+        self.take_claim_answer(claim_key, answer, time).await
     }
 
     /// Take `answer`, the Dispatch's to `GET /claims/{claim_key}`
-    /// ([`Self::read_claim_with_evidence`]).
+    /// ([`Self::read_claim_with_evidence`]), and `time`, the
+    /// [`crate::client::DispatchClient::latest_compared_time`] of the client that asked.
+    ///
+    /// The claim is judged by that time, not by the highest one: an answer to a request made at
+    /// the same time may be stamped later. Only an answer whose time counts in no comparison, such
+    /// as that of a service that doesn't host the account, is judged by the highest.
     pub(super) async fn take_claim_answer(
         &mut self,
         claim_key: &[u8; 32],
         answer: Result<ClaimAnswer, ClientError>,
+        time: Option<u64>,
     ) -> Result<ClaimLookup, AppError> {
-        let stamped = self.client.latest_server_time();
         let taken = self.take(answer).await;
-        // By the time of this answer, not the highest one: an answer to a request made at the same
-        // time may be stamped later. Only an answer that carries no stamped time, such as that of a
-        // service that doesn't host the account, is judged by the highest.
-        let at = stamped.unwrap_or_else(|| self.service_now());
+        let at = time.unwrap_or_else(|| self.service_now());
         let answer = match taken {
             Ok(answer) => answer,
             Err(error) if error.code() == Some(ErrorCode::NotFound) => {

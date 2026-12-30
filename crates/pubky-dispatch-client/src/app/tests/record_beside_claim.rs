@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use pubky_dispatch_core::claims::{ClaimStatus, MAX_CLAIM_AGE_MS, RECONCILIATION_MS};
+use pubky_dispatch_core::http::{ErrorCode, not_hosted_current};
 use pubky_dispatch_core::records::DAY_MS;
 
 use super::identity_beside_claim::{
@@ -362,31 +363,66 @@ fn stamp(w: &World, arrivals: &Arrivals, side: Side, at_ms: u64) {
     });
 }
 
+/// How the Dispatch says that the claim is gone.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Gone {
+    /// `404 not_found` with the head.
+    Refused,
+    /// The same without a head, against Dispatch wire 7.1: its time counts all the same.
+    Headless,
+    /// As for an identity it doesn't host, with a head all the same, against Dispatch wire 7.3
+    /// step 2: its time counts in no comparison.
+    NotHosted,
+}
+
+impl Gone {
+    fn script(self, w: &World) {
+        let path = "/claims/".to_owned();
+        match self {
+            Self::Refused => {}
+            Self::Headless => w.dispatch.fail_next(Fault::Head {
+                path,
+                at: None,
+                forked: false,
+            }),
+            Self::NotHosted => w.dispatch.fail_next(Fault::Error {
+                path,
+                code: ErrorCode::NotFound,
+                current: not_hosted_current(),
+            }),
+        }
+    }
+}
+
 /// A claim that is gone is judged by the time of its own answer: 1 ms before the Dispatch may have
-/// deleted it is a rollback, though the record's answer is stamped after that time.
+/// deleted it is a rollback, though the record's answer is stamped after that time. Only an answer
+/// whose time counts in no comparison is judged by the highest one.
 #[tokio::test]
 async fn test_record_beside_claim_missing_claim_is_judged_by_its_own_time() {
     let deletable = START + 30 * DAY_MS + RECONCILIATION_MS;
-    for order in orders() {
-        for (at, rollback) in [(deletable - 1, true), (deletable, false)] {
-            let case = format!("{order:?}, {at}");
-            let (w, mut app, arrivals) = setup(true).await;
-            forget_claim(&w);
-            w.clock.set_ms(deletable - 1_000);
-            stamp(&w, &arrivals, Side::Claim, at);
-            stamp(&w, &arrivals, Side::Record, deletable + 1);
-            arrivals.arm_all(&order);
-            let (record, claim) = read(&mut app).await;
-            assert!(is_fresh(&record), "{case}: {record:?}");
-            assert_eq!(app.highest_service_time(), Some(deletable + 1), "{case}");
-            if rollback {
-                assert!(
-                    matches!(claim, Err(AppError::Alarm(Alarm::Rollback { .. }))),
-                    "{case}: {claim:?}"
-                );
-            } else {
-                assert!(matches!(claim, Ok((None, _))), "{case}: {claim:?}");
-                assert_eq!(app.alarm(), None, "{case}");
+    for gone in [Gone::Refused, Gone::Headless, Gone::NotHosted] {
+        for order in orders() {
+            for at in [deletable - 1, deletable] {
+                let case = format!("{gone:?}, {order:?}, {at}");
+                let (w, mut app, arrivals) = setup(true).await;
+                forget_claim(&w);
+                gone.script(&w);
+                w.clock.set_ms(deletable - 1_000);
+                stamp(&w, &arrivals, Side::Claim, at);
+                stamp(&w, &arrivals, Side::Record, deletable + 1);
+                arrivals.arm_all(&order);
+                let (record, claim) = read(&mut app).await;
+                assert!(is_fresh(&record), "{case}: {record:?}");
+                assert_eq!(app.highest_service_time(), Some(deletable + 1), "{case}");
+                if at < deletable && gone != Gone::NotHosted {
+                    assert!(
+                        matches!(claim, Err(AppError::Alarm(Alarm::Rollback { .. }))),
+                        "{case}: {claim:?}"
+                    );
+                } else {
+                    assert!(matches!(claim, Ok((None, _))), "{case}: {claim:?}");
+                    assert_eq!(app.alarm(), None, "{case}");
+                }
             }
         }
     }
