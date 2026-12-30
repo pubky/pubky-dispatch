@@ -578,10 +578,12 @@ const MAX_STARTS: usize = 4;
 /// A push call made in turns ([`App::push_turn`]), so that the app is free for its other calls
 /// between two steps and while the push relay is asked. The host holds it between two turns.
 ///
-/// Each turn saves what it did, so a call can be dropped between two turns:
-/// the same call made again resumes it. [`App::reregister_push`] goes on with the setting saved
-/// last: with an earlier one, if a registration was dropped before it saved its own. The call
-/// holds the device token, which its `Debug` doesn't show.
+/// Each turn saves what it did, so a call can be dropped between two turns. If a push call was
+/// interrupted, call [`App::register_push`] with the current device token. It finishes a
+/// registration and a rotation alike; a rotation that had changed nothing yet isn't made, and the
+/// push key stays. Only an interrupted [`App::unregister_push`] is called again itself.
+///
+/// The call holds the device token, which its `Debug` doesn't show.
 pub struct PushCall {
     step: Step,
     /// How many starts it made ([`MAX_STARTS`]).
@@ -712,7 +714,8 @@ impl PushAsk {
     /// # Errors
     ///
     /// The relay's failure ([`AppError::PushRelay`]), and [`Refusal::Usage`] for a handle the
-    /// app doesn't keep. The call is over then, and [`App::reregister_push`] resumes it.
+    /// app doesn't keep. The call is over then, and [`App::register_push`] with the current
+    /// device token resumes it.
     pub async fn ask(self, relay: &dyn PushRelay) -> Result<PushCall, AppError> {
         let relay_url = self.record.relay_url.clone();
         let device_token = self.record.device_token.clone();
@@ -784,8 +787,8 @@ impl App {
     ///
     /// [`Refusal::Usage`] for a relay URL that isn't `https://` on port 443 without user
     /// info, an empty device token, or a handle the app doesn't keep; a failed call or
-    /// commit, after which the same call resumes. [`Refusal::NotNow`] until a restored app
-    /// registers its receive key.
+    /// commit, after which this call with the current device token goes on with it.
+    /// [`Refusal::NotNow`] until a restored app registers its receive key.
     pub async fn register_push(
         &mut self,
         relay: &dyn PushRelay,
@@ -798,7 +801,8 @@ impl App {
     }
 
     /// Rotate the push key: a start naming the current one, then the relay and the handles
-    /// again (Dispatch spec 9 step 1).
+    /// again (Dispatch spec 9 step 1). Each call replaces the key and drops the handles set under
+    /// it, so finish an interrupted one with [`App::register_push`] ([`PushCall`]).
     ///
     /// # Errors
     ///
@@ -814,8 +818,9 @@ impl App {
     }
 
     /// Register again with the setting the app keeps when its registration isn't set at
-    /// its current service: after a provider change (Dispatch spec 9 "Relay rules"), or a
-    /// registration a crash left half done. `None` without a setting.
+    /// its current service, such as after a provider change (Dispatch spec 9 "Relay rules").
+    /// `None` without a setting. The setting kept may be an earlier one if a registration was
+    /// interrupted: finish that with [`App::register_push`] ([`PushCall`]).
     ///
     /// # Errors
     ///
@@ -977,7 +982,7 @@ impl App {
                 {
                     return Ok(PushTurn::Next(call));
                 }
-                self.begin_push(record).await
+                self.start_push(record, 0).await
             }
             Step::Registering(mut record, Registering::Started(key)) => {
                 if record.push_key != Some(key) {
@@ -997,7 +1002,6 @@ impl App {
                 record.replacing = now.map(Replacement::Requested);
                 record.push_key = None;
                 record.handle = None;
-                self.save_push(&record).await?;
                 self.start_push(record, starts).await
             }
             Step::Registering(record, Registering::Bound(key, handle)) => {
@@ -1091,7 +1095,14 @@ impl App {
         }))
     }
 
-    async fn begin_push(&mut self, mut record: PushRecord) -> Result<PushTurn, AppError> {
+    /// Step 1: the start. The setting is saved before it, and the push key it answers at once.
+    async fn start_push(
+        &mut self,
+        mut record: PushRecord,
+        starts: usize,
+    ) -> Result<PushTurn, AppError> {
+        // Device sync may have shared the key since the takeover was saved, also between two
+        // turns.
         if let Some(Replacement::Takeover(key)) = record.replacing
             && !self.restored_without_shared_key(key).await?
         {
@@ -1101,15 +1112,6 @@ impl App {
             record.replacing = None;
         }
         self.save_push(&record).await?;
-        self.start_push(record, 0).await
-    }
-
-    /// Step 1: the start. The push key it answers is kept at once.
-    async fn start_push(
-        &mut self,
-        mut record: PushRecord,
-        starts: usize,
-    ) -> Result<PushTurn, AppError> {
         if starts == MAX_STARTS {
             return Err(not_now("the push registration kept changing; try again"));
         }

@@ -9,10 +9,11 @@ use super::moves::{
     NEXT, Router, freeze_for, has, join_on, join_with_world_store, next_key, publish_at,
 };
 use super::*;
+use crate::app::push::Replacement;
 use crate::app::{
     ApnsEnv, AppError, AppEvent, HttpPushRelay, MAX_DEVICE_TOKEN_BYTES, MAX_HANDLE_BYTES,
     MAX_RELAY_RESPONSE_BYTES, Peeked, PushAsk, PushCall, PushPlatform, PushRegistration, PushRelay,
-    PushRelayError, PushTurn, ReceiveReport, Refusal,
+    PushRelayError, PushTurn, Refusal,
 };
 use crate::error::TransportError;
 use crate::store::StateStore;
@@ -254,10 +255,9 @@ async fn test_push_dropped_between_two_turns_resumes() {
                 assert!(w.dispatch.push_of(&me).unwrap().2.is_empty());
                 continue;
             }
-            let registration = match app.reregister_push(&relay).await.unwrap() {
-                Some(registration) => registration,
-                None => app.register_push(&relay, RELAY, "device-1").await.unwrap(),
-            };
+            // The device's token changed meanwhile.
+            let registration = app.register_push(&relay, RELAY, "device-2").await.unwrap();
+            assert_eq!(relay.last().1, "device-2", "after {turns} turns");
             let (_, key, handles) = w.dispatch.push_of(&me).unwrap();
             assert_eq!(registration.push_key, key, "after {turns} turns");
             assert_eq!(handles, vec![relay.last().3], "after {turns} turns");
@@ -472,6 +472,46 @@ async fn test_push_takeover_retry_observes_device_sync() {
     }
 }
 
+/// Device sync that shares the push key between two turns makes a restored app's takeover
+/// unnecessary: the key stays, and the other device's handle with it (Dispatch spec 9 step 1).
+#[tokio::test]
+async fn test_push_device_sync_between_two_turns_ends_the_takeover() {
+    for looked in [false, true] {
+        let w = World::new();
+        let relay = FakeRelay::default();
+        let (old, mut new) = restored_pair(&w, &relay).await;
+        let me = new.app_id();
+        let shared = old.push_handles().await.unwrap().unwrap();
+        let key = shared.push_key;
+        let other = relay.last().3;
+        // Until the takeover is saved, and then the look before it.
+        let mut call = PushCall::register(RELAY, "new");
+        let mut looks = usize::from(looked);
+        loop {
+            let record = new.push_record().await.unwrap();
+            if record.is_some_and(|r| matches!(r.replacing, Some(Replacement::Takeover(_)))) {
+                if looks == 0 {
+                    break;
+                }
+                looks -= 1;
+            }
+            let PushTurn::Next(next) = new.push_turn(call).await.unwrap() else {
+                panic!("the registration took nothing over");
+            };
+            call = next;
+        }
+        assert_eq!(w.dispatch.push_of(&me).unwrap().1, key);
+
+        new.take_device_push_handles(shared).await.unwrap();
+        let ask = until_relay(&mut new, call).await;
+        let set = last_turns(&mut new, ask.ask(&relay).await.unwrap()).await;
+        assert_eq!(set.unwrap().unwrap().push_key, key, "looked: {looked}");
+        let (_, current, handles) = w.dispatch.push_of(&me).unwrap();
+        assert_eq!(current, key, "looked: {looked}");
+        assert_eq!(handles, vec![relay.last().3, other], "looked: {looked}");
+    }
+}
+
 #[tokio::test]
 async fn test_push_takeover_retry_respects_device_mode_and_explicit_replacements() {
     for request in [None, Some(RELAY), Some(OTHER_RELAY)] {
@@ -666,13 +706,16 @@ async fn test_push_call_held_over_a_load_looks_again() {
 /// write, and doesn't look again and again.
 #[tokio::test]
 async fn test_push_call_ends_where_the_service_shows_no_entry() {
-    for code in [ErrorCode::CertExpired, ErrorCode::NotCurrent] {
+    for (look, write) in [
+        (ErrorCode::CertExpired, ErrorCode::NotCurrent),
+        (ErrorCode::NotCurrent, ErrorCode::CertExpired),
+    ] {
         let w = World::new();
         let relay = FakeRelay::default();
         let mut app = w.join("wallet").await;
         app.receive(None).await.unwrap();
         app.register_push(&relay, RELAY, "device-1").await.unwrap();
-        for path in ["directory", "push"] {
+        for (path, code) in [("directory", look), ("push", write)] {
             w.dispatch.fail_next(Fault::Error {
                 path: path.into(),
                 code,
@@ -680,7 +723,7 @@ async fn test_push_call_ends_where_the_service_shows_no_entry() {
             });
         }
         let refused = app.push_turn(PushCall::rotate()).await.unwrap_err();
-        assert_eq!(refused.code(), Some(code), "{refused:?}");
+        assert_eq!(refused.code(), Some(write), "{refused:?}");
     }
 }
 
@@ -919,22 +962,28 @@ async fn test_push_refuses_a_relay_url_or_handle_it_doesnt_keep() {
     assert!(app.push_registration().await.unwrap().is_none());
 }
 
-/// `app` follows a move of the account to another service. That service, and what the app's read
+/// `app` follows a move of the account to another service. That service, and what the app's reads
 /// reported.
 async fn follow_a_move(
     w: &World,
     router: &Router,
     app: &mut App,
-) -> (Arc<ScriptedDispatch>, ReceiveReport) {
+) -> (Arc<ScriptedDispatch>, Vec<AppEvent>) {
     let key = next_key();
     w.dispatch.freeze(&freeze_for(w, &key, 2)).unwrap();
     let next = w.dispatch.import_into(key.to_bytes());
     router.add(NEXT, &next);
-    app.receive(None).await.unwrap();
+    let mut events = app.receive(None).await.unwrap().events;
     let inbox = Inbox::new(NEXT, key.verifying_key().to_bytes());
     publish_at(w, &next, inbox, 2, None);
-    let report = app.receive(None).await.unwrap();
-    (next, report)
+    events.extend(app.receive(None).await.unwrap().events);
+    (next, events)
+}
+
+/// How often `events` say that the registration was removed.
+fn removals(events: &[AppEvent]) -> usize {
+    let removed = events.iter().filter(|e| matches!(e, AppEvent::PushRemoved));
+    removed.count()
 }
 
 /// A move between two turns of a rotation ends the registration that the rotation replaces, or
@@ -965,12 +1014,13 @@ async fn test_push_rotation_overtaken_by_a_move_reports_the_removal() {
         let kept = app.push_record().await.unwrap().unwrap().push_key;
         assert_eq!(kept, (!answer_lost).then_some(now));
 
-        let (_next, report) = follow_a_move(&w, &router, &mut app).await;
-        assert!(has(&report.events, |e| matches!(e, AppEvent::PushRemoved)));
+        let (_next, events) = follow_a_move(&w, &router, &mut app).await;
+        assert_eq!(removals(&events), 1);
         let result = last_turns(&mut app, call).await;
         assert!(was_overtaken(&result), "{result:?}");
         let set = app.reregister_push(&relay).await.unwrap().unwrap();
         assert_ne!(set.push_key, now);
+        assert_eq!(removals(&app.take_events()), 0);
     }
 }
 
@@ -981,8 +1031,8 @@ async fn test_push_registers_again_after_a_move() {
     let relay = FakeRelay::default();
     let before = app.register_push(&relay, RELAY, "device-1").await.unwrap();
     let ask = until_relay(&mut app, PushCall::register(RELAY, "device-1")).await;
-    let (next, report) = follow_a_move(&w, &router, &mut app).await;
-    assert!(has(&report.events, |e| matches!(e, AppEvent::PushRemoved)));
+    let (next, events) = follow_a_move(&w, &router, &mut app).await;
+    assert_eq!(removals(&events), 1);
     assert!(app.push_registration().await.unwrap().is_none());
     // A relay's answer to the registration at the earlier service comes too late.
     let late = ask.ask(&relay).await.unwrap();
