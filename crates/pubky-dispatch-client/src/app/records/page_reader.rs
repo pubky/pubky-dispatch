@@ -178,9 +178,9 @@ impl App {
 
     /// Look at one more page of the feed for the certificate the newest own `identity.json`
     /// lists for the app, and take it when it is there. The page passes the checks of the walk's
-    /// ([`App::check_page`]), and nothing else of it is acted on: the walk hands over each item
-    /// later, in its order. `None` when there is more to look at, and [`Look::More`] when the
-    /// next read has to begin anew first.
+    /// ([`App::check_page`]), and nothing else of it is acted on but a freeze: the walk hands over
+    /// each item later, in its order. `None` when there is more to look at, and [`Look::More`]
+    /// after a freeze, which the next read follows first.
     pub(in crate::app) async fn look_at_next_page(&mut self) -> Result<Option<Look>, AppError> {
         let me = self.app_id();
         let Some(cert) = self.state.other_listed_cert() else {
