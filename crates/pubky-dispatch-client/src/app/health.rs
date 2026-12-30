@@ -6,7 +6,7 @@ use super::App;
 use super::error::{Alarm, AppError, Refusal};
 use super::events::Duty;
 use super::state::{JoinStep, Reader, Tx};
-use crate::client::OwnAnswer;
+use crate::client::{Absence, OwnAnswer};
 
 pub use crate::client::own::RecoveryNotice;
 
@@ -78,7 +78,11 @@ impl ServiceHealth {
         self.outage.is_some()
     }
 
-    fn count_failure(&mut self, now: u64) {
+    /// Count the try of `absence`, once.
+    fn count_failure(&mut self, absence: &mut Absence, now: u64) {
+        if std::mem::replace(&mut absence.counted, true) {
+            return;
+        }
         let outage = self.outage.get_or_insert(Outage {
             since_ms: now,
             tries: 0,
@@ -258,8 +262,16 @@ impl App {
         let Some(answer) = self.client.take_own_answer() else {
             return Ok(None);
         };
+        let together = self.client.answered_together();
         self.keep_read_decisions().await?;
-        let next = self.health_after(answer, self.now()).await?;
+        let mut absence = together.as_ref().map(|shared| shared.absence());
+        let next = self
+            .health_after(answer, absence.get_or_insert_default(), self.now())
+            .await;
+        if let (Some(shared), Some(absence)) = (together, absence) {
+            shared.keep_absence(absence);
+        }
+        let next = next?;
         if let OwnAnswer::Success(Some(generation)) = answer
             && generation > self.state.meta.generation
         {
@@ -270,9 +282,11 @@ impl App {
         Ok(None)
     }
 
+    /// The health after `answer`, one of those to the try of `absence`.
     pub(super) async fn health_after(
         &mut self,
         answer: OwnAnswer,
+        absence: &mut Absence,
         now: u64,
     ) -> Result<ServiceHealth, AppError> {
         // A document read may change the app. The answer belongs to the original state.
@@ -282,13 +296,25 @@ impl App {
                 Box::pin(self.read_provider_document(Some(seen))).await?;
             }
             OutageAction::ConfirmService => {
-                if Box::pin(self.read_provider_document(None)).await? {
-                    next.count_failure(now);
+                let named = match absence.named {
+                    Some(named) => named,
+                    None => {
+                        // A look that fails confirms nothing, and the try makes no other.
+                        absence.named = Some(false);
+                        Box::pin(self.read_provider_document(None)).await?
+                    }
+                };
+                absence.named = Some(named);
+                if named {
+                    next.count_failure(absence, now);
                 }
             }
             OutageAction::Keep => {}
-            OutageAction::Clear => next.outage = None,
-            OutageAction::Count => next.count_failure(now),
+            OutageAction::Clear => {
+                next.outage = None;
+                absence.counted = false;
+            }
+            OutageAction::Count => next.count_failure(absence, now),
         }
         Ok(next)
     }
@@ -379,7 +405,11 @@ mod tests {
         let reads = || w.homeserver.identity_reads(&identity);
         let now = app.now();
         let before = reads();
-        let failed = app.health_after(OwnAnswer::Unavailable, now).await.unwrap();
+        let mut absence = Absence::default();
+        let failed = app
+            .health_after(OwnAnswer::Unavailable, &mut absence, now)
+            .await
+            .unwrap();
         assert_eq!(reads(), before);
         let first = Outage {
             since_ms: now,
@@ -400,10 +430,71 @@ mod tests {
         ] {
             w.homeserver.set_down(down);
             let before = reads();
-            let next = app.health_after(answer, now + 1).await.unwrap();
+            let mut absence = Absence::default();
+            let next = app
+                .health_after(answer, &mut absence, now + 1)
+                .await
+                .unwrap();
             assert_eq!(reads() - before, lookups, "{answer:?}");
             assert_eq!(next.outage, expected, "{answer:?}");
             assert_eq!(app.state.health, failed);
+        }
+    }
+
+    /// The answers of one try, after a try that failed: each is judged as it is taken, and the own
+    /// `identity.json` is read for one refusal at most.
+    #[tokio::test]
+    async fn test_outage_counts_one_try_once_whatever_its_answers() {
+        use OwnAnswer::{NotHosted, Success, Unavailable};
+
+        let w = World::new();
+        let mut app = w.join("wallet").await;
+        let identity = app.identity();
+        let now = app.now();
+        let before = ServiceHealth {
+            outage: Some(Outage {
+                since_ms: now,
+                tries: 1,
+            }),
+            ..ServiceHealth::default()
+        };
+        let (here, later) = (Success(Some(1)), Success(Some(2)));
+        for (answers, down, lookups) in [
+            (vec![(NotHosted, 2), (Unavailable, 2)], false, 1),
+            (vec![(Unavailable, 2), (NotHosted, 2)], false, 1),
+            (
+                vec![(NotHosted, 1), (NotHosted, 1), (Unavailable, 2)],
+                true,
+                1,
+            ),
+            // A head of a later generation the `identity.json` doesn't name is no answer.
+            (vec![(Unavailable, 2), (later, 2), (NotHosted, 2)], false, 2),
+            // One that shows the service there ends the outage, also the part this try had in it.
+            (
+                vec![
+                    (Unavailable, 2),
+                    (here, 0),
+                    (NotHosted, 1),
+                    (Unavailable, 1),
+                ],
+                false,
+                1,
+            ),
+        ] {
+            app.pending_health = Some(before);
+            app.keep_health().await.unwrap();
+            w.homeserver.set_down(down);
+            let reads = w.homeserver.identity_reads(&identity);
+            let mut absence = Absence::default();
+            for (answer, tries) in &answers {
+                let next = app.health_after(*answer, &mut absence, now + 1).await;
+                app.pending_health = Some(next.unwrap());
+                app.keep_health().await.unwrap();
+                let counted = app.state.health.outage.map_or(0, |outage| outage.tries);
+                assert_eq!(counted, *tries, "{answer:?} of {answers:?}");
+            }
+            let read = w.homeserver.identity_reads(&identity) - reads;
+            assert_eq!(read, lookups, "{answers:?}");
         }
     }
 }

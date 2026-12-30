@@ -7,7 +7,9 @@ use super::state::{Meta, Reader};
 use super::{App, AppState, PeekReport};
 use crate::client::answers::FeedQuery;
 use crate::client::own::{Decision, OwnReads};
-use crate::client::{CheckedResponse, DispatchClient, OwnAnswer, SentRequest, check_response};
+use crate::client::{
+    Absence, CheckedResponse, DispatchClient, OwnAnswer, SentRequest, check_response,
+};
 use crate::error::ClientError;
 use crate::transport::{Header, Request, Response, TimeoutClass};
 use pubky_dispatch_core::ops::Position;
@@ -239,7 +241,9 @@ impl App {
                 OwnAnswer::from_response(read.checked(response).as_ref(), response)
             })
             .unwrap_or(OwnAnswer::Unavailable);
-        let mut next = self.health_after(answer, receipt.received_at_ms).await?;
+        let mut next = self
+            .health_after(answer, &mut Absence::default(), receipt.received_at_ms)
+            .await?;
         let reads = OwnReads::new(generation, next.notice);
         reads.observe(1, answer, receipt.received_at_ms);
         let mut alarm = None;

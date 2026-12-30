@@ -22,6 +22,7 @@ pub use batch::{Batch, Submitted};
 pub(crate) use calls::StartedCall;
 
 use std::pin::pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use futures_util::future::{Either, select};
@@ -615,8 +616,45 @@ impl OwnAnswer {
     }
 }
 
+/// What calls to the own service made at the same time share.
+#[derive(Debug)]
+pub(crate) struct Together {
+    /// The highest service time any of them verified, or that was verified before them.
+    highest: AtomicU64,
+    absence: Mutex<Absence>,
+}
+
+/// What one try at the service has shown of its absence so far (Dispatch spec 12.6). Calls made
+/// at the same time are one try.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Absence {
+    /// The try failed, and counts already.
+    pub(crate) counted: bool,
+    /// Whether the own `identity.json` names the service, once a refusal had it read.
+    pub(crate) named: Option<bool>,
+}
+
+impl Together {
+    pub(crate) fn new(highest: u64) -> Self {
+        Self {
+            highest: AtomicU64::new(highest),
+            absence: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn absence(&self) -> Absence {
+        *self.absence.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(crate) fn keep_absence(&self, absence: Absence) {
+        *self.absence.lock().unwrap_or_else(PoisonError::into_inner) = absence;
+    }
+}
+
 #[derive(Default)]
 struct CallTimes {
+    /// What this call shares with those made at the same time, once the app judges it.
+    together: Option<Arc<Together>>,
     own: Option<OwnAnswer>,
     refused_at: Option<u64>,
     latest: Option<u64>,
@@ -624,24 +662,21 @@ struct CallTimes {
 }
 
 impl CallTimes {
-    fn observe(&mut self, time: Option<u64>) {
+    /// Compare `time` with the call's times before it, and with `beside`, the highest of the
+    /// calls made at the same time when its request went out.
+    fn observe(&mut self, time: Option<u64>, beside: Option<u64>) {
         self.latest = time;
         let Some(time) = time else { return };
-        match &mut self.compared {
-            Some(held) => {
-                if time < held.highest && held.backwards.is_none() {
-                    held.backwards = Some((held.highest, time));
-                }
-                held.highest = held.highest.max(time);
-            }
-            None => {
-                self.compared = Some(ComparedTimes {
-                    first: time,
-                    highest: time,
-                    backwards: None,
-                })
-            }
-        }
+        let before = self.compared.map(|held| held.highest).max(beside);
+        let held = self.compared.get_or_insert(ComparedTimes {
+            first: time,
+            highest: time,
+            backwards: None,
+        });
+        held.highest = held.highest.max(time);
+        held.backwards = held.backwards.or(before
+            .filter(|before| time < *before)
+            .map(|before| (before, time)));
     }
 }
 
@@ -687,6 +722,8 @@ pub struct DispatchClient {
     last_server_time: Mutex<Option<u64>>,
     latest_server_time: Mutex<Option<u64>>,
     call_times: Mutex<CallTimes>,
+    /// Shared with the calls made at the same time ([`Self::call_together`]).
+    together: Option<Arc<Together>>,
     own_hold: Option<u64>,
     pub(crate) own_reads: Option<Arc<own::OwnReads>>,
     /// The calls the requests give way to, for as long as whoever set them holds them.
@@ -752,6 +789,7 @@ impl DispatchClient {
             last_server_time: Mutex::new(None),
             latest_server_time: Mutex::new(None),
             call_times: Mutex::new(CallTimes::default()),
+            together: None,
             own_hold: None,
             own_reads: None,
             gives_way_to: Arc::default(),
@@ -862,6 +900,12 @@ impl DispatchClient {
             .latest
     }
 
+    /// [`Self::latest_server_time`] where the answer that brought it counts in the comparison
+    /// ([`Self::latest_compared_time`]): what the service's clock is measured from.
+    pub(crate) fn latest_stamped(&self) -> Option<u64> {
+        self.latest_compared_time().and(self.latest_server_time())
+    }
+
     /// All comparable answers of the call, even if its retry answered an excluded class
     /// or failed to return a verified answer.
     pub(crate) fn compared_times(&self) -> Option<ComparedTimes> {
@@ -869,6 +913,14 @@ impl DispatchClient {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .compared
+    }
+
+    /// The app keeps what [`Self::compared_times`] gave: each time counts once.
+    pub(crate) fn compared_times_kept(&self) {
+        self.call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .compared = None;
     }
 
     /// The generation the verified head names on the refusal of this client's latest call to
@@ -960,6 +1012,47 @@ impl DispatchClient {
             .take()
     }
 
+    /// This client's calls are made at the same time as others that share `together`. Each answer
+    /// is held against the highest service time any of them had verified when its own request went
+    /// out (Dispatch spec 10.1): those to requests under way together may come in any order.
+    pub(crate) fn call_together(&mut self, together: Arc<Together>) {
+        self.together = Some(together);
+    }
+
+    /// What this client's latest call shares with the calls made at the same time, if any were.
+    pub(crate) fn answered_together(&self) -> Option<Arc<Together>> {
+        self.call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .together
+            .clone()
+    }
+
+    /// Take over what the answer to the last call of `client` showed beside its times, which the
+    /// app kept as it came, as if this client had made the call: the app judges it next.
+    pub(crate) fn take_answer_of(&self, client: &Self) {
+        let mut answer = std::mem::take(
+            &mut *client
+                .call_times
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        );
+        (answer.latest, answer.compared) = (None, None);
+        answer.together.clone_from(&client.together);
+        self.set_latest(client.latest_server_time());
+        *self
+            .call_times
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = answer;
+        // The time its head is as of (Dispatch wire 6.7).
+        if let Some(time) = client.last_server_time() {
+            *self
+                .last_server_time
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner) = Some(time);
+        }
+    }
+
     /// A hold set only by the app for its own followed service (Dispatch spec 12.6).
     pub(crate) fn hold_own_writes(&mut self, generation: Option<u64>) {
         self.own_hold = generation;
@@ -1009,6 +1102,7 @@ impl DispatchClient {
         sent: &SentRequest,
         checked: Result<&CheckedResponse, &ClientError>,
         response: &Response,
+        beside: Option<u64>,
     ) {
         let shown = || {
             response
@@ -1069,7 +1163,10 @@ impl DispatchClient {
         self.call_times
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .observe(compared);
+            .observe(compared, beside);
+        if let (Some(together), Some(time)) = (&self.together, compared) {
+            together.highest.fetch_max(time, Ordering::SeqCst);
+        }
         self.set_latest(time);
         if let Some(time) = time {
             *self
@@ -1539,6 +1636,11 @@ impl DispatchClient {
         } else {
             None
         };
+        // What an answer to this request can't be from before.
+        let beside = self
+            .together
+            .as_ref()
+            .map(|together| together.highest.load(Ordering::SeqCst));
         let response = match self.send_response_before(signed.request, first).await {
             // The app ended this one itself, which tells nothing of the service.
             Err(error @ ClientError::Transport(TransportError::GaveWay)) => {
@@ -1627,6 +1729,7 @@ impl DispatchClient {
             &sent,
             checked.as_ref().map_err(|failure| &failure.error),
             &response,
+            beside,
         );
         checked
     }
