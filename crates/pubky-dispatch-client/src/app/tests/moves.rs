@@ -3917,6 +3917,145 @@ async fn test_loss_list_step_waiting_tries_again_after_the_clock_stepped_back() 
 }
 
 #[tokio::test]
+async fn test_loss_list_step_after_read_samples_clock_before_waits_read() {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+    use crate::app::recovery::lists::{WAIT_RETRY_MS, WAITS};
+    use crate::clock::Clock;
+    use crate::store::{AcquireOutcome, CommitOutcome, KeyValue, StoreOwner, WriteBatch};
+
+    struct CountingClock {
+        inner: Arc<TestClock>,
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Clock for CountingClock {
+        fn now_ms(&self) -> u64 {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inner.now_ms()
+        }
+    }
+
+    struct WaitsReadHookStore {
+        inner: Arc<dyn StateStore>,
+        clock: Arc<TestClock>,
+        advance_on_waits_ms: Arc<AtomicU64>,
+        fail_waits: Arc<AtomicBool>,
+    }
+
+    impl StateStore for WaitsReadHookStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            if key == WAITS.as_bytes() {
+                if self.fail_waits.load(Ordering::SeqCst) {
+                    return Err(StoreError::Unavailable);
+                }
+                let advance = self.advance_on_waits_ms.swap(0, Ordering::SeqCst);
+                if advance > 0 {
+                    self.clock.advance_ms(advance);
+                }
+            }
+            self.inner.get(ns, key)
+        }
+
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.inner.commit(batch)
+        }
+
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    let (w, router, next, mut app, room) = deny_room_short().await;
+    app.receive(None).await.unwrap();
+    let since = waits_since(&app).await.unwrap();
+    next.lock().shared.deny.remove(&room);
+    let me = app.app_id();
+    drop(app);
+
+    let deadline = since + WAIT_RETRY_MS;
+    let clock = Arc::new(TestClock::new(deadline - 1));
+    let clock_calls = Arc::new(AtomicUsize::new(0));
+    let advance_on_waits_ms = Arc::new(AtomicU64::new(0));
+    let fail_waits = Arc::new(AtomicBool::new(false));
+    let hooked_store: Arc<dyn StateStore> = Arc::new(WaitsReadHookStore {
+        inner: Arc::clone(&w.store) as Arc<dyn StateStore>,
+        clock: Arc::clone(&clock),
+        advance_on_waits_ms: Arc::clone(&advance_on_waits_ms),
+        fail_waits: Arc::clone(&fail_waits),
+    });
+
+    let mut env = router.env(&w, hooked_store);
+    env.clock = Arc::new(CountingClock {
+        inner: Arc::clone(&clock),
+        calls: Arc::clone(&clock_calls),
+    });
+    let mut app = App::load(env, w.protocol.clone(), World::config(), me)
+        .await
+        .unwrap();
+
+    // One tick before the one-hour deadline: deferred with one pre-read clock observation.
+    let uploads_before = upload_requests(&router);
+    let calls_before = clock_calls.load(Ordering::SeqCst);
+    assert!(!app.list_step_after_read().await.unwrap());
+    assert_eq!(upload_requests(&router), uploads_before);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), calls_before + 1);
+    assert!(list_upload_waits(&app).await);
+
+    // Starting one tick before the deadline while the WAITS read advances the clock across it:
+    // the pre-read sample still defers the upload.
+    advance_on_waits_ms.store(1, Ordering::SeqCst);
+    let calls_before = clock_calls.load(Ordering::SeqCst);
+    assert!(!app.list_step_after_read().await.unwrap());
+    assert_eq!(advance_on_waits_ms.load(Ordering::SeqCst), 0);
+    assert_eq!(clock.now_ms(), deadline);
+    assert_eq!(upload_requests(&router), uploads_before);
+    assert_eq!(clock_calls.load(Ordering::SeqCst), calls_before + 1);
+    assert!(list_upload_waits(&app).await);
+
+    // A failing WAITS read still observes the clock before the store read runs.
+    fail_waits.store(true, Ordering::SeqCst);
+    let calls_before = clock_calls.load(Ordering::SeqCst);
+    let err = app.list_step_after_read().await.unwrap_err();
+    assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+    assert_eq!(clock_calls.load(Ordering::SeqCst), calls_before + 1);
+
+    // At the exact one-hour deadline: the wait has expired and the upload runs.
+    fail_waits.store(false, Ordering::SeqCst);
+    assert_eq!(clock.now_ms(), deadline);
+    let ended = app.list_step_after_read().await.unwrap();
+    assert_eq!(
+        ended,
+        app.loss_record()
+            .await
+            .unwrap()
+            .is_none_or(|loss| loss.done())
+    );
+    assert!(upload_requests(&router) > uploads_before);
+    assert!(!list_upload_waits(&app).await);
+    assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
+}
+
+#[tokio::test]
 async fn test_loss_list_step_refused_for_room_at_the_hosts_call_waits_for_reads_too() {
     // The host's own call meets the deny list without room: the upload waits, so the next
     // read doesn't send it again (Dispatch wire 7.4.14 "Lists").

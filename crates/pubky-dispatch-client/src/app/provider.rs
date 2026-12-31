@@ -32,7 +32,8 @@
 //!   gone. The app keeps that, stops and reports it; an erased account seen alive again
 //!   comes back.
 
-use pubky_dispatch_core::admission::PeerReason;
+mod transitions;
+
 use pubky_dispatch_core::claims::ClaimType;
 use pubky_dispatch_core::enc::{b64, pubky_key, serde_b64, serde_b64_vec};
 use pubky_dispatch_core::http::ErrorCode;
@@ -52,6 +53,10 @@ use super::{App, OpBatch, push};
 use crate::client::answers::{FeedQuery, OwnEntry, RecoveryUpload};
 use crate::client::{Batch, Credentials, DispatchClient};
 use crate::error::{ClientError, StoreError};
+use transitions::{
+    FreezeAction, KeptBatchDecision, KeptBatchInputs, ListDiffInputs, PendingEffectAction,
+    PushOnGone,
+};
 
 /// The keys of this part's records (`STATE.md`, "Moves, recovery and push").
 pub(crate) mod keys {
@@ -832,26 +837,13 @@ impl App {
     /// document's generation, the only one it counts at, since the service key is the same for
     /// every generation.
     pub(super) fn read_not_current(&self, doc: &IdentityDoc, headed: bool) -> NotCurrent {
-        let me = self.state.meta.app_id;
-        if self.identity_elsewhere(doc) {
-            NotCurrent::Elsewhere
-        } else if Self::own_unlisted_in(doc, &me) {
-            NotCurrent::Out
-        } else if doc.listed_cert(&me) != Some(self.state.cert.hash()) {
-            NotCurrent::Renewed
-        } else if headed {
-            NotCurrent::Out
-        } else {
-            NotCurrent::Unexplained
-        }
+        transitions::classify_not_current(doc, self.state.cert.hash(), &self.state.meta, headed)
     }
 
     /// Whether `doc`, the newest own `identity.json`, names a later generation, or another
     /// service, than the app follows.
     fn identity_elsewhere(&self, doc: &IdentityDoc) -> bool {
-        let meta = &self.state.meta;
-        doc.generation() > meta.generation
-            || doc.inbox() != &Inbox::new(&meta.origin, meta.service_key)
+        transitions::identity_elsewhere(doc, &self.state.meta)
     }
 
     pub(super) fn stopped_report(&self) -> ReceiveReport {
@@ -1091,34 +1083,18 @@ impl App {
     /// read it (Dispatch wire 3.6): kept, so the move is followed. A freeze the app followed
     /// already is ignored; one that skips a generation is refused.
     pub(crate) async fn note_freeze(&mut self, freeze: &Freeze) -> Result<(), AppError> {
-        let generation = self.state.meta.generation;
-        if freeze.body().identity != self.state.meta.identity {
-            return Err(AppError::InvalidData(
-                "Dispatch wire 3.6: a freeze of another identity".into(),
-            ));
-        }
-        let next = freeze.body().next_generation;
-        if next <= generation {
+        if !transitions::check_freeze_eligibility(
+            freeze,
+            &self.state.meta.identity,
+            self.state.meta.generation,
+        )? {
             return Ok(());
         }
-        if generation.checked_add(1) != Some(next) {
-            return Err(AppError::InvalidData(
-                "Dispatch wire 3.6: a freeze whose next_generation isn't the followed one plus one"
-                    .into(),
-            ));
-        }
         let held = self.reader().get::<MoveRecord>(keys::MOVE).await?;
-        if let Some(held) = &held {
-            let same = held.freeze.as_ref() == Some(freeze.signed());
-            if same || held.step >= MoveStep::Switched {
-                return Ok(());
-            }
-        }
-        let mv = MoveRecord {
-            freeze: Some(freeze.signed().clone()),
-            from_generation: generation,
-            step: MoveStep::Seen,
-            batch: Vec::new(),
+        let mv = match transitions::accept_freeze(freeze, self.state.meta.generation, held.as_ref())
+        {
+            FreezeAction::Ignore => return Ok(()),
+            FreezeAction::Accept(mv) => mv,
         };
         let mut tx = self.tx()?;
         tx.put(keys::MOVE, &mv)?;
@@ -1192,13 +1168,7 @@ impl App {
     /// The generation a move goes to: the freeze's next one, or the one after the
     /// generation followed for a move the app never saw frozen.
     fn move_target(&self, mv: &MoveRecord, freeze: Option<&Freeze>) -> u64 {
-        if mv.step >= MoveStep::Switched {
-            return self.state.meta.generation;
-        }
-        freeze.map_or_else(
-            || self.state.meta.generation.saturating_add(1),
-            |f| f.body().next_generation,
-        )
+        transitions::move_target(mv, freeze, self.state.meta.generation)
     }
 
     /// Whether the newest own `identity.json` supersedes the move: it records a loss of
@@ -1206,20 +1176,9 @@ impl App {
     /// generation, or names a later generation than the move goes to. A move the app never
     /// saw frozen follows whatever generation the newest document names.
     fn move_superseded(&self, mv: &MoveRecord, freeze: Option<&Freeze>) -> bool {
-        let doc = &self.state.own_doc;
-        if mv.step >= MoveStep::Switched {
-            return self.provider_superseded();
-        }
-        let lost = doc
-            .body()
-            .recovery_from
-            .is_some_and(|lost| lost >= mv.from_generation);
-        let Some(freeze) = freeze else {
-            return lost;
-        };
-        let next = freeze.body().next_generation;
-        let generation = doc.generation();
-        generation > next || (generation == next && (lost || doc.inbox() != freeze.next()))
+        transitions::move_superseded(mv, freeze, &self.state.own_doc, || {
+            self.provider_superseded()
+        })
     }
 
     /// The steps a move still owes at the service the app stopped at aren't made: the app
@@ -1653,67 +1612,65 @@ impl App {
         lists: &super::list_settlement::OldListWrites,
     ) -> Result<Vec<AppEvent>, AppError> {
         let mut events = Vec::new();
-        let resend_first = carry == Carry::ResendFirst;
         let window_now = self.kept_window_now();
-        let answer_decides = |kept_ms: Option<u64>| answer_decides(window_now, kept_ms);
         // Known-applied effects were completed before this lifecycle transaction began.
         // An unknown effect keeps the existing resend/loss behavior (Dispatch spec 12.5, 12.6).
         if let Some(pending) = self.state.pending_effect.clone()
-            && !resend_first
+            && let PendingEffectAction::Drop { report_attempts } =
+                transitions::decide_pending_effect(carry)
         {
             tx.delete(key::PENDING_EFFECT)?;
             self.state.pending_effect = None;
-            if carry == Carry::AfterLoss {
+            if report_attempts {
                 let to = self.owners_of_kind(&pending.kind);
                 self.attempts_dropped(&Batch::from_body(pending.body.clone())?, to, tx)?;
             }
         }
         for (id, pending) in self.kept_batches().await? {
             let kept = Batch::from_body(pending.body.clone())?;
-            // The chain holds the batch ID its bytes carry, which signing it again changed;
-            // it stays kept under the ID it was first kept under (`kept.rs`).
-            if kept
+            let applied_by_old_service = kept
                 .id()
-                .is_some_and(|wire| self.applied_by_old_service(&wire))
-            {
-                self.settle_kept_batch(&id, &pending, lists, tx).await?;
-                events.push(AppEvent::KeptBatchApplied { batch_id: id });
-                continue;
-            }
-            // A batch never sent has no answer to wait for: it is signed again for the new
-            // generation, and sent as a first send, its old bytes never resent.
-            let never_sent = pending.kept_ms.is_none();
-            // A displaced record replacement only needs its original answer. A lost
-            // provider's missing proof cannot establish that it refused the write.
-            if (resend_first || pending.record_deletion.is_some()) && !never_sent {
-                if pending.record_deletion.is_some() && carry == Carry::AfterLoss
-                    || !answer_decides(pending.kept_ms)
-                {
+                .is_some_and(|wire| self.applied_by_old_service(&wire));
+            let mut decoded_ops = None;
+            let decision = transitions::decide_kept_batch(
+                KeptBatchInputs {
+                    carry,
+                    applied_by_old_service,
+                    never_sent: pending.kept_ms.is_none(),
+                    has_record_deletion: pending.record_deletion.is_some(),
+                },
+                || answer_decides(window_now, pending.kept_ms),
+                || {
+                    let ops = ops_of(&kept);
+                    let drop_after_loss = ops.iter().any(|(_, kind)| {
+                        matches!(kind, OpKind::Claim(claim) if claim.kind == ClaimType::Attempt)
+                            || matches!(kind, OpKind::RecordPut(put)
+                                if self.is_history_record(&put.key, &put.policy))
+                    });
+                    decoded_ops = Some(ops);
+                    drop_after_loss
+                },
+            );
+            match decision {
+                KeptBatchDecision::SettleApplied => {
+                    self.settle_kept_batch(&id, &pending, lists, tx).await?;
+                    events.push(AppEvent::KeptBatchApplied { batch_id: id });
+                }
+                KeptBatchDecision::KeepAsIs => {}
+                KeptBatchDecision::Drop => {
                     self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
                 }
-                continue;
+                KeptBatchDecision::ReSign => {
+                    let ops = decoded_ops.unwrap_or_else(|| ops_of(&kept));
+                    let signed = self.sign_ops(ops, None)?;
+                    let (renewed, wire_batch_id) = pending.signed_again(&signed)?;
+                    super::batch::put_kept(tx, &id, &renewed)?;
+                    events.push(AppEvent::KeptBatchSignedAgain {
+                        batch_id: id,
+                        wire_batch_id,
+                    });
+                }
             }
-            let ops = ops_of(&kept);
-            let attempts = ops.iter().any(|(_, kind)| {
-                matches!(kind, OpKind::Claim(claim) if claim.kind == ClaimType::Attempt)
-            });
-            // The root a history record would name knows nothing of those the lost service alone
-            // knew of (Dispatch spec 10.4 "After a provider loss").
-            let names_history = ops.iter().any(|(_, kind)| {
-                matches!(kind, OpKind::RecordPut(put)
-                    if self.is_history_record(&put.key, &put.policy))
-            });
-            if carry == Carry::AfterLoss && (attempts || names_history) {
-                self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
-                continue;
-            }
-            let signed = self.sign_ops(ops, None)?;
-            let (renewed, wire_batch_id) = pending.signed_again(&signed)?;
-            super::batch::put_kept(tx, &id, &renewed)?;
-            events.push(AppEvent::KeptBatchSignedAgain {
-                batch_id: id,
-                wire_batch_id,
-            });
         }
         Ok(events)
     }
@@ -2070,70 +2027,41 @@ impl App {
             Err(error) => return Err(error),
         };
         let copy = self.lists_copy().await?;
-        let mut ops = Vec::new();
-        let mut added = 0u64;
-        let mut unverified = 0u64;
+        let mut restored_kept = std::collections::BTreeSet::<[u8; 32]>::new();
+        let mut owed_contributed_kept = std::collections::BTreeSet::<[u8; 32]>::new();
         if manage {
-            // Deny entries go first: the batches stop at the first refusal, so a kept peer
-            // the copy also denies never lands before its deny entry (Dispatch spec 12.5 step 4).
-            for pubky in copy
-                .deny
-                .iter()
-                .filter(|p| add_back && !held.deny.contains(p))
-            {
-                ops.push(OpKind::DenyPut { pubky: *pubky });
-                added = added.saturating_add(1);
-            }
-            let mut kept: std::collections::BTreeSet<_> = held.kept_peers().collect();
             // A kept peer a restore brought back that nothing verified since may be one the
             // user removed after the backup: the move doesn't keep it again (Dispatch spec 12.4).
-            let mut restored = std::collections::BTreeSet::<[u8; 32]>::new();
             for (id, value) in self.reader().scan_raw("lc/kept/").await? {
                 if super::admission::observations::kept_row_restored(&value) {
-                    restored.insert(pubky_key(&id).map_err(|_| corrupt())?);
+                    restored_kept.insert(pubky_key(&id).map_err(|_| corrupt())?);
                 }
-            }
-            for pubky in &copy.kept {
-                if kept.remove(pubky) || restored.contains(pubky) || !add_back {
-                    continue;
-                }
-                ops.push(OpKind::AllowPut {
-                    pubky: *pubky,
-                    reason: PeerReason::Kept,
-                });
-                added = added.saturating_add(1);
             }
             // Those the loss's own owed upload carries are the app's, not unfamiliar.
             if !add_back {
-                for pubky in self.owed_contributed_kept().await? {
-                    kept.remove(&pubky);
-                }
-            }
-            unverified = u64::try_from(kept.len()).unwrap_or(u64::MAX);
-        }
-        let mut withdrawn = 0u64;
-        if codes {
-            let me = self.state.meta.app_id;
-            for code in &held.invite_codes {
-                let planted = code.written_by == me && !copy.codes.contains(&code.code_hash);
-                let stale = self.state.own_doc.listed_cert(&code.written_by).is_none();
-                if planted || stale {
-                    ops.push(OpKind::InviteCodeDelete {
-                        code_hash: code.code_hash,
-                    });
-                    withdrawn = withdrawn.saturating_add(1);
-                }
+                owed_contributed_kept = self.owed_contributed_kept().await?;
             }
         }
-        if ops.is_empty() && unverified == 0 {
+        let diff = transitions::plan_list_diff(ListDiffInputs {
+            manage,
+            add_back,
+            codes,
+            app_id: self.state.meta.app_id,
+            own_doc: &self.state.own_doc,
+            held: &held,
+            copy: &copy,
+            restored_kept: &restored_kept,
+            owed_contributed_kept: &owed_contributed_kept,
+        });
+        if diff.is_empty() {
             return Ok(());
         }
         self.events.push(AppEvent::ListsDiffer {
-            added,
-            unverified_kept_peers: unverified,
-            withdrawn_codes: withdrawn,
+            added: diff.added,
+            unverified_kept_peers: diff.unverified_kept_peers,
+            withdrawn_codes: diff.withdrawn_codes,
         });
-        self.submit_ops(ops).await
+        self.submit_ops(diff.ops).await
     }
 
     /// Send `ops` in batches of at most eight, each signed once and kept before it is
@@ -2275,17 +2203,10 @@ impl App {
         }
         let held = self.push_record().await?;
         let had_push = held.is_some();
-        match (reason, held) {
-            (GoneReason::Erased, Some(mut record)) => {
-                record.push_key = None;
-                record.handle = None;
-                record.set = false;
-                record.handles = 0;
-                record.replacing = None;
-                tx.put(push::KEY, &record)?;
-            }
-            (GoneReason::Erased, None) => {}
-            (GoneReason::NotCurrent, _) => {
+        match transitions::push_on_gone(reason, held) {
+            PushOnGone::ClearSession(record) => tx.put(push::KEY, &record)?,
+            PushOnGone::KeepUnchanged => {}
+            PushOnGone::DeleteAll => {
                 tx.delete(push::KEY)?;
                 tx.delete(push::DEVICES_KEY)?;
             }
@@ -2314,12 +2235,7 @@ impl App {
         };
         let me = self.state.meta.app_id;
         // A copy older than the one held shows nothing new: the account stays gone.
-        let held = &self.state.own_doc;
-        if doc.version() < held.version()
-            || doc.generation() < held.generation()
-            || doc.listed_cert(&me).is_none()
-            || doc.lists_removed(&me)
-        {
+        if !transitions::can_revive_erased(&self.state.own_doc, &doc, &me) {
             return Ok(false);
         }
         let gone_duties: Vec<u64> = self
@@ -2413,33 +2329,14 @@ impl App {
     /// least [`ERASURE_WAIT_MS`] (Dispatch spec 12.7). A try sooner after the last one counted
     /// adds nothing; a clock gone back starts the wait over.
     async fn erasure_held(&mut self) -> Result<bool, AppError> {
-        let now = self.now();
-        let first = ErasingRecord {
-            since_ms: now,
-            last_ms: now,
-            tries: 1,
-        };
-        let record = match self.state.erasing {
-            Some(seen) if now >= seen.last_ms && now >= seen.since_ms => {
-                if now.saturating_sub(seen.last_ms) >= ERASURE_TRY_SPACING_MS {
-                    ErasingRecord {
-                        last_ms: now,
-                        tries: seen.tries.saturating_add(1),
-                        ..seen
-                    }
-                } else {
-                    seen
-                }
-            }
-            _ => first,
-        };
-        if self.state.erasing != Some(record) {
+        let step = transitions::erasure_step(self.state.erasing, self.now());
+        if self.state.erasing != Some(step.record) {
             let mut tx = self.tx()?;
-            tx.put(keys::ERASING, &record)?;
+            tx.put(keys::ERASING, &step.record)?;
             self.commit(tx).await?;
-            self.state.erasing = Some(record);
+            self.state.erasing = Some(step.record);
         }
-        Ok(record.tries >= ERASURE_TRIES && now.saturating_sub(record.since_ms) >= ERASURE_WAIT_MS)
+        Ok(step.reached_threshold)
     }
 
     /// A try that met something other than an erased account, an answer verified with the
