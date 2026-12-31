@@ -91,30 +91,30 @@ impl ProxyConfig {
 
     /// The client's address: the connection's `peer`, or, when the peer is a trusted proxy,
     /// the address in the proxies' header nearest the service that isn't a trusted proxy.
-    /// A header that doesn't parse leaves the peer as the client, so a proxy that sends
-    /// garbage is limited as one client rather than believed.
+    /// Parsing splits raw header bytes right-to-left from the proxy-appended end so
+    /// client-prepended garbage (including non-UTF-8 obs-text bytes) cannot fall back to the
+    /// proxy's address; a malformed hop to the left of verified trusted hops returns the
+    /// furthest verified hop rather than `peer`.
     pub fn client_ip(&self, peer: IpAddr, headers: &HeaderMap) -> IpAddr {
         if !self.trusts(peer) {
             return peer;
         }
-        let mut hops = Vec::new();
-        for value in headers.get_all(self.header.as_str()) {
-            let Ok(text) = value.to_str() else {
-                return peer;
-            };
-            for hop in text.split(',') {
-                match hop.trim().parse::<IpAddr>() {
-                    Ok(ip) => hops.push(ip),
-                    Err(_) => return peer,
+        let mut candidate = None;
+        for value in headers.get_all(self.header.as_str()).iter().rev() {
+            for hop in value.as_bytes().rsplit(|&byte| byte == b',') {
+                let Ok(text) = std::str::from_utf8(hop.trim_ascii()) else {
+                    return candidate.unwrap_or(peer);
+                };
+                let Ok(ip) = text.parse::<IpAddr>() else {
+                    return candidate.unwrap_or(peer);
+                };
+                if !self.trusts(ip) {
+                    return ip;
                 }
+                candidate = Some(ip);
             }
         }
-        hops.iter()
-            .rev()
-            .find(|ip| !self.trusts(**ip))
-            .or(hops.first())
-            .copied()
-            .unwrap_or(peer)
+        candidate.unwrap_or(peer)
     }
 }
 
@@ -217,10 +217,38 @@ mod tests {
             config.client_ip(ip("10.1.2.3"), &headers(&["203.0.113.5, not-an-ip"])),
             ip("10.1.2.3")
         );
+        assert_eq!(
+            config.client_ip(ip("10.1.2.3"), &headers(&["203.0.113.5, "])),
+            ip("10.1.2.3")
+        );
         // Every hop a trusted proxy: the first one is the client.
         assert_eq!(
             config.client_ip(ip("10.1.2.3"), &headers(&["10.0.0.1, 10.0.0.2"])),
             ip("10.0.0.1")
+        );
+        // Malformed client-prepended text before the proxy-appended IP cannot poison `peer`.
+        assert_eq!(
+            config.client_ip(ip("10.1.2.3"), &headers(&["not-an-ip, 203.0.113.5"])),
+            ip("203.0.113.5")
+        );
+        assert_eq!(
+            config.client_ip(ip("10.1.2.3"), &headers(&["junk, 203.0.113.5", "10.9.9.9"])),
+            ip("203.0.113.5")
+        );
+        // A malformed hop left of verified trusted hops keeps the furthest verified hop.
+        assert_eq!(
+            config.client_ip(ip("10.1.2.3"), &headers(&["not-an-ip, 10.0.0.2"])),
+            ip("10.0.0.2")
+        );
+        // Non-UTF-8 obs-text bytes prepended by a client cannot force fallback to `peer`.
+        let mut obs_headers = HeaderMap::new();
+        obs_headers.append(
+            "x-forwarded-for",
+            HeaderValue::from_bytes(b"\xff, 203.0.113.5").expect("obs-text header"),
+        );
+        assert_eq!(
+            config.client_ip(ip("10.1.2.3"), &obs_headers),
+            ip("203.0.113.5")
         );
     }
 }

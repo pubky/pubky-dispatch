@@ -11,7 +11,15 @@ pub mod error;
 pub mod route;
 pub mod source;
 
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Instant};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use futures_util::StreamExt;
 
 use axum::{
     Router,
@@ -262,6 +270,60 @@ pub fn router(handler: Arc<dyn Handler>, proxy: ProxyConfig) -> Router {
     })
 }
 
+/// Maximum idle time allowed between HTTP request body chunks before aborting the read.
+const BODY_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum total time allowed to read an HTTP request body (matches the 5-minute
+/// `Dispatch-Timestamp` window).
+const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+enum BodyReadError {
+    TooLarge,
+    Timeout,
+    Stream,
+}
+
+async fn read_body_bounded(
+    body: Body,
+    limit: usize,
+    chunk_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<Bytes, BodyReadError> {
+    let mut stream = body.into_data_stream();
+    let read = async {
+        let mut first: Option<Bytes> = None;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let next = tokio::time::timeout(chunk_timeout, stream.next())
+                .await
+                .map_err(|_| BodyReadError::Timeout)?;
+            let Some(chunk) = next else {
+                break;
+            };
+            let chunk = chunk.map_err(|_| BodyReadError::Stream)?;
+            if chunk.is_empty() {
+                continue;
+            }
+            let current = first.as_ref().map_or(buf.len(), Bytes::len);
+            if current.saturating_add(chunk.len()) > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            if buf.is_empty() && first.is_none() {
+                first = Some(chunk);
+            } else {
+                if let Some(prev) = first.take() {
+                    buf.extend_from_slice(&prev);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+        }
+        Ok(first.unwrap_or_else(|| Bytes::from(buf)))
+    };
+    tokio::time::timeout(total_timeout, read)
+        .await
+        .map_err(|_| BodyReadError::Timeout)?
+}
+
 async fn dispatch(
     State(shared): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -296,8 +358,8 @@ async fn dispatch(
             .await
     } else {
         let limit = usize::try_from(cap).unwrap_or(usize::MAX);
-        match axum::body::to_bytes(body, limit).await {
-            Err(_) => {
+        match read_body_bounded(body, limit, BODY_CHUNK_TIMEOUT, BODY_TOTAL_TIMEOUT).await {
+            Err(BodyReadError::TooLarge) => {
                 shared
                     .handler
                     .refuse(Refusal::TooLarge {
@@ -308,6 +370,28 @@ async fn dispatch(
                         cap,
                     })
                     .await
+            }
+            Err(BodyReadError::Timeout) => {
+                let status = StatusCode::REQUEST_TIMEOUT;
+                record_http_metrics(call, status, started, "request body timed out");
+                return aborted_body_response(
+                    status,
+                    std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        "request body read timed out",
+                    ),
+                );
+            }
+            Err(BodyReadError::Stream) => {
+                let status = StatusCode::BAD_REQUEST;
+                record_http_metrics(call, status, started, "request body stream failed");
+                return aborted_body_response(
+                    status,
+                    std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "request body stream failed",
+                    ),
+                );
             }
             Ok(body) => match routed {
                 None => {
@@ -340,6 +424,11 @@ async fn dispatch(
     };
 
     let status = StatusCode::from_u16(answer.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    record_http_metrics(call, status, started, "request");
+    to_response(status, answer)
+}
+
+fn record_http_metrics(call: &'static str, status: StatusCode, started: Instant, message: &str) {
     metrics::counter!(
         "pubky_dispatch_http_requests_total",
         "call" => call,
@@ -348,8 +437,20 @@ async fn dispatch(
     .increment(1);
     metrics::histogram!("pubky_dispatch_http_request_seconds", "call" => call)
         .record(started.elapsed().as_secs_f64());
-    tracing::debug!(call, status = status.as_u16(), "request");
-    to_response(status, answer)
+    tracing::debug!(call, status = status.as_u16(), "{message}");
+}
+
+/// End an incomplete or timed-out request body read as a transport failure rather than
+/// sending a complete unsigned HTTP error response that Dispatch clients would reject as a
+/// service signature mismatch (Dispatch wire 7.1).
+fn aborted_body_response(status: StatusCode, error: std::io::Error) -> Response {
+    let stream = futures_util::stream::once(async move { Err::<Bytes, std::io::Error>(error) });
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = status;
+    response
+        .headers_mut()
+        .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    response
 }
 
 fn to_response(status: StatusCode, answer: DispatchResponse) -> Response {
@@ -717,5 +818,152 @@ mod tests {
             ..ServerConfig::default()
         };
         assert_eq!(config.validate().expect_err("header").name, "proxy.header");
+    }
+
+    #[tokio::test]
+    async fn test_http_stream_error_aborts_response_as_transport_failure() {
+        let recorder = Arc::new(Recorder::default());
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"part")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection reset",
+            )),
+        ];
+        let request = Request::post("/v1/abc/inbox")
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .expect("request");
+        let response = app(recorder.clone(), ProxyConfig::default(), [127, 0, 0, 1])
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(
+            response.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+        assert!(
+            to_bytes(response.into_body(), usize::MAX).await.is_err(),
+            "incomplete request body must abort as a transport error rather than an unsigned response"
+        );
+        assert!(recorder.handled.lock().is_empty());
+        assert!(recorder.refused.lock().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_read_body_bounded_enforces_chunk_and_total_timeouts_and_reassembles() {
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ];
+        let got = read_body_bounded(
+            Body::from_stream(futures_util::stream::iter(chunks)),
+            16,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(got, Ok(ref bytes) if bytes.as_ref() == b"hello world"));
+
+        let started = tokio::time::Instant::now();
+        let stalled = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let timed_out = read_body_bounded(
+            Body::from_stream(stalled),
+            16,
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(matches!(timed_out, Err(BodyReadError::Timeout)));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(30),
+            "idle chunk deadline must fire before total deadline"
+        );
+
+        let started = tokio::time::Instant::now();
+        let slow = futures_util::stream::unfold(0u8, |n| async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Some((Ok::<_, std::io::Error>(Bytes::from_static(b"a")), n + 1))
+        });
+        let total_timed_out = read_body_bounded(
+            Body::from_stream(slow),
+            1024,
+            Duration::from_secs(30),
+            Duration::from_secs(25),
+        )
+        .await;
+        assert!(matches!(total_timed_out, Err(BodyReadError::Timeout)));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(25),
+            "total body deadline must fire across trickling chunks"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_http_router_body_timeout_aborts_as_transport_failure() {
+        let recorder = Arc::new(Recorder::default());
+        let stalled = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let request = Request::post("/v1/abc/inbox")
+            .body(Body::from_stream(stalled))
+            .expect("request");
+        let started = tokio::time::Instant::now();
+        let response = app(recorder.clone(), ProxyConfig::default(), [127, 0, 0, 1])
+            .oneshot(request)
+            .await
+            .expect("response");
+        assert_eq!(started.elapsed(), BODY_CHUNK_TIMEOUT);
+        assert_eq!(
+            response.headers().get(header::CONNECTION),
+            Some(&HeaderValue::from_static("close"))
+        );
+        assert!(
+            to_bytes(response.into_body(), usize::MAX).await.is_err(),
+            "timed-out request body must abort as a transport error rather than an unsigned response"
+        );
+        assert!(recorder.handled.lock().is_empty());
+        assert!(recorder.refused.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_http_serve_aborted_body_fails_reqwest_body_read_as_transport_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let router = Router::new().fallback(|| async {
+            aborted_body_response(
+                StatusCode::REQUEST_TIMEOUT,
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "request body read timed out"),
+            )
+        });
+        let server = tokio::spawn(async move {
+            let _ = serve(listener, router, async {
+                let _ = stop_rx.await;
+            })
+            .await;
+        });
+        let client = reqwest::Client::new();
+        let outcome = match timeout(
+            Duration::from_secs(5),
+            client.post(format!("http://{addr}/v1/abc/inbox")).send(),
+        )
+        .await
+        .expect("send within bound")
+        {
+            Ok(response) => timeout(Duration::from_secs(5), response.bytes())
+                .await
+                .expect("body error within bound"),
+            Err(err) => Err(err),
+        };
+        let err = outcome.expect_err(
+            "aborted body read must fail client request/body read as a transport error",
+        );
+        assert!(
+            err.is_request() || err.is_body() || err.is_decode(),
+            "expected transport or body read error, got {err:?}"
+        );
+        let _ = stop_tx.send(());
+        let _ = timeout(Duration::from_secs(5), server).await;
     }
 }
