@@ -2755,3 +2755,632 @@ async fn test_detached_feed_wait_health_commit_during_open_page_keeps_distinct_d
     let unacked = reopened.unacknowledged_events().await.unwrap();
     assert_interleaved_page_duties(&report.events, &unacked, false);
 }
+
+/// Test store wrapper that, once armed, commits the first batch writing `trigger_key`, then
+/// stops the store as a process crash immediately after that commit succeeds.
+struct StopAfterPutKeyStore {
+    inner: Arc<dyn StateStore>,
+    trigger_key: Vec<u8>,
+    armed: std::sync::atomic::AtomicBool,
+    stopped: std::sync::atomic::AtomicBool,
+}
+
+impl StopAfterPutKeyStore {
+    fn new(inner: Arc<dyn StateStore>, trigger_key: impl Into<Vec<u8>>) -> Self {
+        Self {
+            inner,
+            trigger_key: trigger_key.into(),
+            armed: std::sync::atomic::AtomicBool::new(false),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn arm(&self) {
+        self.armed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    fn triggered(&self) -> bool {
+        self.stopped.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn batch_puts_trigger(&self, batch: &crate::store::WriteBatch) -> bool {
+        self.armed.load(std::sync::atomic::Ordering::SeqCst)
+            && batch.writes().iter().any(|write| {
+                matches!(write, crate::store::Write::Put { key, .. } if key.as_slice() == self.trigger_key.as_slice())
+            })
+    }
+}
+
+impl StateStore for StopAfterPutKeyStore {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        if self.triggered() {
+            return Err(StoreError::Unavailable);
+        }
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<crate::store::KeyValue>, StoreError> {
+        if self.triggered() {
+            return Err(StoreError::Unavailable);
+        }
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: crate::store::WriteBatch) -> Result<(), StoreError> {
+        if self.triggered() {
+            return Err(StoreError::Unavailable);
+        }
+        let stop = self.batch_puts_trigger(&batch);
+        self.inner.commit(batch)?;
+        if stop {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+    ) -> Result<crate::store::AcquireOutcome, StoreError> {
+        if self.triggered() {
+            return Err(StoreError::Unavailable);
+        }
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+        batch: crate::store::WriteBatch,
+    ) -> Result<crate::store::CommitOutcome, StoreError> {
+        if self.triggered() {
+            return Err(StoreError::Unavailable);
+        }
+        let stop = self.batch_puts_trigger(&batch);
+        let outcome = self.inner.commit_if(ns, owner, batch)?;
+        if stop {
+            self.stopped
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Ok(outcome)
+    }
+}
+
+/// Test store wrapper that records whether `note_key` was already durable in `inner` when
+/// `reopen_unreadable` scans `rec/` while `REOPEN_DUE` is present, then fails that scan once
+/// so `reopen_if_due` enters its `ready_local` error branch.
+struct ObserveReopenScanStore {
+    inner: Arc<dyn StateStore>,
+    ns: String,
+    note_key: Vec<u8>,
+    saw_reopen_scan: std::sync::atomic::AtomicBool,
+    note_durable_at_scan: std::sync::atomic::AtomicBool,
+}
+
+impl ObserveReopenScanStore {
+    fn new(inner: Arc<dyn StateStore>, ns: String, note_key: Vec<u8>) -> Self {
+        Self {
+            inner,
+            ns,
+            note_key,
+            saw_reopen_scan: std::sync::atomic::AtomicBool::new(false),
+            note_durable_at_scan: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn saw_reopen_scan(&self) -> bool {
+        self.saw_reopen_scan
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn note_durable_at_scan(&self) -> bool {
+        self.note_durable_at_scan
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl StateStore for ObserveReopenScanStore {
+    fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.inner.get(ns, key)
+    }
+
+    fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<crate::store::KeyValue>, StoreError> {
+        if ns == self.ns
+            && prefix == b"rec/"
+            && self
+                .inner
+                .get(ns, crate::app::records::REOPEN_DUE.as_bytes())?
+                .is_some()
+            && !self
+                .saw_reopen_scan
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            let durable = self.inner.get(ns, &self.note_key)?.is_some();
+            self.note_durable_at_scan
+                .store(durable, std::sync::atomic::Ordering::SeqCst);
+            return Err(StoreError::Unavailable);
+        }
+        self.inner.scan(ns, prefix, after, limit)
+    }
+
+    fn commit(&self, batch: crate::store::WriteBatch) -> Result<(), StoreError> {
+        self.inner.commit(batch)
+    }
+
+    fn acquire(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+    ) -> Result<crate::store::AcquireOutcome, StoreError> {
+        self.inner.acquire(ns, owner)
+    }
+
+    fn commit_if(
+        &self,
+        ns: &str,
+        owner: crate::store::StoreOwner,
+        batch: crate::store::WriteBatch,
+    ) -> Result<crate::store::CommitOutcome, StoreError> {
+        self.inner.commit_if(ns, owner, batch)
+    }
+}
+
+async fn setup_mid_page_renewal_scenario(
+    label: &str,
+    page_size: Option<u32>,
+    trigger_key_for: impl FnOnce(&World) -> Vec<u8>,
+) -> (
+    World,
+    Arc<ParkingProtocol>,
+    Arc<StopAfterPutKeyStore>,
+    App,
+    AppCert,
+    String,
+    String,
+) {
+    use pubky_dispatch_core::ident::Policy;
+
+    let w = World::new();
+    let collection_name = format!("sample.midpage_renewal_{label}");
+    let collection =
+        crate::app::Collection::new(&collection_name, Policy::new("sample-a", &["sample-a"]));
+
+    // Join `writer` before `reader` so `reader` knows `writer` is listed yet has no cached
+    // certificate for it, forcing `reads_directory` -> `refresh_own_apps` mid-page.
+    let writer_proto = Arc::new(SampleProtocol::default());
+    writer_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let writer_keys = app_keys(&format!("writer-mpr-{label}"));
+    let writer_req = w.approve(&writer_keys, &["sample-a"]);
+    let writer_store = Arc::new(crate::store::MemoryStore::new());
+    let mut writer = App::join(
+        w.env_on(writer_store),
+        writer_proto,
+        World::config(),
+        writer_req,
+    )
+    .await
+    .unwrap();
+
+    let stop_store = Arc::new(StopAfterPutKeyStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        trigger_key_for(&w),
+    ));
+    let protocol = ParkingProtocol::new(Mode::Local);
+    protocol
+        .sample
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let mut config = World::config();
+    if let Some(size) = page_size {
+        config.page_size = size;
+    }
+    let reader_req = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let mut reader = App::join(
+        w.env_on(Arc::clone(&stop_store) as Arc<dyn StateStore>),
+        protocol.clone(),
+        config,
+        reader_req,
+    )
+    .await
+    .unwrap();
+    reader.receive_known(None).await.unwrap();
+    let me = reader.app_id();
+    let old = reader.cert().clone();
+
+    // Stage a pending renewal `cert.put` on an earlier page so `reader.state.renewal` is set
+    // while `reader` stays live (`base_read == true`, so the next read enters the feed page).
+    let renewed = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms() + 1000,
+        &["sample-a"],
+    );
+    w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: me,
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    let report = reader.receive_known(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(e, AppEvent::RenewalSeen)));
+    assert_eq!(reader.cert().hash(), old.hash());
+
+    // Next feed page:
+    // Item 1: local-only entry whose writes stay uncommitted in `read.tx` while cursor advances.
+    // Item 2: record write by uncached `writer`, triggering `/directory` -> `take_own_copy`.
+    // Item 3: newer `identity.json` listing `renewed` (already served by `/directory` at Item 2).
+    let note_text = format!("local-entry-{label}");
+    let (_, msg) = w.note(me, &note_text);
+    let target = crate::app::RecordTarget::new(collection, b"mpr-item-1");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    w.clock.advance_ms(1);
+    w.next_doc(|body| {
+        body.apps.retain(|a| a.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: renewed.hash(),
+        });
+        body.renewed
+            .push(pubky_dispatch_core::records::RenewedCert {
+                app_id: me,
+                cert: old.hash(),
+                until: None,
+            });
+    });
+
+    stop_store.arm();
+    (
+        w, protocol, stop_store, reader, renewed, msg.msg_id, note_text,
+    )
+}
+
+#[tokio::test]
+async fn test_mid_page_renewal_stop_after_identity_copy_preserves_earlier_local_entry() {
+    let (w, protocol, stop_store, mut reader, renewed, msg_id, note_text) =
+        setup_mid_page_renewal_scenario("copy", None, |w| {
+            crate::app::state::key::ident_doc(&w.alice.public()).into_bytes()
+        })
+        .await;
+    let me = reader.app_id();
+    let err = reader.receive_known(None).await.unwrap_err();
+    assert!(
+        matches!(err, AppError::Store(StoreError::Unavailable)),
+        "expected simulated stop after own_doc commit: {err:?}"
+    );
+    assert!(
+        stop_store.triggered(),
+        "mid-page writer lookup must have committed the refreshed own_doc"
+    );
+
+    let mut reopened = App::load(w.env_on(w.store.clone()), protocol, World::config(), me)
+        .await
+        .unwrap();
+    reopened.receive_known(None).await.unwrap();
+    let stored = reopened
+        .protocol_get("sample", format!("notes/{msg_id}").as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(
+        stored,
+        Some(note_text.into_bytes()),
+        "earlier local-only entry must not be lost after mid-page own_doc commit stop"
+    );
+    assert_eq!(reopened.cert().hash(), renewed.hash());
+}
+
+#[tokio::test]
+async fn test_mid_page_renewal_stop_after_record_delivery_preserves_earlier_local_entry() {
+    // Cover both same-page `ItemType::Identity` adoption (`page_size = None`) and deferred
+    // post-`end_page` adoption when `ItemType::Identity` falls on the next page (`page_size = 2`).
+    for (label, page_size) in [
+        ("delivery_same_page", None),
+        ("delivery_post_page", Some(2)),
+    ] {
+        let (w, protocol, stop_store, mut reader, renewed, msg_id, note_text) =
+            setup_mid_page_renewal_scenario(label, page_size, |_| {
+                crate::app::state::key::ACCEPTED_RECORD.as_bytes().to_vec()
+            })
+            .await;
+        let me = reader.app_id();
+        let result = reader.receive_known(None).await;
+        assert!(
+            stop_store.triggered(),
+            "{label}: renewal record delivery must have committed ACCEPTED_RECORD (result={result:?})"
+        );
+
+        let mut reopened = App::load(w.env_on(w.store.clone()), protocol, World::config(), me)
+            .await
+            .unwrap();
+        let immediate = reopened
+            .protocol_get("sample", format!("notes/{msg_id}").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(
+            immediate,
+            Some(note_text.as_bytes().to_vec()),
+            "{label}: earlier local-only entry must already be durable before record delivery"
+        );
+        reopened.receive_known(None).await.unwrap();
+        let stored = reopened
+            .protocol_get("sample", format!("notes/{msg_id}").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(stored, Some(note_text.into_bytes()));
+        assert_eq!(reopened.cert().hash(), renewed.hash());
+    }
+}
+
+#[tokio::test]
+async fn test_resolve_writer_propagates_alarm_without_flagging() {
+    use pubky_dispatch_core::ident::Policy;
+
+    let w = World::new();
+    let collection = crate::app::Collection::new(
+        "sample.alarm_resolve",
+        Policy::new("sample-a", &["sample-a"]),
+    );
+    let reader_proto = Arc::new(SampleProtocol::default());
+    reader_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let reader_req = w.approve(&app_keys("reader-ar"), &["sample-a"]);
+    let mut reader = App::join(w.env(), reader_proto, World::config(), reader_req)
+        .await
+        .unwrap();
+    reader.receive(None).await.unwrap();
+    let held_doc = reader.own_identity().clone();
+
+    let writer_proto = Arc::new(SampleProtocol::default());
+    writer_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let writer_req = w.approve(&app_keys("writer-ar"), &["sample-a"]);
+    let writer_store = Arc::new(crate::store::MemoryStore::new());
+    let mut writer = App::join(
+        w.env_on(writer_store),
+        writer_proto,
+        World::config(),
+        writer_req,
+    )
+    .await
+    .unwrap();
+    let target = crate::app::RecordTarget::new(collection, b"ar-1");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+
+    // Publish an equivocating own_doc at `reader`'s held version on Homeserver.
+    let mut bad_body = held_doc.body().clone();
+    bad_body.data_epoch += 1;
+    let equiv = pubky_dispatch_core::records::IdentityDoc::sign(&w.alice, bad_body).unwrap();
+    w.homeserver.publish(&equiv).unwrap();
+
+    let err = reader.read_record_fresh(&target).await.unwrap_err();
+    assert_eq!(
+        err,
+        AppError::Alarm(crate::app::Alarm::Equivocation {
+            version: held_doc.version()
+        })
+    );
+    let ns = crate::store::client_namespace(&reader.app_id());
+    let flags = w.store.scan(&ns, b"flag/", None, 10).unwrap();
+    assert!(
+        flags.is_empty(),
+        "equivocation in resolve_writer must not falsely flag writer: {flags:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_mid_page_reads_directory_propagates_alarm_without_advancing_cursor() {
+    use pubky_dispatch_core::ident::Policy;
+
+    let w = World::new();
+    let collection =
+        crate::app::Collection::new("sample.alarm_dir", Policy::new("sample-a", &["sample-a"]));
+    let writer_proto = Arc::new(SampleProtocol::default());
+    writer_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let writer_req = w.approve(&app_keys("writer-ad"), &["sample-a"]);
+    let writer_store = Arc::new(crate::store::MemoryStore::new());
+    let mut writer = App::join(
+        w.env_on(writer_store),
+        writer_proto,
+        World::config(),
+        writer_req,
+    )
+    .await
+    .unwrap();
+
+    let removed_keys = app_keys("removed-ad");
+    let _removed_req = w.approve(&removed_keys, &["sample-a"]);
+    let removed_id = removed_keys.app_id_bytes();
+
+    let protocol = ParkingProtocol::new(Mode::Local);
+    protocol
+        .sample
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let mut reader = wallet_on(&w, &protocol, w.store.clone()).await;
+    reader.receive_known(None).await.unwrap();
+    let removed_cert_hash = reader
+        .own_identity()
+        .listed_cert(&removed_id)
+        .expect("removed_id listed before removal");
+
+    // Remove `removed_id` and let `reader` observe the removal.
+    w.clock.advance_ms(1);
+    w.next_doc(|body| {
+        body.apps.retain(|a| a.app_id != removed_id);
+        body.removed.push(pubky_dispatch_core::records::RemovedApp {
+            app_id: removed_id,
+            distrust_from: w.clock.now_ms(),
+        });
+    });
+    reader.receive_known(None).await.unwrap();
+    let cursor_before = reader.cursor().seq;
+
+    // Stage local-only Item 1 + uncached `writer` RecordPut Item 2, then deliver a bad
+    // successor relisting `removed_id` so `/directory` returns it during Item 2.
+    w.note(reader.app_id(), "before-dir-alarm");
+    let target = crate::app::RecordTarget::new(collection, b"ad-1");
+    let written = writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    let record_seq = written.version.version;
+    let mut relisted_body = reader.own_identity().body().clone();
+    relisted_body.version += 1;
+    relisted_body.removed.retain(|r| r.app_id != removed_id);
+    relisted_body.apps.push(ListedApp {
+        app_id: removed_id,
+        cert: removed_cert_hash,
+    });
+    let relisted =
+        pubky_dispatch_core::records::IdentityDoc::sign(&w.alice, relisted_body).unwrap();
+    w.dispatch.deliver_identity(&relisted).unwrap();
+
+    let err = reader.receive_known(None).await.unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppError::Alarm(crate::app::Alarm::IdentityRollback { .. })
+        ),
+        "mid-page reads_directory must propagate Alarm instead of swallowing it: {err:?}"
+    );
+    let reopened = load_on(&w, &protocol, w.store.clone()).await;
+    assert!(
+        reopened.alarm().is_some(),
+        "alarm must be durable after mid-page reads_directory abort"
+    );
+    assert!(
+        reopened.cursor().seq < record_seq && reopened.cursor().seq == cursor_before,
+        "mid-page alarm must not advance cursor past record_seq {record_seq}: before={cursor_before}, after={}",
+        reopened.cursor().seq
+    );
+}
+
+#[tokio::test]
+async fn test_mid_page_epoch_rise_defers_key_bundle_reopen_until_after_page_commit() {
+    use pubky_dispatch_core::ident::Policy;
+
+    let w = World::new();
+    let collection = crate::app::Collection::new(
+        "sample.midpage_epoch",
+        Policy::new("sample-a", &["sample-a"]),
+    );
+
+    let writer_proto = Arc::new(SampleProtocol::default());
+    writer_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let writer_req = w.approve(&app_keys("writer-mpe"), &["sample-a"]);
+    let writer_store = Arc::new(crate::store::MemoryStore::new());
+    let mut writer = App::join(
+        w.env_on(writer_store),
+        writer_proto,
+        World::config(),
+        writer_req,
+    )
+    .await
+    .unwrap();
+
+    let protocol = ParkingProtocol::new(Mode::Local);
+    protocol
+        .sample
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let mut reader = wallet_on(&w, &protocol, w.store.clone()).await;
+    reader.receive_known(None).await.unwrap();
+    let me = reader.app_id();
+    let reader_cert = reader.cert().clone();
+    drop(reader);
+
+    // Item 1: local-only entry staged in uncommitted `read.tx`.
+    // Item 2: record write by uncached `writer` -> `/directory` sees `data_epoch = 2`.
+    // Item 3+4: `data_epoch = 2` doc + epoch-2 key bundle part already live on Dispatch.
+    let (_, msg) = w.note(me, "local-before-epoch-rise");
+    let target = crate::app::RecordTarget::new(collection, b"mpe-item-1");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+    w.clock.advance_ms(1);
+    w.next_doc(|body| body.data_epoch = 2);
+    let end_seq = super::flows::store_part(&w, me, &reader_cert, 2, 2);
+
+    let ns = crate::store::client_namespace(&me);
+    let note_key = format!("p/sample/notes/{}", msg.msg_id).into_bytes();
+    let obs_store = Arc::new(ObserveReopenScanStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        ns,
+        note_key,
+    ));
+    let mut reader = App::load(
+        w.env_on(Arc::clone(&obs_store) as Arc<dyn StateStore>),
+        protocol.clone(),
+        World::config(),
+        me,
+    )
+    .await
+    .unwrap();
+    let report = reader.receive_known(None).await.unwrap();
+
+    assert!(
+        obs_store.saw_reopen_scan(),
+        "test must exercise reopen_unreadable after fetching epoch-2 key part"
+    );
+    assert!(
+        obs_store.note_durable_at_scan(),
+        "reopen_if_due must not run while the feed page's earlier local entry is still uncommitted"
+    );
+    assert!(
+        has(&report.events, |e| matches!(
+            e,
+            AppEvent::ReopeningOwed { .. }
+        )),
+        "failed post-page reopen must report ReopeningOwed: {:?}",
+        report.events
+    );
+    assert!(reader.scope_key(2, "sample-a").is_some());
+    let stored = reader
+        .protocol_get("sample", format!("notes/{}", msg.msg_id).as_bytes())
+        .await
+        .unwrap();
+    assert_eq!(stored, Some(b"local-before-epoch-rise".to_vec()));
+
+    let reopened = load_on(&w, &protocol, w.store.clone()).await;
+    assert_eq!(
+        reopened
+            .protocol_get("sample", format!("notes/{}", msg.msg_id).as_bytes())
+            .await
+            .unwrap(),
+        Some(b"local-before-epoch-rise".to_vec())
+    );
+    assert!(reopened.cursor().seq >= end_seq);
+}

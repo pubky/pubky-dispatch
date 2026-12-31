@@ -3971,7 +3971,10 @@ impl App {
     }
 
     async fn reopen_if_due_body(&mut self) -> Result<(), AppError> {
-        if self.feed.reopen_exhausted() || !self.reader().exists(REOPEN_DUE).await? {
+        if self.feed.page_open()
+            || self.feed.reopen_exhausted()
+            || !self.reader().exists(REOPEN_DUE).await?
+        {
             return Ok(());
         }
         if let Err(error) = self.reopen_unreadable().await {
@@ -4883,9 +4886,7 @@ impl App {
         if !check.uniform_own() && standing == Standing::None {
             let refreshed = self.refresh_identity().await;
             if let Err(error) = &refreshed
-                && (error.gave_way()
-                    || self.save_needs_reload
-                    || matches!(error, AppError::Store(_)))
+                && self.must_propagate_refresh_error(error)
             {
                 return Err(error.clone());
             }
@@ -4975,16 +4976,25 @@ impl App {
         }))
     }
 
+    /// Errors a mid-step identity or directory refresh must never hide: a read that gave way,
+    /// any failure leaving local state needing reload, a store failure, or a raised alarm.
+    pub(super) fn must_propagate_refresh_error(&self, error: &AppError) -> bool {
+        error.gave_way()
+            || self.needs_reload()
+            || matches!(error.unkept(), AppError::Store(_) | AppError::Alarm(_))
+    }
+
     /// Read the own directory for the certificate of a write's writer, and note whether it
     /// answered: a write that isn't taken without an answer may be with the next one.
     ///
     /// # Errors
     ///
-    /// A read the app ended itself, which says neither.
+    /// A read the app ended itself, an alarm, a store failure, or a failure leaving local
+    /// state needing reload.
     async fn reads_directory(&mut self) -> Result<bool, AppError> {
         let read = self.refresh_own_apps().await;
         if let Err(error) = &read
-            && (error.gave_way() || self.save_needs_reload || matches!(error, AppError::Store(_)))
+            && self.must_propagate_refresh_error(error)
         {
             return read.map(|()| false);
         }
