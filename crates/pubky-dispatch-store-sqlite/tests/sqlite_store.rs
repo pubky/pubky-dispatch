@@ -920,4 +920,5 @@ fn test_sqlite_store_ops_after_db_unlink_fail_without_recreating_file() {
         SqliteStore::open_existing(dir.path(), fixed_key(43)),
         Err(SqliteStoreError::NotFound)
     ));
+    assert_absent("open_existing");
 }
