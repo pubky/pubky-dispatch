@@ -217,6 +217,10 @@ mod tests {
             config.client_ip(ip("10.1.2.3"), &headers(&["203.0.113.5, not-an-ip"])),
             ip("10.1.2.3")
         );
+        assert_eq!(
+            config.client_ip(ip("10.1.2.3"), &headers(&["203.0.113.5, "])),
+            ip("10.1.2.3")
+        );
         // Every hop a trusted proxy: the first one is the client.
         assert_eq!(
             config.client_ip(ip("10.1.2.3"), &headers(&["10.0.0.1, 10.0.0.2"])),
