@@ -278,17 +278,6 @@ fn encode<T: Serialize>(kind: &str, body: &T) -> Result<Vec<u8>> {
         .map_err(|_| Error::Invalid("Dispatch wire 1.1: the body can't be written as JSON".into()))
 }
 
-/// The text of a core error, as a serde error message carries it, so that
-/// [`crate::error::json_reason`] keeps the rule it names.
-fn reason(error: Error) -> String {
-    match error {
-        Error::Invalid(why)
-        | Error::Signature(why)
-        | Error::Crypto(why)
-        | Error::LaterVersion(why) => why,
-    }
-}
-
 /// Serde helpers for the members of Dispatch documents.
 mod fmt {
     use serde::de::Error as _;
@@ -307,7 +296,7 @@ mod fmt {
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
             let text = String::deserialize(d)?;
-            enc::pubky_key(&text).map_err(|e| D::Error::custom(super::super::reason(e)))
+            enc::pubky_key(&text).map_err(|e| D::Error::custom(e.reason()))
         }
     }
 
@@ -321,7 +310,7 @@ mod fmt {
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 16], D::Error> {
             let text = String::deserialize(d)?;
-            enc::app_id_decode(&text).map_err(|e| D::Error::custom(super::super::reason(e)))
+            enc::app_id_decode(&text).map_err(|e| D::Error::custom(e.reason()))
         }
     }
 
@@ -335,9 +324,7 @@ mod fmt {
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<[u8; 32]>, D::Error> {
             Option::<String>::deserialize(d)?
-                .map(|text| {
-                    enc::unb64_array(&text).map_err(|e| D::Error::custom(super::super::reason(e)))
-                })
+                .map(|text| enc::unb64_array(&text).map_err(|e| D::Error::custom(e.reason())))
                 .transpose()
         }
     }
@@ -364,9 +351,7 @@ mod fmt {
             };
             texts
                 .iter()
-                .map(|t| {
-                    enc::app_id_decode(t).map_err(|e| D::Error::custom(super::super::reason(e)))
-                })
+                .map(|t| enc::app_id_decode(t).map_err(|e| D::Error::custom(e.reason())))
                 .collect::<Result<Vec<_>, _>>()
                 .map(Some)
         }
@@ -382,7 +367,7 @@ mod fmt {
 
         pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
             let text = String::deserialize(d)?;
-            time::parse_rfc3339(&text).map_err(|e| D::Error::custom(super::super::reason(e)))
+            time::parse_rfc3339(&text).map_err(|e| D::Error::custom(e.reason()))
         }
     }
 
@@ -400,7 +385,7 @@ mod fmt {
                 None => Ok(None),
                 Some(text) => time::parse_rfc3339(&text)
                     .map(Some)
-                    .map_err(|e| D::Error::custom(super::super::reason(e))),
+                    .map_err(|e| D::Error::custom(e.reason())),
             }
         }
     }

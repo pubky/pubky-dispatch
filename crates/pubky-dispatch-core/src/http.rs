@@ -460,19 +460,22 @@ pub fn relay_origin(relay_url: &str) -> Result<String> {
     let Some(rest) = relay_url.strip_prefix("https://") else {
         return invalid("Dispatch wire 8.2: a relay URL is https");
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let authority = rest.split(['/', '?', '#', '\\']).next().unwrap_or_default();
     let host = authority
         .rsplit_once('@')
         .map_or(authority, |(_, host)| host);
-    let host = if let Some(bracketed) = host.strip_prefix('[') {
-        bracketed.split_once(']').map_or("", |(inner, _)| inner)
+    let (host, bracketed) = if let Some(bracketed) = host.strip_prefix('[') {
+        (
+            bracketed.split_once(']').map_or("", |(inner, _)| inner),
+            true,
+        )
     } else {
-        host.split(':').next().unwrap_or_default()
+        (host.split(':').next().unwrap_or_default(), false)
     };
     if host.is_empty() {
         return invalid("Dispatch wire 8.2: a relay URL has a host");
     }
-    if relay_url.contains("://[") {
+    if bracketed {
         return Ok(format!("https://[{host}]"));
     }
     Ok(format!("https://{host}"))
@@ -1893,6 +1896,22 @@ mod tests {
         assert_eq!(
             relay_origin("https://u@push.example:443/x").unwrap(),
             "https://push.example"
+        );
+        assert_eq!(
+            relay_origin("https://push.example/hook?x=://[").unwrap(),
+            "https://push.example"
+        );
+        assert_eq!(
+            relay_origin("https://push.example?x=@evil.example").unwrap(),
+            "https://push.example"
+        );
+        assert_eq!(
+            relay_origin("https://attacker\\@victim.example/").unwrap(),
+            "https://attacker"
+        );
+        assert_eq!(
+            relay_origin("https://u@[2001:db8::1]:443/hook").unwrap(),
+            "https://[2001:db8::1]"
         );
         assert!(relay_origin("http://push.example").is_err());
         assert!(relay_origin("https:///x").is_err());

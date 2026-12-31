@@ -521,7 +521,7 @@ mod millis {
 
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u64, D::Error> {
         let text = String::deserialize(deserializer)?;
-        crate::http::parse_created(&text).map_err(D::Error::custom)
+        crate::http::parse_created(&text).map_err(|e| D::Error::custom(e.reason()))
     }
 }
 
@@ -536,7 +536,7 @@ mod nullable_millis {
         deserializer: D,
     ) -> Result<Option<u64>, D::Error> {
         Option::<String>::deserialize(deserializer)?
-            .map(|text| crate::http::parse_created(&text).map_err(D::Error::custom))
+            .map(|text| crate::http::parse_created(&text).map_err(|e| D::Error::custom(e.reason())))
             .transpose()
     }
 }
