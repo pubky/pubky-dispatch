@@ -798,7 +798,7 @@ pub(crate) struct Tx {
     /// Changes to install in memory when certificate adoption succeeds.
     pub(super) renewal: Option<Box<super::RenewalChanges>>,
     batch: WriteBatch,
-    duties: Vec<AppEvent>,
+    duties: super::duty_delivery::StagedDuties,
     /// The protocol's local writes in the batch, in order, which a receive step later in
     /// the same read sees before they are committed.
     local: Vec<LocalWrite>,
@@ -817,7 +817,7 @@ impl Tx {
             ns: ns.to_owned(),
             renewal: None,
             batch: WriteBatch::new(),
-            duties: Vec::new(),
+            duties: super::duty_delivery::StagedDuties::default(),
             local: Vec::new(),
             list_positions: BTreeMap::new(),
             advanced_list_cursor: false,
@@ -828,11 +828,56 @@ impl Tx {
     /// A duty event whose record this transaction writes: reported once it commits, and
     /// never if it doesn't.
     pub(crate) fn report(&mut self, event: AppEvent) {
-        self.duties.push(event);
+        self.duties.report(event);
     }
 
-    /// The duty events to report once this transaction commits.
-    pub(crate) fn take_reports(&mut self) -> Vec<AppEvent> {
+    /// The next duty ID available in this transaction, after any duties it already staged.
+    pub(crate) fn next_duty(&self, base: u64) -> u64 {
+        self.duties.next_duty(base)
+    }
+
+    /// The updated `DUTY_NEXT` counter if this transaction staged at least one duty.
+    pub(crate) fn staged_next_duty(&self) -> Option<u64> {
+        self.duties.staged_next_duty()
+    }
+
+    /// Allocate the next duty ID, write the kept duty record (and optionally `DUTY_NEXT`),
+    /// and stage its counter, recipients, and report for post-commit application.
+    pub(crate) fn stage_duty_with(
+        &mut self,
+        base_next_duty: u64,
+        epoch: DutyEpoch,
+        write_counter: bool,
+        build: impl FnOnce(super::EventId) -> Result<(Vec<String>, super::events::Duty), AppError>,
+    ) -> Result<(), AppError> {
+        let (n, next, id) = self.duties.reserve(base_next_duty, epoch)?;
+        let (to, duty) = build(id)?;
+        let kept = super::events::KeptDuty {
+            to: to.clone(),
+            duty,
+        };
+        self.put(&key::duty(n), &kept)?;
+        if write_counter {
+            self.put(key::DUTY_NEXT, &next)?;
+        }
+        self.duties.record(n, next, to, kept.duty.event(id));
+        Ok(())
+    }
+
+    /// Stage one durable duty event and update `DUTY_NEXT` in this transaction.
+    pub(crate) fn stage_duty(
+        &mut self,
+        base_next_duty: u64,
+        epoch: DutyEpoch,
+        to: Vec<String>,
+        duty: super::events::Duty,
+    ) -> Result<(), AppError> {
+        self.stage_duty_with(base_next_duty, epoch, true, |_| Ok((to, duty)))
+    }
+
+    /// The staged duty numbering, recipients, and reports to apply once this transaction
+    /// commits.
+    pub(crate) fn take_duties(&mut self) -> super::duty_delivery::StagedDuties {
         std::mem::take(&mut self.duties)
     }
 
@@ -959,6 +1004,7 @@ impl Tx {
                 "cannot append a certificate renewal to another transaction".into(),
             )));
         };
+        self.duties.check_extend(&duties)?;
         for write in batch.into_writes() {
             match write {
                 Write::Put { ns, key, value } => self.batch.put(&ns, key, value)?,
@@ -966,7 +1012,7 @@ impl Tx {
                 Write::DeletePrefix { ns, prefix } => self.batch.delete_prefix(&ns, prefix)?,
             };
         }
-        self.duties.extend(duties);
+        self.duties.extend(duties)?;
         self.local.extend(local);
         self.list_positions.extend(list_positions);
         self.advanced_list_cursor |= advanced_list_cursor;

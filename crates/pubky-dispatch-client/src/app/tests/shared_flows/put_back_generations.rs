@@ -1462,3 +1462,193 @@ async fn test_certificate_adoption_failed_reduction_keeps_put_back() {
         1
     );
 }
+
+#[tokio::test]
+async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
+    #[derive(Clone, Copy)]
+    enum Mode {
+        Success,
+        FailBeforeCommit,
+        LostAck,
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Snapshot {
+        cursor: crate::app::state::Cursor,
+        next_duty: u64,
+        pending_record_body: Option<Vec<u8>>,
+        put_backs: usize,
+        receipts: Vec<crate::app::deletion::Id>,
+        kept_batches: Vec<[u8; 16]>,
+        duties: Vec<(crate::app::EventId, Vec<String>)>,
+    }
+
+    async fn snapshot(app: &mut App) -> Snapshot {
+        let pending = app.pending_duty_events().await.unwrap();
+        let duties = pending
+            .into_iter()
+            .map(|item| {
+                let id = item.event.id().unwrap();
+                assert_eq!(app.event_owners(id), Some(item.owners.as_slice()));
+                (id, item.owners)
+            })
+            .collect();
+        let mut receipts: Vec<_> = app.state.deletion_receipts.keys().copied().collect();
+        receipts.sort();
+        let kept_batches = app
+            .kept_batches()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        Snapshot {
+            cursor: app.state.cursor,
+            next_duty: app.state.next_duty,
+            pending_record_body: app.state.pending_record.as_ref().map(|p| p.body.clone()),
+            put_backs: app.state.put_backs.len(),
+            receipts,
+            kept_batches,
+            duties,
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct OutcomeSummary {
+        cursor: crate::app::state::Cursor,
+        next_duty: u64,
+        kept_batches: usize,
+        duties: Vec<(u64, Vec<String>)>,
+    }
+
+    let mut baseline: Option<OutcomeSummary> = None;
+
+    for mode in [Mode::Success, Mode::FailBeforeCommit, Mode::LostAck] {
+        let (s, mut reader, _, _, key, _) = replacement_sent(vec![Fault::Unanswered {
+            path: "ops".into(),
+            after: 0,
+        }])
+        .await;
+        let app_id = reader.app_id();
+        let id = replacement_at(&reader, &key).unwrap().observation.id();
+        let earlier = reader.cert().clone();
+        let renewed = remove_put_back_scope(&s, &reader);
+        reader.refresh_identity().await.unwrap();
+        let mut tx = reader.tx().unwrap();
+        reader
+            .note_renewal(renewed.signed(), (1, s.w.dispatch.tip_seq()), &mut tx)
+            .unwrap();
+        reader.commit(tx).await.unwrap();
+        reader.fresh_service_time().await.unwrap();
+        let before_cursor = reader.state.cursor;
+        let before_next_duty = reader.state.next_duty;
+        let next_event_id =
+            crate::app::EventId::new(reader.state.duty_epoch.epoch, before_next_duty);
+
+        match mode {
+            Mode::Success => {
+                reader.take_renewal_to_register().await.unwrap();
+                assert_eq!(reader.cert(), &renewed);
+            }
+            Mode::FailBeforeCommit => {
+                let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+                reader.env.store = StoreHandle::inline(store.clone());
+                store.fail_put_once(crate::app::state::key::PENDING_RECORD.as_bytes());
+                assert!(matches!(
+                    reader.take_renewal_to_register().await,
+                    Err(AppError::Store(crate::error::StoreError::Unavailable))
+                ));
+                assert!(reader.needs_reload());
+                assert_eq!(reader.cert(), &earlier);
+                assert_eq!(reader.state.cursor, before_cursor);
+                assert_eq!(reader.state.next_duty, before_next_duty);
+                assert!(reader.state.put_backs.contains_key(&id));
+                assert!(reader.state.pending_record.is_none());
+                assert_eq!(reader.event_owners(next_event_id), None);
+                assert!(
+                    !reader
+                        .take_events()
+                        .iter()
+                        .any(|e| matches!(e, AppEvent::PutBackRefused { .. }))
+                );
+                // Reloading after a pre-commit failure confirms nothing reached the store.
+                reader.ready_local().await.unwrap();
+                assert_eq!(reader.cert(), &earlier);
+                assert_eq!(reader.state.cursor, before_cursor);
+                assert_eq!(reader.state.next_duty, before_next_duty);
+                assert!(reader.state.put_backs.contains_key(&id));
+                assert!(reader.state.pending_record.is_none());
+                assert_eq!(reader.event_owners(next_event_id), None);
+                assert!(
+                    !reader
+                        .take_events()
+                        .iter()
+                        .any(|e| matches!(e, AppEvent::PutBackRefused { .. }))
+                );
+                // Retry after failure commits cleanly with identical numbering and recipients.
+                reader.take_renewal_to_register().await.unwrap();
+                assert_eq!(reader.cert(), &renewed);
+            }
+            Mode::LostAck => {
+                let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::FailAfter(1)));
+                reader.env.store = StoreHandle::inline(store);
+                assert!(matches!(
+                    reader.take_renewal_to_register().await,
+                    Err(AppError::Store(crate::error::StoreError::Unknown))
+                ));
+                assert!(reader.needs_reload());
+                assert_eq!(reader.cert(), &earlier);
+                assert_eq!(reader.state.cursor, before_cursor);
+                assert_eq!(reader.state.next_duty, before_next_duty);
+                assert!(reader.state.put_backs.contains_key(&id));
+                assert!(reader.state.pending_record.is_none());
+                assert_eq!(reader.event_owners(next_event_id), None);
+                assert!(
+                    !reader
+                        .take_events()
+                        .iter()
+                        .any(|e| matches!(e, AppEvent::PutBackRefused { .. }))
+                );
+                reader.env.store = StoreHandle::inline(s.w.store.clone());
+                reader.ready_local().await.unwrap();
+                assert_eq!(reader.cert(), &renewed);
+            }
+        }
+
+        // The live app and a fresh reopen must agree on cursor, pending work, duty IDs and owners.
+        let live = snapshot(&mut reader).await;
+        let mut reopened = s.load(app_id).await.unwrap();
+        let loaded = snapshot(&mut reopened).await;
+        assert_eq!(live, loaded);
+        assert_eq!(live.put_backs, 0);
+        assert!(live.pending_record_body.is_some());
+        assert!(live.receipts.contains(&id));
+        assert!(live.next_duty > before_next_duty);
+        assert!(
+            reader
+                .take_events()
+                .iter()
+                .any(|e| matches!(e, AppEvent::PutBackRefused { key: k, .. } if *k == key))
+        );
+
+        let counters: Vec<_> = live
+            .duties
+            .iter()
+            .map(|(event_id, owners)| (event_id.counter(), owners.clone()))
+            .collect();
+        assert!(
+            counters.windows(2).all(|w| w[0].0 < w[1].0),
+            "duty IDs must be strictly ascending and unique: {counters:?}"
+        );
+        let summary = OutcomeSummary {
+            cursor: live.cursor,
+            next_duty: live.next_duty,
+            kept_batches: live.kept_batches.len(),
+            duties: counters,
+        };
+        match &baseline {
+            Some(expected) => assert_eq!(&summary, expected),
+            None => baseline = Some(summary),
+        }
+    }
+}

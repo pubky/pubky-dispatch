@@ -849,14 +849,48 @@ struct ServiceTimeSample {
     service_ms: u64,
 }
 
-/// Permission and notification changes saved with a renewed certificate.
+/// Permission and put-back changes staged with a renewed certificate and applied to memory
+/// only after the commit succeeds.
 #[derive(Debug, Default)]
 struct RenewalChanges {
     removed: Vec<deletion::Id>,
     receipts: deletion::Receipts,
     cursor: Cursor,
-    next_duty: u64,
-    duty_owners: BTreeMap<u64, Vec<String>>,
+}
+
+impl RenewalChanges {
+    fn from_state(state: &AppState) -> Self {
+        Self {
+            removed: Vec::new(),
+            receipts: deletion::Receipts::default(),
+            cursor: state.cursor,
+        }
+    }
+
+    fn advance_cursor_sent(&mut self, seq: u64) -> Cursor {
+        self.cursor.sent = self.cursor.sent.max(seq);
+        self.cursor
+    }
+
+    fn has_receipt(&self, key: &deletion::Id) -> bool {
+        self.receipts.contains_key(key)
+    }
+
+    fn insert_receipt(&mut self, key: deletion::Id, receipt: deletion::Receipt) {
+        self.receipts.insert(key, receipt);
+    }
+
+    fn remove_put_back(&mut self, key: deletion::Id) {
+        self.removed.push(key);
+    }
+
+    fn apply(self, state: &mut AppState) {
+        state.cursor = self.cursor;
+        state.deletion_receipts.extend(self.receipts);
+        for key in self.removed {
+            state.put_backs.remove(&key);
+        }
+    }
 }
 
 /// Held while a step changes the app's memory ahead of the store. Dropped before the step
@@ -2767,11 +2801,6 @@ impl App {
         to: Vec<String>,
         duty: events::Duty,
     ) -> Result<(), AppError> {
-        let n = tx
-            .renewal
-            .as_ref()
-            .map_or(self.state.next_duty, |r| r.next_duty);
-        let next = n.checked_add(1).ok_or_else(corrupt)?;
         // A message's holds end in the commit that tells it undelivered: its delivery is no
         // longer owed (`App::hold_message`, `App::restore_held_messages`).
         if let Some(msg_id) = duty.given_up() {
@@ -2779,21 +2808,7 @@ impl App {
             // The ended delivery is never queued again through the sent-message cache (Dispatch spec 11).
             send::note_given_up(tx, msg_id, self.now())?;
         }
-        let kept = events::KeptDuty { to, duty };
-        tx.put(&key::duty(n), &kept)?;
-        tx.put(key::DUTY_NEXT, &next)?;
-        if let Some(renewal) = &mut tx.renewal {
-            renewal.next_duty = next;
-            renewal.duty_owners.insert(n, kept.to);
-        } else {
-            self.state.next_duty = next;
-            self.events.note([(n, kept.to)]);
-        }
-        tx.report(
-            kept.duty
-                .event(EventId::new(self.state.duty_epoch.epoch, n)),
-        );
-        Ok(())
+        tx.stage_duty(self.state.next_duty, self.state.duty_epoch, to, duty)
     }
 
     /// The protocols a kept batch's duty events are for: its protocol, or every protocol
@@ -3314,7 +3329,7 @@ impl App {
         // Dropping the future can lose the store's answer. A successful save resolves
         // only this transaction, even when it runs during a reload.
         let save_needs_reload = std::mem::replace(&mut self.save_needs_reload, true);
-        let duties = tx.take_reports();
+        let duties = tx.take_duties();
         let renewal = tx.renewal.take();
         // One of a write that fails does no harm there.
         self.histories
@@ -3341,15 +3356,9 @@ impl App {
                 self.service_time_dirty = false;
                 self.alarm_dirty = false;
                 if let Some(changes) = renewal {
-                    self.state.cursor = changes.cursor;
-                    self.state.next_duty = changes.next_duty;
-                    self.events.note(changes.duty_owners);
-                    self.state.deletion_receipts.extend(changes.receipts);
-                    for key in changes.removed {
-                        self.state.put_backs.remove(&key);
-                    }
+                    changes.apply(&mut self.state);
                 }
-                self.events.queue(duties);
+                duties.apply(&mut self.state.next_duty, &mut self.events);
                 Ok(())
             }
             Err(error) => Err(error),

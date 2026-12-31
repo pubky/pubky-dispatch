@@ -472,17 +472,16 @@ impl App {
                     .await?;
             }
             self.state.put_backs.remove(&key);
-            let has_receipt = tx
-                .renewal
-                .as_ref()
-                .map_or(&self.state.deletion_receipts, |r| &r.receipts)
-                .contains_key(&key);
+            let has_receipt = match &tx.renewal {
+                Some(renewal) => renewal.has_receipt(&key),
+                None => self.state.deletion_receipts.contains_key(&key),
+            };
             if let Some(receipt) = skipped.receipts.remove(&key) {
-                let receipts = tx
-                    .renewal
-                    .as_mut()
-                    .map_or(&mut self.state.deletion_receipts, |r| &mut r.receipts);
-                receipts.insert(key, receipt);
+                if let Some(renewal) = &mut tx.renewal {
+                    renewal.insert_receipt(key, receipt);
+                } else {
+                    self.state.deletion_receipts.insert(key, receipt);
+                }
             } else if !has_receipt {
                 self.keep_ended_receipt(&hold.observation, tx)?;
             }
@@ -1553,7 +1552,7 @@ impl App {
         if let Some(hold) = self.state.put_backs.get(key) {
             tx.delete(&hold.store_key())?;
             if let Some(renewal) = &mut tx.renewal {
-                renewal.removed.push(*key);
+                renewal.remove_put_back(*key);
             } else {
                 self.state.put_backs.remove(key);
             }

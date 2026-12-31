@@ -6,6 +6,90 @@ use std::collections::BTreeMap;
 use super::state::DutyEpoch;
 use super::{AppError, AppEvent, EventId, Refusal};
 
+/// Duty numbering, recipient routing, and reports staged inside one transaction.
+///
+/// Applied to in-memory numbering and [`EventDelivery`] only once that transaction commits.
+#[derive(Debug, Default)]
+pub(crate) struct StagedDuties {
+    next_duty: Option<u64>,
+    owners: Vec<(u64, Vec<String>)>,
+    reports: Vec<AppEvent>,
+}
+
+impl StagedDuties {
+    pub(crate) fn next_duty(&self, base: u64) -> u64 {
+        self.next_duty.unwrap_or(base)
+    }
+
+    pub(crate) fn staged_next_duty(&self) -> Option<u64> {
+        self.next_duty
+    }
+
+    /// Reserve the next duty counter without mutating staged state until writes succeed.
+    pub(crate) fn reserve(
+        &self,
+        base: u64,
+        epoch: DutyEpoch,
+    ) -> Result<(u64, u64, EventId), AppError> {
+        let n = self.next_duty(base);
+        let next = n.checked_add(1).ok_or_else(super::corrupt)?;
+        Ok((n, next, EventId::new(epoch.epoch, n)))
+    }
+
+    /// Record a duty whose store writes succeeded in this transaction.
+    pub(crate) fn record(&mut self, n: u64, next: u64, owners: Vec<String>, event: AppEvent) {
+        self.next_duty = Some(next);
+        self.owners.push((n, owners));
+        self.reports.push(event);
+    }
+
+    /// Stage an informational event in arrival order with this transaction's duties.
+    pub(crate) fn report(&mut self, event: AppEvent) {
+        self.reports.push(event);
+    }
+
+    /// Verify that a sub-transaction's staged duty IDs do not overlap this transaction's.
+    pub(crate) fn check_extend(&self, other: &Self) -> Result<(), AppError> {
+        if let Some(current) = self.next_duty
+            && other.owners.iter().any(|(n, _)| *n < current)
+        {
+            return Err(super::corrupt());
+        }
+        Ok(())
+    }
+
+    /// Merge staged duties from a sub-transaction appended into this one.
+    pub(crate) fn extend(&mut self, other: Self) -> Result<(), AppError> {
+        self.check_extend(&other)?;
+        if let Some(next) = other.next_duty {
+            self.next_duty = Some(self.next_duty.map_or(next, |current| current.max(next)));
+        }
+        self.owners.extend(other.owners);
+        self.reports.extend(other.reports);
+        Ok(())
+    }
+
+    fn apply_counter(&self, next_duty: &mut u64) {
+        if let Some(next) = self.next_duty {
+            *next_duty = next;
+        }
+    }
+
+    /// Apply staged numbering and recipients after a direct restore commit without queueing
+    /// immediate reports on the restored app.
+    pub(super) fn apply_without_reports(self, next_duty: &mut u64, events: &mut EventDelivery) {
+        self.apply_counter(next_duty);
+        events.note(self.owners);
+    }
+
+    /// Apply staged numbering, recipients, and reports after a confirmed commit.
+    pub(super) fn apply(self, next_duty: &mut u64, events: &mut EventDelivery) {
+        self.apply_counter(next_duty);
+        events.note(self.owners);
+        events.queue(self.reports);
+    }
+}
+
 /// Survives a reload after an interrupted save. A newly loaded or restored app
 /// starts over, even if the store kept the same event epoch.
 #[derive(Default)]
@@ -181,5 +265,81 @@ mod tests {
         assert_eq!(events.handed(), 1);
         assert_eq!(events.take_report(), vec![AppEvent::PushRemoved, duty(2)]);
         assert_eq!(events.handed(), 2);
+    }
+
+    #[test]
+    fn test_staged_duties_allocate_merge_and_apply_only_after_commit() {
+        let epoch = DutyEpoch {
+            epoch: [1; EPOCH_LEN],
+        };
+        let mut next_duty = 4;
+        let mut events = EventDelivery::default();
+
+        // Dropping staged duties without applying leaves numbering and recipients untouched.
+        {
+            let mut aborted = StagedDuties::default();
+            let (n, next, id) = aborted.reserve(next_duty, epoch).unwrap();
+            assert_eq!((n, next, id.counter()), (4, 5, 4));
+            aborted.record(n, next, vec!["tasks".into()], duty(n));
+        }
+        assert_eq!(next_duty, 4);
+        assert!(events.owners(epoch, EventId::new(epoch.epoch, 4)).is_none());
+        assert!(events.pending().is_empty());
+
+        // Staging across a parent and appended sub-transaction preserves order, IDs and owners.
+        let mut staged = StagedDuties::default();
+        let (n1, next1, id1) = staged.reserve(next_duty, epoch).unwrap();
+        assert_eq!((n1, next1), (4, 5));
+        staged.record(n1, next1, vec!["tasks".into()], duty(n1));
+        staged.report(AppEvent::PushRemoved);
+
+        let mut child = StagedDuties::default();
+        let (n2, next2, id2) = child.reserve(staged.next_duty(next_duty), epoch).unwrap();
+        assert_eq!((n2, next2), (5, 6));
+        child.record(n2, next2, vec!["chat".into()], duty(n2));
+        staged.extend(child).unwrap();
+
+        // Overlapping child duty IDs fail in both debug and release builds without mutating parent.
+        let mut stale_child = StagedDuties::default();
+        let (stale_n, stale_next, _) = stale_child.reserve(next_duty, epoch).unwrap();
+        stale_child.record(stale_n, stale_next, vec!["dup".into()], duty(stale_n));
+        assert!(matches!(
+            staged.extend(stale_child),
+            Err(AppError::Store(crate::StoreError::Corrupt))
+        ));
+        assert_eq!(staged.staged_next_duty(), Some(6));
+
+        // Overflow refuses cleanly without mutating an already-staged instance's counter or owners.
+        let mut near_max = StagedDuties::default();
+        let (nm, next_max, id_max) = near_max.reserve(u64::MAX - 1, epoch).unwrap();
+        assert_eq!((nm, next_max), (u64::MAX - 1, u64::MAX));
+        near_max.record(nm, next_max, vec!["tasks".into()], duty(nm));
+        let overflow = near_max.reserve(u64::MAX - 1, epoch).unwrap_err();
+        assert!(matches!(
+            overflow,
+            AppError::Store(crate::StoreError::Corrupt)
+        ));
+        assert_eq!(near_max.staged_next_duty(), Some(u64::MAX));
+        let mut restore_next = u64::MAX - 1;
+        let mut restore_events = EventDelivery::default();
+        near_max.apply_without_reports(&mut restore_next, &mut restore_events);
+        assert_eq!(restore_next, u64::MAX);
+        assert_eq!(
+            restore_events.owners(epoch, id_max),
+            Some(&["tasks".to_string()][..])
+        );
+        assert!(restore_events.pending().is_empty());
+
+        // A staged counter supersedes the caller's base counter.
+        assert_eq!(staged.next_duty(u64::MAX), 6);
+
+        staged.apply(&mut next_duty, &mut events);
+        assert_eq!(next_duty, 6);
+        assert_eq!(events.owners(epoch, id1), Some(&["tasks".to_string()][..]));
+        assert_eq!(events.owners(epoch, id2), Some(&["chat".to_string()][..]));
+        assert_eq!(
+            events.take_report(),
+            vec![duty(4), AppEvent::PushRemoved, duty(5)]
+        );
     }
 }
