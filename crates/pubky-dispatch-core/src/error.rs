@@ -24,6 +24,19 @@ pub enum Error {
     LaterVersion(String),
 }
 
+impl Error {
+    /// The underlying rule text without this enum's display prefix, so serde custom errors
+    /// retain their `"Dispatch wire ..."` prefix through [`json_reason`].
+    pub(crate) fn reason(self) -> String {
+        match self {
+            Self::Invalid(why)
+            | Self::Signature(why)
+            | Self::Crypto(why)
+            | Self::LaterVersion(why) => why,
+        }
+    }
+}
+
 impl From<serde_json::Error> for Error {
     fn from(error: serde_json::Error) -> Self {
         Self::Invalid(json_reason(&error))
@@ -45,9 +58,14 @@ pub fn json_reason(error: &serde_json::Error) -> String {
         Category::Eof => "truncated JSON",
         Category::Io => "unreadable JSON",
         Category::Data
-            if ["missing field", "duplicate field", "Dispatch wire "]
-                .iter()
-                .any(|kept| reason.starts_with(kept)) =>
+            if [
+                "missing field",
+                "duplicate field",
+                "Dispatch wire ",
+                "Dispatch account binding ",
+            ]
+            .iter()
+            .any(|kept| reason.starts_with(kept)) =>
         {
             reason
         }
@@ -143,5 +161,51 @@ mod tests {
         }
         let error = serde_json::from_str::<Doc>("{}").unwrap_err();
         assert!(json_reason(&error).contains("missing field `n`"));
+    }
+
+    #[test]
+    fn test_json_reason_preserves_wire_rules_without_leaking_input() {
+        #[derive(Debug, serde::Deserialize)]
+        #[allow(dead_code)]
+        struct Doc {
+            #[serde(with = "crate::enc::serde_b64")]
+            key: [u8; 32],
+            #[serde(with = "crate::enc::serde_text")]
+            raw: Vec<u8>,
+        }
+        let bad_b64 =
+            serde_json::from_str::<Doc>(r#"{"key":"secret-bad-b64!","raw":":ok"}"#).unwrap_err();
+        let reason = json_reason(&bad_b64);
+        assert!(reason.contains("Dispatch wire 1.2"), "{reason}");
+        assert!(!reason.contains("secret-bad-b64!"), "{reason}");
+
+        let bad_text = serde_json::from_str::<Doc>(&format!(
+            r#"{{"key":"{}","raw":"secret-bad-text!"}}"#,
+            crate::enc::b64(&[7u8; 32])
+        ))
+        .unwrap_err();
+        let reason = json_reason(&bad_text);
+        assert!(reason.contains("Dispatch wire 1.2"), "{reason}");
+        assert!(!reason.contains("secret-bad-text!"), "{reason}");
+
+        let id = crate::enc::pubky_id(&[1u8; 32]);
+        let key = crate::enc::b64(&[2u8; 32]);
+        let store = crate::enc::b64(&[3u8; 16]);
+        let bad_time = format!(
+            r#"{{"v":1,"kind":"pubky-dispatch.account","identity":"{id}","origin":"https://dispatch.example","service_key":"{key}","store_id":"{store}","association":"absent","created":null,"erased_at":null,"observed_at":"secret-not-a-time","expires_at":"2026-01-01T00:05:00.000Z"}}"#
+        );
+        let err = crate::records::AccountObservationBody::from_json(bad_time.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Dispatch wire 1.6"), "{err}");
+        assert!(!err.contains("secret-not-a-time"), "{err}");
+
+        let bad_frac = format!(
+            r#"{{"v":1,"kind":"pubky-dispatch.account","identity":"{id}","origin":"https://dispatch.example","service_key":"{key}","store_id":"{store}","association":"absent","created":null,"erased_at":null,"observed_at":"2026-01-01T00:00:00Z","expires_at":"2026-01-01T00:05:00.000Z"}}"#
+        );
+        let err = crate::records::AccountObservationBody::from_json(bad_frac.as_bytes())
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("Dispatch account binding 1"), "{err}");
     }
 }

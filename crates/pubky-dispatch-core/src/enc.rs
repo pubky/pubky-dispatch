@@ -354,7 +354,7 @@ pub mod serde_b64 {
         deserializer: D,
     ) -> Result<[u8; N], D::Error> {
         let text = String::deserialize(deserializer)?;
-        super::unb64_array::<N>(&text).map_err(serde::de::Error::custom)
+        super::unb64_array::<N>(&text).map_err(|e| serde::de::Error::custom(e.reason()))
     }
 }
 
@@ -370,7 +370,7 @@ pub mod serde_b64_vec {
     /// Deserialize base64url of any length.
     pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
         let text = String::deserialize(deserializer)?;
-        super::unb64(&text).map_err(serde::de::Error::custom)
+        super::unb64(&text).map_err(|e| serde::de::Error::custom(e.reason()))
     }
 }
 
@@ -422,7 +422,7 @@ pub mod serde_text {
             stored.remove(0);
             return Ok(stored.into_bytes());
         }
-        super::unb64(&stored).map_err(serde::de::Error::custom)
+        super::unb64(&stored).map_err(|e| serde::de::Error::custom(e.reason()))
     }
 }
 

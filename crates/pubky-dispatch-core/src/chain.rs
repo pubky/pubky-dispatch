@@ -1341,12 +1341,14 @@ impl Verifier {
         if self.last_time.is_some_and(|prev| env.server_time < prev) {
             return Err(ChainError::Stamp { seq });
         }
+        let mut next_open_batch = self.open_batch;
+        let mut new_batch = None;
         match (self.open_batch, env.batch) {
             (Some((open, seen)), Some(batch))
                 if open == batch && self.last_seq.checked_add(1) == Some(seq) =>
             {
                 let seen = seen.saturating_add(1);
-                self.open_batch = (seen < open.count).then_some((open, seen));
+                next_open_batch = (seen < open.count).then_some((open, seen));
             }
             (Some((open, _)), _) => {
                 return Err(ChainError::PartialBatch {
@@ -1356,11 +1358,11 @@ impl Verifier {
             }
             (None, Some(batch)) => {
                 let t = env.server_time;
-                // Stamps never go back, so an ID the window has passed is beyond the window of
-                // every later batch too: forget it.
-                self.batches
-                    .retain(|_, first| t.saturating_sub(*first) < BATCH_ID_WINDOW_MS);
-                if self.batches.contains_key(&batch.id) {
+                if self
+                    .batches
+                    .get(&batch.id)
+                    .is_some_and(|first| t.saturating_sub(*first) < BATCH_ID_WINDOW_MS)
+                {
                     return Err(ChainError::RepeatedBatchId {
                         seq,
                         batch_id: batch.id,
@@ -1369,13 +1371,45 @@ impl Verifier {
                 if batch.count == 0 {
                     return Err(ChainError::BatchCount { seq });
                 }
-                self.batches.insert(batch.id, t);
+                new_batch = Some((batch.id, t));
                 if batch.count > 1 {
-                    self.open_batch = Some((batch, 1));
+                    next_open_batch = Some((batch, 1));
                 }
             }
             (None, None) => {}
         }
+        let checkpoint_accept = match self.pending_checkpoint {
+            Some(checkpoint) if seq < checkpoint.seq => None,
+            Some(checkpoint)
+                if seq == checkpoint.seq && stub.chain_hash == checkpoint.chain_hash =>
+            {
+                Some(checkpoint.seq)
+            }
+            Some(checkpoint) => {
+                return Err(ChainError::Checkpoint {
+                    seq: checkpoint.seq,
+                });
+            }
+            None => None,
+        };
+        let next_pruned = checkpoint_accept.unwrap_or(self.pruned_seq);
+        for head in &self.pending_heads {
+            Self::check_resolved_head(
+                head,
+                seq,
+                next_pruned,
+                &self.at,
+                Some((seq, stub.chain_hash)),
+            )?;
+        }
+        if let Some((batch_id, t)) = new_batch {
+            // Stamps never go back, so an ID the window has passed is beyond the window of
+            // every later batch too: forget it.
+            self.batches
+                .retain(|_, first| t.saturating_sub(*first) < BATCH_ID_WINDOW_MS);
+            self.batches.insert(batch_id, t);
+        }
+        self.open_batch = next_open_batch;
         self.generation = env.generation;
         self.last_seq = seq;
         self.last_hash = stub.chain_hash;
@@ -1385,21 +1419,38 @@ impl Verifier {
                 .map_or(env.server_time, |h| h.max(env.server_time)),
         );
         self.at.insert(seq, stub.chain_hash);
-        if let Some(checkpoint) = self.pending_checkpoint.take() {
-            if seq < checkpoint.seq {
-                self.pending_checkpoint = Some(checkpoint);
-            } else if seq == checkpoint.seq && stub.chain_hash == checkpoint.chain_hash {
-                self.accept_checkpoint(checkpoint.seq);
-            } else {
-                return Err(ChainError::Checkpoint {
-                    seq: checkpoint.seq,
-                });
-            }
+        if let Some(checkpoint_seq) = checkpoint_accept {
+            self.pending_checkpoint = None;
+            self.accept_checkpoint(checkpoint_seq);
         }
-        for head in std::mem::take(&mut self.pending_heads) {
-            self.head(head)?;
-        }
+        self.pending_heads.retain(|head| head.seq > seq);
         Ok(env)
+    }
+
+    /// Non-mutating check shared by [`Self::head`] and [`Self::push`].
+    /// Returns `Ok(true)` when `head` is resolved (pruned or verified against the chain) and
+    /// `Ok(false)` when it lies beyond `last_seq` and stays pending.
+    fn check_resolved_head(
+        head: &SignedHead,
+        last_seq: u64,
+        pruned_seq: u64,
+        at: &BTreeMap<u64, [u8; 32]>,
+        incoming: Option<(u64, [u8; 32])>,
+    ) -> std::result::Result<bool, ChainError> {
+        if pruned_seq > 0 && head.seq <= pruned_seq {
+            return Ok(true);
+        }
+        if head.seq <= last_seq {
+            let hash = incoming
+                .filter(|(seq, _)| *seq == head.seq)
+                .map(|(_, hash)| hash)
+                .or_else(|| at.get(&head.seq).copied());
+            if hash != Some(head.chain_hash) {
+                return Err(ChainError::Head { seq: head.seq });
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     /// Check a full item against its stub's envelope (Dispatch wire 6.6): the same item type
@@ -1430,21 +1481,15 @@ impl Verifier {
     /// [`ChainError::Head`] for a head that doesn't match the chain, or another head: a
     /// rollback or a fork.
     pub fn head(&mut self, head: SignedHead) -> std::result::Result<(), ChainError> {
-        if self.pruned_seq > 0 && head.seq <= self.pruned_seq {
+        if Self::check_resolved_head(&head, self.last_seq, self.pruned_seq, &self.at, None)? {
             return Ok(());
         }
-        if head.seq <= self.last_seq {
-            if self.at.get(&head.seq) != Some(&head.chain_hash) {
-                return Err(ChainError::Head { seq: head.seq });
-            }
-        } else {
-            let mut same_seq = self.pending_heads.iter().filter(|h| h.seq == head.seq);
-            if same_seq.any(|h| h.chain_hash != head.chain_hash) {
-                return Err(ChainError::Head { seq: head.seq });
-            }
-            if !self.pending_heads.contains(&head) {
-                self.pending_heads.push(head);
-            }
+        let mut same_seq = self.pending_heads.iter().filter(|h| h.seq == head.seq);
+        if same_seq.any(|h| h.chain_hash != head.chain_hash) {
+            return Err(ChainError::Head { seq: head.seq });
+        }
+        if !self.pending_heads.contains(&head) {
+            self.pending_heads.push(head);
         }
         Ok(())
     }
@@ -2274,5 +2319,87 @@ mod tests {
         let other = SigningKey::from_bytes(&[6; 32]).verifying_key().to_bytes();
         assert!(TransitionProof::verify(proof.signed(), &other, &identity()).is_err());
         assert!(TransitionProof::peek(proof.signed()).is_ok());
+    }
+
+    #[test]
+    fn test_verifier_push_leaves_state_unchanged_on_checkpoint_or_head_error() {
+        let (stubs, _) = chain(&[(None, START), (None, START + 10), (None, START + 20)]);
+        let head = |seq, chain_hash| SignedHead {
+            chain_version: CHAIN_VERSION,
+            generation: 1,
+            seq,
+            chain_hash,
+            sig: [0; 64],
+        };
+
+        // Checkpoint mismatch leaves verifier state intact.
+        let mut v = Verifier::new(1);
+        v.push(&stubs[0]).unwrap();
+        v.checkpoint(head(2, [0xEE; 32])).unwrap();
+        let before = v.state();
+        assert!(matches!(
+            v.push(&stubs[1]),
+            Err(ChainError::Checkpoint { seq: 2 })
+        ));
+        assert_eq!(v.state(), before);
+
+        // Multiple pending heads where a later one fails leaves all earlier ones intact.
+        let mut v = Verifier::new(1);
+        v.push(&stubs[0]).unwrap();
+        let future_head = head(3, stubs[2].chain_hash);
+        v.head(future_head).unwrap();
+        v.head(head(2, [0xDD; 32])).unwrap();
+        let before = v.state();
+        assert!(matches!(
+            v.push(&stubs[1]),
+            Err(ChainError::Head { seq: 2 })
+        ));
+        assert_eq!(v.state(), before);
+
+        // Valid push without a checkpoint verifies and resolves seq 2 head while keeping seq 3 head.
+        let mut v = Verifier::new(1);
+        v.push(&stubs[0]).unwrap();
+        v.head(head(2, stubs[1].chain_hash)).unwrap();
+        v.head(future_head).unwrap();
+        v.push(&stubs[1]).unwrap();
+        assert!(matches!(
+            v.end_of_feed(),
+            Err(ChainError::HeadBeyondFeed { seq: 3 })
+        ));
+        v.push(&stubs[2]).unwrap();
+        assert_eq!(v.end_of_feed(), Ok(()));
+
+        // Valid push accepting a checkpoint keeps future pending heads intact.
+        let mut v = Verifier::new(1);
+        v.push(&stubs[0]).unwrap();
+        v.checkpoint(head(2, stubs[1].chain_hash)).unwrap();
+        v.head(future_head).unwrap();
+        v.push(&stubs[1]).unwrap();
+        assert!(matches!(
+            v.end_of_feed(),
+            Err(ChainError::HeadBeyondFeed { seq: 3 })
+        ));
+        v.push(&stubs[2]).unwrap();
+        assert_eq!(v.end_of_feed(), Ok(()));
+
+        // RepeatedBatchId error does not prune older batch IDs or mutate verifier state:
+        // stale_batch is still present when push 3 arrives (elapsed since push 1 >= window,
+        // while elapsed since push 2 < window).
+        let stale_batch = ([1; 16], 1);
+        let active_batch = ([2; 16], 1);
+        let (batch_stubs, _) = chain(&[
+            (Some(stale_batch), START),
+            (Some(active_batch), START + 5),
+            (Some(active_batch), START + BATCH_ID_WINDOW_MS + 1),
+        ]);
+        let mut v = Verifier::new(1);
+        v.push(&batch_stubs[0]).unwrap();
+        v.push(&batch_stubs[1]).unwrap();
+        let before = v.state();
+        assert!(matches!(
+            v.push(&batch_stubs[2]),
+            Err(ChainError::RepeatedBatchId { seq: 3, .. })
+        ));
+        assert_eq!(v.state(), before);
     }
 }

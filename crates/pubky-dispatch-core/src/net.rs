@@ -210,6 +210,12 @@ pub fn check_url(url: &str, use_: &UrlUse) -> Result<CheckedUrl> {
     if matches!(use_, UrlUse::DispatchOrigin { .. }) && !tail.is_empty() {
         return invalid("Dispatch wire 7.1: a Dispatch origin has no path, query or fragment");
     }
+    if tail
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace() || b == b'\\')
+    {
+        return invalid("Dispatch wire 7.1: the URL has invalid path, query or fragment bytes");
+    }
     let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
         let Some((host, after)) = bracketed.split_once(']') else {
             return invalid("Dispatch wire 7.1: an unclosed IPv6 literal");
@@ -402,6 +408,19 @@ mod tests {
         assert!(check_url("http://push.example", &UrlUse::Relay).is_err());
         assert!(check_url("https://user@push.example", &UrlUse::Relay).is_err());
         assert!(check_url("https://10.0.0.1/hook", &UrlUse::Relay).is_err());
+        assert!(check_url("https://push.example/hook with space", &UrlUse::Relay).is_err());
+        assert!(check_url("https://push.example/hook\r\n", &UrlUse::Relay).is_err());
+        assert!(check_url("https://push.example/hook\x7f", &UrlUse::Relay).is_err());
+        assert!(check_url("https://push.example/hook\\other", &UrlUse::Relay).is_err());
+        assert!(
+            check_url(
+                "https://push.example/hook/v1%20token?id=abc%2Fdef",
+                &UrlUse::Relay
+            )
+            .is_ok()
+        );
+        let utf8_relay = format!("https://push.example/hook/caf{}", '\u{00e9}');
+        assert!(check_url(&utf8_relay, &UrlUse::Relay).is_ok());
         let origin = UrlUse::DispatchOrigin {
             extra_ports: vec![8443],
         };
