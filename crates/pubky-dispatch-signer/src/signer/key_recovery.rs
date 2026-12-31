@@ -60,9 +60,8 @@ use pubky_dispatch_core::enc::{hash, lp, random_bytes, u64be};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, AppCert, AppClient, AppRecord, CLOCK_TOLERANCE_MS,
-    Enrollment, EnrollmentAnswer, EnrollmentBody, IDENTITY_PATH, IdentityBody, IdentityDoc,
-    IdentityPolicy, Limits, ListedApp, RemovedApp, RenewedCert, SIGNER_BACKUP_PATH,
-    app_record_path,
+    Enrollment, EnrollmentAnswer, EnrollmentBody, IdentityBody, IdentityDoc, IdentityPolicy,
+    Limits, ListedApp, RemovedApp, RenewedCert, SIGNER_BACKUP_PATH, app_record_path,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 
@@ -1362,7 +1361,6 @@ impl Signer {
     /// The signer backup on the Homeserver, `Some(None)` for one that doesn't open, and the
     /// Homeserver's `identity.json` where the identity key signed it.
     async fn read_published(&self) -> Result<PublishedCopies> {
-        let identity = self.state.identity;
         let homeserver = &self.env.homeserver;
         let (opened, backup_hash) = match homeserver
             .get(SIGNER_BACKUP_PATH)
@@ -1376,12 +1374,7 @@ impl Signer {
                 (Some(view), digest)
             }
         };
-        let published = homeserver
-            .get(IDENTITY_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?
-            .and_then(|bytes| serde_json::from_slice::<SignedDoc>(&bytes).ok())
-            .and_then(|signed| IdentityDoc::verify(&signed, &identity).ok());
+        let published = self.published_identity().await?;
         Ok(PublishedCopies {
             opened,
             backup_hash,
