@@ -379,8 +379,10 @@ impl Signer {
     /// keys included; [`Refusal::WrittenByLaterVersion`] for a renewal of an app whose
     /// certificate names a Dispatch permission this version doesn't know;
     /// [`Refusal::ScopeTaken`] with the app that holds the scope;
-    /// [`Refusal::NotSetUp`] before the first version.
+    /// [`Refusal::NotSetUp`] before the first version;
+    /// a lost store lease or an uncertain commit that must first be reloaded.
     pub fn review(&self, request: &SignedDoc, auth: &AuthRequest) -> Result<AppReview> {
+        self.check_owned_state()?;
         let identity = self.state.identity;
         let verified = AppRequest::verify(request).map_err(|error| Refusal::AppRequest {
             step: AppRequestStep::Request,
@@ -670,8 +672,10 @@ impl Signer {
     ///
     /// # Errors
     ///
+    /// A lost store lease or an uncertain commit that must first be reloaded, or
     /// [`SignerError::StoredData`] when a stored certificate no longer verifies.
     pub fn certificates(&self) -> Result<Vec<AppCert>> {
+        self.check_owned_state()?;
         let identity = self.state.identity;
         self.state
             .certs

@@ -77,9 +77,11 @@ impl Signer {
     ///
     /// # Errors
     ///
+    /// A lost store lease or an uncertain commit that must first be reloaded, or
     /// [`crate::SignerError::StoredData`] when the stored newest document or a stored
     /// certificate no longer verifies.
     pub fn apps(&self) -> Result<Vec<AppSummary>> {
+        self.check_owned_state()?;
         let Some(doc) = self.state.newest_doc()? else {
             return Ok(Vec::new());
         };

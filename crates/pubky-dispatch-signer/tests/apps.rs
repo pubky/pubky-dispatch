@@ -317,6 +317,35 @@ async fn test_apps_names_the_scopes_no_registered_protocol_owns() {
 }
 
 #[tokio::test]
+async fn test_restore_with_unowned_scopes_succeeds_and_surfaces_unowned_scopes() {
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_joined(&world, &mut signer).await;
+    drop(signer);
+    let protocols =
+        pubky_dispatch_signer::Protocols::new(vec![std::sync::Arc::new(Other)]).unwrap();
+    let fresh_store = std::sync::Arc::new(pubky_dispatch_client::store::MemoryStore::new());
+    let restored = Signer::restore_new(
+        world.env_with(fresh_store, protocols),
+        world.keyring(),
+        confirmed(),
+    )
+    .await
+    .unwrap();
+    let apps = restored.apps().unwrap();
+    let first = apps
+        .iter()
+        .find(|app| app.app_id == a.keys.app_id_bytes())
+        .unwrap();
+    assert_eq!(first.standing, AppStanding::Listed);
+    assert_eq!(first.protocols.as_deref(), Some(&[][..]));
+    assert_eq!(
+        first.unowned_scopes.as_deref(),
+        Some(&["notes".to_owned(), "notes_sync".to_owned()][..])
+    );
+}
+
+#[tokio::test]
 async fn test_apps_of_an_install_another_took_over_from() {
     // Another install restores and approves an app; this one adopts that version without
     // the new app's certificate.
