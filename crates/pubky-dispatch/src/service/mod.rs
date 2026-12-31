@@ -11,7 +11,7 @@
 //! head (Dispatch wire 7.3 step 10).
 //!
 //! Every endpoint in the HTTP routing table ([`crate::http::route::route`]) is dispatched
-//! here, except freeze, export and import, which currently answer `503 unavailable`.
+//! here, except freeze, unfreeze, export and import, which currently answer `503 unavailable`.
 //! Notifying entries and eligible connect requests queue webhooks in their own transaction.
 //! [`Service::deliver_pushes_until`] sends them to the relays.
 //!
