@@ -356,6 +356,27 @@ async fn test_store_ownership_canceled_commit_drains_and_reloads_before_signing(
                 Err(SignerError::Store(StoreError::Unknown))
             ));
             assert!(matches!(
+                signer.identity_doc(),
+                Err(SignerError::Store(StoreError::Unknown))
+            ));
+            assert!(matches!(
+                signer.high_water(),
+                Err(SignerError::Store(StoreError::Unknown))
+            ));
+            assert!(matches!(
+                signer.apps(),
+                Err(SignerError::Store(StoreError::Unknown))
+            ));
+            assert!(matches!(
+                signer.certificates(),
+                Err(SignerError::Store(StoreError::Unknown))
+            ));
+            let pending_app = common::App::new(&["notes"], None, [19; 32]);
+            assert!(matches!(
+                signer.review(&pending_app.request, &pending_app.auth),
+                Err(SignerError::Store(StoreError::Unknown))
+            ));
+            assert!(matches!(
                 StoreHandle::inline(store.clone())
                     .acquire(&signer_namespace(&world.key.public()))
                     .await,
@@ -399,6 +420,14 @@ async fn test_store_ownership_canceled_commit_drains_and_reloads_before_signing(
             assert_eq!(
                 world.dispatch.identity_doc().unwrap().signed(),
                 signer.identity_doc().unwrap().unwrap().signed()
+            );
+            assert!(signer.high_water().unwrap().is_some());
+            assert!(signer.apps().unwrap().is_empty());
+            assert!(signer.certificates().unwrap().is_empty());
+            assert!(
+                signer
+                    .review(&pending_app.request, &pending_app.auth)
+                    .is_ok()
             );
         }
     }

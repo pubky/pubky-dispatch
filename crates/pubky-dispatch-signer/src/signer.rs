@@ -905,8 +905,10 @@ impl Signer {
     ///
     /// # Errors
     ///
+    /// A lost store lease or an uncertain commit that must first be reloaded, or
     /// [`SignerError::StoredData`] when the stored copy no longer verifies.
     pub fn identity_doc(&self) -> Result<Option<IdentityDoc>> {
+        self.check_owned_state()?;
         self.state.newest_doc()
     }
 
@@ -914,8 +916,10 @@ impl Signer {
     ///
     /// # Errors
     ///
+    /// A lost store lease or an uncertain commit that must first be reloaded, or
     /// [`SignerError::StoredData`] when the stored newest document no longer verifies.
     pub fn high_water(&self) -> Result<Option<HighWater>> {
+        self.check_owned_state()?;
         Ok(self.state.newest_doc()?.map(|doc| HighWater::of(&doc)))
     }
 

@@ -301,15 +301,20 @@ impl Signer {
         }
         let abort = self.state.handing_over.as_ref().and_then(|h| h.abort);
         let result = self.resume().await;
+        if let Err(error @ SignerError::Alarm(_)) = result {
+            return Err(error);
+        }
         // Once the abort has won, the hand-over is over, whatever came after it: a backup or a
         // publication that failed is the next run's.
-        let won = self.state.handing_over.is_none()
-            && abort.is_some()
-            && self.high_water()?.map(|h| h.doc_hash) == abort;
+        let newest = if self.state.handing_over.is_none() && abort.is_some() {
+            self.state.newest_doc()?
+        } else {
+            None
+        };
+        let won = newest.as_ref().map(IdentityDoc::hash) == abort && abort.is_some();
         match result {
-            Err(error @ SignerError::Alarm(_)) => Err(error),
             _ if won => Ok(AbortOutcome::Aborted {
-                version: self.high_water()?.map_or(0, |h| h.version),
+                version: newest.as_ref().map_or(0, IdentityDoc::version),
             }),
             Ok(()) => Err(Refusal::HandingOver {
                 to_app: handing.to_app,
