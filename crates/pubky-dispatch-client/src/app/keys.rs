@@ -169,7 +169,7 @@ impl App {
     /// so whatever is owed them stays owed.
     async fn stored_key_parts(&mut self) -> Result<Vec<BundlePart>, AppError> {
         Box::pin(async move {
-            self.ready_local().await?;
+            self.ready_local_unless_page_open().await?;
             // A full-bundle request is a write through the service (Dispatch spec 3.5).
             self.refuse_when_halted()?;
             let result = self.client.keys().await;

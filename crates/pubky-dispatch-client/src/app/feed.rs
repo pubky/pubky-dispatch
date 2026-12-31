@@ -1325,6 +1325,7 @@ impl App {
         // item, and blocks the cursor there if it is still held; later pages of the read
         // carry the block on.
         let mut read = Read::new(self.tx()?, progress.blocked);
+        let page_open = self.feed.enter_page();
         self.keep_list_placements(&checked, &mut read.tx).await?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut read.tx)?;
@@ -1716,11 +1717,16 @@ impl App {
                 )?;
             }
         }
-        let epoch_rose = read.copies.epoch_rose;
+        let (deferred_epoch_rose, deferred_renewal_due) = self.feed.take_page_follow_up();
+        let epoch_rose = read.copies.epoch_rose || deferred_epoch_rose;
         progress.blocked = read.blocked;
+        drop(page_open);
         self.end_page(read).await?;
         if self.state.pause.is_some() {
             return Ok(None);
+        }
+        if deferred_renewal_due && self.state.alarm.is_none() {
+            self.adopt_renewal(None).await?;
         }
         if epoch_rose && self.state.alarm.is_none() {
             self.fetch_key_parts().await?;
@@ -4303,7 +4309,12 @@ impl App {
                     // change, an erasure or a move is followed (`App::take_over`).
                     let answered = match self.refresh_own_apps().await {
                         Ok(()) => true,
-                        Err(error) if may_pass_unchanged(&error) => false,
+                        Err(error)
+                            if may_pass_unchanged(&error)
+                                && !self.must_propagate_refresh_error(&error) =>
+                        {
+                            false
+                        }
                         Err(error) => return Err(error),
                     };
                     *directory_answer = Some(answered);

@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::ops::Position;
@@ -49,9 +51,60 @@ pub(crate) struct FeedSchedule {
     /// Set by a read or own-identity update that stops short of its feed for what the next
     /// read ends, not a protocol: its provider-loss list step waits for a read that reads on.
     read_short: bool,
+    /// True while `process_page_body` owns an open page transaction (`Read::tx`). Stored in an
+    /// `Arc<AtomicBool>` so [`OpenPageGuard`] always resets it on error, panic, or cancellation.
+    open_page: Arc<AtomicBool>,
+    /// Set when a mid-page own-identity refresh saw `data_epoch` rise while a page was open, so
+    /// key parts are fetched and records reopened only after the page commits.
+    page_epoch_rose: bool,
+    /// Set when a mid-page own-identity refresh listed a pending renewal while a page was open,
+    /// so renewal adoption runs only after the page commits (unless an `ItemType::Identity` on
+    /// the same page commits `read.tx` and adopts it first).
+    page_renewal_due: bool,
+}
+
+/// Clears [`FeedSchedule::open_page`] on every exit path from `process_page_body`, including
+/// early error returns and dropped futures.
+pub(super) struct OpenPageGuard(Arc<AtomicBool>);
+
+impl Drop for OpenPageGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 impl FeedSchedule {
+    /// Mark that `process_page_body` holds an open page transaction until the returned guard drops.
+    pub(super) fn enter_page(&mut self) -> OpenPageGuard {
+        self.page_epoch_rose = false;
+        self.page_renewal_due = false;
+        self.open_page.store(true, Ordering::Release);
+        OpenPageGuard(Arc::clone(&self.open_page))
+    }
+
+    /// Whether a feed page currently holds an open uncommitted transaction.
+    pub(crate) fn page_open(&self) -> bool {
+        self.open_page.load(Ordering::Acquire)
+    }
+
+    /// Defer an epoch-rise key fetch and reopening until after the open page commits.
+    pub(crate) fn note_page_epoch_rose(&mut self) {
+        self.page_epoch_rose = true;
+    }
+
+    /// Defer adopting a newly listed renewal until after the open page commits.
+    pub(crate) fn note_page_renewal_due(&mut self) {
+        self.page_renewal_due = true;
+    }
+
+    /// Take deferred `(epoch_rose, renewal_due)` flags recorded while the page was open.
+    pub(super) fn take_page_follow_up(&mut self) -> (bool, bool) {
+        (
+            std::mem::take(&mut self.page_epoch_rose),
+            std::mem::take(&mut self.page_renewal_due),
+        )
+    }
+
     /// Start an outer `receive` call, sharing the reopening failure cap across a provider
     /// take-over retry until [`Self::end_read`] clears it.
     pub(super) fn begin_read(&mut self) {
@@ -1068,5 +1121,30 @@ mod tests {
             assert_eq!(turn.take_for_page(), None);
             assert!(turn.pages().is_none());
         }
+    }
+
+    #[test]
+    fn test_open_page_guard_clears_on_drop_and_resets_deferred_follow_up() {
+        let mut schedule = FeedSchedule::default();
+        assert!(!schedule.page_open());
+        {
+            let _guard = schedule.enter_page();
+            assert!(schedule.page_open());
+            schedule.note_page_epoch_rose();
+            schedule.note_page_renewal_due();
+        }
+        assert!(!schedule.page_open());
+        assert_eq!(schedule.take_page_follow_up(), (true, true));
+        assert_eq!(schedule.take_page_follow_up(), (false, false));
+
+        // Abandoned deferred flags from an aborted page must not leak into the next page.
+        {
+            let _guard = schedule.enter_page();
+            schedule.note_page_epoch_rose();
+            schedule.note_page_renewal_due();
+        }
+        let _next = schedule.enter_page();
+        assert!(schedule.page_open());
+        assert_eq!(schedule.take_page_follow_up(), (false, false));
     }
 }

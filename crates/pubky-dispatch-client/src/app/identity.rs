@@ -127,7 +127,7 @@ impl App {
     /// doesn't verify; a failed commit.
     pub async fn refresh_identity(&mut self) -> Result<IdentityRefresh, AppError> {
         Box::pin(async move {
-            self.ready_local().await?;
+            self.ready_local_unless_page_open().await?;
             self.refuse_to_follow()?;
             if self.state.gone.is_some() {
                 return Err(Refusal::Gone.into());
@@ -136,6 +136,17 @@ impl App {
             self.take_own_identity(answer, false).await
         })
         .await
+    }
+
+    /// Ensure local state is usable without reloading underneath an open feed page transaction.
+    pub(crate) async fn ready_local_unless_page_open(&mut self) -> Result<(), AppError> {
+        if self.feed.page_open() {
+            if self.needs_reload() {
+                return Err(AppError::Store(crate::error::StoreError::Unavailable));
+            }
+            return Ok(());
+        }
+        self.ready_local().await
     }
 
     /// Read a claim ([`App::read_claim`]) and the own `identity.json` from the Homeserver
@@ -462,8 +473,16 @@ impl App {
         tx: &mut Tx,
         copies: &mut OwnCopies,
     ) -> Result<IdentityUpdate, AppError> {
+        let doc_version = doc.version();
         let update = self.stage_own_copy(doc, tx, copies).await?;
-        if !matches!(update, IdentityUpdate::Current) {
+        // A nested mid-page refresh may have already committed this same document version while
+        // deferring renewal adoption; when the feed's own identity item arrives on the same
+        // page, commit the page's transaction and adopt at that feed position.
+        let adopt_same = matches!(update, IdentityUpdate::Unchanged)
+            && at.is_some()
+            && doc_version == self.state.own_doc.version()
+            && self.not_current_here().is_none();
+        if !matches!(update, IdentityUpdate::Current) && !adopt_same {
             return Ok(update);
         }
         let doc = &self.state.own_doc;
@@ -531,7 +550,11 @@ impl App {
             && self.state.alarm.is_none()
             && serving_generation.is_none_or(|g| g <= self.state.meta.generation)
         {
-            self.fetch_key_bundle().await?;
+            if self.feed.page_open() {
+                self.feed.note_page_epoch_rose();
+            } else {
+                self.fetch_key_bundle().await?;
+            }
         }
         Ok(self.state.own_doc.version() > version)
     }
@@ -549,12 +572,32 @@ impl App {
         let mut tx = self.tx()?;
         let mut copies = OwnCopies::default();
         let guard = self.guard_step();
-        let result = self
-            .own_identity_copy(doc, at, &mut tx, &mut copies)
-            .await
-            .and_then(|_| also(&mut tx));
-        guard.finish(result)?;
+        // While a feed page holds an open uncommitted transaction, never write `CURSOR` or
+        // protocol positions or adopt a renewal inside this nested commit: stage only the
+        // identity update here and defer renewal adoption until after the page commits.
+        let in_page = self.feed.page_open();
+        let result = if in_page {
+            self.stage_own_copy(doc, &mut tx, &mut copies).await
+        } else {
+            self.own_identity_copy(doc, at, &mut tx, &mut copies).await
+        }
+        .and_then(|update| {
+            also(&mut tx)?;
+            Ok(update)
+        });
+        let update = guard.finish(result)?;
         self.commit(tx).await?;
+        if in_page {
+            let me = self.state.meta.app_id;
+            if matches!(update, IdentityUpdate::Current)
+                && self.state.alarm.is_none()
+                && self.state.renewal.as_ref().is_some_and(|renewal| {
+                    self.state.own_doc.listed_cert(&me) == Some(renewal.cert.hash())
+                })
+            {
+                self.feed.note_page_renewal_due();
+            }
+        }
         Ok(copies.epoch_rose)
     }
 
