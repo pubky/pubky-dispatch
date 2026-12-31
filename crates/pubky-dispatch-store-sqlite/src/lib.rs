@@ -398,7 +398,8 @@ impl SqliteStore {
     }
 
     fn connect(&self) -> Result<Connection, StoreError> {
-        open_connection(&self.db_path, self.config.busy_timeout).map_err(map_pre_commit_error)
+        open_existing_connection(&self.db_path, self.config.busy_timeout)
+            .map_err(map_pre_commit_error)
     }
 
     fn try_checkpoint_on(&self, conn: &Connection) {
@@ -479,15 +480,17 @@ impl SqliteStore {
                     k_enc,
                     v_enc,
                 } => {
-                    let existed: bool = tx
-                        .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM entry_keys WHERE ns = ?1 AND kid = ?2)",
-                            params![ns_id.as_slice(), kid.as_slice()],
-                            |row| row.get(0),
-                        )
-                        .map_err(map_pre_commit_error)?;
-                    if existed {
-                        needs_scrub = true;
+                    if !needs_scrub {
+                        let existed: bool = tx
+                            .query_row(
+                                "SELECT EXISTS(SELECT 1 FROM entry_keys WHERE ns = ?1 AND kid = ?2)",
+                                params![ns_id.as_slice(), kid.as_slice()],
+                                |row| row.get(0),
+                            )
+                            .map_err(map_pre_commit_error)?;
+                        if existed {
+                            needs_scrub = true;
+                        }
                     }
                     tx.execute(
                         "INSERT OR REPLACE INTO entry_keys (ns, kid, k_enc) VALUES (?1, ?2, ?3)",

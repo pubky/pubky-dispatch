@@ -868,3 +868,56 @@ fn test_sqlite_store_open_existing_zero_timeout_returns_busy_when_locked() {
     lock_file.unlock().unwrap();
     assert!(SqliteStore::open_existing(dir.path(), fixed_key(42)).is_ok());
 }
+
+#[test]
+fn test_sqlite_store_ops_after_db_unlink_fail_without_recreating_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(43)).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k", b"v").unwrap();
+    store.commit(batch).unwrap();
+
+    let db_path = dir.path().join("store.sqlite");
+    let wal_path = dir.path().join("store.sqlite-wal");
+    let shm_path = dir.path().join("store.sqlite-shm");
+    std::fs::remove_file(&db_path).unwrap();
+    let _ = std::fs::remove_file(&wal_path);
+    let _ = std::fs::remove_file(&shm_path);
+
+    let assert_absent = |op: &str| {
+        assert!(
+            !db_path.exists(),
+            "{op} must not recreate missing store.sqlite"
+        );
+        assert!(
+            !wal_path.exists(),
+            "{op} must not recreate missing store.sqlite-wal"
+        );
+        assert!(
+            !shm_path.exists(),
+            "{op} must not recreate missing store.sqlite-shm"
+        );
+    };
+
+    assert_eq!(store.get("ns", b"k"), Err(StoreError::Unavailable));
+    assert_absent("get");
+
+    assert_eq!(
+        store.scan("ns", b"", None, 10),
+        Err(StoreError::Unavailable)
+    );
+    assert_absent("scan");
+
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k2", b"v2").unwrap();
+    assert_eq!(store.commit(batch), Err(StoreError::Unavailable));
+    assert_absent("commit");
+
+    assert_eq!(store.checkpoint(), Err(StoreError::Unavailable));
+    assert_absent("checkpoint");
+
+    assert!(matches!(
+        SqliteStore::open_existing(dir.path(), fixed_key(43)),
+        Err(SqliteStoreError::NotFound)
+    ));
+}
