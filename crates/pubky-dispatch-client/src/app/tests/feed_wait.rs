@@ -5,6 +5,7 @@
 //! kept batches it sends again and the pages of an owed listing.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
@@ -207,16 +208,46 @@ impl Setup {
         self.join_on(name, Arc::new(MemoryStore::new())).await
     }
 
+    /// A settled app whose protocol files each note ([`ItemsProtocol::files_notes`]).
+    async fn filing(&self) -> App {
+        let mut app = self.join("wallet").await;
+        app.know(&self.w.bob.public()).await;
+        self.settle(&mut app).await;
+        self.protocol.files_notes.store(true, Relaxed);
+        app
+    }
+
+    /// What an app of alice's opens its store with again.
+    fn env(&self) -> AppEnv {
+        let store = Arc::new(MemoryStore::new());
+        let router = Arc::clone(&self.router) as Arc<dyn Transport>;
+        self.w.signer.env_with(store, router)
+    }
+
+    /// Alice's account is recovered in place, and its sequence starts again.
+    fn recover(&self) {
+        let key = self.w.dispatch.service_key();
+        let prev = self.w.dispatch.identity_doc().unwrap().hash();
+        let next = self.w.signer.sign_next(|body| {
+            body.generation = 2;
+            body.inbox = Inbox::new(ORIGIN, key);
+            body.recovery_from = Some(1);
+        });
+        self.w
+            .dispatch
+            .recover_in_place(&next.unwrap(), prev)
+            .unwrap();
+    }
+
     /// A note from bob's shop to `to`.
     pub(super) fn note(&self, to: [u8; 16]) -> u64 {
+        self.note_saying(to, "hello")
+    }
+
+    fn note_saying(&self, to: [u8; 16], text: &str) -> u64 {
+        let body = json!({ "text": text });
         self.peer
-            .send_to(
-                &self.w.dispatch,
-                self.shop,
-                "sample.note",
-                json!({ "text": "hello" }),
-                &[to],
-            )
+            .send_to(&self.w.dispatch, self.shop, "sample.note", body, &[to])
             .unwrap()
             .0
     }
@@ -236,6 +267,25 @@ pub(super) fn received(events: &[AppEvent]) -> Vec<u64> {
             _ => None,
         })
         .collect()
+}
+
+/// The host's loop of reads and waits until a wait is quiet, the time of each wait that had
+/// nothing to show passing on the clock: the reads it made, and its requests.
+async fn reads_until_quiet(s: &Setup, app: &mut App) -> (usize, usize) {
+    let before = s.router.log().len();
+    for reads in 1..=10 {
+        assert!(!app.receive_known(None).await.unwrap().more);
+        let wait = app.feed_wait(MAX_WAIT_SECONDS);
+        let asked = u64::from(wait.seconds()) * 1000;
+        match wait.wait().await {
+            Woken::Ready => {}
+            Woken::Quiet => return (reads, s.router.log().len() - before),
+            _ => {
+                s.w.clock.advance_ms(asked);
+            }
+        }
+    }
+    panic!("no wait is quiet");
 }
 
 /// Poll `wait` once, as a host's select does before another branch wins.
@@ -286,6 +336,275 @@ async fn test_feed_wait_is_ready_quiet_or_read_now() {
     s.w.clock
         .set_ms(app.cert().expires_at().saturating_add(1_000));
     assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+}
+
+/// The records and claims a read writes for the messages it takes wake no wait: the host reads
+/// once for them (Dispatch wire 7.4.4, "Passing own writes").
+#[tokio::test]
+async fn test_feed_wait_passes_what_a_read_wrote_for_its_messages() {
+    let s = Setup::new(false);
+    let mut app = s.filing().await;
+    for notes in [1, 2] {
+        for _ in 0..notes {
+            s.note(app.app_id());
+        }
+        let applied = s.w.dispatch.applied().len();
+        let counts = reads_until_quiet(&s, &mut app).await;
+        assert_eq!(s.w.dispatch.applied().len(), applied + 2 * notes);
+        assert_eq!(counts, (1, 2 + notes), "{notes} notes: reads, requests");
+        assert_eq!(
+            s.gate.last("after"),
+            format!("1:{}", s.w.dispatch.tip_seq())
+        );
+    }
+}
+
+/// What comes around the writes of a read's effect.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Around {
+    /// A note right behind them.
+    NoteBehind,
+    /// A note between what the read was shown and the first of them.
+    NoteBefore,
+    /// Another own app's write there.
+    OwnAppBefore,
+    /// Another own app's write between those for one note and those for the next.
+    OwnAppBetween,
+    /// The host's own write behind them.
+    HostWrite,
+    /// The effect wrote something else than a record or a claim.
+    OtherWrite,
+}
+
+/// A wait passes only the writes that directly follow what the read was shown: it ends at once
+/// for whatever else is there, and the next read gets it.
+#[tokio::test]
+async fn test_feed_wait_ends_at_once_for_what_is_around_a_reads_writes() {
+    use Around::*;
+    for around in [
+        NoteBehind,
+        NoteBefore,
+        OwnAppBefore,
+        OwnAppBetween,
+        HostWrite,
+        OtherWrite,
+    ] {
+        let s = Setup::new(false);
+        let phone = s.w.other_app("phone", &Permission::ALL);
+        let mut app = s.filing().await;
+        let me = app.app_id();
+        let deny = {
+            let dispatch = Arc::clone(&s.w.dispatch);
+            Box::new(move || {
+                let deny = OpKind::DenyPut { pubky: [9; 32] };
+                dispatch.app_op(&phone, deny).unwrap();
+            })
+        };
+        let came = Arc::new(Mutex::new(Vec::new()));
+        let shown = s.note(me);
+        let mut while_filing = std::collections::VecDeque::new();
+        match around {
+            NoteBefore => {
+                let (peer, dispatch) = (Arc::clone(&s.peer), Arc::clone(&s.w.dispatch));
+                let (shop, came) = (s.shop, Arc::clone(&came));
+                while_filing.push_back(Box::new(move || {
+                    let body = json!({ "text": "hello" });
+                    let sent = peer.send_to(&dispatch, shop, "sample.note", body, &[me]);
+                    came.lock().unwrap().push(sent.unwrap().0);
+                }) as Box<dyn FnOnce() + Send>);
+            }
+            OwnAppBefore => while_filing.push_back(deny),
+            OwnAppBetween => {
+                s.note(me);
+                while_filing.push_back(Box::new(|| {}));
+                while_filing.push_back(deny);
+            }
+            OtherWrite => s.protocol.files_notes.store(false, Relaxed),
+            NoteBehind | HostWrite => {}
+        }
+        *s.protocol.while_filing.lock().unwrap() = while_filing;
+        let report = app.receive_known(None).await.unwrap();
+        assert!(received(&report.events).contains(&shown), "{around:?}");
+        let written = s.w.dispatch.tip_seq();
+        match around {
+            NoteBehind => came.lock().unwrap().push(s.note(me)),
+            HostWrite => {
+                let target = RecordTarget::new(items(), b"host");
+                app.put_record(&target, &value(&["host"]), vec![])
+                    .await
+                    .unwrap();
+            }
+            _ => {}
+        }
+        assert_eq!(app.feed_wait(25).wait().await, Woken::Ready, "{around:?}");
+        // Only where all of the writes directly follow what was shown does the wait pass them.
+        let passed = matches!(around, NoteBehind | HostWrite);
+        let after = s.gate.last("after");
+        assert_eq!(
+            after == format!("1:{written}"),
+            passed,
+            "{around:?}: {after}"
+        );
+        let report = app.receive_known(None).await.unwrap();
+        let came = came.lock().unwrap().clone();
+        assert_eq!(received(&report.events), came, "{around:?}");
+    }
+}
+
+/// What the next read has to do beside reading the feed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Owed {
+    /// Try an entry stored locally again.
+    StoredEntry,
+    /// Try an entry held behind the cursor again.
+    HeldEntry,
+    /// Go on with a reconciliation.
+    Reconciliation,
+    /// Read to the feed's end after a restored app's cursor move.
+    RestoredChain,
+    /// Read what another device with the same cursor did.
+    SharedCursor,
+}
+
+/// While the next read has something else to do, a wait ends at once for the writes too.
+#[tokio::test]
+async fn test_feed_wait_ends_for_a_reads_writes_while_a_read_is_owed() {
+    use super::peers::Sender;
+    use crate::app::state::RestorePending;
+    use Owed::*;
+    for owed in [
+        StoredEntry,
+        HeldEntry,
+        Reconciliation,
+        RestoredChain,
+        SharedCursor,
+    ] {
+        let s = Setup::new(false);
+        let mut app = s.filing().await;
+        let me = app.app_id();
+        let pending = |app: &App| app.state.chain.as_ref().unwrap().restore;
+        let mut waiting = None;
+        match owed {
+            StoredEntry => waiting = Some(s.note_saying(me, "after")),
+            HeldEntry => {
+                let carol = Sender::new(&s.w, "carol");
+                s.w.homeserver.set_down(true);
+                waiting = Some(carol.note(&s.w, me));
+            }
+            Reconciliation | RestoredChain => {
+                let backup = app.backup().await.unwrap();
+                drop(app);
+                app = App::restore(s.env(), s.protocol.clone(), World::config(), &backup)
+                    .await
+                    .unwrap();
+                while app.receive_known(None).await.unwrap().more {}
+                if owed == RestoredChain {
+                    app.end_reconcile_all().await.unwrap();
+                    assert_eq!(pending(&app), Some(RestorePending::Cursor));
+                } else {
+                    app.flush_cursor().await.unwrap();
+                    while app.receive_known(None).await.unwrap().more {}
+                    assert_eq!(pending(&app), None);
+                }
+            }
+            SharedCursor => app.set_multi_device(true).await.unwrap(),
+        }
+        assert_eq!(app.reconcile_mode(), owed == Reconciliation);
+        let shown = s.note(me);
+        let applied = s.w.dispatch.applied().len();
+        let report = app.receive_and_look_up(None).await.unwrap();
+        assert_eq!(received(&report.events), [shown], "{owed:?}");
+        assert!(s.w.dispatch.applied().len() > applied, "{owed:?}");
+        assert_eq!(app.feed_wait(25).wait().await, Woken::Ready, "{owed:?}");
+        assert_eq!(s.gate.last("after"), format!("1:{shown}"), "{owed:?}");
+
+        s.w.homeserver.set_down(false);
+        let report = app.receive_and_look_up(None).await.unwrap();
+        assert_eq!(
+            received(&report.events),
+            Vec::from_iter(waiting),
+            "{owed:?}"
+        );
+        assert_eq!(pending(&app), None, "{owed:?}");
+    }
+}
+
+/// An effect whose answer was lost is settled by the next read, which the wait asks for at once.
+/// That read is shown the writes itself.
+#[tokio::test]
+async fn test_feed_wait_reads_at_once_after_the_answer_to_a_reads_writes_was_lost() {
+    let s = Setup::new(false);
+    let mut app = s.filing().await;
+    let shown = s.note(app.app_id());
+    s.w.dispatch.fail_next(Fault::LoseAnswer {
+        path: "/ops".into(),
+    });
+    app.receive_known(None).await.unwrap_err();
+    let (sent, written) = (s.gate.waits().len(), s.w.dispatch.tip_seq());
+    assert!(written > shown);
+    assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+    assert_eq!(s.gate.waits().len(), sent, "no wait was sent");
+    let report = app.receive_known(None).await.unwrap();
+    assert_eq!(received(&report.events), [shown]);
+    assert_eq!(s.w.dispatch.tip_seq(), written, "applied once");
+    // The read was shown the writes, and only their deferred cursor move is left.
+    assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+    assert_eq!(s.gate.last("after"), format!("1:{written}"));
+}
+
+/// After a recovery in place the sequence starts again. Writes of the earlier one pass nothing
+/// there, though their positions follow what the read was shown.
+#[tokio::test]
+async fn test_feed_wait_passes_no_writes_of_an_earlier_generation() {
+    let s = Setup::new(false);
+    let mut app = s.filing().await;
+    let me = app.app_id();
+    s.recover();
+    app.receive_known(None).await.unwrap();
+    app.end_reconcile_all().await.unwrap();
+    s.settle(&mut app).await;
+    let restore = app.state.chain.as_ref().unwrap().restore;
+    assert!(!app.reconcile_mode() && restore.is_none());
+    let read_through = s.w.dispatch.tip_seq();
+    let writes = crate::app::wait::EffectWrites {
+        generation: 1,
+        first: read_through + 1,
+        last: read_through + 2,
+    };
+    app.effect_writes = Some(writes);
+    let came = s.note(me);
+    assert_eq!(app.feed_wait(25).wait().await, Woken::Ready);
+    assert_eq!(s.gate.last("after"), format!("2:{read_through}"));
+    let report = app.receive_known(None).await.unwrap();
+    assert_eq!(received(&report.events), [came]);
+}
+
+/// A wait passes a read's writes unread, and the upkeep read still comes. A service that went back
+/// behind them is found by the next read, whether or not others' writes took their positions.
+#[tokio::test]
+async fn test_feed_wait_leaves_a_fork_behind_a_reads_writes_to_the_next_read() {
+    use crate::app::Alarm;
+    for others in [0, 2, 3] {
+        let s = Setup::new(false);
+        let phone = s.w.other_app("phone", &Permission::ALL);
+        let mut app = s.filing().await;
+        let shown = s.note(app.app_id());
+        app.receive_known(None).await.unwrap();
+        assert_eq!(s.w.dispatch.tip_seq(), shown + 2);
+        assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
+        s.w.clock.advance_ms(UPKEEP_READ_MS);
+        assert_eq!(app.feed_wait(25).wait().await, Woken::ReadNow);
+        assert_eq!(s.gate.last("after"), format!("1:{}", shown + 2));
+
+        s.w.dispatch.roll_back_to(shown);
+        for n in 0..others {
+            let deny = OpKind::DenyPut { pubky: [n; 32] };
+            s.w.dispatch.app_op(&phone, deny).unwrap();
+        }
+        let error = app.receive_known(None).await.unwrap_err();
+        let rollback = matches!(error, AppError::Alarm(Alarm::Rollback { .. }));
+        assert!(rollback, "{others}: {error:?}");
+    }
 }
 
 /// A kept batch that was refused for a rate goes by itself on a quiet feed: a wait that ends after
@@ -673,18 +992,8 @@ async fn test_feed_wait_held_across_a_recovery_in_place_is_read_now() {
     let mut app = s.join("wallet").await;
     let waiting = tokio::spawn(app.feed_wait(25).wait());
     held(&s.w, 1).await;
-    let key = s.w.dispatch.service_key();
-    let prev = s.w.dispatch.identity_doc().unwrap().hash();
-    let doc =
-        s.w.signer
-            .sign_next(|body| {
-                body.generation = 2;
-                body.inbox = Inbox::new(ORIGIN, key);
-                body.recovery_from = Some(1);
-            })
-            .unwrap();
     let sent = s.gate.waits().len();
-    s.w.dispatch.recover_in_place(&doc, prev).unwrap();
+    s.recover();
     let woken = tokio::time::timeout(Duration::from_secs(10), waiting)
         .await
         .expect("the held read is answered")

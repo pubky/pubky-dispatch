@@ -4200,6 +4200,43 @@ async fn test_app_removed_by_the_signer_stops_reading() {
     assert!(has(&report.events, |e| matches!(e, AppEvent::Removed)));
 }
 
+/// The feed page itself carries the document that removes the app and raises the data epoch.
+/// The read tells it once, and asks for no key of the new epoch.
+#[tokio::test]
+async fn test_app_removed_on_a_feed_page_asks_for_no_key() {
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    let me = app.app_id();
+    app.receive(None).await.unwrap();
+    w.next_doc(|body| {
+        body.apps.retain(|a| a.app_id != me);
+        body.removed.push(RemovedApp {
+            app_id: me,
+            distrust_from: START,
+        });
+        body.data_epoch += 1;
+    });
+    w.dispatch.lock().feed_to_removed = true;
+    // Any request for keys meets this fault and uses it up.
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "/keys".into(),
+        after: 0,
+    });
+    let reads = w.dispatch.lock().feed_reads;
+    let read = app.receive(None).await;
+    assert_eq!(
+        w.dispatch.lock().feed_reads,
+        reads + 1,
+        "the page is served"
+    );
+    assert_eq!(w.dispatch.lock().faults.len(), 1, "no key request");
+    let report = read.unwrap();
+    assert!(report.stopped, "{:?}", report.events);
+    let removed = |e: &&AppEvent| matches!(e, AppEvent::Removed);
+    let told = report.events.iter().filter(removed).count();
+    assert_eq!(told, 1, "{:?}", report.events);
+}
+
 #[tokio::test]
 async fn test_app_service_time_going_back_is_an_alarm() {
     let w = World::new();

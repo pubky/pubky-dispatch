@@ -1009,6 +1009,9 @@ pub struct App {
     /// When a waiting listing last looked for the listed certificate in the feed without taking
     /// it, device clock ([`App::take_listed_cert_to_list`]). In memory only.
     renewal_sought_ms: Option<u64>,
+    /// The newest writes of the reads' effects, which that wait passes. In memory only: a
+    /// restarted app waits from the cursor, and they wake it.
+    effect_writes: Option<wait::EffectWrites>,
 }
 
 /// What [`App::from_parts`] makes an app from.
@@ -1158,6 +1161,7 @@ impl App {
             bundle_asked_ms: None,
             renewal_looked_ms: None,
             renewal_sought_ms: None,
+            effect_writes: None,
             peer_rereads: HashMap::new(),
             refused: HashMap::new(),
             lanes: lane::Lanes::default(),

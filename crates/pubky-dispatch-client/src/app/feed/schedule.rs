@@ -153,13 +153,20 @@ impl FeedSchedule {
     }
 
     /// Resolve the starting position and follow-up flag for [`super::App::feed_wait`].
-    /// Never waits from behind `cursor` (Dispatch wire 7.4.4).
-    pub(crate) fn wait_from(&self, cursor: Position) -> Result<(Position, bool), Woken> {
+    /// Never waits from behind `cursor` (Dispatch wire 7.4.4). When the last read ended in
+    /// `cursor`'s generation, `advance` may move the starting position past consecutive own
+    /// effect writes that directly follow it.
+    pub(crate) fn wait_from_with(
+        &self,
+        cursor: Position,
+        advance: impl FnOnce(Position, bool) -> Position,
+    ) -> Result<(Position, bool), Woken> {
         match self.next_wait {
             NextWait::Later => Err(Woken::ReadLater),
             NextWait::From(from) if from.position.generation == cursor.generation => {
                 let seq = from.position.seq.max(cursor.seq);
-                Ok((Position { seq, ..cursor }, from.again))
+                let read_through = Position { seq, ..cursor };
+                Ok((advance(read_through, from.again), from.again))
             }
             NextWait::From(_) | NextWait::Cursor => Ok((cursor, false)),
         }
@@ -661,17 +668,33 @@ mod tests {
         schedule.reset_owed_held();
         assert!(!schedule.has_owed_held());
 
-        // Wait handoff never goes behind the cursor and enforces NextWait::Later on stop.
+        // Wait handoff never goes behind the cursor, applies `advance` only on same-generation
+        // `NextWait::From`, and enforces NextWait::Later on stop.
         let cursor = Position {
             generation: 2,
             seq: 10,
         };
         assert!(schedule.read_due_by(1_000, None));
+        assert_eq!(
+            schedule.wait_from_with(cursor, |_, _| panic!("must not advance from Cursor")),
+            Ok((cursor, false))
+        );
         schedule.set_next_wait(NextWait::From(WaitFrom {
             position: Position { seq: 5, ..cursor },
             again: true,
         }));
-        assert_eq!(schedule.wait_from(cursor), Ok((cursor, true)));
+        let mut saw_advance = None;
+        assert_eq!(
+            schedule.wait_from_with(cursor, |read_through, again| {
+                saw_advance = Some((read_through, again));
+                Position {
+                    seq: read_through.seq + 3,
+                    ..read_through
+                }
+            }),
+            Ok((Position { seq: 13, ..cursor }, true))
+        );
+        assert_eq!(saw_advance, Some((cursor, true)));
         schedule.set_next_wait(NextWait::From(WaitFrom {
             position: Position {
                 generation: 1,
@@ -679,7 +702,10 @@ mod tests {
             },
             again: true,
         }));
-        assert_eq!(schedule.wait_from(cursor), Ok((cursor, false)));
+        assert_eq!(
+            schedule.wait_from_with(cursor, |_, _| panic!("must not advance across generations")),
+            Ok((cursor, false))
+        );
         schedule.finish_read(5_000, false);
         assert!(!schedule.read_due_by(5_000 + UPKEEP_READ_MS - 1, None));
         assert!(schedule.read_due_by(5_000 + UPKEEP_READ_MS, None));
@@ -687,7 +713,10 @@ mod tests {
         assert!(schedule.read_due_by(6_000, Some(5_001)));
         schedule.finish_read(7_000, true);
         assert!(schedule.waits_later());
-        assert_eq!(schedule.wait_from(cursor), Err(Woken::ReadLater));
+        assert_eq!(
+            schedule.wait_from_with(cursor, |_, _| panic!("must not advance on Later")),
+            Err(Woken::ReadLater)
+        );
     }
 
     #[test]
