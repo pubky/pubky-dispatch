@@ -105,7 +105,7 @@ impl App {
         index: &KeptIndex,
         copy: &SharedRecord,
     ) -> impl Iterator<Item = [u8; 32]> {
-        self.state.compared_copies.kept.remaining(
+        self.state.history.compared_copies.kept.remaining(
             index,
             (copy.key, copy.version),
             FileAccess::new(&self.state, place),
@@ -217,7 +217,7 @@ impl App {
                         None
                     }
                 };
-                let compared = &mut self.state.compared_copies.kept;
+                let compared = &mut self.state.history.compared_copies.kept;
                 compared.note(name, &record, unread);
             }
         }

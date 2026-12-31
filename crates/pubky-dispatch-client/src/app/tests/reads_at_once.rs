@@ -536,7 +536,7 @@ async fn test_reads_at_once_count_one_try_at_a_service_absent_in_two_ways() {
                 .await
                 .unwrap();
             alone.app.read_record_fresh(&target("a")).await.unwrap();
-            let (health, expected) = (s.app.state.health, alone.app.state.health);
+            let (health, expected) = (&s.app.state.health, &alone.app.state.health);
             assert!(health.unanswered(), "{unanswered}, {refused}, call {call}");
             assert_eq!(health, expected, "{unanswered}, {refused}, call {call}");
         }

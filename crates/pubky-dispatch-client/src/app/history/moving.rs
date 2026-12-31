@@ -609,7 +609,12 @@ impl App {
     /// Whether a file with the record at `key`, at this version, was too large for the Homeserver
     /// ([`App::leave_too_large`]).
     fn is_too_large(&self, place: &Place, key: [u8; 32], version: RecordVersion) -> bool {
-        let refused = self.state.compared_copies.too_large.get(&(key, version));
+        let refused = self
+            .state
+            .history
+            .compared_copies
+            .too_large
+            .get(&(key, version));
         refused.is_some_and(|answer| answer.lasts(&self.state, place))
     }
 
@@ -686,7 +691,7 @@ impl App {
                         && index.lists(name, &due.key)
                         && let Some(held) = self.still_due(due).await?
                     {
-                        let compared = &mut self.state.compared_copies.finished;
+                        let compared = &mut self.state.history.compared_copies.finished;
                         compared.note(*name, &held, unread);
                     }
                 }
@@ -736,7 +741,7 @@ impl App {
         key: [u8; 32],
         version: RecordVersion,
     ) -> impl Iterator<Item = [u8; 32]> {
-        self.state.compared_copies.finished.remaining(
+        self.state.history.compared_copies.finished.remaining(
             index,
             (key, version),
             FileAccess::new(&self.state, place),
@@ -881,7 +886,7 @@ impl App {
         let due = moving.due.iter().flatten();
         let due = due.filter(|due| written.filed.contains(&due.key));
         let due = due.map(|due| ((due.key, due.version), answer));
-        self.state.compared_copies.too_large.extend(due);
+        self.state.history.compared_copies.too_large.extend(due);
     }
 
     /// A file of due records, the oldest first, once the next one doesn't fit; `None` when they

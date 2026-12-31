@@ -25,10 +25,11 @@ mod run;
 mod stubs;
 
 pub(super) use absences::Absences;
-pub(super) use copies::ComparedCopies;
+use copies::ComparedCopies;
 pub(super) use filed::FileRow;
 pub use filed::FiledCopy;
-pub(super) use index::{KEPT_IN_PLACE, OpenIndexes, WithheldIndexes, clear_on_leave, judge};
+pub(super) use index::{KEPT_IN_PLACE, clear_on_leave, judge};
+use index::{OpenIndexes, WithheldIndexes};
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use moving::{FileFill, Finished, Movable, ToJudge};
 pub(super) use repair::unreadable_rows;
@@ -48,6 +49,46 @@ use super::{
 };
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
+
+/// In-memory history caches bound to the loaded [`AppState`], reset on reload or key
+/// destruction. Its fields stay private to the `history` module.
+#[derive(Clone, Debug, Default)]
+pub(super) struct HistoryCache {
+    /// The indexes of histories opened from the store.
+    open_indexes: OpenIndexes,
+    /// The indexes the Homeserver answered for and didn't give.
+    withheld_indexes: WithheldIndexes,
+    /// The copies that a history file doesn't account for.
+    compared_copies: ComparedCopies,
+    /// Where the app may lack a write that the feed showed only as a stub.
+    stubs: Stubs,
+}
+
+impl HistoryCache {
+    /// Start caches for a loaded store, seeding the stub window from `chain`.
+    pub(super) fn at_start(chain: Option<&super::chain::ChainView>) -> Self {
+        Self {
+            stubs: Stubs::at_start(chain),
+            ..Self::default()
+        }
+    }
+
+    /// Start caches for a restored store with its computed `stubs` window.
+    pub(super) fn with_stubs(stubs: Stubs) -> Self {
+        Self {
+            stubs,
+            ..Self::default()
+        }
+    }
+
+    /// Drop every cached index, refusal, comparison, and stub span when keys are destroyed.
+    pub(super) fn clear_on_destroy(&mut self) {
+        self.open_indexes.clear();
+        self.withheld_indexes = WithheldIndexes::default();
+        self.compared_copies = ComparedCopies::default();
+        self.stubs = Stubs::default();
+    }
+}
 
 /// History work shared by runs on this app instance (Dispatch spec 10.4).
 /// These observations survive a reload after an interrupted call. A newly

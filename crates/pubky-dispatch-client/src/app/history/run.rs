@@ -1066,7 +1066,7 @@ impl App {
             }
             Outcome::WrittenAgain(name, is_taken) => {
                 if !is_taken {
-                    let too_large = &mut self.state.compared_copies.too_large;
+                    let too_large = &mut self.state.history.compared_copies.too_large;
                     too_large.insert((name, RecordVersion::NONE), unusable(None));
                 }
             }

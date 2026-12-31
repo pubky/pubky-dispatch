@@ -358,7 +358,7 @@ impl App {
         index: &KeptIndex,
     ) -> Result<Option<Work>, AppError> {
         let kept = kept_files(&self.history_view(), place)?;
-        let withheld = &self.state.withheld_indexes.files;
+        let withheld = &self.state.history.withheld_indexes.files;
         let next = index.latest_first().find(|file| {
             let answer = withheld.get(*file);
             !kept.contains(*file) && !answer.is_some_and(|a| a.lasts(&self.state, place))
@@ -377,7 +377,7 @@ impl App {
         index: &KeptIndex,
         there: &BTreeSet<[u8; 32]>,
     ) -> Result<FileKeys, AppError> {
-        let too_large = &self.state.compared_copies.too_large;
+        let too_large = &self.state.history.compared_copies.too_large;
         let mut missing = file_rows(&self.history_view(), place)?;
         missing.retain(|name, _| {
             let refused = too_large.get(&(*name, RecordVersion::NONE));
@@ -433,7 +433,7 @@ impl App {
             Opened::Closed(why) => Some(*why),
             Opened::Gone => None,
         };
-        let withheld = &mut self.state.withheld_indexes.files;
+        let withheld = &mut self.state.history.withheld_indexes.files;
         withheld.insert(*name, Unusable::new(certificate, closed));
         Ok(opened)
     }

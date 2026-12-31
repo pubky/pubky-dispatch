@@ -102,7 +102,7 @@ pub(super) async fn load(
 
 /// Resume only the exact signed own-account feed GET previously handed to the host.
 pub(super) fn restore(client: &DispatchClient, state: &AppState) -> Result<(), AppError> {
-    if let Some(read) = &state.display_read {
+    if let Some(read) = state.health.display_read() {
         let saved = read.request();
         let timestamp = saved
             .header(pubky_dispatch_core::http::header::TIMESTAMP)
@@ -121,7 +121,7 @@ pub(super) fn restore(client: &DispatchClient, state: &AppState) -> Result<(), A
         }
     }
     if let Some(reads) = &client.own_reads {
-        reads.stored_display(state.display_read.is_some(), state.health.notice);
+        reads.stored_display(state.health.display_read().is_some(), state.health.notice());
     }
     Ok(())
 }
@@ -131,7 +131,7 @@ impl App {
     /// foreground checks the host transport's durable result before further own requests
     /// or attempts. Its presence alone says nothing about the service's health.
     pub fn pending_display_read(&self) -> Option<&DisplayRead> {
-        self.state.display_read.as_ref()
+        self.state.health.display_read()
     }
 
     /// Reserve one signed, single-page display GET before it is handed to a transport
@@ -165,11 +165,11 @@ impl App {
             path: request.path_and_query,
             headers: request.headers,
         };
-        let mut next = self.state.health;
-        next.display_id = Some(id);
         let mut tx = self.tx()?;
-        next.write(&mut tx)?;
-        tx.put(PENDING, &read)?;
+        let staged = self
+            .state
+            .health
+            .stage_begin_display(read.clone(), &mut tx)?;
         if !self
             .client
             .own_reads
@@ -179,8 +179,7 @@ impl App {
             return Err(Refusal::NotNow("an own request is still in flight".into()).into());
         }
         self.commit(tx).await?;
-        self.state.health = next;
-        self.state.display_read = Some(read.clone());
+        self.state.health.commit_begin_display(staged);
         Ok(read)
     }
 
@@ -269,7 +268,7 @@ impl App {
             }
         }
         next.display_id = None;
-        self.pending_health = Some(next);
+        self.health_runtime.stage_pending(next);
         self.keep_health().await?;
         if let Some(error) = alarm {
             return Err(error);
