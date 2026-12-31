@@ -70,31 +70,42 @@
 //! that didn't present it, such as any request of a message to the own identity, and every
 //! other answer keep it.
 
+mod delivery;
+
+#[cfg(test)]
+pub(crate) use delivery::MAX_DIAGNOSTIC_BYTES;
+pub(super) use delivery::{Place, Trying, diagnostic, is_local};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{serde_b64, serde_b64_vec};
-use pubky_dispatch_core::http::{ErrorCode, Retry};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, Sender};
 use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc, Inbox};
+use pubky_dispatch_core::records::{AppCert, CLOCK_TOLERANCE_MS, DAY_MS, IdentityDoc};
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::batch::OpBatch;
-use super::directory::{Address, CachedDirectory, Route, names_unlisted_app, no_reachable_app};
+use super::directory::{Address, names_unlisted_app, no_reachable_app};
 use super::error::{Refusal, WontDeliver};
 use super::events::{AppEvent, Duty};
 use super::identity;
-use super::lane::{Brought, Came, Corrected, Lane, LaneRequest, Step, no_answer};
-use super::peer::{PeerRequests, WorkKind};
+use super::lane::{Brought, Came, Corrected, Lane, Step, no_answer};
+use super::peer::WorkKind;
 use super::state::key;
 use super::{App, AppError, LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use crate::client::answers::AppendAnswer;
 use crate::error::{ClientError, StoreError};
+use delivery::{
+    HostingRefusal, OwnIdentity, Reread, RereadOutcome, Tried, TryOutcome, apply_tried, asked,
+    classify_grant_error, code_refused, evaluate_replay_deadline, is_too_old, is_unverified,
+    queued_or, resolve_reread, seal, seal_still_valid,
+};
 
 /// How long a sent message is kept for re-sends: 30 days from its first acceptance (Dispatch
 /// spec 11).
@@ -134,10 +145,6 @@ pub const UNDELIVERABLE_RETRY_MS: u64 = 60 * 60_000;
 fn is_within(now: u64, from: u64, span: u64) -> bool {
     now.checked_sub(from).is_some_and(|gone| gone < span)
 }
-
-/// How many times one delivery seals again after `409 stale_key` before it waits for the
-/// next flush, which reads the directory before it seals.
-const RESEALS: usize = 2;
 
 const OUT_PREFIX: &str = "out/";
 const SENT_PREFIX: &str = "sent/";
@@ -1515,219 +1522,6 @@ pub(crate) fn put_outbox_item(
     item: &OutboxItem,
 ) -> Result<(), AppError> {
     tx.put(&out_key(&item.msg_id), item)
-}
-
-/// What one delivery try came to.
-enum Tried {
-    /// Nothing yet: it goes on with the answer to this request.
-    Ask(LaneRequest),
-    /// Nothing yet: it goes on at once.
-    Again,
-    /// Nothing yet: [`Step::GivesWay`].
-    GivesWay,
-    /// Nothing yet: [`Step::GivesBack`].
-    GivesBack,
-    /// The current hold decision stopped the remaining delivery work, without an answer.
-    Held,
-    Withdraw,
-    Accepted(AppendAnswer),
-    Queued(String),
-    /// The service says it doesn't host the recipient. This alone never counts
-    /// toward giving up the message (Dispatch spec 11).
-    UnconfirmedNotHosted(String),
-    /// Queued without a verified service time to judge its replay deadline by, which is no try.
-    Untimed(String),
-    /// Queued for a bounded time after a refusal that may lift.
-    Undeliverable(String, UndeliverableReason),
-    Failed(String),
-}
-
-/// Where a flush has a message to one recipient go: the first deliveries before the re-sends,
-/// which the recipient may have already, and of each the oldest first. Between messages the
-/// Dispatch promises no order (Dispatch spec 5).
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-pub(super) struct Place {
-    resend: bool,
-    queued_ms: u64,
-    pub(super) msg_id: String,
-}
-
-/// What one try of a message keeps from one request of its lane to the next (`lane.rs`). A try
-/// cut short keeps nothing: the next begins again, with what the outbox holds. One whose lane gave
-/// back its place, or that has the recipient's `identity.json` read again, goes on after that.
-pub(super) struct Trying {
-    pub(super) msg_id: String,
-    /// What the app acted by when the step under way began ([`App::authority`]).
-    authority: [[u8; 32]; 2],
-    /// Nothing held the message when the try began: from then on it counts as one.
-    begun: bool,
-    /// The message carried no replay deadline when the try began, so the try commits one before
-    /// its first append and isn't judged by it.
-    sets_deadline: bool,
-    /// An append of this try may have been accepted, so that deadline stays.
-    maybe_accepted: bool,
-    /// Where the message goes, as far as the try got, and the version of the own
-    /// `identity.json` then.
-    at: Option<(Address, u64)>,
-    /// Whether that version went there.
-    own_identity: OwnIdentity,
-    directory: DirectoryForSeal,
-    /// The times the message was sealed again after `409 stale_key`.
-    resealed: usize,
-    /// What waits for the recipient's `identity.json` to be read again.
-    reread: Option<Reread>,
-    /// [`OutboxDelivery::unreached`].
-    pub(super) unreached: bool,
-}
-
-/// What the last directory read can contribute to this try's next seal (Dispatch spec 8.1).
-enum DirectoryForSeal {
-    Empty,
-    /// The answer was already out of date when it came.
-    Unkept,
-    /// A directory and its mark from [`PeerRequests::directory_read`].
-    Held(Box<CachedDirectory>, Arc<()>),
-}
-
-impl DirectoryForSeal {
-    /// Drop stale answers before routing. Learning of a newer directory while
-    /// waiting for a turn invalidates the old answer without spending the
-    /// lane's one reread, even if the recipient's document also changed.
-    fn needs_reread(&mut self, requests: &PeerRequests, doc: &IdentityDoc) -> bool {
-        let reread = match self {
-            Self::Empty => return false,
-            Self::Held(read, mark) if !requests.shows_newest(mark, read.directory_version) => false,
-            Self::Held(read, _) if read.is_under(doc) => return false,
-            Self::Held(..) | Self::Unkept => true,
-        };
-        *self = Self::Empty;
-        reread
-    }
-
-    fn held(&self) -> Option<&CachedDirectory> {
-        match self {
-            Self::Held(read, _) => Some(read),
-            Self::Empty | Self::Unkept => None,
-        }
-    }
-}
-
-/// Whether a try delivers the own `identity.json` to the recipient's Dispatch: once if the last
-/// answer known shows an older version there, and once whatever it showed, if the Dispatch says
-/// it needs it.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum OwnIdentity {
-    IfOlder,
-    Delivered,
-    /// `409 identity_needed`.
-    Needed,
-    DeliveredAgain,
-}
-
-/// Why a try has the recipient's `identity.json` read again, whatever the age of the copy held.
-enum Reread {
-    /// What this service answered at this generation puts it in doubt. If the newest copy names
-    /// another of either the message goes there, otherwise it stays queued with this text.
-    Address(Inbox, u64, String),
-    /// The service it names says that it doesn't host the recipient.
-    NotHosted(HostingRefusal),
-    /// `409 stale_key` names an app the copy held doesn't list: its `current`.
-    NewApp(Value),
-}
-
-/// The recipient document and sender authority in use when the service
-/// said it didn't host the recipient (Dispatch spec 4.3, 11).
-struct HostingRefusal {
-    document: [u8; 32],
-    authority: [[u8; 32]; 2],
-    /// The last read begun before the refusal ([`super::peer::ReadBegan::number`]).
-    reads: u64,
-    why: String,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum HostingCheck {
-    /// The document or the sender changed. Try again with the current information.
-    Changed,
-    ReadAgain,
-    Unconfirmed,
-    Confirmed,
-}
-
-impl HostingRefusal {
-    /// Only a read begun after the refusal that brings the same document
-    /// confirms it, and only while the sender still acts by the same authority.
-    fn check(
-        &self,
-        document: [u8; 32],
-        authority: [[u8; 32]; 2],
-        read: Option<Brought>,
-    ) -> HostingCheck {
-        if self.document != document || self.authority != authority {
-            return HostingCheck::Changed;
-        }
-        match read {
-            Some(Brought::Copy(number, copy)) if copy == document => {
-                if number > self.reads {
-                    HostingCheck::Confirmed
-                } else {
-                    HostingCheck::ReadAgain
-                }
-            }
-            _ => HostingCheck::Unconfirmed,
-        }
-    }
-}
-
-impl Trying {
-    pub(super) fn of(msg_id: &str) -> Self {
-        Self {
-            msg_id: msg_id.to_owned(),
-            authority: [[0; 32]; 2],
-            begun: false,
-            sets_deadline: false,
-            maybe_accepted: false,
-            at: None,
-            own_identity: OwnIdentity::IfOlder,
-            directory: DirectoryForSeal::Empty,
-            resealed: 0,
-            reread: None,
-            unreached: false,
-        }
-    }
-
-    /// Whether it waits for the recipient's `identity.json` to be read again.
-    pub(super) fn rereads(&self) -> bool {
-        self.reread.is_some()
-    }
-
-    /// The answer to an append doesn't count, so the message may have been accepted.
-    pub(super) fn answer_lost(&mut self) {
-        self.maybe_accepted = true;
-    }
-
-    /// Whether the message goes only by its replay deadline: it carried one when the try began,
-    /// or an append of this try may have been accepted (Dispatch spec 11).
-    fn by_deadline(&self) -> bool {
-        !self.sets_deadline || self.maybe_accepted
-    }
-
-    /// The recipient's directory was read. `directory` is the one to send by, `None` when it is to
-    /// be read again ([`App::take_directory_read`]), and `mark` its mark from then on.
-    pub(super) fn directory_came(&mut self, directory: Option<CachedDirectory>, mark: Arc<()>) {
-        self.directory = match directory {
-            Some(read) => DirectoryForSeal::Held(Box::new(read), mark),
-            None => DirectoryForSeal::Unkept,
-        };
-    }
-
-    /// The recipient's Dispatch answered to the own `identity.json`.
-    pub(super) fn handed_over(&mut self) {
-        self.own_identity = match self.own_identity {
-            OwnIdentity::Needed | OwnIdentity::DeliveredAgain => OwnIdentity::DeliveredAgain,
-            OwnIdentity::IfOlder | OwnIdentity::Delivered => OwnIdentity::Delivered,
-        };
-    }
 }
 
 /// Read this app's authenticated common message fields without requiring the original
@@ -3727,7 +3521,7 @@ impl App {
         let failed = lane.failed.take();
         let appended = lane.appended.take();
         let corrected = lane.corrected.take();
-        trying.authority = self.authority();
+        trying.set_authority(self.authority());
         let item = self.read_row(&trying.msg_id, &[]).await?;
         let Some(mut item) = item.filter(OutboxItem::delivery_pending) else {
             return Ok(Step::Over);
@@ -3751,7 +3545,7 @@ impl App {
             return Ok(Step::Over);
         }
         // Nor does a try begin while the recipient's Dispatch has the messages wait.
-        if !trying.begun && (held || self.is_limited(&item.to, Some(&item.msg_id)).await?) {
+        if !trying.is_begun() && (held || self.is_limited(&item.to, Some(&item.msg_id)).await?) {
             return Ok(Step::Over);
         }
         // Without an answer to its look at its own entry the app asks nobody: the message
@@ -3767,10 +3561,7 @@ impl App {
             }
             return Ok(Step::Over);
         }
-        if !trying.begun {
-            trying.begun = true;
-            trying.sets_deadline = item.replay_until_ms.is_none();
-        }
+        trying.begin(item.replay_until_ms.is_some());
         let tried = match (failed, refused, corrected) {
             (Some(error), ..) => self.try_failed(lane, trying, &mut item, error).await?,
             (_, Some(error), _) => self.append_failed(lane, trying, &mut item, error).await?,
@@ -3787,40 +3578,24 @@ impl App {
             Tried::Ask(_) | Tried::Again | Tried::GivesBack if held => Tried::Held,
             tried => tried,
         };
-        let counts = !matches!(tried, Tried::Untimed(_));
-        let (mut ends, mut refused) = (false, false);
-        match tried {
-            Tried::Ask(request) => return Ok(Step::Ask(request)),
-            Tried::Again => return Ok(Step::Again),
-            Tried::GivesWay => return Ok(Step::GivesWay),
-            Tried::GivesBack => return Ok(Step::GivesBack),
-            Tried::Held => {}
-            Tried::Withdraw => ends = true,
-            Tried::Accepted(answer) => return self.accepted(trying, item, &answer).await,
-            Tried::Queued(why) | Tried::Untimed(why) | Tried::UnconfirmedNotHosted(why) => {
-                item.last_error = Some(why);
+        match apply_tried(&mut item, trying.unreached, tried, || self.now()) {
+            TryOutcome::Step(step) => return Ok(step),
+            TryOutcome::Accept(answer) => return self.accepted(trying, item, &answer).await,
+            TryOutcome::GiveUp => {
+                self.give_up_outbox(item).await?;
             }
-            Tried::Undeliverable(why, reason) => {
-                item.last_error = Some(why);
-                item.count_undeliverable(self.now(), reason);
-                ends = self.undeliverable(&item);
-                refused = reason != UndeliverableReason::UnknownCode;
+            TryOutcome::KeepRefused => self.keep_refused(&item).await?,
+            TryOutcome::Save {
+                check_tries_only,
+                note_refused,
+            } => {
+                if !(check_tries_only && self.differs_in_tries_alone(&item).await?) {
+                    self.save_item(&item).await?;
+                }
+                if note_refused {
+                    self.note_refused(&item, self.now());
+                }
             }
-            Tried::Failed(why) => item.failed = Some((why, self.now())),
-        }
-        if ends {
-            self.give_up_outbox(item).await?;
-            return Ok(Step::Over);
-        }
-        item.tries = item.tries.saturating_add(u64::from(counts));
-        item.unreached = trying.unreached;
-        if item.failed.is_some() {
-            self.keep_refused(&item).await?;
-        } else if !(item.unreached && self.differs_in_tries_alone(&item).await?) {
-            self.save_item(&item).await?;
-        }
-        if refused {
-            self.note_refused(&item, self.now());
         }
         Ok(Step::Over)
     }
@@ -3828,10 +3603,7 @@ impl App {
     /// Whether the delivery of `item` ends whatever a try would give: its replay deadline
     /// passed, or the firm bound of an undeliverable one.
     fn is_too_old(&self, item: &OutboxItem) -> bool {
-        let expired = |until| self.kept_window_now() > until;
-        let undeliverable = |since| self.now().saturating_sub(since) >= UNDELIVERABLE_MAX_MS;
-        item.replay_until_ms.is_some_and(expired)
-            || item.undeliverable_ms.is_some_and(undeliverable)
+        is_too_old(item, || self.kept_window_now(), || self.now())
     }
 
     /// The recipient's inbox accepted `item`.
@@ -3866,18 +3638,6 @@ impl App {
             self.keep_duty_for(&mut tx, to, duty)?;
         }
         self.commit(tx).await
-    }
-
-    /// Whether the delivery of `item`, just refused in a way that may lift
-    /// ([`UndeliverableReason`]), ends: after [`UNDELIVERABLE_MS`] of such answers at
-    /// [`UNDELIVERABLE_TRIES`] spaced tries, or after [`UNDELIVERABLE_MAX_MS`] however few
-    /// tries (Dispatch spec 11).
-    fn undeliverable(&self, item: &OutboxItem) -> bool {
-        item.undeliverable_ms.is_some_and(|since| {
-            let elapsed = self.now().saturating_sub(since);
-            elapsed >= UNDELIVERABLE_MAX_MS
-                || (elapsed >= UNDELIVERABLE_MS && item.undeliverable_tries >= UNDELIVERABLE_TRIES)
-        })
     }
 
     /// Write the outbox record `item` after a try. A record the store refuses for its size
@@ -4099,35 +3859,25 @@ impl App {
             Ok(_) => return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask)),
             Err(error) => return queued_or(error),
         };
-        match trying.reread.take() {
-            None => {}
-            Some(Reread::Address(answered, generation, why)) => {
+        if let Some(reread) = trying.take_reread() {
+            let (record_reread, outcome) = resolve_reread(reread, &doc, self.authority(), read);
+            if record_reread {
                 self.peer_rereads.insert(to, self.now());
-                if *doc.inbox() == answered && doc.generation() == generation {
-                    return Ok(Tried::Queued(why));
-                }
             }
-            Some(Reread::NotHosted(refusal)) => {
-                self.peer_rereads.insert(to, self.now());
-                match refusal.check(doc.hash(), self.authority(), read) {
-                    HostingCheck::Changed => {}
-                    HostingCheck::ReadAgain => {
-                        trying.reread = Some(Reread::NotHosted(refusal));
-                        return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
-                    }
-                    HostingCheck::Unconfirmed => return Ok(Tried::Queued(refusal.why)),
-                    HostingCheck::Confirmed => {
-                        return Ok(Tried::Undeliverable(
-                            refusal.why,
-                            UndeliverableReason::NotHosted,
-                        ));
-                    }
+            match outcome {
+                RereadOutcome::Continue => {}
+                RereadOutcome::TakeStaleKey(current) => {
+                    self.take_stale_key(&to, &doc, &current).await?;
                 }
+                RereadOutcome::ReadAgain(refusal) => {
+                    trying.set_reread(Reread::NotHosted(refusal));
+                    return Ok(self.ask_lane_doc(lane).map_or(Tried::GivesWay, Tried::Ask));
+                }
+                RereadOutcome::Stop(tried) => return Ok(tried),
             }
-            Some(Reread::NewApp(current)) => self.take_stale_key(&to, &doc, &current).await?,
         }
         // A recipient that continually changes its document waits for the next flush.
-        if trying.directory.needs_reread(&self.peer_requests, &doc)
+        if trying.needs_directory_reread(&self.peer_requests, &doc)
             && std::mem::replace(&mut lane.reread, true)
         {
             let why = "Dispatch spec 8.1: each read of the recipient's directory was out of \
@@ -4138,20 +3888,12 @@ impl App {
         }
         // What an earlier address was given says nothing about this one, nor does the delivery of
         // an earlier own document: the certificate presented now may only be in the newer one.
-        let at = (Address::of(&doc), self.state.own_doc.version());
-        if trying.at.as_ref() != Some(&at) {
-            trying.at = Some(at);
-            trying.own_identity = OwnIdentity::IfOlder;
-        }
+        trying.note_target((Address::of(&doc), self.state.own_doc.version()));
         if !own && !self.lane_fits_at(lane, &doc) {
             return Ok(Tried::GivesBack);
         }
-        // One that was never sent isn't sent now either: the recipient may have removed an app
-        // since.
         if let Some(sealed) = &item.sealed
-            && (!item.envelope_sent
-                || sealed.origin != doc.inbox().url
-                || sealed.generation != doc.generation())
+            && !seal_still_valid(sealed, item.envelope_sent, &doc)
         {
             item.sealed = None;
         }
@@ -4159,7 +3901,7 @@ impl App {
         // delivery of the own `identity.json`, the directory read and the append. To the own
         // identity none does (Dispatch wire 7.4.3, 7.4.5, 7.4.10).
         let invite = item.invite_code.clone().filter(|_| !own);
-        let hands_over = match trying.own_identity {
+        let hands_over = match trying.own_identity() {
             _ if own => false,
             OwnIdentity::IfOlder => self.owes_identity(&to).await?,
             OwnIdentity::Needed => true,
@@ -4186,7 +3928,7 @@ impl App {
             } else {
                 // A cached directory that leaves no app is read again once before the
                 // recipient counts as unreachable (Dispatch spec 8.1).
-                let read = trying.directory.held();
+                let read = trying.held_directory();
                 let cached = match read {
                     Some(_) => None,
                     None => self.usable_directory(&to, &doc).await?,
@@ -4211,7 +3953,7 @@ impl App {
         if !own && item.invite_code.is_some() && !self.lane_may_stay(lane) {
             return Ok(Tried::GivesBack);
         }
-        trying.directory = DirectoryForSeal::Empty;
+        trying.clear_directory();
         let sealed = match routed {
             Some((routes, apps_version)) => match seal(item, &doc, &routes, apps_version) {
                 Ok(sealed) => Some(sealed),
@@ -4320,15 +4062,7 @@ impl App {
             Err(error) if is_local(&error) => Err(error),
             Err(error) => {
                 self.note_own_silent(&error);
-                let why = diagnostic(&error);
-                // The app isn't current: the message waits for a bounded time, as after the same
-                // refusal of its append (Dispatch spec 11).
-                Ok(Some(match error.code() {
-                    Some(ErrorCode::NotCurrent | ErrorCode::CertExpired) => {
-                        Tried::Undeliverable(why, UndeliverableReason::NotCurrent)
-                    }
-                    _ => Tried::Queued(why),
-                }))
+                Ok(Some(classify_grant_error(&error)))
             }
         }
     }
@@ -4369,7 +4103,9 @@ impl App {
             Tried::Queued(why) if !own && unverified => (why, false),
             tried => return Ok(tried),
         };
-        trying.maybe_accepted |= unverified && item.envelope_sent;
+        if unverified && item.envelope_sent {
+            trying.answer_lost();
+        }
         if !self.may_reread(&item.to) {
             return Ok(Tried::Queued(why));
         }
@@ -4403,7 +4139,7 @@ impl App {
         let Some((held, _)) = held.filter(|_| !lane.reread) else {
             return Ok(Tried::Queued(why));
         };
-        trying.reread = Some(if gone {
+        trying.set_reread(if gone {
             Reread::NotHosted(HostingRefusal {
                 document: held.hash(),
                 authority: self.authority(),
@@ -4550,7 +4286,7 @@ impl App {
         ) {
             // The refusal is final for these bytes (Dispatch wire 7.6).
             item.sealed = None;
-            if trying.resealed == RESEALS {
+            if trying.at_reseal_cap() {
                 // What this try learnt gave no seal the service takes, so the next one starts
                 // with a read of the directory. One commit for both: an app that ends here
                 // never seals again from the same copy.
@@ -4567,14 +4303,14 @@ impl App {
                 code: ErrorCode::StaleKey,
                 current,
                 ..
-            }) if trying.resealed < RESEALS => {
-                trying.resealed = trying.resealed.saturating_add(1);
+            }) if trying.can_reseal() => {
+                trying.note_reseal();
                 let doc = match identity::held_copy(&self.reader(), &item.to).await? {
                     Some((doc, _)) if !own => doc,
                     _ => self.state.own_doc.clone(),
                 };
                 if !own && !lane.reread && names_unlisted_app(&item.to, &doc, &current) {
-                    trying.reread = Some(Reread::NewApp(current));
+                    trying.set_reread(Reread::NewApp(current));
                     return Ok(Tried::GivesBack);
                 }
                 self.take_stale_key(&item.to, &doc, &current).await?;
@@ -4583,10 +4319,7 @@ impl App {
             AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::IdentityNeeded,
                 ..
-            }) if !own && trying.own_identity != OwnIdentity::DeliveredAgain => {
-                trying.own_identity = OwnIdentity::Needed;
-                Ok(Tried::Again)
-            }
+            }) if !own && trying.request_own_identity_if_allowed() => Ok(Tried::Again),
             AppError::Dispatch(ClientError::Dispatch {
                 code: ErrorCode::Moved,
                 ..
@@ -4678,36 +4411,22 @@ impl App {
         item: &OutboxItem,
         decision: Option<Tried>,
     ) -> Option<Tried> {
-        if matches!(decision, Some(Tried::Withdraw)) {
-            return decision;
-        }
-        let Some(until) = item.replay_until_ms else {
-            return decision;
-        };
-        if self.kept_window_now() > until {
-            return Some(Tried::Withdraw);
-        }
-        let advanced = self.time_fresh_at.as_ref().and_then(|sample| {
-            let elapsed = self.clock.elapsed(&sample.local)?;
-            Some(
-                sample
-                    .service_ms
-                    .saturating_add(elapsed)
-                    .max(sample.local.at_ms.saturating_add(elapsed)),
-            )
-        });
-        let Some(now) = advanced else {
-            return decision.or_else(|| {
-                Some(Tried::Untimed(
-                    "a fresh service clock sample is needed".into(),
-                ))
-            });
-        };
-        if now > until {
-            Some(Tried::Withdraw)
-        } else {
-            decision
-        }
+        evaluate_replay_deadline(
+            item.replay_until_ms,
+            || self.kept_window_now(),
+            || {
+                self.time_fresh_at.as_ref().and_then(|sample| {
+                    let elapsed = self.clock.elapsed(&sample.local)?;
+                    Some(
+                        sample
+                            .service_ms
+                            .saturating_add(elapsed)
+                            .max(sample.local.at_ms.saturating_add(elapsed)),
+                    )
+                })
+            },
+            decision,
+        )
     }
 
     /// Check every append after preparation, including a signed timestamp retry and a protocol
@@ -4722,7 +4441,7 @@ impl App {
         // A request of the step to the own Dispatch, for its own entry, a time, its apps or the
         // records, may have brought another own document. Whether the message goes, and where, is
         // decided anew by that one.
-        if trying.authority != self.authority() {
+        if trying.authority() != self.authority() {
             return Ok(Some(Tried::Again));
         }
         if trying.by_deadline() {
@@ -4816,384 +4535,9 @@ impl App {
     }
 }
 
-/// Seal the item's signed plaintext to the recipient apps `routes` of `doc`'s identity, chosen
-/// at `apps_version`.
-fn seal(
-    item: &OutboxItem,
-    doc: &IdentityDoc,
-    routes: &[Route],
-    apps_version: u64,
-) -> Result<Sealed, AppError> {
-    let recipients: Vec<_> = routes.iter().map(|route| route.recipient).collect();
-    let envelope = pubky_dispatch_core::envelope::seal_retained(
-        &item.to,
-        &recipients,
-        &item.plaintext()?.encode(),
-        item.notify,
-    )?;
-    Ok(Sealed {
-        envelope,
-        apps_version,
-        origin: doc.inbox().url.clone(),
-        generation: doc.generation(),
-    })
-}
-
-/// The try goes on with the answer to `request`, if it can be made.
-fn asked(request: Result<LaneRequest, AppError>) -> Result<Tried, AppError> {
-    match request {
-        Ok(request) => Ok(Tried::Ask(request)),
-        Err(error) => queued_or(error),
-    }
-}
-
-/// Whether `error` is an answer whose service signature is missing or doesn't verify with
-/// the key pinned (Dispatch wire 7.1).
-fn is_unverified(error: &AppError) -> bool {
-    matches!(
-        error.unkept(),
-        AppError::Dispatch(ClientError::BadServiceSignature { .. })
-    )
-}
-
-/// The most bytes of a failure's text an outbox record keeps (`last_error`, a refusal's
-/// reason): the text is for a person to read, and comes from the transport or a service,
-/// so nothing bounds it before here.
-pub(crate) const MAX_DIAGNOSTIC_BYTES: usize = 512;
-
-/// A failure's text as an outbox record keeps it: cut to [`MAX_DIAGNOSTIC_BYTES`] at a
-/// character boundary. What a failure says must never decide whether the message it
-/// answers stays queued: every text a record takes from an error goes through here.
-pub(super) fn diagnostic(error: &impl std::fmt::Display) -> String {
-    let mut text = error.to_string();
-    if text.len() > MAX_DIAGNOSTIC_BYTES {
-        let mut end = MAX_DIAGNOSTIC_BYTES;
-        while !text.is_char_boundary(end) {
-            end = end.saturating_sub(1);
-        }
-        text.truncate(end);
-    }
-    text
-}
-
-/// Whether an error is the app's own (an alarm, the store, its pause, a request it ended for a
-/// call that waits) rather than the network's or the Dispatch's, which the outbox retries.
-pub(super) fn is_local(error: &AppError) -> bool {
-    error.gave_way()
-        || matches!(
-            error.unkept(),
-            AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused)
-        )
-}
-
-/// A failed try: failed for good only when the Dispatch refused it for good, the Retry column
-/// of Dispatch spec 6.4 saying "No"; queued again for everything else (the network, `429`,
-/// `503`, a refusal of the app's rules that may lift). `403 not_admitted`, `403 not_current`,
-/// `403 cert_expired` and the `404` of an identity the service doesn't host stay queued for a
-/// bounded time (Dispatch spec 11): admission changes when the counterparty adds a kept peer or
-/// an invite (Dispatch spec 7), a renewal makes a certificate current again, also one that
-/// expired (Dispatch wire 3.8), and a lost account comes back or the counterparty moves. So does
-/// a refusal whose code this client doesn't know, which is final for no bytes (Dispatch wire
-/// 7.6). Before mapping a `403 not_admitted` to a request that
-/// presented the message's invite code, the try drops the code ([`code_refused`]).
-fn queued_or(error: AppError) -> Result<Tried, AppError> {
-    match &error {
-        _ if error.gave_way() => Err(error),
-        AppError::Alarm(_) | AppError::Store(_) | AppError::Refused(Refusal::Paused) => Err(error),
-        AppError::Dispatch(ClientError::Dispatch {
-            code: ErrorCode::NotAdmitted,
-            ..
-        }) => Ok(Tried::Undeliverable(
-            diagnostic(&error),
-            UndeliverableReason::NotAdmitted,
-        )),
-        AppError::Dispatch(ClientError::Dispatch {
-            code: ErrorCode::NotCurrent | ErrorCode::CertExpired,
-            ..
-        }) => Ok(Tried::Undeliverable(
-            diagnostic(&error),
-            UndeliverableReason::NotCurrent,
-        )),
-        AppError::Dispatch(answer) if answer.is_not_hosted() => {
-            Ok(Tried::UnconfirmedNotHosted(diagnostic(&error)))
-        }
-        AppError::Dispatch(ClientError::Dispatch { code, .. }) if code.retry() == Retry::No => {
-            Ok(Tried::Failed(diagnostic(&error)))
-        }
-        AppError::Dispatch(answer) if answer.unknown_refusal().is_some() => Ok(
-            Tried::Undeliverable(diagnostic(&error), UndeliverableReason::UnknownCode),
-        ),
-        _ => Ok(Tried::Queued(diagnostic(&error))),
-    }
-}
-
-/// Whether a failed request drops the message's invite code from later tries: it
-/// `presented` the code and was answered `403 not_admitted`, which [`queued_or`] keeps
-/// queued. The refusal doesn't say whether the code was at fault, and an append that
-/// presents a code needs a usable one even from an admitted sender (Dispatch spec 7,
-/// Redeeming), so later tries present none and rely on ordinary admission (Dispatch spec
-/// 11). Only a verified answer is a `ClientError::Dispatch`. Every other answer keeps the
-/// code: `503`, `410 moved`, `404`, `403 not_current`, `403 cert_expired`, a network failure and
-/// an answer that doesn't verify say nothing about it.
-fn code_refused(presented: bool, error: &AppError) -> bool {
-    presented
-        && matches!(
-            error,
-            AppError::Dispatch(ClientError::Dispatch {
-                code: ErrorCode::NotAdmitted,
-                ..
-            })
-        )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_send_not_hosted_needs_a_later_matching_read() {
-        let document = [1; 32];
-        let authority = [[2; 32], [3; 32]];
-        let refusal = HostingRefusal {
-            document,
-            authority,
-            reads: 7,
-            why: String::new(),
-        };
-        let check = |read| refusal.check(document, authority, read);
-        for number in [6, 7] {
-            assert_eq!(
-                check(Some(Brought::Copy(number, document))),
-                HostingCheck::ReadAgain
-            );
-        }
-        for read in [
-            None,
-            Some(Brought::Cut),
-            Some(Brought::Nothing),
-            Some(Brought::Copy(8, [4; 32])),
-        ] {
-            assert_eq!(check(read), HostingCheck::Unconfirmed);
-        }
-        let fresh = Some(Brought::Copy(8, document));
-        assert_eq!(check(fresh), HostingCheck::Confirmed);
-        assert_eq!(
-            refusal.check([4; 32], authority, fresh),
-            HostingCheck::Changed
-        );
-        assert_eq!(
-            refusal.check(document, [[2; 32], [5; 32]], fresh),
-            HostingCheck::Changed
-        );
-    }
-
-    #[test]
-    fn test_send_superseded_directory_spares_the_reread_even_when_the_document_changed() {
-        let world = crate::app::tests::World::new();
-        let doc = world.next_doc(|_| {});
-        let newer = world.next_doc(|_| {});
-        let to = doc.identity();
-        let mut requests = PeerRequests::default();
-        let mut trying = Trying::of("note");
-        let read = CachedDirectory {
-            origin: doc.inbox().url.clone(),
-            service_key: doc.inbox().service_key,
-            generation: doc.generation(),
-            identity_version: doc.version(),
-            directory_version: 3,
-            apps_version: 1,
-            apps: Vec::new(),
-            stale: false,
-            read_ms: 0,
-        };
-        trying.directory_came(Some(read.clone()), requests.directory_read(&to));
-        assert!(!trying.directory.needs_reread(&requests, &doc));
-        assert_eq!(trying.directory.held(), Some(&read));
-
-        requests.directory_shown(&to, 4);
-        assert!(!trying.directory.needs_reread(&requests, &newer));
-        assert!(trying.directory.held().is_none());
-
-        // With only the document changed the old answer costs one reread,
-        // just like an answer that could not be kept in the first place.
-        for answer in [Some(read), None] {
-            trying.directory_came(answer, requests.directory_read(&to));
-            assert!(trying.directory.needs_reread(&requests, &newer));
-            assert!(trying.directory.held().is_none());
-            assert!(!trying.directory.needs_reread(&requests, &newer));
-        }
-    }
-
-    #[test]
-    fn test_send_failures_split_into_retry_and_refusal() {
-        let dispatch = |code: ErrorCode| {
-            AppError::Dispatch(ClientError::Dispatch {
-                status: code.status(),
-                code,
-                message: String::new(),
-                current: Value::Null,
-                known_version: None,
-                retry_after: None,
-                head_present: false,
-            })
-        };
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::RateLimited)),
-            Ok(Tried::Queued(_))
-        ));
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::Unavailable)),
-            Ok(Tried::Queued(_))
-        ));
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::NotAdmitted)),
-            Ok(Tried::Undeliverable(_, UndeliverableReason::NotAdmitted))
-        ));
-        for code in [ErrorCode::NotCurrent, ErrorCode::CertExpired] {
-            assert!(matches!(
-                queued_or(dispatch(code)),
-                Ok(Tried::Undeliverable(_, UndeliverableReason::NotCurrent))
-            ));
-        }
-        // The `404` of an identity the service doesn't host may lift, any other is for good.
-        let not_found = |current| {
-            queued_or(AppError::Dispatch(ClientError::Dispatch {
-                status: 404,
-                code: ErrorCode::NotFound,
-                message: String::new(),
-                current,
-                known_version: None,
-                retry_after: None,
-                head_present: false,
-            }))
-        };
-        assert!(matches!(
-            not_found(pubky_dispatch_core::http::not_hosted_current()),
-            Ok(Tried::UnconfirmedNotHosted(_))
-        ));
-        assert!(matches!(not_found(Value::Null), Ok(Tried::Failed(_))));
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::Conflict)),
-            Ok(Tried::Queued(_))
-        ));
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::TooLarge)),
-            Ok(Tried::Failed(_))
-        ));
-        assert!(matches!(
-            queued_or(dispatch(ErrorCode::PermissionMissing)),
-            Ok(Tried::Failed(_))
-        ));
-        assert!(matches!(
-            queued_or(AppError::Transport(crate::error::TransportError::Timeout)),
-            Ok(Tried::Queued(_))
-        ));
-        assert!(queued_or(AppError::Store(crate::error::StoreError::Unavailable)).is_err());
-        // Ended by the app for a call that waits, which counts as no try.
-        let ended = AppError::Transport(crate::error::TransportError::GaveWay);
-        assert!(queued_or(ended).is_err());
-    }
-
-    /// A refusal with an unknown code keeps the message for a bounded time, with a reason of
-    /// its own, and never drops its invite code; one whose status asks to try again later
-    /// keeps it as any outage does (Dispatch wire 7.6, Dispatch spec 11).
-    #[test]
-    fn test_send_unknown_code_keeps_the_message_queued() {
-        let unknown = |status| {
-            AppError::Dispatch(ClientError::UnknownCode {
-                status,
-                code: "teapot".into(),
-                retry_after: None,
-            })
-        };
-        for status in [400, 403, 404, 409, 413] {
-            assert!(!code_refused(true, &unknown(status)), "{status}");
-            let Ok(Tried::Undeliverable(text, UndeliverableReason::UnknownCode)) =
-                queued_or(unknown(status))
-            else {
-                panic!("{status}: not queued for a bounded time");
-            };
-            assert!(text.contains("teapot"), "{text}");
-            assert!(text.contains(&status.to_string()), "{text}");
-        }
-        for status in [408, 425, 429, 500, 503] {
-            assert!(
-                matches!(queued_or(unknown(status)), Ok(Tried::Queued(_))),
-                "{status}"
-            );
-        }
-    }
-
-    /// Only a `403 not_admitted` to a request that presented the code drops it (Dispatch
-    /// spec 11).
-    #[test]
-    fn test_send_invite_code_is_dropped_only_by_not_admitted_with_it() {
-        let dispatch = |code: ErrorCode| {
-            AppError::Dispatch(ClientError::Dispatch {
-                status: code.status(),
-                code,
-                message: String::new(),
-                current: Value::Null,
-                known_version: None,
-                retry_after: None,
-                head_present: false,
-            })
-        };
-        assert!(code_refused(true, &dispatch(ErrorCode::NotAdmitted)));
-        assert!(!code_refused(false, &dispatch(ErrorCode::NotAdmitted)));
-        for code in [
-            ErrorCode::NotCurrent,
-            ErrorCode::Staged,
-            ErrorCode::Unavailable,
-            ErrorCode::Moved,
-            ErrorCode::RateLimited,
-        ] {
-            assert!(!code_refused(true, &dispatch(code)), "{code:?}");
-        }
-        assert!(!code_refused(
-            true,
-            &AppError::Transport(crate::error::TransportError::Timeout)
-        ));
-        assert!(!code_refused(
-            true,
-            &AppError::Dispatch(ClientError::BadServiceSignature { status: 403 })
-        ));
-    }
-
-    /// Every kind of failed try keeps its service's or transport's text cut to the bound,
-    /// its code still first.
-    #[test]
-    fn test_send_failures_keep_a_long_text_cut_short() {
-        let long = "m".repeat(MAX_DIAGNOSTIC_BYTES * 4);
-        let dispatch = |code: ErrorCode| {
-            AppError::Dispatch(ClientError::Dispatch {
-                status: code.status(),
-                code,
-                message: long.clone(),
-                current: Value::Null,
-                known_version: None,
-                retry_after: None,
-                head_present: false,
-            })
-        };
-        let connect = AppError::Transport(crate::error::TransportError::Connect(long.clone()));
-        for (error, code) in [
-            (dispatch(ErrorCode::Unavailable), "unavailable"),
-            (dispatch(ErrorCode::NotAdmitted), "not_admitted"),
-            (dispatch(ErrorCode::NotCurrent), "not_current"),
-            (dispatch(ErrorCode::PermissionMissing), "permission_missing"),
-            (connect, "connection failed"),
-        ] {
-            let (Ok(Tried::Queued(text))
-            | Ok(Tried::Undeliverable(text, _))
-            | Ok(Tried::Failed(text))) = queued_or(error)
-            else {
-                panic!("{code}: not a failed try");
-            };
-            assert_eq!(text.len(), MAX_DIAGNOSTIC_BYTES, "{code}");
-            assert!(text.contains(code), "{code}");
-        }
-    }
 
     #[test]
     fn test_send_outgoing_debug_shows_only_the_kind() {
