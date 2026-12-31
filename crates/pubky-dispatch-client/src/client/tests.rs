@@ -3313,3 +3313,135 @@ async fn test_raw_discovery_preserves_time_evidence() {
         assert_eq!(client.pinned_key(), Some(service_public()));
     }
 }
+
+#[test]
+fn test_call_state_records_forgets_and_transfers() {
+    let transport = Arc::new(MockTransport::new());
+    let mut source = client_with(signer(), Some(service_public()), Arc::clone(&transport));
+    let dest = client_with(signer(), Some(service_public()), Arc::clone(&transport));
+    let empty_source = client_with(signer(), Some(service_public()), transport);
+    let together = Arc::new(Together::new(NOW + 50));
+    source.call_together(Arc::clone(&together));
+
+    // Distinct stamped vs compared values discriminate argument order.
+    {
+        let mut state = lock_unpoisoned(&source.call_state);
+        state.record_times(Some(NOW + 10), None, None);
+    }
+    assert_eq!(source.last_server_time(), Some(NOW + 10));
+    assert_eq!(source.latest_server_time(), Some(NOW + 10));
+    assert_eq!(source.latest_compared_time(), None);
+    assert_eq!(source.latest_stamped(), None);
+
+    // A later unstamped call preserves last_server_time while clearing latest_server_time.
+    {
+        let mut state = lock_unpoisoned(&source.call_state);
+        state.record_times(None, Some(NOW + 25), Some(NOW + 50));
+    }
+    assert_eq!(source.last_server_time(), Some(NOW + 10));
+    assert_eq!(source.latest_server_time(), None);
+    assert_eq!(source.latest_compared_time(), Some(NOW + 25));
+    assert_eq!(source.latest_stamped(), None);
+    assert_eq!(
+        source.compared_times().unwrap().backwards,
+        Some((NOW + 50, NOW + 25))
+    );
+
+    // Record stamped != compared alongside own/refused_at and transfer to dest.
+    {
+        let mut state = lock_unpoisoned(&source.call_state);
+        state.record_times(Some(NOW + 20), Some(NOW + 30), None);
+        state.call.own = Some(OwnAnswer::Answered);
+        state.call.refused_at = Some(7);
+    }
+    assert_eq!(source.latest_stamped(), Some(NOW + 20));
+    dest.take_answer_of(&source);
+    assert_eq!(dest.last_server_time(), Some(NOW + 20));
+    assert_eq!(dest.latest_server_time(), Some(NOW + 20));
+    assert_eq!(dest.latest_compared_time(), None);
+    assert_eq!(dest.latest_stamped(), None);
+    assert!(dest.compared_times().is_none());
+    assert_eq!(dest.refused_at(), Some(7));
+    assert_eq!(dest.take_own_answer(), Some(OwnAnswer::Answered));
+    assert!(
+        dest.answered_together()
+            .is_some_and(|shared| Arc::ptr_eq(&shared, &together))
+    );
+    // Source loses its per-call fields but retains its stamped times.
+    assert_eq!(source.last_server_time(), Some(NOW + 20));
+    assert_eq!(source.latest_server_time(), Some(NOW + 20));
+    assert_eq!(source.refused_at(), None);
+    assert_eq!(source.take_own_answer(), None);
+
+    // Transferring from a source with no last_server_time preserves dest's last_server_time.
+    dest.take_answer_of(&empty_source);
+    assert_eq!(dest.last_server_time(), Some(NOW + 20));
+    assert_eq!(dest.latest_server_time(), None);
+    assert_eq!(dest.refused_at(), None);
+
+    // Self-transfer must not deadlock and clears per-call compared times.
+    {
+        let mut state = lock_unpoisoned(&dest.call_state);
+        state.record_times(Some(NOW + 35), Some(NOW + 40), None);
+        state.call.own = Some(OwnAnswer::NotHosted);
+        state.call.refused_at = Some(9);
+    }
+    dest.take_answer_of(&dest);
+    assert_eq!(dest.last_server_time(), Some(NOW + 35));
+    assert_eq!(dest.latest_server_time(), Some(NOW + 35));
+    assert_eq!(dest.latest_compared_time(), None);
+    assert_eq!(dest.refused_at(), Some(9));
+    assert_eq!(dest.take_own_answer(), Some(OwnAnswer::NotHosted));
+
+    // Populate every per-call field before forget_latest so every assertion discriminates.
+    {
+        let mut state = lock_unpoisoned(&dest.call_state);
+        state.record_times(Some(NOW + 45), Some(NOW + 46), None);
+        state.call.together = Some(Arc::clone(&together));
+        state.call.own = Some(OwnAnswer::Answered);
+        state.call.refused_at = Some(11);
+    }
+    dest.forget_latest();
+    assert_eq!(dest.last_server_time(), Some(NOW + 45));
+    assert_eq!(dest.latest_server_time(), None);
+    assert_eq!(dest.latest_compared_time(), None);
+    assert!(dest.compared_times().is_none());
+    assert_eq!(dest.refused_at(), None);
+    assert_eq!(dest.take_own_answer(), None);
+    assert!(dest.answered_together().is_none());
+}
+
+#[test]
+fn test_give_way_guards_restore_and_share_slots() {
+    let transport = Arc::new(MockTransport::new());
+    let first = client_with(signer(), Some(service_public()), Arc::clone(&transport));
+    let mut second = client_with(signer(), Some(service_public()), transport);
+    let calls = Arc::new(WaitingCalls::default());
+    let _waiting = calls.add();
+
+    first.reads_give_way_to(Arc::downgrade(&calls));
+    second.keep_reads_giving_way(&first);
+    assert!(second.read_gives_way_to("GET").is_some());
+    assert!(second.read_gives_way_to("POST").is_none());
+
+    // Dropping GivesWay alone clears gives_way_to without touching read giving-way.
+    {
+        let _guard = first.give_way_as_reads();
+        assert!(first.call_waits());
+    }
+    assert!(!first.call_waits());
+    assert!(first.read_gives_way_to("GET").is_some());
+
+    // to_its_end suspends both slots across shared clients and restores reads on drop.
+    {
+        let _guard = first.give_way_as_reads();
+        assert!(first.call_waits());
+        let _end = first.to_its_end();
+        assert!(!first.call_waits());
+        assert!(first.read_gives_way_to("GET").is_none());
+        assert!(second.read_gives_way_to("GET").is_none());
+    }
+    assert!(!first.call_waits());
+    assert!(first.read_gives_way_to("GET").is_some());
+    assert!(second.read_gives_way_to("GET").is_some());
+}

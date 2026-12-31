@@ -23,7 +23,7 @@ pub(crate) use calls::StartedCall;
 
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use futures_util::future::{Either, select};
 use pubky_dispatch_core::chain::{ChainError, SignedHead};
@@ -42,6 +42,10 @@ use crate::app::WaitingCalls;
 use crate::clock::Clock;
 use crate::error::{ClientError, TransportError};
 use crate::transport::{Header, Request, Response, TimeoutClass, Transport};
+
+fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// Who signs the requests (Dispatch wire 7.2).
 #[derive(Clone)]
@@ -655,11 +659,11 @@ impl Together {
     }
 
     pub(crate) fn absence(&self) -> Absence {
-        *self.absence.lock().unwrap_or_else(PoisonError::into_inner)
+        *lock_unpoisoned(&self.absence)
     }
 
     pub(crate) fn keep_absence(&self, absence: Absence) {
-        *self.absence.lock().unwrap_or_else(PoisonError::into_inner) = absence;
+        *lock_unpoisoned(&self.absence) = absence;
     }
 }
 
@@ -692,6 +696,50 @@ impl CallTimes {
     }
 }
 
+/// Per-client server-time and call-outcome state kept under a single mutex so each client's
+/// state is read and written as one consistent snapshot.
+#[derive(Default)]
+struct CallState {
+    last_server_time: Option<u64>,
+    latest_server_time: Option<u64>,
+    call: CallTimes,
+}
+
+impl CallState {
+    fn forget_latest(&mut self) {
+        self.latest_server_time = None;
+        self.call = CallTimes::default();
+    }
+
+    fn record_times(&mut self, stamped: Option<u64>, compared: Option<u64>, beside: Option<u64>) {
+        self.call.observe(compared, beside);
+        self.latest_server_time = stamped;
+        if let Some(time) = stamped {
+            self.last_server_time = Some(time);
+        }
+    }
+
+    fn take_for_transfer(&mut self, together: Option<&Arc<Together>>) -> Self {
+        let mut call = std::mem::take(&mut self.call);
+        (call.latest, call.compared) = (None, None);
+        call.together = together.cloned();
+        Self {
+            last_server_time: self.last_server_time,
+            latest_server_time: self.latest_server_time,
+            call,
+        }
+    }
+
+    fn install_transferred(&mut self, transferred: Self) {
+        self.latest_server_time = transferred.latest_server_time;
+        self.call = transferred.call;
+        // The time its head is as of (Dispatch wire 6.7).
+        if let Some(time) = transferred.last_server_time {
+            self.last_server_time = Some(time);
+        }
+    }
+}
+
 /// Whether a text is safe as a header value and a path segment: visible ASCII without the
 /// characters a path or query gives meaning to.
 fn is_token(text: &str) -> bool {
@@ -701,26 +749,50 @@ fn is_token(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
 }
 
+#[derive(Clone, Default)]
+struct GiveWaySlot(Arc<Mutex<Weak<WaitingCalls>>>);
+
+impl GiveWaySlot {
+    fn set(&self, calls: Weak<WaitingCalls>) {
+        *lock_unpoisoned(&self.0) = calls;
+    }
+
+    fn clear(&self) {
+        *lock_unpoisoned(&self.0) = Weak::new();
+    }
+
+    fn take(&self) -> Weak<WaitingCalls> {
+        std::mem::take(&mut *lock_unpoisoned(&self.0))
+    }
+
+    fn clone_weak(&self) -> Weak<WaitingCalls> {
+        lock_unpoisoned(&self.0).clone()
+    }
+
+    fn upgrade(&self) -> Option<Arc<WaitingCalls>> {
+        lock_unpoisoned(&self.0).upgrade()
+    }
+}
+
 /// While this is held, no request of the client gives way ([`DispatchClient::to_its_end`]).
 pub(crate) struct ToItsEnd {
-    slot: Arc<Mutex<Weak<WaitingCalls>>>,
+    slot: GiveWaySlot,
     calls: Weak<WaitingCalls>,
 }
 
 impl Drop for ToItsEnd {
     fn drop(&mut self) {
-        let mut slot = self.slot.lock().unwrap_or_else(PoisonError::into_inner);
-        *slot = std::mem::take(&mut self.calls);
+        self.slot.set(std::mem::take(&mut self.calls));
     }
 }
 
 /// While this is held, the requests of the client give way ([`DispatchClient::give_way_to`]).
 #[must_use = "the requests give way only while this is held"]
-pub(crate) struct GivesWay(Arc<Mutex<Weak<WaitingCalls>>>);
+pub(crate) struct GivesWay(GiveWaySlot);
 
 impl Drop for GivesWay {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Weak::new();
+        self.0.clear();
     }
 }
 
@@ -731,18 +803,16 @@ pub struct DispatchClient {
     created: Option<u64>,
     credentials: Credentials,
     pinned: Mutex<Option<[u8; 32]>>,
-    last_server_time: Mutex<Option<u64>>,
-    latest_server_time: Mutex<Option<u64>>,
-    call_times: Mutex<CallTimes>,
+    call_state: Mutex<CallState>,
     /// Shared with the calls made at the same time ([`Self::call_together`]).
     together: Option<Arc<Together>>,
     own_hold: Option<u64>,
     pub(crate) own_reads: Option<Arc<own::OwnReads>>,
     /// The calls the requests give way to, for as long as whoever set them holds them.
-    gives_way_to: Arc<Mutex<Weak<WaitingCalls>>>,
+    gives_way_to: GiveWaySlot,
     /// As `gives_way_to`, for the `GET`s alone. Set on the app's own client, and shared by the one
     /// that takes its place ([`Self::keep_reads_giving_way`]).
-    reads_give_way_to: Arc<Mutex<Weak<WaitingCalls>>>,
+    reads_give_way_to: GiveWaySlot,
     transport: Arc<dyn Transport>,
     clock: Arc<dyn Clock>,
 }
@@ -798,14 +868,12 @@ impl DispatchClient {
             created: None,
             credentials,
             pinned: Mutex::new(pinned_key),
-            last_server_time: Mutex::new(None),
-            latest_server_time: Mutex::new(None),
-            call_times: Mutex::new(CallTimes::default()),
+            call_state: Mutex::new(CallState::default()),
             together: None,
             own_hold: None,
             own_reads: None,
-            gives_way_to: Arc::default(),
-            reads_give_way_to: Arc::default(),
+            gives_way_to: GiveWaySlot::default(),
+            reads_give_way_to: GiveWaySlot::default(),
             transport,
             clock,
         })
@@ -848,13 +916,13 @@ impl DispatchClient {
 
     /// The pinned service key, if any.
     pub fn pinned_key(&self) -> Option<[u8; 32]> {
-        *self.pinned.lock().unwrap_or_else(PoisonError::into_inner)
+        *lock_unpoisoned(&self.pinned)
     }
 
     /// Pin the account's service key, replacing any pinned before: after a key change, the
     /// signer pins the key the delivered `identity.json` names (Dispatch wire 3.3, 3.7).
     pub fn pin(&self, service_key: [u8; 32]) {
-        *self.pinned.lock().unwrap_or_else(PoisonError::into_inner) = Some(service_key);
+        *lock_unpoisoned(&self.pinned) = Some(service_key);
     }
 
     /// The `Dispatch-Server-Time` of the latest answer this client checked with the pinned key
@@ -874,10 +942,7 @@ impl DispatchClient {
     /// the public read, which may be an earlier one sent again (Dispatch wire 7.1 "Identical
     /// requests").
     pub fn last_server_time(&self) -> Option<u64> {
-        *self
-            .last_server_time
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock_unpoisoned(&self.call_state).last_server_time
     }
 
     /// The stamped service time of this client's latest call, as
@@ -885,10 +950,7 @@ impl DispatchClient {
     /// checked with the pinned key, or one that carries no stamped time. The clock bound is
     /// measured from it (Dispatch spec 10.1).
     pub(crate) fn latest_server_time(&self) -> Option<u64> {
-        *self
-            .latest_server_time
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        lock_unpoisoned(&self.call_state).latest_server_time
     }
 
     /// The `Dispatch-Server-Time` of this client's latest call, where it counts in the
@@ -906,122 +968,87 @@ impl DispatchClient {
     /// with a code this client doesn't know may be of a class it can't tell, and counts in no
     /// comparison either (7.6).
     pub(crate) fn latest_compared_time(&self) -> Option<u64> {
-        self.call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .latest
+        lock_unpoisoned(&self.call_state).call.latest
     }
 
     /// [`Self::latest_server_time`] where the answer that brought it counts in the comparison
     /// ([`Self::latest_compared_time`]): what the service's clock is measured from.
     pub(crate) fn latest_stamped(&self) -> Option<u64> {
-        self.latest_compared_time().and(self.latest_server_time())
+        let state = lock_unpoisoned(&self.call_state);
+        state.call.latest.and(state.latest_server_time)
     }
 
     /// All comparable answers of the call, even if its retry answered an excluded class
     /// or failed to return a verified answer.
     pub(crate) fn compared_times(&self) -> Option<ComparedTimes> {
-        self.call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .compared
+        lock_unpoisoned(&self.call_state).call.compared
     }
 
     /// The app keeps what [`Self::compared_times`] gave: each time counts once.
     pub(crate) fn compared_times_kept(&self) {
-        self.call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .compared = None;
+        lock_unpoisoned(&self.call_state).call.compared = None;
     }
 
     /// The generation the verified head names on the answer that failed this client's latest
     /// call to its own account, such as a refusal. `None` for one without the head, for any
     /// other outcome and after a public read.
     pub(crate) fn refused_at(&self) -> Option<u64> {
-        self.call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .refused_at
+        lock_unpoisoned(&self.call_state).call.refused_at
     }
 
     /// Have each request give way to a call that waits in `calls`, up to a batch's answer
     /// ([`Self::submit_before`]) or until what this returns is dropped.
     pub(crate) fn give_way_to(&self, calls: Weak<WaitingCalls>) -> GivesWay {
-        *self
-            .gives_way_to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = calls;
-        GivesWay(Arc::clone(&self.gives_way_to))
+        self.gives_way_to.set(calls);
+        GivesWay(self.gives_way_to.clone())
     }
 
     /// End what [`Self::give_way_to`] began.
     pub(crate) fn give_way_no_more(&self) {
-        *self
-            .gives_way_to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = Weak::new();
+        self.gives_way_to.clear();
     }
 
     /// Have each `GET` give way to a call that waits in `calls`, until the caller drops them.
     pub(crate) fn reads_give_way_to(&self, calls: Weak<WaitingCalls>) {
-        *self
-            .reads_give_way_to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = calls;
+        self.reads_give_way_to.set(calls);
     }
 
     /// Have each request give way as the reads do, for a batch kept already that is sent again.
     pub(crate) fn give_way_as_reads(&self) -> GivesWay {
-        let calls = self
-            .reads_give_way_to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        self.give_way_to(calls)
+        self.give_way_to(self.reads_give_way_to.clone_weak())
     }
 
     /// Have no request of this client, or of the one that takes its place, give way until what
     /// this returns is dropped. The reads give way again then.
     pub(crate) fn to_its_end(&self) -> ToItsEnd {
         self.give_way_no_more();
-        let slot = Arc::clone(&self.reads_give_way_to);
-        let calls = std::mem::take(&mut *slot.lock().unwrap_or_else(PoisonError::into_inner));
-        ToItsEnd { slot, calls }
+        let calls = self.reads_give_way_to.take();
+        ToItsEnd {
+            slot: self.reads_give_way_to.clone(),
+            calls,
+        }
     }
 
     /// Have the reads of this client, which takes the place of `before`, give way as those did.
     pub(crate) fn keep_reads_giving_way(&mut self, before: &Self) {
-        self.reads_give_way_to = Arc::clone(&before.reads_give_way_to);
+        self.reads_give_way_to = before.reads_give_way_to.clone();
     }
 
     /// The calls that a request with this method gives way to as a read.
     fn read_gives_way_to(&self, method: &str) -> Option<Arc<WaitingCalls>> {
-        if method != "GET" {
-            return None;
-        }
-        self.reads_give_way_to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade()
+        (method == "GET")
+            .then(|| self.reads_give_way_to.upgrade())
+            .flatten()
     }
 
     /// Whether a call waits now that the requests give way to.
     pub(crate) fn call_waits(&self) -> bool {
-        self.gives_way_to
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .upgrade()
-            .is_some_and(|calls| calls.any())
+        self.gives_way_to.upgrade().is_some_and(|calls| calls.any())
     }
 
     /// Consume only the evidence from the own signed request just taken by the app.
     pub(crate) fn take_own_answer(&self) -> Option<OwnAnswer> {
-        self.call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .own
-            .take()
+        lock_unpoisoned(&self.call_state).call.own.take()
     }
 
     /// This client's calls are made at the same time as others that share `together`. Each answer
@@ -1033,36 +1060,15 @@ impl DispatchClient {
 
     /// What this client's latest call shares with the calls made at the same time, if any were.
     pub(crate) fn answered_together(&self) -> Option<Arc<Together>> {
-        self.call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .together
-            .clone()
+        lock_unpoisoned(&self.call_state).call.together.clone()
     }
 
     /// Take over what the answer to the last call of `client` showed beside its times, which the
     /// app kept as it came, as if this client had made the call: the app judges it next.
     pub(crate) fn take_answer_of(&self, client: &Self) {
-        let mut answer = std::mem::take(
-            &mut *client
-                .call_times
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
-        );
-        (answer.latest, answer.compared) = (None, None);
-        answer.together.clone_from(&client.together);
-        self.set_latest(client.latest_server_time());
-        *self
-            .call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = answer;
-        // The time its head is as of (Dispatch wire 6.7).
-        if let Some(time) = client.last_server_time() {
-            *self
-                .last_server_time
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(time);
-        }
+        let transferred =
+            lock_unpoisoned(&client.call_state).take_for_transfer(client.together.as_ref());
+        lock_unpoisoned(&self.call_state).install_transferred(transferred);
     }
 
     /// A hold set only by the app for its own followed service (Dispatch spec 12.6).
@@ -1095,18 +1101,7 @@ impl DispatchClient {
 
     /// Forget the latest call's times, before a call.
     fn forget_latest(&self) {
-        self.set_latest(None);
-        *self
-            .call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = CallTimes::default();
-    }
-
-    fn set_latest(&self, time: Option<u64>) {
-        *self
-            .latest_server_time
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = time;
+        lock_unpoisoned(&self.call_state).forget_latest();
     }
 
     fn note_server_time(
@@ -1172,19 +1167,9 @@ impl DispatchClient {
             }
             Err(_) => None,
         };
-        self.call_times
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .observe(compared, beside);
+        lock_unpoisoned(&self.call_state).record_times(time, compared, beside);
         if let (Some(together), Some(time)) = (&self.together, compared) {
             together.highest.fetch_max(time, Ordering::SeqCst);
-        }
-        self.set_latest(time);
-        if let Some(time) = time {
-            *self
-                .last_server_time
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner) = Some(time);
         }
     }
 
@@ -1489,11 +1474,7 @@ impl DispatchClient {
                 self.transport.send_before(request, first).await
             }
             _ => {
-                let calls = self
-                    .gives_way_to
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .upgrade();
+                let calls = self.gives_way_to.upgrade();
                 let read = self.read_gives_way_to(&request.method);
                 // A read that nobody waits for any more isn't begun.
                 if read.as_ref().is_some_and(|calls| calls.any()) {
@@ -1661,10 +1642,7 @@ impl DispatchClient {
             Err(error @ (ClientError::Transport(_) | ClientError::BadServiceSignature { .. }))
                 if own =>
             {
-                self.call_times
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .own = Some(OwnAnswer::Unavailable);
+                lock_unpoisoned(&self.call_state).call.own = Some(OwnAnswer::Unavailable);
                 return Err(error.into());
             }
             result => result?,
@@ -1726,12 +1704,9 @@ impl DispatchClient {
                 .and_then(|failure| failure.head.as_ref())
                 .map(|head| head.generation);
             {
-                let mut times = self
-                    .call_times
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                times.own = observation;
-                times.refused_at = refused_at;
+                let mut state = lock_unpoisoned(&self.call_state);
+                state.call.own = observation;
+                state.call.refused_at = refused_at;
             }
             if let Some((reads, order)) = ordered {
                 reads.note_answer_head(&checked);
