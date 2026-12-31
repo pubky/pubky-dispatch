@@ -382,19 +382,7 @@ impl Service {
             _ => return Err(unavailable()),
         }
         if matches!(enrollment.body().intent, EnrollmentIntent::Existing { .. }) {
-            return Err(
-                match verdict::answer(
-                    &judged.judgement,
-                    &RequestClass::Ordinary,
-                    self.current_key(),
-                )
-                .route
-                {
-                    Route::NotHosted => super::marking::not_hosted(),
-                    Route::Notice(notice) => self.notice(identity_text, notice),
-                    _ => unavailable(),
-                },
-            );
+            return Err(self.ordinary_verdict_error(identity_text, &judged.judgement));
         }
         let (now, base_ms) = self.authorize_creation(enrollment, &judged, store_id)?;
         if self.marks.identity().await.map_err(|_| unavailable())? != store_id {
@@ -763,19 +751,7 @@ impl Service {
             {
                 return Err(creation_conflict(current));
             }
-            return Err(
-                match verdict::answer(
-                    &judged.judgement,
-                    &RequestClass::Ordinary,
-                    self.current_key(),
-                )
-                .route
-                {
-                    Route::NotHosted => super::marking::not_hosted(),
-                    Route::Notice(notice) => self.notice(identity_text, notice),
-                    _ => unavailable(),
-                },
-            );
+            return Err(self.ordinary_verdict_error(identity_text, &judged.judgement));
         }
         if routed.route != (Route::Proceed { head: false }) {
             return Err(unavailable());
@@ -882,5 +858,25 @@ impl Service {
             prior: judged.mark().filter(|_| healthy).copied().map(Box::new),
             takes_key,
         })
+    }
+
+    fn ordinary_verdict_error(
+        &self,
+        identity_text: &str,
+        judgement: &verdict::Judgement,
+    ) -> ApiError {
+        match verdict::answer(judgement, &RequestClass::Ordinary, self.current_key()).route {
+            Route::NotHosted => super::marking::not_hosted(),
+            Route::Notice(notice) => self.notice(identity_text, notice),
+            Route::CreateAccount
+            | Route::TakeOverMark
+            | Route::Proceed { .. }
+            | Route::StartAfresh
+            | Route::Conflict
+            | Route::JudgeActivation
+            | Route::Erase { .. }
+            | Route::EraseLost
+            | Route::Unavailable => ApiError::unavailable("7.6: a temporary failure"),
+        }
     }
 }

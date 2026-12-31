@@ -10,18 +10,10 @@
 //! lock and goes out only once the commit is durable and the account's mark has moved to its
 //! head (Dispatch wire 7.3 step 10).
 //!
-//! Served so far: `POST /v1/enroll`, `PUT /v1/{id}/identity`, the public
-//! `GET /v1/{id}/identity`, `POST /v1/{id}/ops`, `GET /v1/{id}/feed`,
-//! `POST /v1/{id}/inbox`, `PUT /v1/{id}/peers`, `GET /v1/{id}/claims/{claim_key}`,
-//! `GET /v1/{id}/records/{key}` and `GET /v1/{id}/records`, `GET /v1/{id}/allow`,
-//! `POST`, `GET` and `DELETE /v1/{id}/connect`, `GET /v1/{id}/apps`,
-//! `POST /v1/{id}/apps/{app_id}/revoke`, `GET /v1/{id}/directory`,
-//! `GET` and `POST /v1/{id}/apps/{app_id}/keys`, `POST /v1/{id}/apps/{app_id}/leave`,
-//! `POST /v1/{id}/recovery/admission` and `POST /v1/{id}/recovery/upload`,
-//! `PUT` and `GET /v1/{id}/handover`, `POST /v1/{id}/erase`, and `PUT /v1/{id}/push`.
+//! Every endpoint in the HTTP routing table ([`crate::http::route::route`]) is dispatched
+//! here, except freeze, export and import, which currently answer `503 unavailable`.
 //! Notifying entries and eligible connect requests queue webhooks in their own transaction.
-//! [`Service::deliver_pushes_until`] sends them to the relays. The freeze, the export and
-//! the import are answered `503 unavailable`.
+//! [`Service::deliver_pushes_until`] sends them to the relays.
 //!
 //! An account a restored database brought back after its erasure is erased again at its
 //! judgement, before anything is served or signed for it (Dispatch wire 7.3, Table 1;
@@ -1966,10 +1958,14 @@ impl Service {
                     )));
                 }
                 let prepared = match prepared {
-                    Some(Prepared::Upload(prepared)) => Some(&**prepared),
-                    _ => None,
+                    Some(Prepared::Upload(prepared)) => &**prepared,
+                    Some(Prepared::Delivery(_) | Prepared::Push(_)) | None => {
+                        return Err(Refused::with_head(ApiError::unavailable(
+                            "7.6: a temporary failure",
+                        )));
+                    }
                 };
-                self.recovery_upload(txn, signer, held, caller, &request.body, prepared, time_ms)
+                self.recovery_upload(txn, signer, held, caller, prepared, time_ms)
                     .await
             }
             Call::GetKeys(app_id) | Call::RequestKeys(app_id) => {
