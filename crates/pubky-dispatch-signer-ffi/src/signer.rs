@@ -243,7 +243,9 @@ impl Entry {
             State::Opening { .. } => Stage::Opening,
             State::Open { .. } => Stage::Open,
             State::Closing { .. } => Stage::Closing,
-            State::Closed(_) => Stage::Closed,
+            // Only `finish` publishes `Stage::Closed`, after dropping any remaining state
+            // outside `self.state` and removing the entry from `OPEN`.
+            State::Closed(_) => return answer,
         };
         self.stage
             .send_if_modified(|seen| std::mem::replace(seen, stage) != stage);
@@ -296,9 +298,11 @@ impl Entry {
         })
     }
 
-    /// The call's signer comes back: to the open entry, or to the closer.
+    /// The call's signer comes back: to the open entry, or to the closer. Any returned
+    /// signer that can no longer be placed (for instance if a failed closer drop already
+    /// moved the entry to `Closed`) is dropped outside the `entry.state` lock.
     fn give_back(&self, returned: NativeSigner) {
-        self.with(|state| match state {
+        let stray = self.with(|state| match state {
             State::Open {
                 signer,
                 status,
@@ -307,15 +311,16 @@ impl Entry {
             } => {
                 *status = returned.status().into();
                 *install_id = returned.install_id();
-                *signer = Some(returned);
+                signer.replace(returned)
             }
             State::Closing { signer } => {
-                *signer = Some(returned);
+                let prev = signer.replace(returned);
                 self.given_back.notify_one();
+                prev
             }
-            // No call has a signer out of an entry in another state.
-            State::Opening { .. } | State::Closed(_) => {}
+            State::Opening { .. } | State::Closed(_) => Some(returned),
         });
+        drop(stray);
     }
 
     /// Move to `Closing`. Returns what the closer needs, if this call started the close.
@@ -351,20 +356,34 @@ impl Entry {
         })
     }
 
-    /// Closed: its records are released, or their release is owed. It leaves [`OPEN`] first,
-    /// then its waiters are told: one that sees it closed finds it no longer listed. Leaving
-    /// first opens no gap, since nothing of the store is held by it any more.
+    /// Closed: its records are released, or their release is owed. Any remaining signer or
+    /// release state is moved out under `self.state` and dropped before leaving [`OPEN`] and
+    /// publishing [`Stage::Closed`], so foreign destructors never run while holding
+    /// `self.state` and waiters see [`Stage::Closed`] only after `OPEN` removal completes.
     fn finish(self: &Arc<Self>, outcome: Result<(), SignerFfiError>) {
-        {
-            let mut open = open_signers();
-            if let Some(entries) = open.get_mut(&self.store_slot) {
-                entries.retain(|held| !Arc::ptr_eq(held, self));
-                if entries.is_empty() {
-                    open.remove(&self.store_slot);
+        struct FinishCleanup<'a>(&'a Arc<Entry>);
+        impl Drop for FinishCleanup<'_> {
+            fn drop(&mut self) {
+                {
+                    let mut open = open_signers();
+                    if let Some(entries) = open.get_mut(&self.0.store_slot) {
+                        entries.retain(|held| !Arc::ptr_eq(held, self.0));
+                        if entries.is_empty() {
+                            open.remove(&self.0.store_slot);
+                        }
+                    }
                 }
+                self.0.stage.send_if_modified(|seen| {
+                    std::mem::replace(seen, Stage::Closed) != Stage::Closed
+                });
             }
         }
-        self.with(|state| *state = State::Closed(outcome));
+        let _cleanup = FinishCleanup(self);
+        let old = {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::replace(&mut *state, State::Closed(outcome))
+        };
+        drop(old);
     }
 
     /// Wait until the entry's stage is one `wanted` takes. It is level-triggered: a stage
@@ -375,8 +394,12 @@ impl Entry {
         let _ = stage.wait_for(|stage| wanted(*stage)).await;
     }
 
-    /// The outcome of a closed entry.
+    /// The outcome of a closed entry, visible only once teardown has removed it from
+    /// [`OPEN`] and published [`Stage::Closed`].
     fn outcome(&self) -> Option<Result<(), SignerFfiError>> {
+        if *self.stage.borrow() != Stage::Closed {
+            return None;
+        }
         self.with(|state| match state {
             State::Closed(outcome) => Some(outcome.clone()),
             _ => None,
@@ -1641,6 +1664,106 @@ mod tests {
             })
         ));
         assert!(!host.held(), "a failed creation waits for its release");
+    }
+
+    #[tokio::test]
+    async fn test_entry_finish_drops_held_signer_before_leaving_open_and_publishing_closed() {
+        struct DropBarrierVault {
+            armed: Arc<std::sync::atomic::AtomicBool>,
+            entered: StdMutex<Option<std::sync::mpsc::Sender<()>>>,
+            release: StdMutex<Option<std::sync::mpsc::Receiver<()>>>,
+        }
+
+        impl HostVault for DropBarrierVault {
+            fn load(&self) -> Result<Option<Vec<u8>>, VaultFailure> {
+                Ok(Some(SEED.to_vec()))
+            }
+            fn add(&self, _: Vec<u8>) -> Result<VaultAddOutcome, VaultFailure> {
+                Err(VaultFailure::Locked)
+            }
+            fn delete(&self, _: Vec<u8>) -> Result<(), VaultFailure> {
+                Err(VaultFailure::Locked)
+            }
+        }
+
+        impl Drop for DropBarrierVault {
+            fn drop(&mut self) {
+                if self.armed.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Some(tx) = self.entered.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = self.release.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(WAIT);
+                    }
+                }
+            }
+        }
+
+        let environment = offline();
+        let host = MemoryHost::default();
+        let armed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let barrier_vault = DropBarrierVault {
+            armed: armed.clone(),
+            entered: StdMutex::new(Some(entered_tx)),
+            release: StdMutex::new(Some(release_rx)),
+        };
+
+        let signer = environment
+            .create_signer(Box::new(barrier_vault), host.boxed(), ORIGIN.into())
+            .await
+            .unwrap();
+        let entry = signer.entry.clone();
+        // Move to `Closing` without starting the closer so `State::Closing` still owns the
+        // `NativeSigner` (the same leftover-state shape hit when closer startup fails).
+        let released = entry.start_closing();
+        assert!(released.is_some());
+        armed.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let finishing = entry.clone();
+        let finish_thread = std::thread::spawn(move || finishing.finish(Ok(())));
+        entered_rx
+            .recv_timeout(WAIT)
+            .expect("finish must drop the held signer outside entry.state");
+
+        // While the old signer's destructor is still running:
+        // 1. `entry.state` is unlocked (`try_lock` succeeds) and `status()` sees `Closed`,
+        // 2. `with()` must NOT prematurely publish `Stage::Closed`,
+        // 3. `outcome()` stays `None` (so `shutdown_within` / `close_slot_entries` still wait),
+        // 4. the entry remains listed in `OPEN` until teardown finishes.
+        assert!(
+            entry.state.try_lock().is_ok(),
+            "entry.state must not be held while dropping leftover signer resources"
+        );
+        assert_closed(entry.status());
+        assert!(
+            entry.outcome().is_none(),
+            "outcome() must stay None until Stage::Closed is published"
+        );
+        assert_eq!(stages(&host), vec![Stage::Closing]);
+        let waiting = entry.clone();
+        let mut closed_waiter =
+            tokio::spawn(async move { waiting.reached(|s| s == Stage::Closed).await });
+        assert!(
+            held_up(&mut closed_waiter).await,
+            "Stage::Closed must not publish while leftover signer resources are still dropping"
+        );
+        // `close_slot_entries` with a short deadline must report `Closing` (not closed) while
+        // the destructor is still running.
+        let (slot_res, all_closed) =
+            close_slot_entries(&entry.store_slot, Duration::from_millis(50)).await;
+        assert!(!all_closed);
+        assert!(matches!(slot_res, Err(SignerFfiError::Closing)));
+
+        release_tx.send(()).unwrap();
+        finish_thread.join().unwrap();
+        answer(closed_waiter).await;
+        assert!(entry.outcome().is_some());
+        assert!(stages(&host).is_empty());
+        drop(released);
+        drop(signer);
+        until("store lock released", || !host.held()).await;
     }
 
     #[tokio::test]

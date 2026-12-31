@@ -140,9 +140,9 @@ pub(crate) fn let_go<T: Send + 'static>(value: T) {
         .spawn(move || own_thread(|| drop(value)));
 }
 
-/// A value that may hold a host object, kept on a worker: wherever it is dropped, as on an
-/// early return or by a future dropped while it waits, it is let go off the workers
-/// ([`let_go`]).
+/// A value that may hold a host object, kept on a worker: when dropped inside a Tokio runtime
+/// context, it is let go off the workers ([`let_go`]); outside any runtime context it drops
+/// inline without spawning a dedicated thread.
 pub(crate) struct OffWorkers<T: Send + 'static>(Option<T>);
 
 impl<T: Send + 'static> OffWorkers<T> {
@@ -171,7 +171,14 @@ impl<T: Send + 'static> std::ops::Deref for OffWorkers<T> {
 impl<T: Send + 'static> Drop for OffWorkers<T> {
     fn drop(&mut self) {
         if let Some(value) = self.0.take() {
-            let_go(value);
+            // Outside any Tokio runtime context (plain host threads and `let_go` helper
+            // threads), dropping inline cannot block a runtime worker or hit re-entrant
+            // `block_on` panics, avoiding an unnecessary 4 MiB thread spawn per drop.
+            if tokio::runtime::Handle::try_current().is_err() {
+                drop(value);
+            } else {
+                let_go(value);
+            }
         }
     }
 }
@@ -432,7 +439,15 @@ thread_local! {
 /// Run `work` on a blocking thread the bindings gave it; the tests can see that it is.
 fn own_thread<T>(work: impl FnOnce() -> T) -> T {
     #[cfg(test)]
-    OWN_THREAD.with(|own| own.set(true));
+    struct Reset(bool);
+    #[cfg(test)]
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            OWN_THREAD.with(|own| own.set(self.0));
+        }
+    }
+    #[cfg(test)]
+    let _reset = Reset(OWN_THREAD.with(|own| own.replace(true)));
     work()
 }
 
@@ -783,5 +798,67 @@ mod tests {
         let first = runtime().unwrap() as *const _;
         let second = runtime().unwrap() as *const _;
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn test_off_workers_drops_inline_off_runtime_and_offloads_from_worker() {
+        struct RecordThread(std::sync::mpsc::Sender<(std::thread::ThreadId, bool)>);
+        impl Drop for RecordThread {
+            fn drop(&mut self) {
+                let _ = self.0.send((std::thread::current().id(), on_own_thread()));
+            }
+        }
+
+        // Plain host thread (no Tokio runtime): drops inline on the caller thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let caller = std::thread::current().id();
+        drop(OffWorkers::new(RecordThread(tx)));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok((caller, false)));
+
+        // Dedicated `let_go` helper thread (no runtime entered): drops nested OffWorkers inline
+        // without spawning another thread.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let helper = std::thread::spawn(move || {
+            own_thread(|| {
+                let here = std::thread::current().id();
+                drop(OffWorkers::new(RecordThread(tx)));
+                here
+            })
+        })
+        .join()
+        .unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok((helper, true)));
+
+        // Inside any entered Tokio runtime (including `block_on` or async worker): offloads drop
+        // onto a separate `let_go` own_thread.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let entered = own_thread(|| {
+            let _guard = rt.enter();
+            let here = std::thread::current().id();
+            drop(OffWorkers::new(RecordThread(tx)));
+            here
+        });
+        let (dropped_on, was_own) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(dropped_on, entered);
+        assert!(was_own);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = rt.block_on(async {
+            tokio::spawn(async move {
+                let worker_id = std::thread::current().id();
+                drop(OffWorkers::new(RecordThread(tx)));
+                worker_id
+            })
+            .await
+            .unwrap()
+        });
+        let (dropped_on, was_own) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_ne!(dropped_on, worker);
+        assert!(was_own);
     }
 }

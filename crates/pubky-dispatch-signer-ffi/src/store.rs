@@ -8,7 +8,7 @@ use pubky_dispatch_client::store::{
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 
@@ -320,9 +320,9 @@ type OwedKey = (String, String);
 static OWED: Mutex<BTreeMap<OwedKey, Vec<StoreOwner>>> = Mutex::new(BTreeMap::new());
 
 /// One lock per key, held for an acquisition's whole sequence: settle what is owed, ask the
-/// host, record what it answered. Two acquisitions of a key never interleave. Its entries,
-/// one per store id and namespace seen, stay until the process ends.
-static ACQUIRING: Mutex<BTreeMap<OwedKey, Arc<Mutex<()>>>> = Mutex::new(BTreeMap::new());
+/// host, record what it answered. Two acquisitions of a key never interleave. Weak entries
+/// are pruned once no acquisition holds them.
+static ACQUIRING: Mutex<BTreeMap<OwedKey, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
 fn owed() -> MutexGuard<'static, BTreeMap<OwedKey, Vec<StoreOwner>>> {
     OWED.lock().unwrap_or_else(PoisonError::into_inner)
@@ -391,12 +391,16 @@ pub(crate) fn store_id(host: &dyn HostStore) -> Result<String, StoreFailure> {
 
 /// The lock that serializes acquisitions of `key`.
 fn acquiring(key: &OwedKey) -> Arc<Mutex<()>> {
-    ACQUIRING
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .entry(key.clone())
-        .or_default()
-        .clone()
+    let mut map = ACQUIRING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(lock) = map.get(key).and_then(Weak::upgrade) {
+        return lock;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key.clone(), Arc::downgrade(&lock));
+    if map.len() > 64 {
+        map.retain(|_, weak| weak.strong_count() > 0);
+    }
+    lock
 }
 
 struct HostLease {
@@ -1584,5 +1588,36 @@ mod tests {
             }
             assert_eq!(StoreFailure::from(client), expected);
         }
+    }
+
+    #[test]
+    fn test_acquiring_reuses_live_lock_and_prunes_released_entries() {
+        let prefix = "test-acquiring-prune-2026";
+        let live_key = (format!("{prefix}-live"), "ns".to_owned());
+        let live_a = acquiring(&live_key);
+        let live_b = acquiring(&live_key);
+        assert!(Arc::ptr_eq(&live_a, &live_b));
+
+        for idx in 0..80 {
+            let key = (format!("{prefix}-ephemeral-{idx}"), "ns".to_owned());
+            let _lock = acquiring(&key);
+        }
+
+        let map = ACQUIRING.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(map.get(&live_key).and_then(Weak::upgrade).is_some());
+        let stale_remaining = (0..80)
+            .filter(|idx| map.contains_key(&(format!("{prefix}-ephemeral-{idx}"), "ns".to_owned())))
+            .count();
+        assert!(
+            stale_remaining <= 64,
+            "stale ACQUIRING entries were not bounded: {stale_remaining}"
+        );
+        assert!(
+            !map.contains_key(&(format!("{prefix}-ephemeral-0"), "ns".to_owned())),
+            "earliest released ACQUIRING entry should have been pruned"
+        );
+        drop(map);
+        drop(live_a);
+        drop(live_b);
     }
 }
