@@ -3329,7 +3329,11 @@ impl App {
         // Dropping the future can lose the store's answer. A successful save resolves
         // only this transaction, even when it runs during a reload.
         let save_needs_reload = std::mem::replace(&mut self.save_needs_reload, true);
-        let duties = tx.take_duties();
+        // Never commit staged duties while an earlier save's outcome is unconfirmed: the
+        // in-memory `next_duty` counter may lag behind durable duties written by that save.
+        if save_needs_reload && tx.staged_next_duty().is_some() {
+            return Err(AppError::Store(StoreError::Unavailable));
+        }
         let renewal = tx.renewal.take();
         // One of a write that fails does no harm there.
         self.histories
@@ -3347,18 +3351,28 @@ impl App {
             {
                 tx.put(key::ALARM, alarm)?;
             }
-            tx.commit(&self.env.store).await
+            // An independent commit (such as a health notice or detached wait) may have
+            // advanced `next_duty` while this transaction was open. Rebind any staged
+            // duties above the committed counter before writing the batch.
+            tx.rebind_duties(self.state.next_duty, self.state.duty_epoch)?;
+            let duties = tx.take_duties();
+            tx.commit(&self.env.store).await?;
+            Ok(duties)
         })
         .await;
         match result {
-            Ok(()) => {
+            Ok(duties) => {
                 self.save_needs_reload = save_needs_reload;
                 self.service_time_dirty = false;
                 self.alarm_dirty = false;
                 if let Some(changes) = renewal {
                     changes.apply(&mut self.state);
                 }
-                duties.apply(&mut self.state.next_duty, &mut self.events);
+                duties.apply(
+                    &mut self.state.next_duty,
+                    self.state.duty_epoch,
+                    &mut self.events,
+                );
                 Ok(())
             }
             Err(error) => Err(error),

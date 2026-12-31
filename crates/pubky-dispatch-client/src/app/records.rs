@@ -4883,7 +4883,9 @@ impl App {
         if !check.uniform_own() && standing == Standing::None {
             let refreshed = self.refresh_identity().await;
             if let Err(error) = &refreshed
-                && error.gave_way()
+                && (error.gave_way()
+                    || self.save_needs_reload
+                    || matches!(error, AppError::Store(_)))
             {
                 return Err(error.clone());
             }
@@ -4982,7 +4984,7 @@ impl App {
     async fn reads_directory(&mut self) -> Result<bool, AppError> {
         let read = self.refresh_own_apps().await;
         if let Err(error) = &read
-            && error.gave_way()
+            && (error.gave_way() || self.save_needs_reload || matches!(error, AppError::Store(_)))
         {
             return read.map(|()| false);
         }

@@ -4977,7 +4977,7 @@ const PARK_ROOM_BYTES: u64 = 256 * 1024;
 ///   1.2 MiB.
 ///
 /// The largest is under 11 MiB; [`ENTRY_RESERVE_BYTES`] and a margin make 12 MiB.
-/// Other stored copies are measured separately by [`App::retirement_bytes`].
+/// Other stored copies are measured separately by [`App::retirement_bytes_from`].
 pub(crate) const ITEM_ROOM_BYTES: u64 = 12 * 1024 * 1024;
 
 /// What an applied effect's outcome caches of one record write, at most: its operation

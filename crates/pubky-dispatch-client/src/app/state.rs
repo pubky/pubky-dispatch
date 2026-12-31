@@ -860,7 +860,48 @@ impl Tx {
         if write_counter {
             self.put(key::DUTY_NEXT, &next)?;
         }
-        self.duties.record(n, next, to, kept.duty.event(id));
+        self.duties.record(n, next, epoch, to, kept.duty);
+        Ok(())
+    }
+
+    /// Reassign staged duty records and `DUTY_NEXT` above `base_next_duty` if an
+    /// interleaved commit advanced the counter while this transaction was open. Relies on
+    /// `duty/*` puts being staged exclusively via `stage_duty_with` (one put per duty key).
+    pub(crate) fn rebind_duties(
+        &mut self,
+        base_next_duty: u64,
+        epoch: DutyEpoch,
+    ) -> Result<(), AppError> {
+        let Some(rebound) = self.duties.rebind(base_next_duty, epoch)? else {
+            return Ok(());
+        };
+        let duty_next_key = key::DUTY_NEXT.as_bytes();
+        let mut rebuilt = WriteBatch::new();
+        let mut wrote_counter = false;
+        for write in std::mem::take(&mut self.batch).into_writes() {
+            match write {
+                Write::Put { ns, key, value } => {
+                    if let Some((new_key, new_value)) = rebound.replacements.get(&key) {
+                        rebuilt.put(&ns, new_key.clone(), new_value.clone())?;
+                    } else if key.as_slice() == duty_next_key {
+                        rebuilt.put(&ns, key, rebound.next_value.clone())?;
+                        wrote_counter = true;
+                    } else {
+                        rebuilt.put(&ns, key, value)?;
+                    }
+                }
+                Write::Delete { ns, key } => {
+                    rebuilt.delete(&ns, key)?;
+                }
+                Write::DeletePrefix { ns, prefix } => {
+                    rebuilt.delete_prefix(&ns, prefix)?;
+                }
+            }
+        }
+        if !wrote_counter {
+            rebuilt.put(&self.ns, duty_next_key.to_vec(), rebound.next_value)?;
+        }
+        self.batch = rebuilt;
         Ok(())
     }
 
@@ -976,9 +1017,19 @@ impl Tx {
         self.batch.writes()
     }
 
-    /// Append a completely staged transition, after checking its full contribution.
-    pub(crate) fn append(&mut self, other: Self) -> Result<(), AppError> {
+    /// Append a completely staged transition, after rebinding any overlapping child duties
+    /// above this transaction's staged counter and checking its full size contribution.
+    pub(crate) fn append(&mut self, mut other: Self) -> Result<(), AppError> {
         other.batch.check_namespace(&self.ns)?;
+        if let (Some(ours), Some(theirs)) = (self.duties.epoch(), other.duties.epoch())
+            && ours != theirs
+        {
+            return Err(super::corrupt());
+        }
+        if let (Some(current), Some(epoch)) = (self.duties.staged_next_duty(), other.duties.epoch())
+        {
+            other.rebind_duties(current, epoch)?;
+        }
         let size = self.size().saturating_add(other.size());
         if size > crate::store::MAX_BATCH_BYTES {
             return Err(crate::store::BatchError::BatchTooLarge {

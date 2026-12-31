@@ -3,8 +3,19 @@
 
 use std::collections::BTreeMap;
 
-use super::state::DutyEpoch;
+use super::events::{Duty, KeptDuty};
+use super::state::{DutyEpoch, encode, key};
 use super::{AppError, AppEvent, EventId, Refusal};
+
+#[derive(Debug)]
+enum StagedReport {
+    Info(AppEvent),
+    Duty {
+        n: u64,
+        owners: Vec<String>,
+        duty: Duty,
+    },
+}
 
 /// Duty numbering, recipient routing, and reports staged inside one transaction.
 ///
@@ -12,8 +23,17 @@ use super::{AppError, AppEvent, EventId, Refusal};
 #[derive(Debug, Default)]
 pub(crate) struct StagedDuties {
     next_duty: Option<u64>,
-    owners: Vec<(u64, Vec<String>)>,
-    reports: Vec<AppEvent>,
+    epoch: Option<DutyEpoch>,
+    reports: Vec<StagedReport>,
+}
+
+/// Rewritten duty records and updated `DUTY_NEXT` payload produced when staged duties are
+/// shifted above a newer counter.
+pub(crate) struct ReboundDuties {
+    /// Original duty key -> `(rebound_key, rebound_kept_duty_bytes)`.
+    pub(crate) replacements: BTreeMap<Vec<u8>, (Vec<u8>, Vec<u8>)>,
+    /// Encoded `DUTY_NEXT` counter value after the last rebound duty.
+    pub(crate) next_value: Vec<u8>,
 }
 
 impl StagedDuties {
@@ -23,6 +43,20 @@ impl StagedDuties {
 
     pub(crate) fn staged_next_duty(&self) -> Option<u64> {
         self.next_duty
+    }
+
+    pub(crate) fn epoch(&self) -> Option<DutyEpoch> {
+        self.epoch
+    }
+
+    fn first_duty(&self) -> Option<u64> {
+        self.reports
+            .iter()
+            .filter_map(|report| match report {
+                StagedReport::Info(_) => None,
+                StagedReport::Duty { n, .. } => Some(*n),
+            })
+            .min()
     }
 
     /// Reserve the next duty counter without mutating staged state until writes succeed.
@@ -37,21 +71,31 @@ impl StagedDuties {
     }
 
     /// Record a duty whose store writes succeeded in this transaction.
-    pub(crate) fn record(&mut self, n: u64, next: u64, owners: Vec<String>, event: AppEvent) {
+    pub(crate) fn record(
+        &mut self,
+        n: u64,
+        next: u64,
+        epoch: DutyEpoch,
+        owners: Vec<String>,
+        duty: Duty,
+    ) {
         self.next_duty = Some(next);
-        self.owners.push((n, owners));
-        self.reports.push(event);
+        self.epoch = Some(epoch);
+        self.reports.push(StagedReport::Duty { n, owners, duty });
     }
 
     /// Stage an informational event in arrival order with this transaction's duties.
     pub(crate) fn report(&mut self, event: AppEvent) {
-        self.reports.push(event);
+        self.reports.push(StagedReport::Info(event));
     }
 
     /// Verify that a sub-transaction's staged duty IDs do not overlap this transaction's.
     pub(crate) fn check_extend(&self, other: &Self) -> Result<(), AppError> {
         if let Some(current) = self.next_duty
-            && other.owners.iter().any(|(n, _)| *n < current)
+            && other.reports.iter().any(|report| match report {
+                StagedReport::Info(_) => false,
+                StagedReport::Duty { n, .. } => *n < current,
+            })
         {
             return Err(super::corrupt());
         }
@@ -64,9 +108,55 @@ impl StagedDuties {
         if let Some(next) = other.next_duty {
             self.next_duty = Some(self.next_duty.map_or(next, |current| current.max(next)));
         }
-        self.owners.extend(other.owners);
+        if self.epoch.is_none() {
+            self.epoch = other.epoch;
+        }
         self.reports.extend(other.reports);
         Ok(())
+    }
+
+    /// Reassign staged duties above `base` when an interleaved commit or parent transaction
+    /// advanced `next_duty` while this transaction was open. Returns `None` when no staged
+    /// duty conflicts with `base`, or `Some(ReboundDuties)` with every rewritten duty entry
+    /// and the new `DUTY_NEXT` value. After rebind, this transaction's duties receive IDs
+    /// above the interleaved commit's duties so every committed duty keeps a distinct ID.
+    pub(crate) fn rebind(
+        &mut self,
+        base: u64,
+        epoch: DutyEpoch,
+    ) -> Result<Option<ReboundDuties>, AppError> {
+        if self.first_duty().is_none_or(|first| first >= base) {
+            return Ok(None);
+        }
+        let mut next = base;
+        let mut replacements = BTreeMap::new();
+        for report in &mut self.reports {
+            if let StagedReport::Duty { n, owners, duty } = report {
+                let new_n = next;
+                next = new_n.checked_add(1).ok_or_else(super::corrupt)?;
+                let id = EventId::new(epoch.epoch, new_n);
+                if let Duty::StoredEntryDropped { notice_id, .. } = duty {
+                    *notice_id = id;
+                }
+                let kept = KeptDuty {
+                    to: owners.clone(),
+                    duty: duty.clone(),
+                };
+                let encoded = encode(&kept)?;
+                replacements.insert(
+                    key::duty(*n).into_bytes(),
+                    (key::duty(new_n).into_bytes(), encoded),
+                );
+                *n = new_n;
+            }
+        }
+        self.next_duty = Some(next);
+        self.epoch = Some(epoch);
+        let next_value = encode(&next)?;
+        Ok(Some(ReboundDuties {
+            replacements,
+            next_value,
+        }))
     }
 
     fn apply_counter(&self, next_duty: &mut u64) {
@@ -79,14 +169,33 @@ impl StagedDuties {
     /// immediate reports on the restored app.
     pub(super) fn apply_without_reports(self, next_duty: &mut u64, events: &mut EventDelivery) {
         self.apply_counter(next_duty);
-        events.note(self.owners);
+        let owners = self.reports.into_iter().filter_map(|report| match report {
+            StagedReport::Info(_) => None,
+            StagedReport::Duty { n, owners, .. } => Some((n, owners)),
+        });
+        events.note(owners);
     }
 
     /// Apply staged numbering, recipients, and reports after a confirmed commit.
-    pub(super) fn apply(self, next_duty: &mut u64, events: &mut EventDelivery) {
+    pub(super) fn apply(self, next_duty: &mut u64, epoch: DutyEpoch, events: &mut EventDelivery) {
         self.apply_counter(next_duty);
-        events.note(self.owners);
-        events.queue(self.reports);
+        let mut owners = Vec::new();
+        let mut reports = Vec::with_capacity(self.reports.len());
+        for report in self.reports {
+            match report {
+                StagedReport::Info(event) => reports.push(event),
+                StagedReport::Duty {
+                    n,
+                    owners: to,
+                    duty,
+                } => {
+                    owners.push((n, to));
+                    reports.push(duty.event(EventId::new(epoch.epoch, n)));
+                }
+            }
+        }
+        events.note(owners);
+        events.queue(reports);
     }
 }
 
@@ -272,6 +381,10 @@ mod tests {
         let epoch = DutyEpoch {
             epoch: [1; EPOCH_LEN],
         };
+        let raw_duty = |n: u64| Duty::MessageUndelivered {
+            msg_id: format!("m-{n}"),
+            resend: false,
+        };
         let mut next_duty = 4;
         let mut events = EventDelivery::default();
 
@@ -280,7 +393,7 @@ mod tests {
             let mut aborted = StagedDuties::default();
             let (n, next, id) = aborted.reserve(next_duty, epoch).unwrap();
             assert_eq!((n, next, id.counter()), (4, 5, 4));
-            aborted.record(n, next, vec!["tasks".into()], duty(n));
+            aborted.record(n, next, epoch, vec!["tasks".into()], raw_duty(n));
         }
         assert_eq!(next_duty, 4);
         assert!(events.owners(epoch, EventId::new(epoch.epoch, 4)).is_none());
@@ -290,19 +403,25 @@ mod tests {
         let mut staged = StagedDuties::default();
         let (n1, next1, id1) = staged.reserve(next_duty, epoch).unwrap();
         assert_eq!((n1, next1), (4, 5));
-        staged.record(n1, next1, vec!["tasks".into()], duty(n1));
+        staged.record(n1, next1, epoch, vec!["tasks".into()], raw_duty(n1));
         staged.report(AppEvent::PushRemoved);
 
         let mut child = StagedDuties::default();
         let (n2, next2, id2) = child.reserve(staged.next_duty(next_duty), epoch).unwrap();
         assert_eq!((n2, next2), (5, 6));
-        child.record(n2, next2, vec!["chat".into()], duty(n2));
+        child.record(n2, next2, epoch, vec!["chat".into()], raw_duty(n2));
         staged.extend(child).unwrap();
 
         // Overlapping child duty IDs fail in both debug and release builds without mutating parent.
         let mut stale_child = StagedDuties::default();
         let (stale_n, stale_next, _) = stale_child.reserve(next_duty, epoch).unwrap();
-        stale_child.record(stale_n, stale_next, vec!["dup".into()], duty(stale_n));
+        stale_child.record(
+            stale_n,
+            stale_next,
+            epoch,
+            vec!["dup".into()],
+            raw_duty(stale_n),
+        );
         assert!(matches!(
             staged.extend(stale_child),
             Err(AppError::Store(crate::StoreError::Corrupt))
@@ -313,7 +432,7 @@ mod tests {
         let mut near_max = StagedDuties::default();
         let (nm, next_max, id_max) = near_max.reserve(u64::MAX - 1, epoch).unwrap();
         assert_eq!((nm, next_max), (u64::MAX - 1, u64::MAX));
-        near_max.record(nm, next_max, vec!["tasks".into()], duty(nm));
+        near_max.record(nm, next_max, epoch, vec!["tasks".into()], raw_duty(nm));
         let overflow = near_max.reserve(u64::MAX - 1, epoch).unwrap_err();
         assert!(matches!(
             overflow,
@@ -333,13 +452,214 @@ mod tests {
         // A staged counter supersedes the caller's base counter.
         assert_eq!(staged.next_duty(u64::MAX), 6);
 
-        staged.apply(&mut next_duty, &mut events);
+        staged.apply(&mut next_duty, epoch, &mut events);
         assert_eq!(next_duty, 6);
         assert_eq!(events.owners(epoch, id1), Some(&["tasks".to_string()][..]));
         assert_eq!(events.owners(epoch, id2), Some(&["chat".to_string()][..]));
         assert_eq!(
             events.take_report(),
-            vec![duty(4), AppEvent::PushRemoved, duty(5)]
+            vec![
+                raw_duty(4).event(id1),
+                AppEvent::PushRemoved,
+                raw_duty(5).event(id2)
+            ]
         );
+    }
+
+    #[test]
+    fn test_rebind_shifts_staged_duties_and_stored_entry_notice_id_after_interleaved_commit() {
+        use crate::app::events::{DropReason, StoredMessageIdentity, WaitingReason};
+        use crate::app::protocol::EntryReceipt;
+        use crate::app::state::{Tx, decode};
+        use crate::store::Write;
+
+        let epoch = DutyEpoch {
+            epoch: [7; EPOCH_LEN],
+        };
+        let mut tx = Tx::new("ns");
+        tx.put("other", &42u64).unwrap();
+        tx.report(AppEvent::PushRemoved);
+        tx.stage_duty_with(1, epoch, true, |notice_id| {
+            Ok((
+                vec!["tasks".into()],
+                Duty::StoredEntryDropped {
+                    stored_id: 9,
+                    seq: 3,
+                    generation: 1,
+                    sender: [2; 32],
+                    accepted_at_ms: 100,
+                    reason: DropReason::Total,
+                    waiting: WaitingReason::Sender,
+                    message: Box::new(StoredMessageIdentity {
+                        app_id: [5; 16],
+                        msg_id: "m-dropped".into(),
+                        kind: "tasks/item".into(),
+                        hash: [4; 32],
+                        certificate_hash: [6; 32],
+                    }),
+                    sender_verified: false,
+                    receipt: EntryReceipt {
+                        entry_id: [3; 16],
+                        invite_code_hash: None,
+                        service_key: [8; 32],
+                        read_at_ms: 101,
+                    },
+                    notice_id,
+                },
+            ))
+        })
+        .unwrap();
+        tx.stage_duty(
+            1,
+            epoch,
+            vec!["chat".into()],
+            Duty::MessageUndelivered {
+                msg_id: "m".into(),
+                resend: false,
+            },
+        )
+        .unwrap();
+
+        // No-op when committed counter has not overtaken staged IDs.
+        let before = tx.pending_writes().to_vec();
+        tx.rebind_duties(1, epoch).unwrap();
+        assert_eq!(tx.pending_writes(), before);
+
+        // Interleaved commits consumed IDs 1 and 2, advancing next_duty to 3.
+        tx.rebind_duties(3, epoch).unwrap();
+        let writes = tx.pending_writes();
+        assert!(!writes.iter().any(|w| matches!(
+            w,
+            Write::Put { key, .. } if key == key::duty(1).as_bytes() || key == key::duty(2).as_bytes()
+        )));
+        let stored_3: KeptDuty = writes
+            .iter()
+            .find_map(|w| match w {
+                Write::Put { key, value, .. } if key == key::duty(3).as_bytes() => {
+                    Some(decode(value).unwrap())
+                }
+                _ => None,
+            })
+            .expect("rebound duty 3");
+        let id3 = EventId::new(epoch.epoch, 3);
+        assert!(matches!(
+            stored_3.duty,
+            Duty::StoredEntryDropped { notice_id, .. } if notice_id == id3
+        ));
+        let stored_4: KeptDuty = writes
+            .iter()
+            .find_map(|w| match w {
+                Write::Put { key, value, .. } if key == key::duty(4).as_bytes() => {
+                    Some(decode(value).unwrap())
+                }
+                _ => None,
+            })
+            .expect("rebound duty 4");
+        assert_eq!(stored_4.to, vec!["chat".to_string()]);
+        let saved_next: u64 = writes
+            .iter()
+            .rev()
+            .find_map(|w| match w {
+                Write::Put { key, value, .. } if key == key::DUTY_NEXT.as_bytes() => {
+                    Some(decode(value).unwrap())
+                }
+                _ => None,
+            })
+            .expect("rebound DUTY_NEXT");
+        assert_eq!(saved_next, 5);
+
+        let duties = tx.take_duties();
+        let mut next_duty = 3;
+        let mut events = EventDelivery::default();
+        duties.apply(&mut next_duty, epoch, &mut events);
+        assert_eq!(next_duty, 5);
+        assert_eq!(events.owners(epoch, id3), Some(&["tasks".to_string()][..]));
+        assert_eq!(
+            events.owners(epoch, EventId::new(epoch.epoch, 4)),
+            Some(&["chat".to_string()][..])
+        );
+        let report = events.take_report();
+        assert_eq!(report.len(), 3);
+        assert_eq!(report[0], AppEvent::PushRemoved);
+        assert_eq!(report[1].id(), Some(id3));
+        assert_eq!(report[2].id(), Some(EventId::new(epoch.epoch, 4)));
+    }
+
+    #[test]
+    fn test_tx_append_rebinds_overlapping_child_duties_without_corruption() {
+        use crate::app::state::{Tx, decode};
+        use crate::store::Write;
+
+        let epoch = DutyEpoch {
+            epoch: [9; EPOCH_LEN],
+        };
+        let mut parent = Tx::new("ns");
+        parent
+            .stage_duty(
+                4,
+                epoch,
+                vec!["tasks".into()],
+                Duty::MessageUndelivered {
+                    msg_id: "parent".into(),
+                    resend: false,
+                },
+            )
+            .unwrap();
+        // Child built from the same uncommitted base counter `4` (as in listing sub-txs).
+        let mut child = Tx::new("ns");
+        child
+            .stage_duty(
+                4,
+                epoch,
+                vec!["chat".into()],
+                Duty::MessageUndelivered {
+                    msg_id: "child".into(),
+                    resend: false,
+                },
+            )
+            .unwrap();
+        parent.append(child).unwrap();
+        let writes = parent.pending_writes();
+        let saved_4: KeptDuty = writes
+            .iter()
+            .find_map(|w| match w {
+                Write::Put { key, value, .. } if key == key::duty(4).as_bytes() => {
+                    Some(decode(value).unwrap())
+                }
+                _ => None,
+            })
+            .expect("parent duty 4");
+        let saved_5: KeptDuty = writes
+            .iter()
+            .find_map(|w| match w {
+                Write::Put { key, value, .. } if key == key::duty(5).as_bytes() => {
+                    Some(decode(value).unwrap())
+                }
+                _ => None,
+            })
+            .expect("rebound child duty 5");
+        assert_eq!(saved_4.to, vec!["tasks".to_string()]);
+        assert_eq!(saved_5.to, vec!["chat".to_string()]);
+        let saved_next: u64 = writes
+            .iter()
+            .rev()
+            .find_map(|w| match w {
+                Write::Put { key, value, .. } if key == key::DUTY_NEXT.as_bytes() => {
+                    Some(decode(value).unwrap())
+                }
+                _ => None,
+            })
+            .expect("appended DUTY_NEXT");
+        assert_eq!(saved_next, 6);
+
+        let duties = parent.take_duties();
+        let mut next_duty = 4;
+        let mut events = EventDelivery::default();
+        duties.apply(&mut next_duty, epoch, &mut events);
+        assert_eq!(next_duty, 6);
+        let report = events.take_report();
+        assert_eq!(report.len(), 2);
+        assert_eq!(report[0].id(), Some(EventId::new(epoch.epoch, 4)));
+        assert_eq!(report[1].id(), Some(EventId::new(epoch.epoch, 5)));
     }
 }
