@@ -298,10 +298,16 @@ impl From<KeyError> for SignerFfiError {
 /// scope rule first, but another app chose them, sub-scope labels included: a host reads them
 /// as data, and the error's message and description leave them out (Dispatch spec 3.3, Dispatch
 /// wire 3.9 step 1).
-#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+#[derive(Clone, PartialEq, Eq, uniffi::Record)]
 pub struct UnownedScopes {
     /// The scope names (Dispatch wire 3.1).
     pub names: Vec<String>,
+}
+
+impl std::fmt::Debug for UnownedScopes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UnownedScopes(..)")
+    }
 }
 
 /// The reason a rule gave for a refusal, to show the user: for the Dispatch's scope rule and
@@ -2735,5 +2741,15 @@ mod tests {
         assert!(
             matches!(checked(SignerError::HandedOver { install: ID }), SignerFfiError::HandedOver { install } if install == ID)
         );
+    }
+
+    #[test]
+    fn test_unowned_scopes_debug_is_redacted() {
+        let scopes = UnownedScopes {
+            names: vec!["other:private-subscope".into()],
+        };
+        let debug = format!("{scopes:?}");
+        assert_eq!(debug, "UnownedScopes(..)");
+        assert!(!debug.contains("private-subscope"));
     }
 }

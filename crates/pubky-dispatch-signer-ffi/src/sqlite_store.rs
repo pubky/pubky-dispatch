@@ -542,8 +542,8 @@ fn reject_reused_identity_seed(
 /// suffix under the canonical existing ancestor. A dangling symlink, or any other failure to
 /// read or resolve a component, is reported, so every caller keys the directory it will
 /// actually open, and nothing is loaded or made for a path that can't be resolved.
-fn canonicalize_for_slot(store_dir: &str) -> Result<PathBuf, SignerFfiError> {
-    let path = Path::new(store_dir);
+fn canonicalize_for_slot(store_dir: impl AsRef<Path>) -> Result<PathBuf, SignerFfiError> {
+    let path = store_dir.as_ref();
     match std::fs::canonicalize(path) {
         Ok(canonical) => return Ok(canonical),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -601,7 +601,7 @@ fn canonicalize_for_slot(store_dir: &str) -> Result<PathBuf, SignerFfiError> {
 /// by a symlink, since the directory was resolved for its slot. A shutdown finds work by
 /// that slot, so the work must never use another directory.
 fn same_directory(slot_dir: &Path) -> Result<(), SignerFfiError> {
-    let resolved = canonicalize_for_slot(&slot_dir.to_string_lossy())?;
+    let resolved = canonicalize_for_slot(slot_dir)?;
     if resolved == slot_dir {
         Ok(())
     } else {
