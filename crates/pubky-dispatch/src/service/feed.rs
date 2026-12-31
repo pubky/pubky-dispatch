@@ -160,22 +160,31 @@ pub(super) enum FeedStop {
     Refused(Box<PageRefusal>),
 }
 
+/// How a [`PageRefusal`] carries (or omits) a signed head and selects its signing key.
+#[derive(Debug)]
+pub(super) enum RefusalHead {
+    /// No head is signed (for example an unauthenticated `401` or an erased account); uses the
+    /// given key when the snapshot verdict chose one, otherwise the original request's key
+    /// (Dispatch wire 7.3 Table 2, 7.4.4 "Long-poll").
+    Headless(Option<[u8; 32]>),
+    /// Carry the request's own fallback head, which its commit covers, under the original
+    /// request's key.
+    Fallback,
+    /// Carry the snapshot's head once the mark has moved to it, signed by its snapshot signer.
+    Snapshot(Box<SnapshotHead>),
+}
+
 /// An error answer to a feed read, at `time_ms`. A refusal decided from a page's snapshot
 /// carries that snapshot's head, the newest the service read (Dispatch wire 7.1), once the
-/// mark has moved to it, as a page's does; any other with `head` carries the head the
-/// request itself committed, which the mark covers already. So no refusal shows a head the
-/// mark is behind (Dispatch wire 7.3 step 10). An unauthenticated reader's `401` carries none.
+/// mark has moved to it, as a page's does; a fallback refusal carries the head the request
+/// itself committed, which the mark covers already. So no refusal shows a head the mark is
+/// behind (Dispatch wire 7.3 step 10). An unauthenticated reader's `401` carries none.
 #[derive(Debug)]
 pub(super) struct PageRefusal {
     /// The error.
     pub(super) error: ApiError,
-    /// Whether it carries a head.
-    pub(super) head: bool,
-    /// The snapshot it was decided from, whose head it carries; `None` for the request's.
-    pub(super) snapshot: Option<SnapshotHead>,
-    /// Without a snapshot, the key the verdict judged from the page's snapshot answers
-    /// with; `None` for the request's (Dispatch wire 7.3 Table 2, 7.4.4 "Long-poll").
-    pub(super) key: Option<[u8; 32]>,
+    /// Whether and how this refusal carries a signed head.
+    pub(super) head: RefusalHead,
     /// The service time to sign at.
     pub(super) time_ms: u64,
 }
@@ -214,12 +223,10 @@ impl SnapshotHead {
 }
 
 impl FeedStop {
-    fn refused(error: ApiError, head: bool, time_ms: u64) -> Self {
+    fn refused(error: ApiError, head: RefusalHead, time_ms: u64) -> Self {
         Self::Refused(Box::new(PageRefusal {
             error,
             head,
-            snapshot: None,
-            key: None,
             time_ms,
         }))
     }
@@ -842,26 +849,21 @@ impl Service {
             // erased meanwhile, no head of it goes out: the request's is the erased
             // account's too.
             Err(FeedStop::Refused(mut refusal)) => {
-                if let Some(snapshot) = &refusal.snapshot {
+                if let RefusalHead::Snapshot(snapshot) = &refusal.head {
                     let moved = if !self.lock_is_fresh() {
                         MarkMove::Failed
-                    } else if let Some(target) = snapshot.mark_target() {
-                        self.move_mark(
-                            &read.account.id,
-                            target,
-                            super::PublicKeyBytes::public_key_bytes(&snapshot.signer),
-                            snapshot.created_at_ms,
-                            false,
-                        )
-                        .await
                     } else {
-                        MarkMove::Done
+                        self.move_snapshot_mark(&read.account.id, snapshot).await
                     };
                     match moved {
                         MarkMove::Done => {}
-                        MarkMove::Failed => refusal.snapshot = None,
+                        MarkMove::Failed => refusal.head = RefusalHead::Fallback,
                         MarkMove::AccountGone => {
-                            return Err(FeedStop::refused(temporary(), false, refusal.time_ms));
+                            return Err(FeedStop::refused(
+                                temporary(),
+                                RefusalHead::Headless(None),
+                                refusal.time_ms,
+                            ));
                         }
                     }
                 }
@@ -873,34 +875,48 @@ impl Service {
         // after the wait (Dispatch spec 6.5).
         if !self.lock_is_fresh() {
             tracing::error!("the instance lock isn't confirmed: no page signed");
-            return Err(FeedStop::refused(temporary(), false, answered.time_ms));
+            return Err(FeedStop::refused(
+                temporary(),
+                RefusalHead::Headless(None),
+                answered.time_ms,
+            ));
         }
         // The mark moves to the page's head first, with the key the page is signed with, so
         // no head goes out that the mark is behind, also when the page shows a commit whose
         // own request hasn't moved it yet (Dispatch wire 7.3 step 10).
         // Where the account was erased meanwhile, the request's own head is the erased
         // account's too: the refusal carries none.
-        if let Some(target) = answered.head.mark_target() {
-            match self
-                .move_mark(
-                    &read.account.id,
-                    target,
-                    super::PublicKeyBytes::public_key_bytes(&answered.head.signer),
-                    answered.head.created_at_ms,
-                    false,
-                )
-                .await
-            {
-                MarkMove::Done => {}
-                MarkMove::Failed => {
-                    return Err(FeedStop::refused(temporary(), true, answered.time_ms));
-                }
-                MarkMove::AccountGone => {
-                    return Err(FeedStop::refused(temporary(), false, answered.time_ms));
-                }
-            }
+        match self
+            .move_snapshot_mark(&read.account.id, &answered.head)
+            .await
+        {
+            MarkMove::Done => Ok(answered),
+            MarkMove::Failed => Err(FeedStop::refused(
+                temporary(),
+                RefusalHead::Fallback,
+                answered.time_ms,
+            )),
+            MarkMove::AccountGone => Err(FeedStop::refused(
+                temporary(),
+                RefusalHead::Headless(None),
+                answered.time_ms,
+            )),
         }
-        Ok(answered)
+    }
+
+    /// Move the account's mark to `snapshot`'s target if it has one (Dispatch wire 7.3 step 10).
+    async fn move_snapshot_mark(&self, account_id: &str, snapshot: &SnapshotHead) -> MarkMove {
+        let Some(target) = snapshot.mark_target() else {
+            return MarkMove::Done;
+        };
+        self.move_mark(
+            account_id,
+            target,
+            super::PublicKeyBytes::public_key_bytes(&snapshot.signer),
+            snapshot.created_at_ms,
+            false,
+        )
+        .await
     }
 
     /// Finish a page or a snapshot refusal under the account's lock. The page's data was
@@ -922,6 +938,11 @@ impl Service {
                 pause.wait().await;
             }
         }
+        struct LockedRefusal {
+            error: ApiError,
+            snapshot: Option<Box<SnapshotHead>>,
+            time_ms: u64,
+        }
         let result = match result {
             Err(FeedStop::AccountChanged) => {
                 return self
@@ -938,17 +959,27 @@ impl Service {
             Err(FeedStop::Verdict { key, error, at }) => {
                 return self.keyed_error(&key, asked, at.at(|| self.time.read().base_ms), &error);
             }
-            // No state is signed for a headless refusal. It can describe the new
-            // generation a held read woke to (Dispatch wire 7.4.4 "Long-poll").
-            Err(FeedStop::Refused(refusal)) if refusal.snapshot.is_none() && !refusal.head => {
-                return self.keyed_error(
-                    refusal.key.as_ref().unwrap_or(&read.key),
-                    asked,
-                    AnswerTime::Account(refusal.time_ms),
-                    &refusal.error,
-                );
+            Err(FeedStop::Refused(refusal)) => {
+                let snapshot = match refusal.head {
+                    // No state is signed for a headless refusal. It can describe the new
+                    // generation a held read woke to (Dispatch wire 7.4.4 "Long-poll").
+                    RefusalHead::Headless(key) => {
+                        return self.keyed_error(
+                            key.as_ref().unwrap_or(&read.key),
+                            asked,
+                            AnswerTime::Account(refusal.time_ms),
+                            &refusal.error,
+                        );
+                    }
+                    RefusalHead::Fallback => None,
+                    RefusalHead::Snapshot(snapshot) => Some(snapshot),
+                };
+                Err(LockedRefusal {
+                    error: refusal.error,
+                    snapshot,
+                    time_ms: refusal.time_ms,
+                })
             }
-            Err(FeedStop::Refused(refusal)) => Err(refusal),
             Ok(page) => Ok(page),
         };
         let failed = |at| self.keyed_error(&read.key, asked, at, &temporary());
@@ -962,7 +993,7 @@ impl Service {
         let at = AnswerTime::Account(txn.head().committed_ms(self.run, read.mark_floor_ms));
         let snapshot = match &result {
             Ok(page) => Some(&page.head),
-            Err(refusal) => refusal.snapshot.as_ref(),
+            Err(refusal) => refusal.snapshot.as_deref(),
         };
         let generation = snapshot.map_or(read.account.generation, |head| head.tip.generation);
         let created = snapshot.map_or(read.account.created_at_ms, |head| head.created_at_ms);
@@ -1042,12 +1073,10 @@ impl Service {
                         (Some(head), snapshot.signer)
                     }
                     None => {
-                        let Some(signer) =
-                            self.signer_of(refusal.key.as_ref().unwrap_or(&read.key))
-                        else {
+                        let Some(signer) = self.signer_of(&read.key) else {
                             return failed(at);
                         };
-                        (if refusal.head { fallback_head } else { None }, signer)
+                        (fallback_head, signer)
                     }
                 };
                 (
@@ -1092,7 +1121,8 @@ impl Service {
     /// wire 7.3): so the snapshot's state is at or past the mark unless the state went back,
     /// and each read of the wait answers the verdict a fresh request would get.
     async fn read_page(&self, read: &FeedRead) -> Result<Answered, FeedStop> {
-        let fallback = |error: ApiError, time_ms| FeedStop::refused(error, true, time_ms);
+        let fallback =
+            |error: ApiError, time_ms| FeedStop::refused(error, RefusalHead::Fallback, time_ms);
         let inputs = self.mark_inputs(&read.account.id).await;
         if inputs.has_pending_erasure() {
             return Err(FeedStop::AccountChanged);
@@ -1203,33 +1233,30 @@ impl Service {
             seq,
             chain_hash,
         };
+        let head = SnapshotHead {
+            tip,
+            state_version: snapshot.state_version,
+            state_tag: snapshot.state_tag,
+            healthy,
+            stamped_ms: snapshot.stamped_time_ms,
+            created_at_ms: snapshot.created_at_ms,
+            identity_key: read.account.identity_key,
+            signer,
+        };
         match builder.refusal.take() {
             Some(Stop::Refused(error)) => {
-                return Err(FeedStop::Refused(Box::new(PageRefusal {
+                return Err(FeedStop::refused(
                     error,
-                    head: true,
-                    snapshot: Some(SnapshotHead {
-                        tip,
-                        state_version: snapshot.state_version,
-                        state_tag: snapshot.state_tag,
-                        healthy,
-                        stamped_ms: snapshot.stamped_time_ms,
-                        created_at_ms: snapshot.created_at_ms,
-                        identity_key: read.account.identity_key,
-                        signer: signer.clone(),
-                    }),
-                    key: None,
+                    RefusalHead::Snapshot(Box::new(head)),
                     time_ms,
-                })));
+                ));
             }
             Some(Stop::Unauthenticated(error)) => {
-                return Err(FeedStop::Refused(Box::new(PageRefusal {
+                return Err(FeedStop::refused(
                     error,
-                    head: false,
-                    snapshot: None,
-                    key: Some(routed.key),
+                    RefusalHead::Headless(Some(routed.key)),
                     time_ms,
-                })));
+                ));
             }
             None => {}
         }
@@ -1249,16 +1276,7 @@ impl Service {
                 .as_ref()
                 .and_then(|app| app.cursor)
                 .map_or(0, |cursor| cursor.seq),
-            head: SnapshotHead {
-                tip,
-                state_version: snapshot.state_version,
-                state_tag: snapshot.state_tag,
-                healthy,
-                stamped_ms: snapshot.stamped_time_ms,
-                created_at_ms: snapshot.created_at_ms,
-                identity_key: read.account.identity_key,
-                signer,
-            },
+            head,
             checkpoint: snapshot.checkpoint,
             time_ms,
         })
