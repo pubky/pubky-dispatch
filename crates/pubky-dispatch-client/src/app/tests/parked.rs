@@ -74,6 +74,10 @@ impl ParkingProtocol {
 }
 
 impl Protocol for ParkingProtocol {
+    fn collections(&self) -> Vec<crate::app::Collection> {
+        self.sample.collections()
+    }
+
     fn name(&self) -> String {
         "sample".into()
     }
@@ -2344,4 +2348,410 @@ async fn test_effect_replay_retires_its_observation_before_another_page() {
         }
         assert!(reached, "no cursor commit observed, uncertain={uncertain}");
     }
+}
+
+fn assert_interleaved_page_duties(report: &[AppEvent], unacked: &[AppEvent], expect_cleared: bool) {
+    use std::collections::HashSet;
+
+    let report_ids: Vec<_> = report.iter().filter_map(AppEvent::id).collect();
+    let unique_ids: HashSet<_> = report_ids.iter().copied().collect();
+    assert_eq!(
+        report_ids.len(),
+        unique_ids.len(),
+        "report must not reuse duty IDs across interleaved commits: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|e| matches!(e, AppEvent::RecoveryRequired { .. })),
+        "expected RecoveryRequired in report: {report:?}"
+    );
+    if expect_cleared {
+        assert!(
+            report
+                .iter()
+                .any(|e| matches!(e, AppEvent::RecoveryNoticeCleared { .. })),
+            "expected RecoveryNoticeCleared in report: {report:?}"
+        );
+    }
+    assert!(
+        report
+            .iter()
+            .any(|e| matches!(e, AppEvent::Parked { id: Some(_), .. })),
+        "expected durable Parked duty in report: {report:?}"
+    );
+    assert!(
+        report
+            .iter()
+            .any(|e| matches!(e, AppEvent::EffectRefused { .. })),
+        "expected EffectRefused duty in report: {report:?}"
+    );
+    // Verify interleaved health commits took the earlier IDs and the open page's
+    // staged duties were rebound strictly above every recovery notice.
+    let recovery_max = report
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::RecoveryRequired { id, .. } | AppEvent::RecoveryNoticeCleared { id, .. } => {
+                Some(id.counter())
+            }
+            _ => None,
+        })
+        .max()
+        .expect("recovery duty IDs");
+    let page_min = report
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::Parked { id: Some(id), .. } | AppEvent::EffectRefused { id, .. } => {
+                Some(id.counter())
+            }
+            _ => None,
+        })
+        .min()
+        .expect("page duty IDs");
+    assert!(
+        page_min > recovery_max,
+        "expected open-page duties ({page_min}) above interleaved recovery duties ({recovery_max}): {report:?}"
+    );
+
+    let unacked_ids: HashSet<_> = unacked.iter().filter_map(AppEvent::id).collect();
+    assert_eq!(
+        unacked_ids, unique_ids,
+        "reopened store must keep every unacknowledged event without overwrites: {unacked:?}"
+    );
+    assert!(
+        unacked
+            .iter()
+            .any(|e| matches!(e, AppEvent::RecoveryRequired { .. })),
+        "RecoveryRequired lost on reopen: {unacked:?}"
+    );
+    if expect_cleared {
+        assert!(
+            unacked
+                .iter()
+                .any(|e| matches!(e, AppEvent::RecoveryNoticeCleared { .. })),
+            "RecoveryNoticeCleared lost on reopen: {unacked:?}"
+        );
+    }
+    assert!(
+        unacked
+            .iter()
+            .any(|e| matches!(e, AppEvent::Parked { id: Some(_), .. })),
+        "Parked lost on reopen: {unacked:?}"
+    );
+    assert!(
+        unacked
+            .iter()
+            .any(|e| matches!(e, AppEvent::EffectRefused { .. })),
+        "EffectRefused lost on reopen: {unacked:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_interleaved_health_commits_during_open_page_keep_distinct_duty_ids_and_survive_reopen()
+ {
+    use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
+    use pubky_dispatch_core::ident::Policy;
+
+    let w = World::new();
+    let collection =
+        crate::app::Collection::new("sample.interleaved", Policy::new("sample-a", &["sample-a"]));
+
+    // Join `writer` first so `reader`'s cursor starts after `writer`'s `app.put`: `reader`'s
+    // own `identity.json` lists `writer`, yet `reader` holds no cached certificate for it.
+    let writer_proto = Arc::new(SampleProtocol::default());
+    writer_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let writer_req = w.approve(&app_keys("writer"), &["sample-a"]);
+    let mut writer = App::join(w.env(), writer_proto, World::config(), writer_req)
+        .await
+        .unwrap();
+
+    let protocol = ParkingProtocol::new(Mode::Wide);
+    protocol
+        .sample
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let mut reader = wallet_on(&w, &protocol, w.store.clone()).await;
+    // Complete initial join/key upkeep before staging the open-page scenario so the
+    // `/directory` fault fires mid-page during `writer`'s record lookup, not pre-feed.
+    reader.receive(None).await.unwrap();
+
+    // Item 1 on the page: oversized effect stages `Parked` and `EffectRefused` in the open page tx.
+    w.note(reader.app_id(), "wide entry before writer record");
+    // Item 2 on the same page: shared record from `writer`, whose cert lookup hits `/directory`.
+    let target = crate::app::RecordTarget::new(collection, b"item-1");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+
+    // Directory lookup returns a temporary RecoveryRequired (`keep_health` commits warning),
+    // then record_view fallback succeeds with a same-generation head (`keep_health` commits
+    // clearance), both while the page transaction still holds staged Parked + EffectRefused.
+    w.dispatch.fail_next(Fault::Error {
+        path: "/directory".into(),
+        code: ErrorCode::RecoveryRequired,
+        current: RecoveryNotice {
+            generation: 1,
+            reason: NoticeReason::Behind,
+            permanent: false,
+        }
+        .to_current(),
+    });
+
+    let report = reader.receive_known(None).await.unwrap();
+    // Reopening before acknowledgment must retain every unacknowledged recovery and page event.
+    let mut reopened = load_on(&w, &protocol, w.store.clone()).await;
+    let unacked = reopened.unacknowledged_events().await.unwrap();
+    assert_interleaved_page_duties(&report.events, &unacked, true);
+}
+
+#[tokio::test]
+async fn test_mid_page_health_commit_lost_ack_aborts_without_overwriting_recovery_duty_and_reopen_reconciles()
+ {
+    use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
+    use pubky_dispatch_core::ident::Policy;
+
+    let w = World::new();
+    let collection =
+        crate::app::Collection::new("sample.lost_ack", Policy::new("sample-a", &["sample-a"]));
+
+    let writer_proto = Arc::new(SampleProtocol::default());
+    writer_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let writer_req = w.approve(&app_keys("writer-la"), &["sample-a"]);
+    let mut writer = App::join(w.env(), writer_proto, World::config(), writer_req)
+        .await
+        .unwrap();
+
+    let protocol = ParkingProtocol::new(Mode::Wide);
+    protocol
+        .sample
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let mut reader = wallet_on(&w, &protocol, w.store.clone()).await;
+    // Complete initial join/key upkeep and cache Bob's sender doc before attaching `FaultStore`
+    // so Commit #1 on the faulted read is the mid-page `/directory` `keep_health` save.
+    reader.receive_known(None).await.unwrap();
+    let reader_id = reader.app_id();
+    drop(reader);
+
+    // Stage an open-page write followed by a record whose `/directory` lookup triggers a
+    // mid-page `keep_health` commit whose acknowledgement is lost (`FailAfter(1)` applies
+    // commit #1, returns `StoreError::Unknown`, and lets later commits pass through).
+    w.note(reader_id, "wide entry before lost-ack dir");
+    let target = crate::app::RecordTarget::new(collection, b"item-la-1");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+
+    let fault = Arc::new(FaultStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        StoreFault::FailAfter(1),
+    ));
+    let mut reader = load_on(&w, &protocol, fault.clone() as Arc<dyn StateStore>).await;
+    w.dispatch.fail_next(Fault::Error {
+        path: "/directory".into(),
+        code: ErrorCode::RecoveryRequired,
+        current: RecoveryNotice {
+            generation: 1,
+            reason: NoticeReason::Behind,
+            permanent: false,
+        }
+        .to_current(),
+    });
+
+    let err = reader.receive(None).await.unwrap_err();
+    assert!(
+        matches!(err, AppError::Store(StoreError::Unknown)),
+        "mid-page lost ack must abort instead of committing stale duty IDs: {err:?}"
+    );
+    assert_eq!(
+        fault.commits(),
+        1,
+        "open page must not attempt a second commit after lost-ack health save"
+    );
+
+    // Reopening immediately after the lost ack must show the durable RecoveryRequired intact
+    // and no page duties overwritten onto its ID.
+    let mut after_loss = load_on(&w, &protocol, w.store.clone()).await;
+    let unacked_after_loss = after_loss.unacknowledged_events().await.unwrap();
+    assert!(
+        unacked_after_loss
+            .iter()
+            .any(|e| matches!(e, AppEvent::RecoveryRequired { .. })),
+        "RecoveryRequired must remain durable after lost acknowledgment: {unacked_after_loss:?}"
+    );
+    assert!(
+        !unacked_after_loss
+            .iter()
+            .any(|e| matches!(e, AppEvent::Parked { .. } | AppEvent::EffectRefused { .. })),
+        "aborted page must not commit duties over RecoveryRequired: {unacked_after_loss:?}"
+    );
+
+    // Continuing on the same handle reloads `next_duty` via `ready_local`, replays the
+    // durable RecoveryRequired, clears it on the now-healthy `/directory`, and commits the
+    // page's Parked + EffectRefused duties strictly above both recovery notices.
+    let report = reader.receive(None).await.unwrap();
+    let mut reopened = load_on(&w, &protocol, w.store.clone()).await;
+    let unacked = reopened.unacknowledged_events().await.unwrap();
+    assert_interleaved_page_duties(&report.events, &unacked, true);
+}
+
+#[tokio::test]
+async fn test_commit_refuses_staged_duties_while_save_needs_reload_and_allows_duty_free_save() {
+    use crate::app::events::Duty;
+
+    let (w, protocol, app) = fresh_wallet(Mode::Plain).await;
+    drop(app);
+    let fault = Arc::new(FaultStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    let mut app = load_on(&w, &protocol, fault.clone() as Arc<dyn StateStore>).await;
+    app.save_needs_reload = true;
+
+    let mut duty_tx = app.tx().unwrap();
+    app.keep_duty(
+        &mut duty_tx,
+        Duty::MessageUndelivered {
+            msg_id: "guarded".into(),
+            resend: false,
+        },
+    )
+    .unwrap();
+    let err = app.commit(duty_tx).await.unwrap_err();
+    assert!(
+        matches!(err, AppError::Store(StoreError::Unavailable)),
+        "expected Unavailable when committing staged duties before reload: {err:?}"
+    );
+    assert_eq!(
+        fault.commits(),
+        0,
+        "guarded staged-duty commit must not touch the store"
+    );
+    assert!(app.save_needs_reload);
+
+    // Duty-free observation saves during reload remain permitted and keep `save_needs_reload`.
+    let mut obs_tx = app.tx().unwrap();
+    obs_tx
+        .put(crate::app::state::key::CURSOR, &app.state.cursor)
+        .unwrap();
+    app.commit(obs_tx).await.unwrap();
+    assert_eq!(fault.commits(), 1);
+    assert!(app.save_needs_reload);
+}
+
+#[tokio::test]
+async fn test_detached_feed_wait_health_commit_during_open_page_keeps_distinct_duty_ids_and_survives_reopen()
+ {
+    use crate::app::{FeedWait, Woken};
+    use crate::transport::{BoxFuture, Request, Response, Transport, TransportError};
+    use pubky_dispatch_core::http::{ErrorCode, NoticeReason, RecoveryNotice};
+    use pubky_dispatch_core::ident::Policy;
+    use std::sync::Mutex as StdMutex;
+
+    struct RunWaitOnDirectory {
+        inner: Arc<dyn Transport>,
+        dispatch: Arc<crate::testing::ScriptedDispatch>,
+        wait: StdMutex<Option<FeedWait>>,
+    }
+
+    impl Transport for RunWaitOnDirectory {
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            Box::pin(async move {
+                let wait = request
+                    .path_and_query
+                    .contains("/directory")
+                    .then(|| self.wait.lock().unwrap().take())
+                    .flatten();
+                if let Some(wait) = wait {
+                    self.dispatch.fail_next(Fault::Error {
+                        path: "/feed".into(),
+                        code: ErrorCode::RecoveryRequired,
+                        current: RecoveryNotice {
+                            generation: 1,
+                            reason: NoticeReason::Behind,
+                            permanent: false,
+                        }
+                        .to_current(),
+                    });
+                    assert_eq!(wait.wait().await, Woken::ReadNow);
+                }
+                self.inner.send(request).await
+            })
+        }
+
+        fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+            self.inner.sleep(ms)
+        }
+    }
+
+    let w = World::new();
+    let collection = crate::app::Collection::new(
+        "sample.detached_wait",
+        Policy::new("sample-a", &["sample-a"]),
+    );
+
+    let writer_proto = Arc::new(SampleProtocol::default());
+    writer_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let writer_req = w.approve(&app_keys("writer-dw"), &["sample-a"]);
+    let mut writer = App::join(w.env(), writer_proto, World::config(), writer_req)
+        .await
+        .unwrap();
+
+    let protocol = ParkingProtocol::new(Mode::Wide);
+    protocol
+        .sample
+        .collections
+        .lock()
+        .unwrap()
+        .push(collection.clone());
+    let interceptor = Arc::new(RunWaitOnDirectory {
+        inner: w.env().transport,
+        dispatch: Arc::clone(&w.dispatch),
+        wait: StdMutex::new(None),
+    });
+    let reader_req = w.approve(&app_keys("reader-dw"), &["sample-a"]);
+    let reader_env = w.signer.env_with(
+        w.store.clone(),
+        Arc::clone(&interceptor) as Arc<dyn Transport>,
+    );
+    let mut reader = App::join(reader_env, protocol.clone(), World::config(), reader_req)
+        .await
+        .unwrap();
+    reader.receive(None).await.unwrap();
+
+    // Arm a detached `FeedWait` that will complete with signed `RecoveryRequired` into shared
+    // `OwnReads` right as Item 2's mid-page `/directory` lookup runs while `read.tx` is open.
+    *interceptor.wait.lock().unwrap() = Some(reader.feed_wait(1));
+
+    w.note(reader.app_id(), "wide entry before writer record");
+    let target = crate::app::RecordTarget::new(collection, b"item-dw-1");
+    writer.put_record(&target, b"{}", vec![]).await.unwrap();
+
+    let report = reader.receive_known(None).await.unwrap();
+    assert!(
+        interceptor.wait.lock().unwrap().is_none(),
+        "detached FeedWait must have fired during mid-page /directory lookup"
+    );
+    let mut reopened = App::load(
+        w.env_on(w.store.clone()),
+        protocol,
+        World::config(),
+        reader.app_id(),
+    )
+    .await
+    .unwrap();
+    let unacked = reopened.unacknowledged_events().await.unwrap();
+    assert_interleaved_page_duties(&report.events, &unacked, false);
 }

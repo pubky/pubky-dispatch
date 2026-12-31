@@ -2176,8 +2176,12 @@ impl App {
         parked: bool,
         read: &mut Read,
     ) -> Result<Step, AppError> {
-        let retirement_bytes =
-            self.retirement_bytes(&entry.sender, &received.message.msg_id, entry.stored)?;
+        let retirement_bytes = self.retirement_bytes_from(
+            &entry.sender,
+            &received.message.msg_id,
+            entry.stored,
+            read.tx.next_duty(self.state.next_duty),
+        )?;
         let mut message = ReceivedMessage {
             receipt: entry.receipt,
             seq: entry.seq,
@@ -3256,6 +3260,7 @@ impl App {
         };
         let drops = self.waiting_drops(Some((id, &candidate)));
         let mut change = self.waiting_change(
+            read.tx.next_duty(self.state.next_duty),
             Some((id, candidate)),
             entry.stored.is_none().then_some(entry.seq),
             &drops,
@@ -3376,14 +3381,14 @@ impl App {
 
     /// The extra deletes and released-copy notices a completed message commits. This is
     /// checked before an effect is sent, so a remote success always fits its local commit.
-    fn retirement_bytes(
+    fn retirement_bytes_from(
         &self,
         sender: &[u8; 32],
         msg_id: &str,
         current: Option<u64>,
+        mut next_duty: u64,
     ) -> Result<u64, AppError> {
         let mut bytes = 0u64;
-        let mut next_duty = self.state.next_duty;
         let key_bytes = |key: &str| (self.ns.len() + key.len()) as u64;
         for (id, stored) in &self.state.parked {
             if Some(*id) == current
@@ -4972,7 +4977,7 @@ const PARK_ROOM_BYTES: u64 = 256 * 1024;
 ///   1.2 MiB.
 ///
 /// The largest is under 11 MiB; [`ENTRY_RESERVE_BYTES`] and a margin make 12 MiB.
-/// Other stored copies are measured separately by [`App::retirement_bytes`].
+/// Other stored copies are measured separately by [`App::retirement_bytes_from`].
 pub(crate) const ITEM_ROOM_BYTES: u64 = 12 * 1024 * 1024;
 
 /// What an applied effect's outcome caches of one record write, at most: its operation
@@ -5217,7 +5222,12 @@ mod tests {
             .unwrap();
         assert_eq!(entry.reason, ParkReason::Uncertain);
         let reserved = app
-            .retirement_bytes(&world.bob.public(), &message.msg_id, None)
+            .retirement_bytes_from(
+                &world.bob.public(),
+                &message.msg_id,
+                None,
+                app.state.next_duty,
+            )
             .unwrap();
         app.release_parked(id, &entry.hash).await.unwrap();
         let mut tx = app.tx().unwrap();
@@ -5338,7 +5348,12 @@ mod tests {
             .unwrap();
         assert_eq!(entry.reason, ParkReason::Uncertain);
         let reserved = app
-            .retirement_bytes(&world.bob.public(), &message.msg_id, None)
+            .retirement_bytes_from(
+                &world.bob.public(),
+                &message.msg_id,
+                None,
+                app.state.next_duty,
+            )
             .unwrap();
         let me = app.app_id();
         drop(app);

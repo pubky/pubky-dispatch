@@ -259,12 +259,13 @@ impl App {
                 .first()
                 .is_some_and(|op| self.current_sequence(op.body().generation))
         {
-            let cursor = tx
-                .renewal
-                .as_mut()
-                .map_or(&mut self.state.cursor, |r| &mut r.cursor);
-            cursor.sent = cursor.sent.max(seq);
-            let cursor = *cursor;
+            let cursor = match &mut tx.renewal {
+                Some(renewal) => renewal.advance_cursor_sent(seq),
+                None => {
+                    self.state.cursor.sent = self.state.cursor.sent.max(seq);
+                    self.state.cursor
+                }
+            };
             tx.put(super::state::key::CURSOR, &cursor)?;
         }
         let at_ms = self.now();

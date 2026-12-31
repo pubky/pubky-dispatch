@@ -646,9 +646,13 @@ impl App {
                 restorable => restorable,
             };
             match restorable {
-                Restorable::Ready(app, tx, marks) => {
+                Restorable::Ready(mut app, mut tx, marks) => {
+                    let duties = tx.take_duties();
                     let (app, marks) = match tx.commit(&app.env.store).await {
-                        Ok(()) => (app, marks),
+                        Ok(()) => {
+                            duties.apply_without_reports(&mut app.state.next_duty, &mut app.events);
+                            (app, marks)
+                        }
                         // Out of space with the marks: the restore is taken once more without
                         // them, as it was before backups carried marks, the marks then
                         // incomplete (Dispatch spec 12.4).
@@ -658,7 +662,7 @@ impl App {
                             without.seen_marks.clear();
                             without.seen_marks_incomplete = true;
                             let (env, protocols, config) = again;
-                            let Restorable::Ready(app, tx, marks) = Self::restore_commit(
+                            let Restorable::Ready(mut app, mut tx, marks) = Self::restore_commit(
                                 env,
                                 protocols,
                                 config,
@@ -669,7 +673,9 @@ impl App {
                             else {
                                 return Err(AppError::Store(StoreError::Full));
                             };
+                            let duties = tx.take_duties();
                             tx.commit(&app.env.store).await?;
+                            duties.apply_without_reports(&mut app.state.next_duty, &mut app.events);
                             (app, marks)
                         }
                         Err(error) => return Err(error),
@@ -2493,7 +2499,7 @@ async fn write_state(
     // Age and capacity selection use the backup's verified observation, never
     // the restoring device's clock. Selection joins the installation commit.
     let drops = app.waiting_drops_at(None, backup.taken_service_ms);
-    let change = app.waiting_change(None, None, &drops)?;
+    let change = app.waiting_change(tx.next_duty(app.state.next_duty), None, None, &drops)?;
     change.stage(app, tx)?;
     app.restore_record_settlements(&backup.record_settlements, previous, tx)
         .await?;
@@ -2767,7 +2773,7 @@ fn write_deny_gap_and_counters(
             },
         )?;
     }
-    tx.put(key::DUTY_NEXT, &app.state.next_duty)?;
+    tx.put(key::DUTY_NEXT, &tx.next_duty(app.state.next_duty))?;
     tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
     Ok(())
 }

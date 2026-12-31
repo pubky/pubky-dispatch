@@ -126,8 +126,6 @@ pub(crate) struct WaitingChange {
     retry_move: Option<(u64, RetryEntry)>,
     feed: Option<u64>,
     next_stored_id: u64,
-    next_duty: u64,
-    duty_owners: Vec<(u64, Vec<String>)>,
 }
 
 impl WaitingChange {
@@ -163,8 +161,6 @@ impl WaitingChange {
             app.state.parked.insert(id, stored);
         }
         app.state.next_stored_id = self.next_stored_id;
-        app.state.next_duty = self.next_duty;
-        app.events.note(self.duty_owners);
         Ok(())
     }
 }
@@ -232,7 +228,7 @@ impl App {
                 return Ok(());
             }
             let step = &drops[..drops.len().min(UNVERIFIED_DROPS_PER_COMMIT)];
-            let change = self.waiting_change(None, None, step)?;
+            let change = self.waiting_change(self.state.next_duty, None, None, step)?;
             let mut tx = self.tx()?;
             change.stage(self, &mut tx)?;
             self.commit(tx).await?;
@@ -257,8 +253,13 @@ impl App {
         reason: DropReason,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        self.waiting_change(None, None, &[(id, reason)])?
-            .stage(self, tx)
+        self.waiting_change(
+            tx.next_duty(self.state.next_duty),
+            None,
+            None,
+            &[(id, reason)],
+        )?
+        .stage(self, tx)
     }
 
     /// Count the currently staged pool and the incoming input together. No protected
@@ -290,6 +291,7 @@ impl App {
     /// `feed` is present only for a new local ID taken by an input still on the feed.
     pub(crate) fn waiting_change(
         &self,
+        base_next_duty: u64,
         candidate: Option<(u64, ParkedEntry)>,
         feed: Option<u64>,
         drops: &[(u64, DropReason)],
@@ -302,8 +304,6 @@ impl App {
             retry_move: None,
             feed,
             next_stored_id: self.state.next_stored_id,
-            next_duty: self.state.next_duty,
-            duty_owners: Vec::new(),
         };
         let pool = WaitingPool::of(&self.state);
         if let Some((id, stored)) = &change.candidate {
@@ -365,24 +365,20 @@ impl App {
                 .map(|(_, stored)| stored)
                 .or_else(|| self.state.parked.get(id))
                 .ok_or_else(super::corrupt)?;
-            let event = EventId::new(self.state.duty_epoch.epoch, change.next_duty);
-            let duty = self.waiting_notice(*id, stored, *reason, event)?;
-            let to = self.duty_to(&duty);
-            let kept = KeptDuty {
-                to: to.clone(),
-                duty,
-            };
-            change.tx.put(&key::duty(change.next_duty), &kept)?;
-            change.duty_owners.push((change.next_duty, to));
-            change.next_duty = change.next_duty.checked_add(1).ok_or_else(super::corrupt)?;
-            change.tx.report(kept.duty.event(event));
+            change
+                .tx
+                .stage_duty_with(base_next_duty, self.state.duty_epoch, false, |event| {
+                    let duty = self.waiting_notice(*id, stored, *reason, event)?;
+                    let to = self.duty_to(&duty);
+                    Ok((to, duty))
+                })?;
             change.tx.delete(&key::parked(*id))?;
             change.tx.delete(&key::stored_retry(*id))?;
             change.removed.push(*id);
             change.retry_remove.push(*id);
         }
-        if change.next_duty != self.state.next_duty {
-            change.tx.put(key::DUTY_NEXT, &change.next_duty)?;
+        if let Some(next_duty) = change.tx.staged_next_duty() {
+            change.tx.put(key::DUTY_NEXT, &next_duty)?;
         }
         if change
             .candidate

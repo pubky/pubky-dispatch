@@ -701,11 +701,7 @@ impl App {
         };
         self.retain_replaced_own_cert(&mut tx).await?;
         tx.put(key::CERT, cert.signed())?;
-        tx.renewal = Some(Box::new(super::RenewalChanges {
-            cursor: self.state.cursor,
-            next_duty: self.state.next_duty,
-            ..Default::default()
-        }));
+        tx.renewal = Some(Box::new(super::RenewalChanges::from_state(&self.state)));
         // Keep put-back cleanup off the receive stack while the new client waits for the save.
         Box::pin(self.put_backs_after_renewal(&cert, &mut tx)).await?;
         tx.put(key::RECORD, &record)?;
