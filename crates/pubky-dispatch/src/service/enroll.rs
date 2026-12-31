@@ -353,8 +353,10 @@ impl Service {
                 )
             }
         };
-        let store_id = self.marks.identity().await.map_err(|_| unavailable())?;
         let inputs = self.mark_inputs(identity_text).await;
+        if inputs.store_id().is_none() {
+            return Err(unavailable());
+        }
         let reader = match &mut source {
             Source::Empty(lock) => lock.conn(),
             Source::Account(txn) => txn.conn(),
@@ -362,9 +364,7 @@ impl Service {
         let judged = self
             .judge_with(reader, identity_text, account_input, inputs)
             .await;
-        if self.marks.identity().await.map_err(|_| unavailable())? != store_id {
-            return Err(unavailable());
-        }
+        let store_id = judged.store_id.ok_or_else(unavailable)?;
         let routed = verdict::answer(&judged.judgement, &RequestClass::Enroll, self.current_key());
         if judged
             .account_binding()
@@ -721,7 +721,10 @@ impl Service {
         base_ms: u64,
     ) -> Result<Enrolled, ApiError> {
         let unavailable = || ApiError::unavailable("7.6: a temporary failure");
-        let store_id = self.marks.identity().await.map_err(|_| unavailable())?;
+        let inputs = self.mark_inputs(identity_text).await;
+        if inputs.store_id().is_none() {
+            return Err(unavailable());
+        }
         let held = txn
             .held_identity()
             .await
@@ -741,7 +744,9 @@ impl Service {
             held.as_ref().map(IdentityDoc::body),
             head.activation,
         );
-        let judged = self.judge(txn, identity_text, Some(account)).await;
+        let judged = self
+            .judge_with(txn.conn(), identity_text, Some(account), inputs)
+            .await;
         txn.retain_from_mark(judged.mark());
         let routed = verdict::answer(&judged.judgement, &RequestClass::Enroll, self.current_key());
         if judged.judgement.decision.erase_account_again {
@@ -775,9 +780,7 @@ impl Service {
         if routed.route != (Route::Proceed { head: false }) {
             return Err(unavailable());
         }
-        if self.marks.identity().await.map_err(|_| unavailable())? != store_id {
-            return Err(unavailable());
-        }
+        let store_id = judged.store_id.ok_or_else(unavailable)?;
         let limits = txn.announced_limits().await.map_err(|e| store_error(&e))?;
         // The selected SQL creation, read under the lock (Dispatch account binding 1.1).
         let created = binding.created().ok_or_else(unavailable)?;

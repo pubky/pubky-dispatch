@@ -1321,17 +1321,16 @@ impl Service {
         // (Dispatch wire 7.3, "Trusted time").
         let committed_ms = txn.head().committed_ms(self.run, mark_floor_ms);
         let bound_signer = matches!(caller, PreLock::Signer);
-        let store_id = if bound_signer {
-            match self.marks.identity().await {
-                Ok(id) => Some(id),
-                Err(_) => {
-                    return self.service_error(
-                        asked,
-                        AnswerTime::Account(committed_ms),
-                        &unavailable(),
-                    );
-                }
+        let pre_inputs = if bound_signer {
+            let inputs = self.mark_inputs(&identity).await;
+            if inputs.store_id().is_none() {
+                return self.service_error(
+                    asked,
+                    AnswerTime::Account(committed_ms),
+                    &unavailable(),
+                );
             }
+            Some(inputs)
         } else {
             None
         };
@@ -1366,16 +1365,31 @@ impl Service {
             held.as_ref().map(IdentityDoc::body),
             head.activation,
         );
-        let judged = self.judge(&mut txn, &identity, Some(account)).await;
+        let judged = match pre_inputs {
+            Some(inputs) => {
+                self.judge_with(txn.conn(), &identity, Some(account), inputs)
+                    .await
+            }
+            None => self.judge(&mut txn, &identity, Some(account)).await,
+        };
         txn.retain_from_mark(judged.mark());
         // The mark read under the lock may hold a later floor than the one read before it.
         let committed_ms =
             committed_ms.max(txn.head().committed_ms(self.run, judged.time_floor_ms()));
-        if let Some(store_id) = store_id
-            && self.marks.identity().await.ok() != Some(store_id)
-        {
-            return self.service_error(asked, AnswerTime::Account(committed_ms), &unavailable());
-        }
+        let store_id = if bound_signer {
+            match judged.store_id {
+                Some(id) => Some(id),
+                None => {
+                    return self.service_error(
+                        asked,
+                        AnswerTime::Account(committed_ms),
+                        &unavailable(),
+                    );
+                }
+            }
+        } else {
+            None
+        };
         if judged.judgement.decision.erase_account_again {
             drop(txn);
             return self

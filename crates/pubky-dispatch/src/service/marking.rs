@@ -298,9 +298,14 @@ impl ErasureSettlement {
 /// What an identity's verdict reads apart from its account (Dispatch wire 7.3, "The store").
 #[derive(Clone, Debug)]
 pub(super) struct MarkInputs {
+    store_id: Option<[u8; 16]>,
     mark: MarkInput,
     erasure_at_ms: Option<u64>,
     erasure: ErasureCheck,
+    /// True when per-identity erasure/attempt confirmation succeeded and observed no pending
+    /// erasure attempt, even if the mark file itself was unreadable.
+    attempt_clear: bool,
+    invalid_identity: bool,
 }
 
 /// A retry carries the exact authenticated attempt whose identity lock it holds.
@@ -312,6 +317,12 @@ enum ErasureCheck {
 }
 
 impl MarkInputs {
+    /// The readable mark-store identity confirmed before the SQL read, matching
+    /// [`crate::marks::MarkStore::identity`].
+    pub(super) fn store_id(&self) -> Option<[u8; 16]> {
+        self.store_id
+    }
+
     /// The time floor of the mark read, where it reads as one (Dispatch wire 7.3, "Trusted
     /// time").
     pub(super) fn time_floor_ms(&self) -> Option<u64> {
@@ -348,6 +359,12 @@ pub(super) struct Judged {
     pub(super) erasure_at_ms: Option<u64>,
     /// The account, as judged.
     pub(super) account: Option<Account>,
+    /// The mark store's identity when the pre-SQL read (`mark_inputs`), post-lookup
+    /// confirmation (`confirm_verdict`), and any post-`evidence_at` recheck (either
+    /// `read_identity_inputs` when a positive mark count finds no tag or `identity()` when
+    /// `evidence_at` succeeds with a tag or zero count) all observed the same readable store
+    /// (Dispatch account binding 2).
+    pub(super) store_id: Option<[u8; 16]>,
 }
 
 impl Judged {
@@ -470,35 +487,60 @@ impl Service {
     /// state read after its mark is at the mark or past it, unless state was lost (Dispatch
     /// wire 7.3, "Moving it"). A store that can't be read leaves the verdict unknown.
     pub(super) async fn mark_inputs(&self, identity: &str) -> MarkInputs {
-        let mut mark = match self.marks.read(identity).await {
-            Ok(read) => MarkInput::from(&Ok::<_, MarkStoreError>(read)),
+        match self.marks.read_identity_inputs(identity).await {
+            Ok(read) => match read.records {
+                Ok(confirmed) => {
+                    let mark = match confirmed.mark {
+                        Ok(mark) => MarkInput::from(&Ok::<_, MarkStoreError>(mark)),
+                        Err(failure) => {
+                            tracing::error!(%failure, "reading a mark");
+                            MarkInput::StoreUnreadable
+                        }
+                    };
+                    let attempt_clear = confirmed.attempt.is_none();
+                    MarkInputs {
+                        store_id: Some(read.store_id),
+                        mark,
+                        erasure_at_ms: confirmed.erasure_at_ms,
+                        erasure: confirmed
+                            .attempt
+                            .map_or(ErasureCheck::Clear, ErasureCheck::Pending),
+                        attempt_clear,
+                        invalid_identity: false,
+                    }
+                }
+                Err(failure) => {
+                    tracing::error!(%failure, "reading the erasures' records");
+                    MarkInputs {
+                        store_id: Some(read.store_id),
+                        mark: MarkInput::StoreUnreadable,
+                        erasure_at_ms: None,
+                        erasure: ErasureCheck::Clear,
+                        attempt_clear: false,
+                        invalid_identity: false,
+                    }
+                }
+            },
             // No file can name it: it has no mark.
-            Err(MarkStoreError::InvalidIdentity) => MarkInput::Missing,
+            Err(MarkStoreError::InvalidIdentity) => MarkInputs {
+                store_id: None,
+                mark: MarkInput::Missing,
+                erasure_at_ms: None,
+                erasure: ErasureCheck::Clear,
+                attempt_clear: false,
+                invalid_identity: true,
+            },
             Err(failure) => {
                 tracing::error!(%failure, "reading a mark");
-                MarkInput::StoreUnreadable
+                MarkInputs {
+                    store_id: None,
+                    mark: MarkInput::StoreUnreadable,
+                    erasure_at_ms: None,
+                    erasure: ErasureCheck::Clear,
+                    attempt_clear: false,
+                    invalid_identity: false,
+                }
             }
-        };
-        let erasure_at_ms = match self.marks.erasure(identity).await {
-            Ok(at) => at,
-            Err(failure) => {
-                tracing::error!(%failure, "reading the erasures' records");
-                mark = MarkInput::StoreUnreadable;
-                None
-            }
-        };
-        let attempt = match self.marks.erasure_attempt(identity).await {
-            Ok(attempt) => attempt,
-            Err(MarkStoreError::InvalidIdentity) => None,
-            Err(_) => {
-                mark = MarkInput::StoreUnreadable;
-                None
-            }
-        };
-        MarkInputs {
-            mark,
-            erasure_at_ms,
-            erasure: attempt.map_or(ErasureCheck::Clear, ErasureCheck::Pending),
         }
     }
 
@@ -527,35 +569,71 @@ impl Service {
         inputs: MarkInputs,
     ) -> Judged {
         let MarkInputs {
+            store_id: before_store_id,
             mut mark,
             erasure_at_ms,
             erasure,
+            attempt_clear: _,
+            invalid_identity: _,
         } = inputs;
         // The account read may have waited while deletion committed. Recheck the pending
         // boundary afterwards so that an older "clear" observation proves no absence.
-        let current_attempt = self.marks.erasure_attempt(identity).await;
-        let clear = match (erasure, current_attempt) {
-            (ErasureCheck::Retry(expected), Ok(Some(current))) => current == expected,
-            (ErasureCheck::Clear, Ok(None) | Err(MarkStoreError::InvalidIdentity)) => true,
-            _ => false,
+        let expected_attempt = match &erasure {
+            ErasureCheck::Clear => Some(None),
+            ErasureCheck::Retry(expected) => Some(Some(expected.clone())),
+            ErasureCheck::Pending(_) => None,
         };
-        if !clear {
-            mark = MarkInput::StoreUnreadable;
-        }
         // Table 1 reads exactly one retirement, the model's selected generation: no
-        // unrelated generation affects this verdict.
-        let generation = verdict::retirement_generation(account.as_ref(), &mark, erasure_at_ms);
+        // unrelated generation affects this verdict. When `mark` is unreadable or `erasure`
+        // fails the check, `verdict::retirement_generation` returns `None` and `verdict::judge`
+        // returns `Unknown` regardless of retirements.
+        let generation = expected_attempt
+            .as_ref()
+            .and_then(|_| verdict::retirement_generation(account.as_ref(), &mark, erasure_at_ms));
+        let mut after_store_id = None;
         let mut retired = None;
-        if let Some(generation) = generation {
-            match self.marks.is_retired(identity, generation).await {
-                Ok(true) => retired = Some(generation),
-                Ok(false) | Err(MarkStoreError::InvalidIdentity) => {}
-                Err(failure) => {
-                    tracing::error!(%failure, "reading the retirement");
+        match self
+            .marks
+            .confirm_verdict(identity, expected_attempt, generation)
+            .await
+        {
+            Ok(check) => {
+                after_store_id = Some(check.store_id);
+                match check.records {
+                    Ok(confirmed) => {
+                        let clear = match (erasure, confirmed.attempt) {
+                            (ErasureCheck::Retry(expected), Some(current)) => current == expected,
+                            (ErasureCheck::Clear, None) => true,
+                            _ => false,
+                        };
+                        if !clear {
+                            mark = MarkInput::StoreUnreadable;
+                        } else if let Some(result) = confirmed.retired {
+                            match result {
+                                Ok(true) => retired = generation,
+                                Ok(false) => {}
+                                Err(failure) => {
+                                    tracing::error!(%failure, "reading the retirement");
+                                    mark = MarkInput::StoreUnreadable;
+                                }
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        mark = MarkInput::StoreUnreadable;
+                    }
+                }
+            }
+            Err(MarkStoreError::InvalidIdentity) => {
+                if !matches!(erasure, ErasureCheck::Clear) {
                     mark = MarkInput::StoreUnreadable;
                 }
             }
+            Err(_) => {
+                mark = MarkInput::StoreUnreadable;
+            }
         }
+        let mut store_id = before_store_id.filter(|before| after_store_id == Some(*before));
         let mut evidence = crate::store::heads::MarkEvidence::default();
         if let MarkInput::Mark(held) = &mark
             && let Some(account) = account.filter(|a| a.model.created_at_ms == held.created_at_ms)
@@ -565,16 +643,43 @@ impl Service {
             match crate::store::heads::evidence_at(reader, identity, stub, held).await {
                 Ok(found) => {
                     evidence = found;
-                    if held.state_version > 0
-                        && found.tag.is_none()
-                        && self.marks.read(identity).await.ok() != Some(MarkRead::Mark(*held))
-                    {
-                        mark = MarkInput::StoreUnreadable;
+                    if held.state_version > 0 && found.tag.is_none() {
+                        match self.marks.read_identity_inputs(identity).await {
+                            Ok(rechecked) => {
+                                store_id = store_id.filter(|id| *id == rechecked.store_id);
+                                let matches_held = matches!(
+                                    rechecked.records,
+                                    Ok(crate::marks::ConfirmedIdentityInputs {
+                                        mark: Ok(MarkRead::Mark(m)),
+                                        ..
+                                    }) if m == *held
+                                );
+                                if !matches_held {
+                                    mark = MarkInput::StoreUnreadable;
+                                }
+                            }
+                            Err(_) => {
+                                mark = MarkInput::StoreUnreadable;
+                                store_id = None;
+                            }
+                        }
+                    } else if let Some(expected) = store_id {
+                        // `evidence_at` awaited PostgreSQL; reconfirm the mark store identity
+                        // afterward so a store replaced during the history query cannot sign an
+                        // observation or bound decision under the old store ID (account binding 2).
+                        match self.marks.identity().await {
+                            Ok(current) if current == expected => {}
+                            _ => {
+                                mark = MarkInput::StoreUnreadable;
+                                store_id = None;
+                            }
+                        }
                     }
                 }
                 Err(failure) => {
                     tracing::error!(%failure, "reading the history at the mark");
                     mark = MarkInput::StoreUnreadable;
+                    store_id = None;
                 }
             }
         }
@@ -592,6 +697,7 @@ impl Service {
             mark,
             erasure_at_ms,
             account,
+            store_id,
         }
     }
 
@@ -671,16 +777,21 @@ impl Service {
         identity: &str,
         settle: bool,
     ) -> Result<(Option<crate::store::FoundAccount>, Judged), ApiError> {
-        let reconciled = if settle {
-            self.reconcile_erasure(identity).await
-        } else {
-            Ok(true)
-        };
         let mut inputs = self.mark_inputs(identity).await;
-        if reconciled.is_err() {
-            // Keep the account lookup and its committed time while refusing unresolved
-            // authority through the same verdict as every unreadable mark store.
-            inputs.mark = MarkInput::StoreUnreadable;
+        if settle {
+            if inputs.invalid_identity {
+                // Keep the account lookup and its committed time while refusing unresolved
+                // authority through the same verdict as every unreadable mark store.
+                inputs.mark = MarkInput::StoreUnreadable;
+            } else if inputs.has_pending_erasure() {
+                let reconciled = self.reconcile_erasure(identity).await;
+                inputs = self.mark_inputs(identity).await;
+                if reconciled.is_err() {
+                    inputs.mark = MarkInput::StoreUnreadable;
+                }
+            } else if inputs.attempt_clear {
+                self.erasure_settlement.clear_attempt(identity);
+            }
         }
         let found = self
             .store

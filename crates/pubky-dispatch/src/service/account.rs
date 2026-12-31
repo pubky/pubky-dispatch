@@ -54,6 +54,38 @@ pub(super) fn check_creation(request: &DispatchRequest, judged: &Judged) -> Resu
 }
 
 impl Service {
+    /// Lock `identity`, look up its account, and judge it against a single consistent mark
+    /// store (Dispatch account binding 2).
+    async fn judge_locked_lookup(
+        &self,
+        identity: &str,
+    ) -> Result<
+        (
+            crate::store::IdentityLock,
+            Option<crate::store::FoundAccount>,
+            super::marking::Judged,
+        ),
+        ApiError,
+    > {
+        let mut lock = self
+            .store
+            .lock_identity(identity)
+            .await
+            .map_err(|e| store_error(&e))?;
+        let inputs = self.mark_inputs(identity).await;
+        if inputs.store_id().is_none() {
+            return Err(discovery_unavailable());
+        }
+        let found = crate::store::Store::lookup_with(lock.conn(), identity)
+            .await
+            .map_err(|e| store_error(&e))?;
+        let account = found.as_ref().map(|found| self.found_input(found));
+        let judged = self
+            .judge_with(lock.conn(), identity, account, inputs)
+            .await;
+        Ok((lock, found, judged))
+    }
+
     /// An authenticated signer checks its creation before a failing account's endpoint
     /// verdict. A request queued behind erasure reads the new state under the same lock
     /// (Dispatch account binding 1); nothing is stamped or swept here.
@@ -66,32 +98,8 @@ impl Service {
         base_ms: u64,
     ) -> DispatchResponse {
         let result = async {
-            let mut lock = self
-                .store
-                .lock_identity(identity)
-                .await
-                .map_err(|e| store_error(&e))?;
-            let store_id = self
-                .marks
-                .identity()
-                .await
-                .map_err(|_| discovery_unavailable())?;
-            let inputs = self.mark_inputs(identity).await;
-            let found = crate::store::Store::lookup_with(lock.conn(), identity)
-                .await
-                .map_err(|e| store_error(&e))?;
-            let account = found.as_ref().map(|found| self.found_input(found));
-            let judged = self
-                .judge_with(lock.conn(), identity, account, inputs)
-                .await;
-            if self
-                .marks
-                .identity()
-                .await
-                .map_err(|_| discovery_unavailable())?
-                != store_id
-                || judged.judgement.decision.erase_account_again
-            {
+            let (_lock, found, judged) = self.judge_locked_lookup(identity).await?;
+            if judged.store_id.is_none() || judged.judgement.decision.erase_account_again {
                 return Err(discovery_unavailable());
             }
             let routed = verdict::answer(&judged.judgement, class, self.current_key());
@@ -150,26 +158,10 @@ impl Service {
                         self.record_failure(request, identity.to_string());
                     }
                 })?;
-            let mut lock = self
-                .store
-                .lock_identity(identity)
-                .await
-                .map_err(|e| store_error(&e))?;
-            // Read the identity first and last: a later successful low-level read cannot
-            // turn a mixed-store observation into current absence (account binding 2).
-            let store_id = self
-                .marks
-                .identity()
-                .await
-                .map_err(|_| discovery_unavailable())?;
-            let inputs = self.mark_inputs(identity).await;
-            let found = crate::store::Store::lookup_with(lock.conn(), identity)
-                .await
-                .map_err(|e| store_error(&e))?;
-            let account = found.as_ref().map(|found| self.found_input(found));
-            let judged = self
-                .judge_with(lock.conn(), identity, account, inputs)
-                .await;
+            // Read the store identity before and after SQL lookup: a mixed-store
+            // observation cannot turn into current absence (account binding 2).
+            let (_lock, _found, judged) = self.judge_locked_lookup(identity).await?;
+            let store_id = judged.store_id.ok_or_else(discovery_unavailable)?;
             if matches!(judged.mark, MarkInput::StoreUnreadable)
                 || (matches!(judged.mark, MarkInput::NotAMark) && judged.account.is_none())
                 || judged.judgement.decision.erase_account_again
@@ -182,12 +174,6 @@ impl Service {
                     judged.judgement.decision.verdict,
                     Verdict::Unknown | Verdict::NotHosted { delete_mark: true }
                 )
-                || self
-                    .marks
-                    .identity()
-                    .await
-                    .map_err(|_| discovery_unavailable())?
-                    != store_id
             {
                 return Err(discovery_unavailable());
             }
