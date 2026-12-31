@@ -1376,13 +1376,13 @@ async fn listing_waiting_for_a_key(s: &Setup, store: &Arc<MemoryStore>) -> App {
     assert!(!during.more && !during.stopped, "{during:?}");
     assert!(during.held_cursor.is_some());
     assert!(during.coverage.is_none());
-    assert_eq!(app.next_wait, crate::app::wait::NextWait::Later);
+    assert_eq!(app.feed.next_wait(), crate::app::wait::NextWait::Later);
     let before = app.receive_known(None).await.unwrap();
     assert!(waits_for_key(&before), "{:?}", before.events);
     assert!(!before.more && !before.stopped, "{before:?}");
     assert_eq!(before.held_cursor, None);
     assert!(before.coverage.is_none());
-    assert_eq!(app.next_wait, crate::app::wait::NextWait::Later);
+    assert_eq!(app.feed.next_wait(), crate::app::wait::NextWait::Later);
     app
 }
 
@@ -1594,10 +1594,12 @@ async fn test_feed_wait_never_goes_from_before_the_cursor() {
         seq: cursor.seq - 1,
         ..cursor
     };
-    app.next_wait = crate::app::wait::NextWait::From(crate::app::wait::WaitFrom {
-        position: behind,
-        again: false,
-    });
+    app.feed.set_next_wait(crate::app::wait::NextWait::From(
+        crate::app::wait::WaitFrom {
+            position: behind,
+            again: false,
+        },
+    ));
     assert_eq!(app.feed_wait(25).wait().await, Woken::Quiet);
     assert_eq!(s.gate.last("after"), cursor.to_string());
 }

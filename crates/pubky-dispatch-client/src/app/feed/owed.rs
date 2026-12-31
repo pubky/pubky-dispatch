@@ -352,7 +352,6 @@ impl DenyCheck {
 }
 
 /// One protocol can fail a call without stopping delivery to the others.
-#[derive(Default)]
 pub(super) struct RetryStatus {
     pub(super) failed_any: bool,
     pub(super) blocks_feed: bool,
@@ -375,10 +374,7 @@ impl App {
         call: OwedCall,
         read: &mut Read,
     ) -> Result<(), AppError> {
-        if self.owed_held_reads == 0 {
-            // The first of the reads that end with a call kept.
-            self.owed_held_reads = 1;
-        }
+        self.feed.note_call_owed();
         read.left.extend(to.iter().cloned());
         self.order.note_pending_call(Kept {
             generation: self.state.cursor.generation,
@@ -546,7 +542,7 @@ impl App {
                 let retired = match check.retry(behind, lists_read) {
                     DenyRetry::Wait => {
                         held = true;
-                        self.read_short = true;
+                        self.feed.note_read_short();
                         break;
                     }
                     DenyRetry::Refuse(reason) => {
@@ -667,7 +663,7 @@ impl App {
                 // One valid response and its progress fit independently of every other
                 // protocol's response; commit them together before taking the next.
                 self.order.told_through(&self.state, &name, generation, seq);
-                self.order.positions.stage(&mut tx)?;
+                self.order.stage(&mut tx)?;
                 self.commit(tx).await?;
                 tx = self.tx()?;
             }

@@ -375,7 +375,7 @@ async fn test_retained_calls_reject_invalid_owner_sets_before_any_effect() {
                 }
                 app.load_told().await.unwrap();
                 let before = p.snapshot(&app.app_id());
-                let positions = app.order.positions.clone();
+                let positions = app.order.positions().clone();
                 let result = app.receive(None).await;
                 assert!(
                     matches!(result, Err(AppError::Store(StoreError::Corrupt))),
@@ -383,7 +383,7 @@ async fn test_retained_calls_reject_invalid_owner_sets_before_any_effect() {
                 );
                 assert_eq!(notice_count(&p.tasks), 0);
                 assert_eq!(notice_count(&p.chat), 0);
-                assert_eq!(app.order.positions, positions);
+                assert_eq!(app.order.positions(), &positions);
                 assert_eq!(p.snapshot(&app.app_id()), before);
             }
         }

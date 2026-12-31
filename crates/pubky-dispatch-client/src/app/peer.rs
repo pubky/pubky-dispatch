@@ -419,7 +419,7 @@ pub(super) struct KeptPage {
     after: u64,
     /// The cursor after it.
     cursor: Position,
-    /// The number of its read ([`App::reads_begun`]).
+    /// The number of its read (`App::feed.reads_begun()`).
     read: u64,
     /// What that read covered, noted once the next begins.
     coverage: Option<Arc<ReadCoverage>>,
@@ -974,7 +974,7 @@ impl App {
             rest,
             after,
             cursor: self.cursor(),
-            read: self.reads_begun,
+            read: self.feed.reads_begun(),
             coverage: None,
         });
     }
@@ -1026,7 +1026,7 @@ impl App {
         let usable = stands
             && kept.source.contradictions == self.contradictions()
             && self.is_fresh(kept.source.time.as_ref())
-            && kept.read.wrapping_add(1) == self.reads_begun
+            && kept.read.wrapping_add(1) == self.feed.reads_begun()
             && kept.after == after
             && kept.cursor == self.cursor()
             && chain.restore.is_none()

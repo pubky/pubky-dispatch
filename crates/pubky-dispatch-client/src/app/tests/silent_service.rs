@@ -122,7 +122,7 @@ async fn test_silent_identity_update_precedes_the_stop_once() {
         s.app.take_own_copy_in_silence(doc.clone()).await.unwrap();
         s.app.take_own_copy_in_silence(doc).await.unwrap();
         assert_eq!(s.router.log().len(), sent);
-        assert_eq!(s.app.read_short, removal);
+        assert_eq!(s.app.feed.is_read_short(), removal);
         assert_eq!(s.app.not_current_here(), Some(stop.clone()));
         assert_eq!(
             s.app.take_events(),

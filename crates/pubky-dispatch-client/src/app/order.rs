@@ -263,17 +263,42 @@ impl App {
 /// Read the cursor, generation history and owed deletions from live state at each decision.
 #[derive(Default)]
 pub(super) struct ProtocolOrder {
-    pub(super) positions: Positions,
+    positions: Positions,
     /// Last sequence covered in the cursor's generation during a walk.
     /// Outside a walk delivery uses the furthest protocol position instead.
     walk: Option<u64>,
     /// The last listing step updates these independently of reloading `told/`.
-    pub(super) listings: ListDue,
+    listings: ListDue,
     /// Reconstructed from retained work, including calls at sequence zero.
     pending_calls: Vec<Kept>,
 }
 
 impl ProtocolOrder {
+    pub(super) fn positions(&self) -> &Positions {
+        &self.positions
+    }
+
+    pub(super) fn invalidate(&mut self) {
+        self.positions.invalidate();
+    }
+
+    pub(super) fn needs_load(&self) -> bool {
+        self.positions.needs_load()
+    }
+
+    pub(super) fn stage(&mut self, tx: &mut Tx) -> Result<(), AppError> {
+        self.positions.stage(tx)
+    }
+
+    pub(super) fn set_listings(&mut self, due: ListDue) {
+        self.listings = due;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_position(&mut self, name: &str, at: (u64, u64)) {
+        self.positions.set(name, at);
+    }
+
     fn reload(
         &mut self,
         stored: Vec<(String, Told)>,

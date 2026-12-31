@@ -445,7 +445,7 @@ impl App {
                 // It gets no key of the epoch that began with its removal, and the service
                 // would refuse the request (Dispatch spec 12.2).
                 copies.epoch_rose = false;
-                self.read_short = true;
+                self.feed.note_read_short();
             }
             self.events.push_once(stop);
             return Ok(IdentityUpdate::Stop);
@@ -483,7 +483,7 @@ impl App {
             }
             // Everything read so far first, so the delivery is in the store.
             tx.put(key::CURSOR, &self.state.cursor)?;
-            self.order.positions.stage(tx)?;
+            self.order.stage(tx)?;
             let before = std::mem::replace(tx, self.tx()?);
             self.commit(before).await?;
             self.adopt_renewal(at).await?;

@@ -9878,13 +9878,15 @@ async fn test_feed_wait_across_a_move_followed_outside_a_read() {
     check_wait(&app).await;
     // Whatever `seq` the earlier service's position has.
     assert_eq!(read_to.generation, 1);
-    app.next_wait = crate::app::wait::NextWait::From(crate::app::wait::WaitFrom {
-        position: pubky_dispatch_core::ops::Position {
-            seq: cursor.seq + 50,
-            ..read_to
+    app.feed.set_next_wait(crate::app::wait::NextWait::From(
+        crate::app::wait::WaitFrom {
+            position: pubky_dispatch_core::ops::Position {
+                seq: cursor.seq + 50,
+                ..read_to
+            },
+            again: false,
         },
-        again: false,
-    });
+    ));
     check_wait(&app).await;
     let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, note), "{:?}", report.events);
@@ -10676,7 +10678,10 @@ async fn test_provider_change_loops_end_on_every_answer_of_nothing_to_do() {
                     );
                     // `own_identity_copy` stopped on the removal/unlisting (`feed.rs`) rather
                     // than leaving only `receive_inner`'s check to catch it.
-                    assert!(restored.read_short, "{row}: own_identity_copy did not stop");
+                    assert!(
+                        restored.feed.is_read_short(),
+                        "{row}: own_identity_copy did not stop"
+                    );
                     assert_eq!(
                         restored.follow_provider().await.unwrap(),
                         ProviderStatus::Gone,
@@ -10717,7 +10722,7 @@ async fn test_move_after_a_restore_ends_when_the_next_service_removes_the_app() 
     let report = read.unwrap();
     assert!(report.stopped);
     assert!(has(&report.events, |e| matches!(e, AppEvent::Removed)));
-    assert!(restored.read_short);
+    assert!(restored.feed.is_read_short());
     assert_eq!(
         restored.follow_provider().await.unwrap(),
         ProviderStatus::Gone
@@ -10780,7 +10785,7 @@ async fn test_move_reregister_directory_read_takes_newer_identity_doc() {
         match answer {
             NothingHere::Removed | NothingHere::Unlisted => {
                 assert_eq!(status.unwrap(), ProviderStatus::Gone, "{row}");
-                assert!(app.read_short, "{row}");
+                assert!(app.feed.is_read_short(), "{row}");
             }
             NothingHere::LaterGeneration => {
                 assert!(

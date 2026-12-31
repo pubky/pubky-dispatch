@@ -3684,7 +3684,7 @@ impl App {
                 }
             }
         }
-        self.order.positions.stage(&mut tx)?;
+        self.order.stage(&mut tx)?;
         self.commit(tx).await?;
         if listing.is_empty() {
             return Ok(Listing::NotDue { waiting });
@@ -3699,7 +3699,7 @@ impl App {
     /// it is a prerequisite even at sequence zero ([`App::may_tell`]).
     pub(crate) async fn note_listing_due(&mut self) -> Result<(), AppError> {
         let due: ListDue = self.reader().get(LIST_DUE).await?.unwrap_or_default();
-        self.order.listings = due;
+        self.order.set_listings(due);
         Ok(())
     }
 
@@ -3971,11 +3971,7 @@ impl App {
     }
 
     async fn reopen_if_due_body(&mut self) -> Result<(), AppError> {
-        if self
-            .reopen_failures
-            .is_some_and(|n| n >= REOPEN_TRIES_PER_READ)
-            || !self.reader().exists(REOPEN_DUE).await?
-        {
+        if self.feed.reopen_exhausted() || !self.reader().exists(REOPEN_DUE).await? {
             return Ok(());
         }
         if let Err(error) = self.reopen_unreadable().await {
@@ -3983,9 +3979,7 @@ impl App {
             {
                 return Err(error);
             }
-            if let Some(failures) = &mut self.reopen_failures {
-                *failures += 1;
-            }
+            self.feed.note_reopen_failure();
             self.events.push(AppEvent::ReopeningOwed {
                 error: error.to_string(),
             });
