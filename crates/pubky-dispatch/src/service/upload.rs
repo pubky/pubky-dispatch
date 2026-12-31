@@ -297,18 +297,17 @@ impl Service {
     /// entries that don't fit the deny list, else the merge, one `upload`
     /// transition, and `{ result, proof, head }`. `held` is the account's newest
     /// `identity.json`, which supplies both cutoffs for a removed writer. `prepared` is what
-    /// the upload settled before the lock: its rate slot, answered `429` here in the wire's
-    /// order, and its items judged, taken when their `recovery_from`, `removed` and `renewed`
-    /// match the ones read here; otherwise the items are judged here.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Service::prepare_upload`] settled before the lock: the parsed body, its rate slot
+    /// (answered `429` here in the wire's order), and any prechecked item judgment, reused
+    /// only when its `recovery_from`, `removed` and `renewed` match the ones read under the
+    /// lock; otherwise the items are judged here.
     pub(super) async fn recovery_upload(
         &self,
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
         held: Option<&IdentityDoc>,
         caller: &AppCert,
-        body: &[u8],
-        prepared: Option<&PreparedUpload>,
+        prepared: &PreparedUpload,
         time_ms: u64,
     ) -> Result<Answer, ApiError> {
         let Some(recovery) = txn.recovery().await.map_err(|e| store_error(&e))? else {
@@ -316,31 +315,18 @@ impl Service {
                 "7.4.14: neither after a provider loss nor in a move",
             ));
         };
-        let parsed_here;
-        let upload = match prepared.map(|prepared| &prepared.body) {
-            Some(Ok(upload)) => upload,
-            Some(Err(refusal)) => return Err(refused(refusal.clone())),
-            None => {
-                parsed_here = UploadBody::parse(body).map_err(refused)?;
-                &parsed_here
-            }
+        let upload = match &prepared.body {
+            Ok(upload) => upload,
+            Err(refusal) => return Err(refused(refusal.clone())),
         };
         upload.check_permissions(caller).map_err(refused)?;
         let by = caller.app_id();
-        // The slot was taken before the lock; an upload that settled nothing there takes it
-        // here.
-        let rate = match prepared {
-            Some(prepared) => prepared.rate,
-            None => self.upload_rate.take(
-                (txn.head().id.clone(), by),
-                self.limits.uploads_per_app_per_hour,
-                time_ms,
-            ),
-        };
-        rate.map_err(|retry| ApiError::rate_limited("9.4: recovery uploads from this app", retry))?;
+        prepared.rate.map_err(|retry| {
+            ApiError::rate_limited("9.4: recovery uploads from this app", retry)
+        })?;
         // Before anything merges, so a refused upload changes nothing (Dispatch wire 7.4.14).
         self.deny_room(txn, upload).await?;
-        let prechecked = prepared.and_then(|prepared| prepared.prechecked.as_ref());
+        let prechecked = prepared.prechecked.as_ref();
         let identity = txn.head().identity_key;
         let removed = held.map_or(&[][..], |doc| doc.body().removed.as_slice());
         let renewed = held.map_or(&[][..], |doc| doc.body().renewed.as_slice());
