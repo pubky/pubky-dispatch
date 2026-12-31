@@ -331,6 +331,27 @@ async fn test_claim_evidence_missing_without_a_loss_is_a_rollback() {
     }
 }
 
+/// A service that says it doesn't host the account says nothing of the claim (Dispatch spec 12.7
+/// step 5): the read fails as at one that can't be reached, and what the app holds of the claim
+/// stays. The read raises no alarm, which would go on after the account is back.
+#[tokio::test]
+async fn test_claim_evidence_at_a_service_without_the_account_is_no_rollback() {
+    for wrote in EACH {
+        let (w, _, mut app, _) = seen(wrote).await;
+        let held = app.claim_evidence(&CLAIM).await.unwrap();
+        assert!(held.is_some(), "{wrote:?}");
+        w.dispatch.lose_account();
+        w.dispatch.lose_mark();
+        let error = app.read_claim(&CLAIM).await.unwrap_err();
+        assert!(
+            matches!(&error, AppError::Dispatch(answer) if answer.is_not_hosted()),
+            "{wrote:?}: {error:?}"
+        );
+        assert_eq!(app.alarm(), None, "{wrote:?}");
+        assert_eq!(app.claim_evidence(&CLAIM).await.unwrap(), held, "{wrote:?}");
+    }
+}
+
 /// A claim the app saw or wrote at the service after the loss is one that service must hold,
 /// whatever the app saw before, a claim settled at the lost one included.
 #[tokio::test]

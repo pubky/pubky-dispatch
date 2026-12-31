@@ -2805,6 +2805,11 @@ impl App {
             let fetch = match self.read_claim_inner(&claim_key).await {
                 Ok(lookup) => lookup.into_fetch(),
                 Err(error) => match &error {
+                    // Without the account the service refuses nothing for good: read again once
+                    // it is back (Dispatch spec 12.7 step 5).
+                    AppError::Dispatch(answer) if answer.is_not_hosted() => {
+                        return Ok(Needs::Wait);
+                    }
                     // A refusal with an unknown code is the protocol's to judge: the entry
                     // would otherwise hold the feed for as long as the service gives it.
                     AppError::Dispatch(answer) => match refused_for_good(&error)
