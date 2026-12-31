@@ -15,25 +15,40 @@ use crate::http::source::NetworkSource;
 /// A minute in milliseconds.
 const MINUTE_MS: u64 = 60_000;
 
+/// Maximum distinct keys tracked in a single rate-limit map to bound memory under high
+/// source cardinality while preserving limits for already-tracked keys.
+const MAX_WINDOW_KEYS: usize = 65_536;
+
 /// Counts per key in the current fixed minute.
 #[derive(Debug)]
 pub struct MinuteWindows<K> {
     state: Mutex<Window<K>>,
+    max_keys: usize,
 }
 
 #[derive(Debug)]
 struct Window<K> {
     minute: u64,
     counts: HashMap<K, u32>,
+    /// Shared count for keys arriving after `counts` reaches `max_keys`.
+    overflow: u32,
 }
 
 impl<K: Eq + Hash> Default for MinuteWindows<K> {
     fn default() -> Self {
+        Self::with_cap(MAX_WINDOW_KEYS)
+    }
+}
+
+impl<K: Eq + Hash> MinuteWindows<K> {
+    fn with_cap(max_keys: usize) -> Self {
         Self {
             state: Mutex::new(Window {
                 minute: 0,
                 counts: HashMap::new(),
+                overflow: 0,
             }),
+            max_keys,
         }
     }
 }
@@ -54,6 +69,7 @@ impl<K: Eq + Hash> MinuteWindows<K> {
         if minute > window.minute {
             window.minute = minute;
             window.counts.clear();
+            window.overflow = 0;
         }
         window
     }
@@ -66,6 +82,10 @@ impl<K: Eq + Hash> MinuteWindows<K> {
     /// Count one for `key`, and return its count in the current minute.
     pub fn hit(&self, key: K, now_ms: u64) -> u32 {
         let mut window = self.at(now_ms);
+        if window.counts.len() >= self.max_keys && !window.counts.contains_key(&key) {
+            window.overflow = window.overflow.saturating_add(1);
+            return window.overflow;
+        }
         let count = window.counts.entry(key).or_insert(0);
         *count = count.saturating_add(1);
         *count
@@ -73,6 +93,7 @@ impl<K: Eq + Hash> MinuteWindows<K> {
 
     fn hit_capped(&self, key: K, cap: usize, now_ms: u64) {
         let mut window = self.at(now_ms);
+        let cap = cap.min(self.max_keys);
         if window.counts.len() >= cap && !window.counts.contains_key(&key) {
             return;
         }
@@ -84,7 +105,12 @@ impl<K: Eq + Hash> MinuteWindows<K> {
     /// with the seconds to the next window.
     pub fn check(&self, key: &K, limit: u32, now_ms: u64) -> Result<(), u64> {
         let window = self.at(now_ms);
-        if window.counts.get(key).copied().unwrap_or(0) >= limit {
+        let count = match window.counts.get(key).copied() {
+            Some(count) => count,
+            None if window.counts.len() >= self.max_keys => window.overflow,
+            None => 0,
+        };
+        if count >= limit {
             return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
         }
         Ok(())
@@ -94,11 +120,24 @@ impl<K: Eq + Hash> MinuteWindows<K> {
     /// the next window; a refusal doesn't count.
     pub fn take(&self, key: K, limit: u32, now_ms: u64) -> Result<(), u64> {
         let window = &mut *self.at(now_ms);
-        let count = window.counts.entry(key).or_insert(0);
-        if *count >= limit {
+        if let Some(count) = window.counts.get_mut(&key) {
+            if *count >= limit {
+                return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
+            }
+            *count += 1;
+            return Ok(());
+        }
+        if limit == 0 {
             return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
         }
-        *count += 1;
+        if window.counts.len() >= self.max_keys {
+            if window.overflow >= limit {
+                return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
+            }
+            window.overflow += 1;
+            return Ok(());
+        }
+        window.counts.insert(key, 1);
         Ok(())
     }
 
@@ -136,6 +175,7 @@ impl<K: Eq + Hash> MinuteWindows<K> {
 pub struct KeyedWindows<K> {
     state: Mutex<Keyed<K>>,
     window_ms: u64,
+    max_keys: usize,
 }
 
 #[derive(Debug)]
@@ -143,17 +183,13 @@ struct Keyed<K> {
     windows: HashMap<K, (u64, u32)>,
     /// The window of the last prune.
     pruned: u64,
+    /// Shared window and count for keys arriving after `windows` reaches `max_keys`.
+    overflow: (u64, u32),
 }
 
 impl<K: Eq + Hash> Default for KeyedWindows<K> {
     fn default() -> Self {
-        Self {
-            state: Mutex::new(Keyed {
-                windows: HashMap::new(),
-                pruned: 0,
-            }),
-            window_ms: MINUTE_MS,
-        }
+        Self::with_cap(MINUTE_MS, MAX_WINDOW_KEYS)
     }
 }
 
@@ -161,12 +197,21 @@ impl<K: Eq + Hash> Default for KeyedWindows<K> {
 const KEYED_PRUNE_AT: usize = 4096;
 
 impl<K: Eq + Hash> KeyedWindows<K> {
+    fn with_cap(window_ms: u64, max_keys: usize) -> Self {
+        Self {
+            state: Mutex::new(Keyed {
+                windows: HashMap::new(),
+                pruned: 0,
+                overflow: (0, 0),
+            }),
+            window_ms,
+            max_keys,
+        }
+    }
+
     /// Windows of an hour (Dispatch wire 9.2 `uploads_per_app_per_hour`).
     pub fn hours() -> Self {
-        Self {
-            window_ms: 60 * MINUTE_MS,
-            ..Self::default()
-        }
+        Self::with_cap(60 * MINUTE_MS, MAX_WINDOW_KEYS)
     }
 
     /// Take one of `limit` for `key` in the window of `now_ms`, or refuse with the seconds
@@ -176,23 +221,47 @@ impl<K: Eq + Hash> KeyedWindows<K> {
         let minute = now_ms / self.window_ms;
         let mut state = self.state.lock();
         if state.windows.len() >= KEYED_PRUNE_AT && minute > state.pruned {
-            // At most once a window. Windows two or more behind this time are almost always
-            // over: accounts' times all follow the time base. One dropped early only opens
-            // its key a fresh window, never refuses it.
+            // Windows two or more behind this time are almost always over: accounts' times
+            // all follow the time base. One dropped early only opens its key a fresh window,
+            // never refuses it.
             state.pruned = minute;
             state
                 .windows
                 .retain(|_, (at, _)| at.saturating_add(1) >= minute);
         }
-        let (at, count) = state.windows.entry(key).or_insert((minute, 0));
-        if minute > *at {
-            *at = minute;
-            *count = 0;
+        if let Some((at, count)) = state.windows.get_mut(&key) {
+            if minute > *at {
+                *at = minute;
+                *count = 0;
+            }
+            if *count >= limit {
+                return Err(retry_after_s(*at, self.window_ms, now_ms));
+            }
+            *count += 1;
+            return Ok(());
         }
-        if *count >= limit {
-            return Err(retry_after_s(*at, self.window_ms, now_ms));
+        if limit == 0 {
+            return Err(retry_after_s(minute, self.window_ms, now_ms));
         }
-        *count += 1;
+        if state.windows.len() >= self.max_keys && minute > state.pruned {
+            state.pruned = minute;
+            state
+                .windows
+                .retain(|_, (at, _)| at.saturating_add(1) >= minute);
+        }
+        if state.windows.len() >= self.max_keys {
+            let (at, count) = &mut state.overflow;
+            if minute > *at {
+                *at = minute;
+                *count = 0;
+            }
+            if *count >= limit {
+                return Err(retry_after_s(*at, self.window_ms, now_ms));
+            }
+            *count += 1;
+            return Ok(());
+        }
+        state.windows.insert(key, (minute, 1));
         Ok(())
     }
 
@@ -416,5 +485,42 @@ mod tests {
         // The third in the hour waits for the next one.
         assert_eq!(windows.take("app", 2, hour + 59 * MINUTE_MS), Err(60));
         assert!(windows.take("app", 2, 2 * hour).is_ok());
+    }
+
+    #[test]
+    fn test_minute_windows_cap_bounds_memory_and_limits_overflow() {
+        let windows = MinuteWindows::with_cap(2);
+        assert_eq!(windows.take("a", 1, T0), Ok(()));
+        assert_eq!(windows.take("b", 1, T0), Ok(()));
+        // A third key past the cap is accounted in the shared overflow bucket, not inserted.
+        assert_eq!(windows.take("c", 1, T0), Ok(()));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.count(&"c", T0), 0);
+        // Further untracked keys hit the shared overflow limit rather than bypassing limits.
+        assert_eq!(windows.take("c", 1, T0 + 1_000), Err(59));
+        assert_eq!(windows.check(&"d", 1, T0 + 1_000), Err(59));
+        // Existing tracked keys still enforce their own limits.
+        assert_eq!(windows.take("a", 1, T0 + 1_000), Err(59));
+        // Advancing the minute clears the window and overflow counter.
+        assert_eq!(windows.take("c", 1, T0 + 60_000), Ok(()));
+        assert_eq!(windows.len(), 1);
+    }
+
+    #[test]
+    fn test_keyed_windows_cap_prunes_stale_and_limits_overflow() {
+        let minute = |m: u64| m * MINUTE_MS;
+        let windows = KeyedWindows::with_cap(MINUTE_MS, 2);
+        assert_eq!(windows.take("old", 1, minute(10)), Ok(()));
+        assert_eq!(windows.take("current", 1, minute(12)), Ok(()));
+        // At minute 12, "old" (minute 10) is two windows behind and pruned once at cap,
+        // freeing room for "fresh".
+        assert_eq!(windows.take("fresh", 1, minute(12)), Ok(()));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.take("current", 1, minute(12) + 1_000), Err(59));
+        // When all tracked keys are active, new keys use the bounded shared overflow bucket.
+        assert_eq!(windows.take("overflow", 1, minute(12)), Ok(()));
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows.take("overflow", 1, minute(12) + 1_000), Err(59));
+        assert_eq!(windows.take("overflow", 1, minute(13)), Ok(()));
     }
 }

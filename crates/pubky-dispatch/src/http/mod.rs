@@ -11,7 +11,15 @@ pub mod error;
 pub mod route;
 pub mod source;
 
-use std::{future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Instant};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use futures_util::StreamExt;
 
 use axum::{
     Router,
@@ -23,6 +31,7 @@ use axum::{
 use serde::{Deserialize, Serialize};
 
 use self::{
+    error::ApiError,
     route::Route,
     source::{NetworkSource, ProxyConfig},
 };
@@ -262,6 +271,60 @@ pub fn router(handler: Arc<dyn Handler>, proxy: ProxyConfig) -> Router {
     })
 }
 
+/// Maximum idle time allowed between HTTP request body chunks before answering `408`.
+const BODY_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Maximum total time allowed to read an HTTP request body (matches the 5-minute
+/// `Dispatch-Timestamp` window).
+const BODY_TOTAL_TIMEOUT: Duration = Duration::from_secs(300);
+
+enum BodyReadError {
+    TooLarge,
+    Timeout,
+    Stream,
+}
+
+async fn read_body_bounded(
+    body: Body,
+    limit: usize,
+    chunk_timeout: Duration,
+    total_timeout: Duration,
+) -> Result<Bytes, BodyReadError> {
+    let mut stream = body.into_data_stream();
+    let read = async {
+        let mut first: Option<Bytes> = None;
+        let mut buf: Vec<u8> = Vec::new();
+        loop {
+            let next = tokio::time::timeout(chunk_timeout, stream.next())
+                .await
+                .map_err(|_| BodyReadError::Timeout)?;
+            let Some(chunk) = next else {
+                break;
+            };
+            let chunk = chunk.map_err(|_| BodyReadError::Stream)?;
+            if chunk.is_empty() {
+                continue;
+            }
+            let current = first.as_ref().map_or(buf.len(), Bytes::len);
+            if current.saturating_add(chunk.len()) > limit {
+                return Err(BodyReadError::TooLarge);
+            }
+            if buf.is_empty() && first.is_none() {
+                first = Some(chunk);
+            } else {
+                if let Some(prev) = first.take() {
+                    buf.extend_from_slice(&prev);
+                }
+                buf.extend_from_slice(&chunk);
+            }
+        }
+        Ok(first.unwrap_or_else(|| Bytes::from(buf)))
+    };
+    tokio::time::timeout(total_timeout, read)
+        .await
+        .map_err(|_| BodyReadError::Timeout)?
+}
+
 async fn dispatch(
     State(shared): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -296,8 +359,8 @@ async fn dispatch(
             .await
     } else {
         let limit = usize::try_from(cap).unwrap_or(usize::MAX);
-        match axum::body::to_bytes(body, limit).await {
-            Err(_) => {
+        match read_body_bounded(body, limit, BODY_CHUNK_TIMEOUT, BODY_TOTAL_TIMEOUT).await {
+            Err(BodyReadError::TooLarge) => {
                 shared
                     .handler
                     .refuse(Refusal::TooLarge {
@@ -308,6 +371,20 @@ async fn dispatch(
                         cap,
                     })
                     .await
+            }
+            Err(BodyReadError::Timeout) => DispatchResponse {
+                status: StatusCode::REQUEST_TIMEOUT.as_u16(),
+                headers: Vec::new(),
+                body: br#"{"code":"request_timeout","message":"request body read timed out"}"#
+                    .to_vec(),
+            },
+            Err(BodyReadError::Stream) => {
+                let error = ApiError::bad_request("request body stream failed");
+                DispatchResponse {
+                    status: error.status(),
+                    headers: Vec::new(),
+                    body: error.body(),
+                }
             }
             Ok(body) => match routed {
                 None => {
@@ -388,7 +465,7 @@ pub async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http::{error::ApiError, route::Call};
+    use crate::http::route::Call;
     use axum::{body::to_bytes, extract::connect_info::MockConnectInfo, http::Request};
     use parking_lot::Mutex;
     use std::{
@@ -717,5 +794,70 @@ mod tests {
             ..ServerConfig::default()
         };
         assert_eq!(config.validate().expect_err("header").name, "proxy.header");
+    }
+
+    #[tokio::test]
+    async fn test_http_stream_error_is_400_not_413() {
+        let recorder = Arc::new(Recorder::default());
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::from_static(b"part")),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "connection reset",
+            )),
+        ];
+        let request = Request::post("/v1/abc/inbox")
+            .body(Body::from_stream(futures_util::stream::iter(chunks)))
+            .expect("request");
+        let (status, _, body) = send(
+            app(recorder.clone(), ProxyConfig::default(), [127, 0, 0, 1]),
+            request,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let body: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(body["code"], "bad_request");
+        assert!(recorder.handled.lock().is_empty());
+        assert!(recorder.refused.lock().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_read_body_bounded_enforces_chunk_and_total_timeouts_and_reassembles() {
+        let chunks: Vec<Result<Bytes, std::io::Error>> = vec![
+            Ok(Bytes::new()),
+            Ok(Bytes::from_static(b"hello ")),
+            Ok(Bytes::from_static(b"world")),
+        ];
+        let got = read_body_bounded(
+            Body::from_stream(futures_util::stream::iter(chunks)),
+            16,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await;
+        assert!(matches!(got, Ok(ref bytes) if bytes.as_ref() == b"hello world"));
+
+        let stalled = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let timed_out = read_body_bounded(
+            Body::from_stream(stalled),
+            16,
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+        )
+        .await;
+        assert!(matches!(timed_out, Err(BodyReadError::Timeout)));
+
+        let slow = futures_util::stream::unfold(0u8, |n| async move {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Some((Ok::<_, std::io::Error>(Bytes::from_static(b"a")), n + 1))
+        });
+        let total_timed_out = read_body_bounded(
+            Body::from_stream(slow),
+            1024,
+            Duration::from_secs(30),
+            Duration::from_secs(25),
+        )
+        .await;
+        assert!(matches!(total_timed_out, Err(BodyReadError::Timeout)));
     }
 }
