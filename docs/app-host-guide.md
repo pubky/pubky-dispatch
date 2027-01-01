@@ -60,7 +60,7 @@ On `wasm32-unknown-unknown`, turn off the client's default features, because `ht
 - The relay must allow the page's origin through CORS for `GET` and `DELETE`, on error statuses too. It should also expose `Retry-After`. If the page can't read that header, `backoff()` is one second.
 - Allow the relay in `connect-src` of the page's Content Security Policy. An HTTPS page needs an HTTPS relay.
 - The link and the app's keys are secrets, and the receipt is trusted only as far as the storage it comes from. Any script on the page's origin can read and change what the page stores there. Run no untrusted script on that origin. Once cleanup succeeds, remove the link, the receipt and any copy of the app's keys outside the client's store.
-- The client zeroizes its binary copies of the sign-in secret and the app's keys when it drops them. It doesn't clear the link's text or the channel URLs from wasm memory, or any copy JavaScript holds.
+- Don't rely on the client to clear the sign-in secret or the app's keys from memory. It zeroizes some values that hold them when it drops those values, but other copies can stay in wasm memory and in JavaScript.
 
 Follow [Dispatch wire 3.10.1](../spec/wire-format.md#3101-delivery-over-a-pubky-auth-inbox). Protect the original link across restarts. If `Inbox::read` returns `None`, the approval is pending. Read again within the retention period without requesting another grant.
 
