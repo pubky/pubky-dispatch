@@ -1006,7 +1006,6 @@ async fn test_reads_at_once_list_pages_of_two_heads() {
     for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
         let (mut s, targets, paths) = with_collections(4).await;
         let desk = s.w.other_app("desk", &Permission::ALL);
-        s.app.receive(None).await.unwrap();
         s.arrivals.arm(&order.map(|place| paths[place].as_str()));
         let dispatch = Arc::clone(&s.w.dispatch);
         s.before(2, move || {
@@ -1014,7 +1013,9 @@ async fn test_reads_at_once_list_pages_of_two_heads() {
             dispatch.app_op(&desk, kind).unwrap();
         });
         assert!(s.app.list_collections().await.unwrap(), "{order:?}");
-        assert!(s.first_held(&targets).await < 4, "{order:?}");
+        // Each page up to the first of another head than the directory entry.
+        let taken = if order[0] == 0 { 1 } else { 3 };
+        assert_eq!(s.first_held(&targets).await, taken, "{order:?}");
         s.arrivals.arm(&[]);
         assert!(!s.app.list_collections().await.unwrap(), "{order:?}");
         assert_eq!(s.first_held(&targets).await, 4, "{order:?}");
