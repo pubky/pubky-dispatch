@@ -17,6 +17,7 @@ use pubky_dispatch::{
 };
 use pubky_dispatch_core::{
     enc::b64,
+    http::LIST_READS_AT_ONCE,
     ident::{NamingKey, Policy, collection_id, record_key_from_blinded},
     keys::IdentityKey,
     ops::{IdInputs, OpKind, OpsRequest, RecordPut, RecordVersion, SignedOp, sign_batch},
@@ -584,21 +585,25 @@ async fn test_records_lists_of_an_account_wait_their_turn() {
                 tokio::time::timeout(std::time::Duration::from_secs(10), pause.reached.notified())
                     .await
                     .expect("the first list reached its pause");
-                // Another list of the account waits its turn.
-                get_as(&replay, "wallet", &list).await
+                // Another app's list waits its turn, and so do three more reads of the phone.
+                tokio::join!(
+                    get_as(&replay, "wallet", &list),
+                    get_as(&replay, "phone", &list),
+                    get_as(&replay, "phone", "allow"),
+                    get_as(&replay, "phone", &list),
+                )
             },
             async {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-                while replay.db.queued_reads(&alice_id()) != 2 {
+                while replay.db.queued_reads(&alice_id()) != LIST_READS_AT_ONCE + 1 {
                     assert!(
                         std::time::Instant::now() < deadline,
-                        "the second list never queued"
+                        "the other reads never queued"
                     );
                     tokio::task::yield_now().await;
                 }
-                // The phone holds its one place, whichever call it makes: its second list and
-                // its GET /allow are refused at once, so no app takes two places by mixing
-                // the calls.
+                // The phone holds all its places, whichever calls it made: another list and
+                // another GET /allow are refused at once, so no app takes more by mixing them.
                 let again = get_as(&replay, "phone", &list).await;
                 assert_eq!(code_of(&again), (503, json!("unavailable")));
                 let allow = get_as(&replay, "phone", "allow").await;
@@ -606,16 +611,20 @@ async fn test_records_lists_of_an_account_wait_their_turn() {
                 // A read by key, under the lock, takes no turn and goes on.
                 let by_key = get_as(&replay, "wallet", &format!("records/{}", b64(&key))).await;
                 assert_eq!(by_key.status, 200);
-                assert_eq!(replay.db.queued_reads(&alice_id()), 2);
+                assert_eq!(replay.db.queued_reads(&alice_id()), LIST_READS_AT_ONCE + 1);
                 pause.resume.notify_one();
             }
         )
     };
-    let (first, second, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
-        .await
-        .expect("both lists ended");
-    assert_eq!(first.status, 200);
-    assert_ok(&second);
+    let (first, (wallet, second, allow, third), ()) =
+        tokio::time::timeout(std::time::Duration::from_secs(30), exchange)
+            .await
+            .expect("every read ended");
+    for list in [&first, &wallet, &second, &third] {
+        assert_ok(list);
+    }
+    // The phone may not read the allow list, but its read had its turn.
+    assert_eq!(code_of(&allow), (403, json!("permission_missing")));
     replay.db.drop_database().await.expect("drop");
 }
 

@@ -12,16 +12,18 @@ use std::sync::Arc;
 use std::task::Poll;
 
 use futures_util::future::{Either, FutureExt, maybe_done, select};
+use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::scopes::Permission;
 
 use super::batch::New;
-use super::records::RecordAsked;
+use super::records::{LIST_PAGE, RecordAsked};
 use super::{
     App, AppError, ClaimLookup, ClaimRead, FeedPosition, IdentityRefresh, OpBatch, RecordRead,
     RecordTarget, Refusal,
 };
-use crate::client::answers::AllowList;
+use crate::client::answers::{AllowList, RecordPage};
 use crate::client::{DispatchClient, Submitted, Together};
+use crate::error::{ClientError, TransportError};
 
 /// One of the requests under way: its place among them, the client it goes through, and itself.
 type Asked<'a, T> = (
@@ -29,6 +31,28 @@ type Asked<'a, T> = (
     &'a DispatchClient,
     Pin<&'a mut (dyn Future<Output = T> + Send + 'a)>,
 );
+
+/// A page of one collection's records, asked for beside those of others
+/// ([`App::ask_pages_at_once`]).
+pub(super) struct PageAsked {
+    /// The client it was asked with, whose evidence counts once the page is taken.
+    pub(super) client: DispatchClient,
+    pub(super) answer: Result<RecordPage, ClientError>,
+}
+
+impl PageAsked {
+    /// Whether the service refused the page for now, as it may one too many of an app's list
+    /// reads at the same time (Dispatch wire 7.4.9). Nothing of such an answer is used.
+    pub(super) fn was_one_too_many(&self) -> bool {
+        matches!(
+            self.answer,
+            Err(ClientError::Dispatch {
+                code: ErrorCode::Unavailable,
+                ..
+            })
+        )
+    }
+}
 
 impl App {
     /// Read each of `targets` ([`App::read_record_fresh_with_head`]) and, with `lists`, the
@@ -404,6 +428,84 @@ impl App {
             Poll::Ready(None)
         })
         .await
+    }
+
+    /// Ask for the next page of each of several collections' records at the same time, each given
+    /// by its ID and the key to go on after (Dispatch wire 7.4.9). Returns the answers in the order
+    /// asked, once every request has ended: the caller judges each in its turn
+    /// ([`App::next_answer_of`]), or leaves it, which takes nothing of it but its service time and
+    /// its head. The heads are held against the chain here, so that one that contradicts it or
+    /// another of them isn't lost with a page that is left (Dispatch wire 6.7).
+    ///
+    /// # Errors
+    ///
+    /// The alarm of a service time that went back, which ends the others, or of a head that
+    /// contradicts the chain (Dispatch spec 10.1).
+    pub(super) async fn ask_pages_at_once(
+        &mut self,
+        collections: &[([u8; 32], Option<[u8; 32]>)],
+    ) -> Result<Vec<PageAsked>, AppError> {
+        let together = self.together();
+        let mut clients = Vec::with_capacity(collections.len());
+        for _ in collections {
+            clients.push(self.client_beside(&together)?);
+        }
+        let mut pages: Vec<_> = collections
+            .iter()
+            .zip(&clients)
+            .map(|((id, after), client)| {
+                Box::pin(maybe_done(client.records(
+                    id,
+                    after.as_ref(),
+                    Some(LIST_PAGE),
+                )))
+            })
+            .collect();
+        let mut all: Vec<Asked<'_, ()>> = Vec::with_capacity(pages.len());
+        for (place, (client, page)) in clients.iter().zip(&mut pages).enumerate() {
+            all.push((place, client, page.as_mut()));
+        }
+        let ahead_of_the_store = self.guard_step();
+        let began = self.now();
+        while self.next_ended(&mut all).await.is_some() {}
+        drop(all);
+        ahead_of_the_store.done();
+        if let Some(alarm) = self.alarm().cloned() {
+            return Err(self.raise(alarm).await);
+        }
+        let took_too_long = self.now().saturating_sub(began) >= self.config.call_budget_ms;
+        let answers: Vec<_> = pages
+            .iter_mut()
+            .filter_map(|page| page.as_mut().take_output())
+            .collect();
+        drop(pages);
+        let asked: Vec<_> = clients
+            .into_iter()
+            .zip(answers)
+            .map(|(client, answer)| PageAsked { client, answer })
+            .collect();
+        // In the order of the chain: an answer that still showed an earlier head bounds when the
+        // items after it were written.
+        let mut heads: Vec<_> = asked
+            .iter()
+            .filter_map(|asked| {
+                let page = asked.answer.as_ref().ok()?;
+                Some((page.head, asked.client.last_server_time()))
+            })
+            .collect();
+        heads.sort_by_key(|(head, answered)| (head.seq, *answered));
+        for (head, answered) in heads {
+            self.check_head(head, answered).await?;
+        }
+        self.lists_one_by_one |= took_too_long
+            || asked.iter().any(|page| {
+                page.was_one_too_many()
+                    || matches!(
+                        page.answer,
+                        Err(ClientError::Transport(TransportError::Timeout))
+                    )
+            });
+        Ok(asked)
     }
 
     /// What requests made at the same time to the own Dispatch share.

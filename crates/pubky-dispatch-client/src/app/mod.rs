@@ -1012,6 +1012,10 @@ pub struct App {
     own_lists: Option<admission::OwnLists>,
     /// Which local certificate a checked own directory establishes at one signed service head.
     record_page_reader: Option<records::PageReader>,
+    /// The service refused a listing page asked for beside others, or one took longer than its
+    /// timeout, or all of them as long as a whole read may, so a listing asks for one at a time
+    /// from then on ([`App::list_each`]). In memory only.
+    lists_one_by_one: bool,
     /// The sequence and highest held cursor reported ahead with
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
     /// a page that isn't ahead. In memory only.
@@ -1194,6 +1198,7 @@ impl App {
             last_collection_read: None,
             own_lists: None,
             record_page_reader: None,
+            lists_one_by_one: false,
             held_ahead_told: None,
             retained_floor: None,
         }
@@ -3783,12 +3788,22 @@ impl App {
         head: pubky_dispatch_core::chain::SignedHead,
         proofs: &[TransitionProof],
     ) -> Result<(), Alarm> {
-        let time = self.client.last_server_time();
+        self.note_head_at(head, proofs, self.client.last_server_time())
+    }
+
+    /// [`App::note_answer_head`] for an answer stamped `answered`, which needn't be the last one
+    /// of the app's client.
+    fn note_head_at(
+        &mut self,
+        head: pubky_dispatch_core::chain::SignedHead,
+        proofs: &[TransitionProof],
+        answered: Option<u64>,
+    ) -> Result<(), Alarm> {
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(());
         };
         chain
-            .observe_answer(head, proofs, time)
+            .observe_answer(head, proofs, answered)
             .map_err(|error| match error {
                 AppError::Alarm(alarm) => alarm,
                 other => Alarm::Rollback {
