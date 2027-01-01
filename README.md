@@ -41,6 +41,7 @@ To embed Dispatch, start with the [app host guide](docs/app-host-guide.md) or th
 | `crates/pubky-dispatch-store-sqlite` | Optional encrypted SQLite implementation of `StateStore` for hosts. |
 | `crates/pubky-dispatch` | Dispatch service, including storage, the HTTP API and operations. |
 | `crates/pubky-dispatch-harness` | Tests that compare client and signer flows against the service and a scripted Dispatch. |
+| `crates/pubky-dispatch-browser-tests` | Tests of the client in a browser, with the page they run. |
 
 ## Running
 
@@ -68,6 +69,21 @@ Set `PUBKY_DISPATCH_REQUIRE_DB=1` to fail on missing configuration as CI does.
 ```sh
 cargo build --workspace
 cargo test --workspace
+```
+
+The browser test opens a page in Chrome. Without `PUBKY_DISPATCH_BROWSER_TEST_DIR`,
+the folder with the built page, it is skipped. To run it, install the
+`wasm32-unknown-unknown` target and the `wasm-bindgen-cli` version that matches
+`wasm-bindgen` in `Cargo.lock`. Set `PUBKY_DISPATCH_TEST_CHROME` to your Chrome binary.
+
+```sh
+cargo build -p pubky-dispatch-browser-tests --example approval_page \
+  --target wasm32-unknown-unknown --locked
+wasm-bindgen --target web --no-typescript --out-dir target/approval-page \
+  target/wasm32-unknown-unknown/debug/examples/approval_page.wasm
+PUBKY_DISPATCH_BROWSER_TEST_DIR="$PWD/target/approval-page" \
+  PUBKY_DISPATCH_TEST_CHROME=google-chrome \
+  cargo test -p pubky-dispatch-browser-tests --locked
 ```
 
 Before a pull request, run these workspace checks from CI.

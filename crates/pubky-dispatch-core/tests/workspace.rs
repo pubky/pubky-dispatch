@@ -16,6 +16,10 @@ const CLIENT: &str = "pubky-dispatch-client";
 const SIGNER: &str = "pubky-dispatch-signer";
 const SERVICE: &str = "pubky-dispatch";
 const HARNESS: &str = "pubky-dispatch-harness";
+const BROWSER_TESTS: &str = "pubky-dispatch-browser-tests";
+
+/// The crates that are for tests only. Nothing depends on one, and no plain build takes one in.
+const TEST_CRATES: [&str; 2] = [HARNESS, BROWSER_TESTS];
 
 /// Each crate's test-only feature. No production build enables one.
 const TEST_FEATURES: [(&str, &str); 4] = [
@@ -146,7 +150,7 @@ fn workspace_crates() -> Vec<(String, Table)> {
 fn test_workspace_dependency_direction() {
     let crates = workspace_crates();
     let names: Vec<&str> = crates.iter().map(|(n, _)| n.as_str()).collect();
-    for expected in [CORE, CLIENT, SIGNER, SERVICE, HARNESS] {
+    for expected in [CORE, CLIENT, SIGNER, SERVICE, HARNESS, BROWSER_TESTS] {
         assert!(names.contains(&expected), "no crate named {expected}");
     }
     let root_manifest = manifest(&read("Cargo.toml"));
@@ -165,9 +169,11 @@ fn direction_problems(name: &str, deps: &[Dep<'_>], names: &[&str]) -> Vec<Strin
     for dependency in deps {
         let dep = dependency.name;
         let section = &dependency.section;
-        // Nothing depends on the harness, in any section.
-        if dep == HARNESS {
-            out.push(format!("{name} [{section}] names the harness"));
+        // Nothing depends on a crate for tests only, in any section.
+        if TEST_CRATES.contains(&dep) {
+            out.push(format!(
+                "{name} [{section}] names {dep}, which is for tests only"
+            ));
         }
         // The core builds on no other crate of the workspace.
         if name == CORE && dep != CORE && names.contains(&dep) {
@@ -211,7 +217,7 @@ fn feature_problems(name: &str, manifest: &Table, root: &Table) -> Vec<String> {
     out
 }
 
-/// Where the root manifest lets a test-only feature or the harness into a plain build.
+/// Where the root manifest lets a test-only feature or crate into a plain build.
 fn root_problems(root: &Table) -> Vec<String> {
     let mut out = Vec::new();
     let workspace = root["workspace"].as_table().expect("workspace settings");
@@ -222,10 +228,12 @@ fn root_problems(root: &Table) -> Vec<String> {
             ));
         }
     }
-    if let Some(members) = workspace.get("default-members")
-        && strings(members).any(|path| path.contains(HARNESS))
-    {
-        out.push("default-members lists the harness".to_owned());
+    if let Some(members) = workspace.get("default-members") {
+        for name in TEST_CRATES {
+            if strings(members).any(|path| path.contains(name)) {
+                out.push(format!("default-members lists {name}"));
+            }
+        }
     }
     out
 }
@@ -256,7 +264,8 @@ fn test_workspace_manifest_checks_catch_problems() {
     let sample = manifest(
         "[package]\nname = 'x'\n[features]\ndefault = ['test-vectors']\ntest-new = []\n\
          [dependencies]\nsvc = { package = 'pubky-dispatch', features = [\"test-util\"] }\n\
-         [target.'cfg(unix)'.dependencies.h]\npackage = \"pubky-dispatch-harness\"\n",
+         [target.'cfg(unix)'.dependencies.h]\npackage = \"pubky-dispatch-harness\"\n\
+         [dev-dependencies]\npubky-dispatch-browser-tests = { path = 'b' }\n",
     );
     assert_eq!(sample["package"]["name"].as_str().unwrap(), "x");
     let empty = Table::new();
@@ -266,19 +275,25 @@ fn test_workspace_manifest_checks_catch_problems() {
         ("dependencies", "svc")
     );
     assert_eq!(deps[0].name, SERVICE);
-    assert_eq!(deps[1].section, "target.'cfg(unix)'.dependencies");
-    assert_eq!((deps[1].key, deps[1].name), ("h", HARNESS));
-    assert_eq!(direction_problems(CLIENT, &deps, &[]).len(), 2);
+    assert_eq!(
+        (deps[1].section.as_str(), deps[1].name),
+        ("dev-dependencies", BROWSER_TESTS)
+    );
+    assert_eq!(deps[2].section, "target.'cfg(unix)'.dependencies");
+    assert_eq!((deps[2].key, deps[2].name), ("h", HARNESS));
+    // The service, and both crates for tests only.
+    assert_eq!(direction_problems(CLIENT, &deps, &[]).len(), 3);
     // `default` enables a test-only feature, `test-new` is unlisted, `svc` enables one.
     assert_eq!(feature_problems("x", &sample, &empty).len(), 3);
     let root = manifest(
-        "[workspace]\ndefault-members = [\n  \"crates/pubky-dispatch-harness\",\n]\n\
+        "[workspace]\ndefault-members = [\n  \"crates/pubky-dispatch-harness\",\n\
+         \"crates/pubky-dispatch-browser-tests\",\n]\n\
          [workspace.dependencies]\nc = { path = \"c\", features = ['test-support'] }\n\
          [workspace.dependencies.pubky-dispatch-core]\npath = \"core\"\n\
          features = [\"test-vectors\"]\n",
     );
-    // The harness in `default-members`, `c`, and the table-form core.
-    assert_eq!(root_problems(&root).len(), 3);
+    // Both crates for tests only in `default-members`, `c`, and the table-form core.
+    assert_eq!(root_problems(&root).len(), 4);
 }
 
 #[test]
@@ -476,9 +491,10 @@ fn test_workspace_core_stays_pure() {
     }
 }
 
-/// The client's source files that are native only: the HTTPS transport (`http`) and the
-/// approval inbox (`approval-inbox`).
-const CLIENT_NATIVE: [&str; 2] = ["transport/http", "approval"];
+/// The client's source files that are native only: the HTTPS transport (`http`), and the
+/// approval inbox's own HTTP and the signer's delivery (`approval-inbox`). The rest of the
+/// approval inbox builds for wasm32.
+const CLIENT_NATIVE: [&str; 3] = ["transport/http", "approval/http", "approval/send"];
 
 /// The clock types `code` takes from elsewhere than `web_time`. Only the full path counts,
 /// `web_time::Instant`, so that an import of the type from `std::time` can't pass for it.

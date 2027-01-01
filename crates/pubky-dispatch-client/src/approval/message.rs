@@ -10,6 +10,7 @@ use url::Url;
 use super::{Error, Inbox, MAX_BYTES, PART};
 
 const NONCE: usize = XSalsa20Poly1305::NONCE_SIZE;
+#[cfg(not(target_arch = "wasm32"))]
 const OVERHEAD: usize = NONCE + XSalsa20Poly1305::TAG_SIZE;
 const SPLIT_SIZES: std::ops::RangeInclusive<usize> = PART + 1..=MAX_BYTES;
 
@@ -31,6 +32,7 @@ impl Index {
         Ok(size)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn new(body: &[u8]) -> Result<Self, Error> {
         if !SPLIT_SIZES.contains(&body.len()) {
             return Err(Error::InvalidClaim);
@@ -53,6 +55,7 @@ impl Index {
         self.size == body.len() && self.digest == enc::hash(body)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn encode(&self) -> Vec<u8> {
         // The size bound limits the box to 1 MiB and the count to 512.
         let mut bytes = Vec::with_capacity(42);
@@ -111,6 +114,7 @@ impl Inbox {
         self.channel_url(self.channel_hash(b"|").finalize())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(super) fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, Error> {
         if plain.len() > MAX_BYTES - OVERHEAD {
             return Err(Error::InvalidClaim);

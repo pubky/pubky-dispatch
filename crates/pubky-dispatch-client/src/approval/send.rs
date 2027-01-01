@@ -9,6 +9,7 @@ use url::Url;
 
 use super::{
     Error, Inbox, InboxHttp, Index, MAX_BYTES, PARALLEL, PART, check_claim, delete_budget, http,
+    relay,
 };
 
 const WINDOW: Duration = Duration::from_secs(60);
@@ -238,7 +239,7 @@ impl Abandoned {
         let deletes = stream::iter(self.channels())
             .map(Ok)
             .try_for_each_concurrent(PARALLEL, |url| async move {
-                match http::delete(client, url).await {
+                match relay::delete(client, url).await {
                     Err(e) if e == Error::Timeout || e.backoff().is_some() => Err(e),
                     _ => Ok(()),
                 }
