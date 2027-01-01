@@ -507,10 +507,12 @@ impl App {
     /// owed to none of them left behind and counted in [`AppEvent::RestoreLeftBehind`]. A
     /// call the store made after the backup is made again: the restore replaces each
     /// protocol's state with its layer, or with none, which lacks its writes. A restore in
-    /// place adds the store's own calls, the store's value winning for a key both hold. For
-    /// an app holding `lists.read`, the commit also owes every protocol a deny list gap at
-    /// the backup's position, whatever the backup held, told by the next read with the
-    /// full list ([`super::Protocol::deny_list_gap`], Dispatch spec 8.3).
+    /// place adds the store's own re-send and missed-entries calls, the store's value winning
+    /// for a key both hold. For an app holding `lists.read`, whole deny list calls with valid
+    /// owners from the replaced store are dropped rather than carried, and the commit owes
+    /// every protocol a deny list gap at the backup's position, whatever the backup held, told
+    /// by the next read with the full list ([`super::Protocol::deny_list_gap`], Dispatch spec
+    /// 8.3).
     ///
     /// # Errors
     ///
@@ -579,7 +581,7 @@ impl App {
             // the owed calls as each read takes them, one owed to a protocol not registered
             // here included, which the restore leaves out, and what is kept of the histories.
             Self::owed_calls_in(&reader, protocols).await?;
-            let kept = Self::kept_for_protocol(&reader, protocols).await?;
+            let kept = Self::kept_for_protocol(&reader, protocols, false).await?;
             if kept.is_none_or(|kept| kept.lost_duties > 0)
                 || !reader.reads_whole().await?
                 || !history::unreadable_rows(&reader).await?.is_empty()
@@ -806,9 +808,13 @@ impl App {
                 previous, backup, &own.cert, &protocols, &layers, deletions,
             ))
             .await?;
-            let carried = Self::kept_for_protocol(&old, &protocols)
-                .await?
-                .unwrap_or_default();
+            let carried = Self::kept_for_protocol(
+                &old,
+                &protocols,
+                own.cert.has_permission(Permission::ListsRead),
+            )
+            .await?
+            .unwrap_or_default();
             let layer_writes = layer_writes(
                 backup,
                 &own.cert,
@@ -1102,6 +1108,7 @@ impl App {
     async fn kept_for_protocol(
         reader: &Reader,
         protocols: &ProtocolSet,
+        lists_read: bool,
     ) -> Result<Option<Carried>, AppError> {
         let Some(epoch) = reader.get_raw(key::DUTY_EPOCH.as_bytes()).await? else {
             return Ok(None);
@@ -1178,6 +1185,16 @@ impl App {
                     owed.call.retain_owners(&owed.to);
                     if owed.check_owners(protocols).is_err() {
                         carried.lost_owed = carried.lost_owed.saturating_add(1);
+                        continue;
+                    }
+                    // When the app holds `lists.read`, restore owes a fresh deny list gap at
+                    // the backup's position and the feed hands over every change after it
+                    // (Dispatch spec 8.3). Whole deny calls with valid owners are dropped
+                    // rather than carried (not counted as lost); corrupt rows and invalid
+                    // owner lists fail above and still count as lost. Without `lists.read`,
+                    // restore writes no gap so valid deny calls stay carried for copy-only
+                    // updates.
+                    if lists_read && owed.call.is_deny() {
                         continue;
                     }
                     let value = serde_json::to_value(&owed).map_err(|_| corrupt())?;
