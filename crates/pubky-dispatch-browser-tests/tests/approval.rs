@@ -18,10 +18,11 @@ use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use common::{App, World};
 use pubky_dispatch_client::approval::{ApprovalLink, Inbox};
+use pubky_dispatch_client::clock::{Clock, SystemClock};
 use pubky_dispatch_client::testing::ScriptedDispatch;
 use pubky_dispatch_client::transport::{Header, Request as DispatchRequest, TimeoutClass};
 use pubky_dispatch_core::enc;
@@ -31,7 +32,7 @@ use serde::Deserialize;
 use serde_json::json;
 use signer_relay::Host;
 use support::browser::{Browser, Setup};
-use support::relay::{Relay, Script, throttled};
+use support::relay::{Relay, Script, paths, throttled};
 use support::{Answer, Request, listen, respond, serve};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -59,8 +60,6 @@ const PAGE: &str = "<!doctype html><script type=\"module\">\
 struct Site {
     setup: Setup,
     relay: Arc<Relay>,
-    /// The identity the page takes as the one that signed in.
-    issuer: String,
     dispatch: Arc<ScriptedDispatch>,
     /// The steps for the page, which waits for the next one.
     steps: Mutex<Receiver<String>>,
@@ -82,7 +81,7 @@ impl Site {
             self.cookie.store(true, Ordering::Relaxed);
         }
         match (request.method.as_str(), request.path.as_str()) {
-            ("GET", "/" | "/steps") => {
+            ("GET", "/") => {
                 self.loads.lock().unwrap().push(self.relay.log().len());
                 let mut page = typed("text/html", PAGE.as_bytes());
                 // Cookies don't tell ports apart, so the relay would get it too.
@@ -91,15 +90,13 @@ impl Site {
             }
             ("GET", "/approval_page.js") => typed("text/javascript", &self.setup.script),
             ("GET", "/approval_page_bg.wasm") => typed("application/wasm", &self.setup.wasm),
-            ("GET", "/relay") => Answer::new(200, self.relay.url("approval")),
-            ("GET", "/issuer") => Answer::new(200, self.issuer.as_str()),
             ("GET", "/step") => match self.steps.lock().unwrap().recv() {
                 Ok(step) => Answer::new(200, step),
                 // The test is over.
                 Err(_) => Answer::new(404, ""),
             },
             ("POST", "/dispatch") => self.dispatch(&request.body),
-            ("POST", "/link" | "/ended" | "/done" | "/failed") => {
+            ("POST", "/link" | "/ended" | "/failed") => {
                 let body = String::from_utf8(request.body).unwrap();
                 let _ = self.reports.send((request.path, body));
                 Answer::new(200, "")
@@ -133,7 +130,6 @@ impl Site {
 
 /// The page in a browser of its own, with a relay and a site of its own.
 struct Page {
-    relay: Arc<Relay>,
     site: Arc<Site>,
     steps: Sender<String>,
     reports: mpsc::UnboundedReceiver<(String, String)>,
@@ -141,16 +137,14 @@ struct Page {
 }
 
 impl Page {
-    /// Open the page at `path`. `None` if the tests are skipped.
-    fn open(path: &str, world: &World, issuer: String) -> Option<Self> {
+    /// Open the page, whose app joins the Dispatch of `world`. `None` if the tests are skipped.
+    fn open(world: &World) -> Option<Self> {
         let setup = Setup::from_env()?;
-        let relay = Relay::start();
         let (steps, next_step) = channel();
         let (sender, reports) = mpsc::unbounded_channel();
         let site = Arc::new(Site {
             setup,
-            relay: Arc::clone(&relay),
-            issuer,
+            relay: Relay::start(),
             dispatch: Arc::clone(&world.dispatch),
             steps: Mutex::new(next_step),
             loads: Mutex::default(),
@@ -162,20 +156,13 @@ impl Page {
         serve(listener, move |request, stream| {
             respond(stream, &serving.answer(request))
         });
-        let browser = site.setup.open(&format!("{origin}{path}"));
+        let browser = site.setup.open(&origin);
         Some(Self {
-            relay,
             site,
             steps,
             reports,
             _browser: browser,
         })
-    }
-
-    /// Open the page to take steps from the test. `None` if the tests are skipped.
-    fn open_for_steps() -> Option<Self> {
-        let world = World::new();
-        Self::open("/steps", &world, world.key.id())
     }
 
     /// The body of the page's next report, which has to be `expected`.
@@ -193,22 +180,30 @@ impl Page {
         self.report("/ended").await
     }
 
+    /// Have the page ask for an approval by `issuer`, and return the link it shows.
+    async fn ask(&mut self, issuer: String) -> String {
+        let approve = json!({ "relay": self.site.relay.url("approval"), "issuer": issuer });
+        let step = json!({ "approve": approve }).to_string();
+        self.steps.send(step).unwrap();
+        self.report("/link").await
+    }
+
     /// Have the page read the message of `case` once.
     async fn read(&mut self, case: &str, wait: Duration) -> String {
-        let (relay, wait) = (self.relay.url(case), wait.as_millis() as u64);
+        let (relay, wait) = (self.site.relay.url(case), wait.as_millis() as u64);
         let read = json!({ "relay": relay, "secret": secret(case), "wait_ms": wait });
         self.take(json!({ "read": read })).await
     }
 
     /// Have the page delete the message of `case`, with the receipt of the last one it read.
     async fn acknowledge(&mut self, case: &str) -> String {
-        let receipt = json!({ "relay": self.relay.url(case), "secret": secret(case) });
+        let receipt = json!({ "relay": self.site.relay.url(case), "secret": secret(case) });
         self.take(json!({ "acknowledge": receipt })).await
     }
 
     /// Post a claim of `size` bytes to the inbox of `case`, as the signer does.
     async fn post(&self, case: &str, size: usize) {
-        let inbox = Url::parse(&self.relay.url(case)).unwrap();
+        let inbox = Url::parse(&self.site.relay.url(case)).unwrap();
         let inbox = Inbox::new(inbox, secret(case)).unwrap();
         let sealed = inbox.seal(&vec![7; size]).unwrap();
         let host = Host::new();
@@ -219,7 +214,7 @@ impl Page {
     /// The relay learned nothing about the page or its user from any request.
     fn assert_relay_is_told_nothing(&self) {
         assert!(self.site.cookie.load(Ordering::Relaxed), "no cookie is set");
-        assert_eq!(self.relay.telling(), BTreeSet::new());
+        assert_eq!(self.site.relay.telling(), BTreeSet::new());
     }
 }
 
@@ -240,8 +235,7 @@ async fn approve(signer: &mut Signer, link: &str) -> Host {
 /// An identity with an account, by the clock of the browser.
 async fn enrolled() -> (World, Signer) {
     let world = World::new();
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-    world.clock.set_ms(now.as_millis().try_into().unwrap());
+    world.clock.set_ms(SystemClock.now_ms());
     let (signer, _store) = world.enrolled().await;
     (world, signer)
 }
@@ -249,16 +243,16 @@ async fn enrolled() -> (World, Signer) {
 #[tokio::test]
 async fn test_browser_approval_finishes_after_a_reload() {
     let (world, mut signer) = enrolled().await;
-    let Some(mut page) = Page::open("/", &world, world.key.id()) else {
+    let Some(mut page) = Page::open(&world) else {
         return;
     };
 
     // The user hands the link the page shows to the signer, and approves.
-    let link = page.report("/link").await;
+    let link = page.ask(world.key.id()).await;
     let host = approve(&mut signer, &link).await;
 
     // The page joined before it saved the acceptance, and still has it after the reload.
-    let accepted = page.report("/done").await;
+    let accepted = page.take(json!("clean_up")).await;
     let asked = ApprovalLink::parse(&link).unwrap();
     let asked = asked.request().body();
     assert_eq!(accepted, enc::app_id(&asked.signing_key));
@@ -270,24 +264,26 @@ async fn test_browser_approval_finishes_after_a_reload() {
     let [_, reloaded] = loads[..] else {
         panic!("the page loaded {} times", loads.len());
     };
-    let log = page.relay.log();
+    let log = page.site.relay.log();
     let (before, after) = log.split_at(reloaded);
-    let paths = |log: &[(String, String)], method: &str| -> Vec<String> {
-        let sent = log.iter().filter(|(m, _)| m == method);
-        sent.map(|(_, path)| path.clone()).collect()
-    };
     // Everything was read before the reload, and deleted after it.
-    let (read, deleted) = (paths(before, "GET"), paths(after, "DELETE"));
-    assert!(paths(before, "DELETE").is_empty(), "deleted too early");
-    assert!(paths(after, "GET").is_empty(), "read again");
+    let (read, deleted) = (
+        paths(before, "approval", "GET"),
+        paths(after, "approval", "DELETE"),
+    );
+    assert!(
+        paths(before, "approval", "DELETE").is_empty(),
+        "deleted too early"
+    );
+    assert!(paths(after, "approval", "GET").is_empty(), "read again");
     // Each message was deleted once: the pieces first, and last the message that names them,
     // which the page had to read first.
-    let posted: BTreeSet<_> = paths(before, "POST").into_iter().collect();
+    let posted: BTreeSet<_> = paths(before, "approval", "POST").into_iter().collect();
     assert!(posted.len() > 2, "the claim fits a single piece");
     assert_eq!(deleted.len(), posted.len());
     assert!(deleted.iter().cloned().collect::<BTreeSet<_>>() == posted);
     assert!(deleted.last() == read.first(), "the root wasn't the last");
-    assert!(page.relay.kept("approval").is_empty());
+    assert!(page.site.relay.kept("approval").is_empty());
     page.assert_relay_is_told_nothing();
 }
 
@@ -295,11 +291,10 @@ async fn test_browser_approval_finishes_after_a_reload() {
 async fn test_browser_approval_refuses_a_claim_of_another_identity() {
     let (world, mut signer) = enrolled().await;
     let other = enc::pubky_id(&IdentityKey::generate().unwrap().public());
-    let Some(mut page) = Page::open("/steps", &world, other) else {
+    let Some(mut page) = Page::open(&world) else {
         return;
     };
-    page.steps.send(json!("approve").to_string()).unwrap();
-    let link = page.report("/link").await;
+    let link = page.ask(other).await;
     approve(&mut signer, &link).await;
 
     let refused = page.report("/ended").await;
@@ -308,14 +303,14 @@ async fn test_browser_approval_refuses_a_claim_of_another_identity() {
     let asked = ApprovalLink::parse(&link).unwrap();
     let app = world.dispatch.app(&asked.request().body().app_id);
     assert!(app.record.is_none() && app.receive_key.is_none());
-    let posted = page.relay.paths("approval", "POST");
-    assert!(page.relay.kept("approval") == BTreeSet::from_iter(posted));
-    assert!(page.relay.paths("approval", "DELETE").is_empty());
+    let posted = page.site.relay.paths("approval", "POST");
+    assert!(page.site.relay.kept("approval") == BTreeSet::from_iter(posted));
+    assert!(page.site.relay.paths("approval", "DELETE").is_empty());
 }
 
 #[tokio::test]
 async fn test_browser_approval_read_reports_relay_failures() {
-    let Some(mut page) = Page::open_for_steps() else {
+    let Some(mut page) = Page::open(&World::new()) else {
         return;
     };
     // It answers pages of other origins too, so only the page keeps a request from it.
@@ -346,10 +341,10 @@ async fn test_browser_approval_read_reports_relay_failures() {
         ),
     ] {
         page.post(case, SMALL).await;
-        page.relay.script(case, script);
+        page.site.relay.script(case, script);
         assert_eq!(page.read(case, PATIENT).await, outcome, "{case}");
         // The message is still there for the next read.
-        page.relay.script(case, Script::Keep);
+        page.site.relay.script(case, Script::Keep);
         assert_eq!(page.read(case, PATIENT).await, "delivered", "{case}");
     }
     assert!(elsewhere.log().is_empty(), "a redirect was followed");
@@ -360,7 +355,7 @@ async fn test_browser_approval_read_reports_relay_failures() {
 
 #[tokio::test]
 async fn test_browser_approval_read_closes_what_it_gives_up() {
-    let Some(mut page) = Page::open_for_steps() else {
+    let Some(mut page) = Page::open(&World::new()) else {
         return;
     };
     for (case, sent, wait, outcome) in [
@@ -368,15 +363,15 @@ async fn test_browser_approval_read_closes_what_it_gives_up() {
         ("stalled", Some(10), HASTY, "pending"),
         ("long", Some(2049), PATIENT, "Oversized { limit: 2048 }"),
     ] {
-        page.relay.script(case, Script::Unfinished(sent));
+        page.site.relay.script(case, Script::Unfinished(sent));
         assert_eq!(page.read(case, wait).await, outcome, "{case}");
-        assert!(page.relay.closes(case, LIMIT), "{case} is still open");
+        assert!(page.site.relay.closes(case, LIMIT), "{case} is still open");
     }
 }
 
 #[tokio::test]
 async fn test_browser_approval_cleanup_keeps_the_receipt_on_failure() {
-    let Some(mut page) = Page::open_for_steps() else {
+    let Some(mut page) = Page::open(&World::new()) else {
         return;
     };
     let elsewhere = Relay::start();
@@ -396,12 +391,12 @@ async fn test_browser_approval_cleanup_keeps_the_receipt_on_failure() {
     ] {
         page.post(case, SMALL).await;
         assert_eq!(page.read(case, PATIENT).await, "delivered", "{case}");
-        page.relay.script(case, script);
+        page.site.relay.script(case, script);
         assert_eq!(page.acknowledge(case).await, outcome, "{case}");
-        assert_eq!(page.relay.paths(case, "DELETE").len(), sent, "{case}");
-        page.relay.script(case, Script::Keep);
+        assert_eq!(page.site.relay.paths(case, "DELETE").len(), sent, "{case}");
+        page.site.relay.script(case, Script::Keep);
         assert_eq!(page.acknowledge(case).await, "deleted", "{case}");
-        assert!(page.relay.kept(case).is_empty(), "{case}");
+        assert!(page.site.relay.kept(case).is_empty(), "{case}");
     }
     assert!(elsewhere.log().is_empty(), "a redirect was followed");
     page.assert_relay_is_told_nothing();
@@ -409,7 +404,7 @@ async fn test_browser_approval_cleanup_keeps_the_receipt_on_failure() {
 
 #[tokio::test]
 async fn test_browser_approval_cleanup_refuses_the_receipt_of_another_link() {
-    let Some(mut page) = Page::open_for_steps() else {
+    let Some(mut page) = Page::open(&World::new()) else {
         return;
     };
     for case in ["other", "own"] {
@@ -418,39 +413,39 @@ async fn test_browser_approval_cleanup_refuses_the_receipt_of_another_link() {
     assert_eq!(page.read("own", PATIENT).await, "delivered");
     assert_eq!(page.acknowledge("other").await, "InvalidMessage");
     for case in ["other", "own"] {
-        assert_eq!(page.relay.kept(case).len(), 1, "{case}");
-        assert!(page.relay.paths(case, "DELETE").is_empty(), "{case}");
+        assert_eq!(page.site.relay.kept(case).len(), 1, "{case}");
+        assert!(page.site.relay.paths(case, "DELETE").is_empty(), "{case}");
     }
     assert_eq!(page.acknowledge("own").await, "deleted");
 }
 
 #[tokio::test]
 async fn test_browser_approval_cleanup_resumes_after_a_reload() {
-    let Some(mut page) = Page::open_for_steps() else {
+    let Some(mut page) = Page::open(&World::new()) else {
         return;
     };
     let case = "throttled";
     // More pieces than one group, and the message that names them.
     page.post(case, 2048 * (GROUP + 2)).await;
-    let posted = page.relay.kept(case);
+    let posted = page.site.relay.kept(case);
     assert_eq!(page.read(case, PATIENT).await, "delivered");
-    page.relay.script(case, Script::DeleteAtMost(GROUP));
+    page.site.relay.script(case, Script::DeleteAtMost(GROUP));
     let throttled = page.acknowledge(case).await;
     assert_eq!(
         throttled,
         "Server { status: 429, retry_after: Some(7s) }, wait 7s"
     );
-    let left = page.relay.kept(case);
+    let left = page.site.relay.kept(case);
     assert_eq!(left.len(), posted.len() - GROUP);
 
     page.steps.send(json!("reload").to_string()).unwrap();
-    page.relay.script(case, Script::Keep);
-    let before = page.relay.paths(case, "DELETE").len();
+    page.site.relay.script(case, Script::Keep);
+    let before = page.site.relay.paths(case, "DELETE").len();
     assert_eq!(page.acknowledge(case).await, "deleted");
     assert_eq!(page.site.loads.lock().unwrap().len(), 2);
-    let deleted = page.relay.paths(case, "DELETE").split_off(before);
+    let deleted = page.site.relay.paths(case, "DELETE").split_off(before);
     assert!(BTreeSet::from_iter(deleted.iter().cloned()) == left);
-    let root = page.relay.paths(case, "GET").swap_remove(0);
+    let root = page.site.relay.paths(case, "GET").swap_remove(0);
     assert!(deleted.last() == Some(&root), "the root wasn't the last");
-    assert!(page.relay.kept(case).is_empty());
+    assert!(page.site.relay.kept(case).is_empty());
 }

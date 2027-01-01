@@ -68,11 +68,19 @@ jobs:
           # Back to stable with the change that takes the new lints of Rust 1.101.
           toolchain: "1.100.1"
           components: clippy
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       # Again without features: a block built only with a feature can hide an unused
       # import or a needless `mut` from the run above.
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # What a browser app builds of the client to receive its approval. By itself first: the
+      # page's own dependencies turn on more.
+      - run: |
+          cargo clippy -p pubky-dispatch-client --no-default-features --features approval-inbox \
+            --target wasm32-unknown-unknown --locked -- -D warnings
+          cargo clippy -p pubky-dispatch-browser-tests --example approval_page \
+            --target wasm32-unknown-unknown --locked -- -D warnings
 
   # The workspace's tests, split by crate into jobs that run side by side, each within its
   # own time limit. Together they run every crate's tests, doc-tests included, as
@@ -321,26 +329,7 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo doc --workspace --no-deps --all-features --locked
 
-  # An app in a browser receives its approval with a relay client of its own. No other job
-  # builds the feature for that target.
-  approval-wasm:
-    name: Approval inbox on wasm32
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
-        with:
-          # The version of the Clippy job.
-          toolchain: "1.100.1"
-          components: clippy
-          targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
-      - run: |
-          cargo clippy -p pubky-dispatch-client --no-default-features --features approval-inbox \
-            --target wasm32-unknown-unknown --locked -- -D warnings
-
-  # The same feature in a real browser: a page is approved by the signer over a relay on
+  # The approval inbox in a real browser: a page is approved by the signer over a relay on
   # loopback, and reloads before it cleans up.
   approval-browser:
     name: Approval inbox in a browser

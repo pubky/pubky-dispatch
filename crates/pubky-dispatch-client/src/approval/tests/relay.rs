@@ -1,10 +1,15 @@
 //! A retained relay inbox on loopback with scripted answers (Dispatch wire 3.10.1).
 
+#[allow(dead_code)] // The browser tests use the rest.
+#[path = "../../../../../tests/support/loopback_http.rs"]
+mod loopback_http;
+
 use std::collections::HashMap;
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, Write};
+use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 
+use loopback_http::{Request, listen, respond, serve, start_chunked};
 use url::Url;
 
 use crate::approval::Inbox;
@@ -35,20 +40,17 @@ pub(super) struct Relay {
 
 impl Relay {
     pub(super) fn start() -> Arc<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (listener, origin) = listen();
         let relay = Arc::new(Self {
-            origin: format!("http://{}", listener.local_addr().unwrap()),
+            origin,
             answer: Mutex::new(Answer::Retained),
             messages: Mutex::default(),
             log: Mutex::default(),
             held: Mutex::default(),
         });
         let serving = Arc::clone(&relay);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
-                // A caller that gave up closes the connection.
-                let _ = serving.serve(stream);
-            }
+        serve(listener, move |request, stream| {
+            serving.serve(request, stream)
         });
         relay
     }
@@ -75,8 +77,10 @@ impl Relay {
         self.messages.lock().unwrap().len()
     }
 
-    fn serve(&self, mut stream: TcpStream) -> io::Result<()> {
-        let (method, path, body) = read_request(&stream)?;
+    fn serve(&self, request: Request, mut stream: TcpStream) -> io::Result<()> {
+        let Request {
+            method, path, body, ..
+        } = request;
         self.log
             .lock()
             .unwrap()
@@ -85,18 +89,14 @@ impl Relay {
         match answer {
             Answer::Retained => {
                 let (status, found) = self.retain(&method, path, body);
-                respond(&mut stream, status, "", &found)
+                respond(stream, &loopback_http::Answer::new(status, found))
             }
-            Answer::Status(status, headers) => respond(&mut stream, status, &headers, &[]),
+            Answer::Status(status, headers) => {
+                let answer = loopback_http::Answer::new(status, "");
+                respond(stream, &loopback_http::Answer { headers, ..answer })
+            }
             Answer::Chunked { body, ended } => {
-                stream.write_all(
-                    b"HTTP/1.1 200 answer\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n",
-                )?;
-                for chunk in body.chunks(1000) {
-                    write!(stream, "{:x}\r\n", chunk.len())?;
-                    stream.write_all(chunk)?;
-                    stream.write_all(b"\r\n")?;
-                }
+                start_chunked(&mut stream, "", &body)?;
                 if ended {
                     return stream.write_all(b"0\r\n\r\n");
                 }
@@ -127,37 +127,4 @@ impl Relay {
             },
         }
     }
-}
-
-fn read_request(stream: &TcpStream) -> io::Result<(String, String, Vec<u8>)> {
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    reader.read_line(&mut line)?;
-    let mut parts = line.split(' ').map(str::to_owned);
-    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
-        return Err(io::ErrorKind::InvalidData.into());
-    };
-    let mut length = 0;
-    loop {
-        let mut header = String::new();
-        reader.read_line(&mut header)?;
-        if header.trim().is_empty() {
-            break;
-        }
-        if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-            length = value.trim().parse().unwrap();
-        }
-    }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    Ok((method, path, body))
-}
-
-fn respond(stream: &mut TcpStream, status: u16, headers: &str, body: &[u8]) -> io::Result<()> {
-    let length = body.len();
-    write!(
-        stream,
-        "HTTP/1.1 {status} answer\r\ncontent-length: {length}\r\n{headers}connection: close\r\n\r\n"
-    )?;
-    stream.write_all(body)
 }

@@ -3,12 +3,12 @@
 //! test, `/<case>/inbox/`, and can be told how to fail there.
 
 use std::collections::{BTreeSet, HashMap};
-use std::io::{self, Read, Write};
+use std::io::{self, Read};
 use std::net::TcpStream;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use super::{Answer, Request, listen, respond, serve};
+use super::{Answer, Request, listen, respond, serve, start_chunked};
 
 /// How long a read waits for a message before `408`.
 const HOLD: Duration = Duration::from_millis(500);
@@ -51,6 +51,14 @@ fn case_of(path: &str) -> &str {
     path.split('/').nth(1).unwrap_or_default()
 }
 
+/// The paths of `case` requested with `method` in `log`, in order.
+pub fn paths(log: &[(String, String)], case: &str, method: &str) -> Vec<String> {
+    let sent = log
+        .iter()
+        .filter(|(m, path)| m == method && case_of(path) == case);
+    sent.map(|(_, path)| path.clone()).collect()
+}
+
 impl Relay {
     pub fn start() -> Arc<Self> {
         let (listener, origin) = listen();
@@ -88,11 +96,7 @@ impl Relay {
 
     /// The paths of `case` requested with `method` so far, in order.
     pub fn paths(&self, case: &str, method: &str) -> Vec<String> {
-        let log = self.log.lock().unwrap();
-        let sent = log
-            .iter()
-            .filter(|(m, path)| m == method && case_of(path) == case);
-        sent.map(|(_, path)| path.clone()).collect()
+        paths(&self.log.lock().unwrap(), case, method)
     }
 
     /// The names of the headers that came with any request and tell about the page or its
@@ -204,27 +208,14 @@ impl Relay {
     /// Start an answer, and wait until the caller closes the connection.
     fn hold(&self, path: &str, mut stream: TcpStream, allow: &str, body: Option<usize>) {
         // The caller may close it at any point of the body.
-        if body.is_none_or(|length| start_body(&mut stream, allow, length).is_ok()) {
+        let mut start = |length| start_chunked(&mut stream, allow, &vec![0; length]);
+        if body.is_none_or(|length| start(length).is_ok()) {
             // It sends nothing more: this ends with the connection, by its end or an error.
             let _ = stream.read(&mut [0]);
         }
         self.closed.lock().unwrap().push(path.to_owned());
         self.closing.notify_all();
     }
-}
-
-/// Answer with `length` bytes of a body whose length isn't declared and whose end isn't sent.
-fn start_body(stream: &mut TcpStream, allow: &str, length: usize) -> io::Result<()> {
-    write!(
-        stream,
-        "HTTP/1.1 200 answer\r\ntransfer-encoding: chunked\r\n{allow}\r\n"
-    )?;
-    for chunk in vec![0; length].chunks(1000) {
-        write!(stream, "{:x}\r\n", chunk.len())?;
-        stream.write_all(chunk)?;
-        stream.write_all(b"\r\n")?;
-    }
-    Ok(())
 }
 
 /// An answer that asks to wait for seven seconds, in a header that the page can read only if

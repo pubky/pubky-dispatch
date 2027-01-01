@@ -32,7 +32,8 @@ pub trait InboxRelay: Sync {
     ///
     /// Return [`Error::Timeout`] if the host's own time limit ends the request,
     /// [`Error::InvalidInbox`] for a relay the host never contacts, or
-    /// [`Error::Unavailable`] for any other failure, a redirect included.
+    /// [`Error::Unavailable`] for any other failure, such as a redirect or an answer that CORS
+    /// keeps from a page.
     fn send(&self, request: RelayRequest) -> BoxFuture<'_, Result<RelayResponse, Error>>;
 
     /// A timer that ends after `ms` milliseconds. Limit `ms` to what the platform's timer
@@ -71,8 +72,7 @@ pub struct RelayResponse {
     /// without checking it.
     pub url: String,
     /// The headers the host can read. A value that isn't text stays in the list, with the
-    /// unreadable bytes replaced, so it isn't taken for a missing header. If the host
-    /// decodes a compressed body, leave out its `content-length`.
+    /// unreadable bytes replaced, so it isn't taken for a missing header.
     pub headers: Vec<Header>,
     /// The body, not yet read.
     pub body: Box<dyn RelayBody>,
@@ -145,11 +145,8 @@ async fn send(
     Ok(response)
 }
 
-fn declared_length(headers: &[Header]) -> Option<u64> {
-    header_value(headers, "content-length")?.trim().parse().ok()
-}
-
-// Content-Length can be absent. Check each chunk before copying any of it.
+// A declared length isn't asked for: it can be absent, or that of a compressed body. Check
+// each chunk before copying any of it.
 fn append(body: &mut Vec<u8>, chunk: &[u8], limit: usize) -> Result<(), Error> {
     if chunk.len() > limit.saturating_sub(body.len()) {
         return Err(Error::Oversized { limit });
@@ -166,9 +163,6 @@ pub(super) async fn get(
     let limit = limit.min(PART);
     let read = async {
         let mut response = send(host, "GET", url).await?;
-        if declared_length(&response.headers).is_some_and(|len| len > limit as u64) {
-            return Err(Error::Oversized { limit });
-        }
         let mut body = Vec::with_capacity(limit);
         while let Some(chunk) = response.body.chunk().await? {
             append(&mut body, &chunk, limit)?;
@@ -311,13 +305,6 @@ mod tests {
         read.unwrap().unwrap().receipt
     }
 
-    fn refused(status: u16) -> Error {
-        Error::Server {
-            status,
-            retry_after: None,
-        }
-    }
-
     fn assert_send<T: Send>(work: T) -> T {
         work
     }
@@ -387,66 +374,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_inbox_host_status_depends_on_operation() {
-        let mut receipt = receipt(&[7; 110]).await;
-        for (status, read, deleted) in [
-            (0, Some(refused(0)), Err(refused(0))),
-            (302, Some(refused(302)), Err(refused(302))),
-            (404, Some(refused(404)), Ok(())),
-            (408, None, Err(refused(408))),
-            (500, Some(refused(500)), Err(refused(500))),
-        ] {
-            let host = Fake::new(move |request| Some(answer(request, status, &[])));
-            match read {
-                Some(error) => {
-                    assert_eq!(inbox().read(&host, WAIT).await.err(), Some(error));
-                }
-                None => assert!(inbox().read(&host, WAIT).await.unwrap().is_none()),
-            }
-            let done = inbox().acknowledge(&host, &mut receipt).await;
-            assert_eq!(done, deleted);
-        }
-    }
-
-    #[tokio::test]
     async fn test_inbox_host_body_limit() {
-        // An empty body shows that the declared length alone is refused.
-        let declared = Fake::new(|request| {
-            Some(RelayResponse {
-                headers: vec![Header::new("Content-Length", &(PART + 1).to_string())],
-                ..answer(request, 200, &[])
-            })
-        });
-        let chunked = Fake::new(|request| Some(answer(request, 200, &[&[0; PART], &[0]])));
-        for host in [declared, chunked] {
-            let read = inbox().read(&host, WAIT).await;
-            assert_eq!(read.err(), Some(Error::Oversized { limit: PART }));
-        }
+        let host = Fake::new(|request| Some(answer(request, 200, &[&[0; PART], &[0]])));
+        let read = inbox().read(&host, WAIT).await;
+        assert_eq!(read.err(), Some(Error::Oversized { limit: PART }));
     }
 
     #[tokio::test]
-    async fn test_inbox_host_throttle_backoff() {
+    async fn test_inbox_host_clock_dates_the_backoff() {
         let mut receipt = receipt(&[7; 110]).await;
         // The host's clock is two seconds after the epoch.
-        for (value, seconds) in [
-            (None, 1),
-            (Some("7"), 7),
-            (Some("Thu, 01 Jan 1970 00:00:12 GMT"), 10),
-            (Some("soon"), 1),
-        ] {
-            let host = Fake::new(move |request| {
-                let header = value.map(|value| Header::new("Retry-After", value));
-                Some(RelayResponse {
-                    headers: header.into_iter().collect(),
-                    ..answer(request, 429, &[])
-                })
-            });
-            let backoff = Some(Duration::from_secs(seconds));
-            let read = inbox().read(&host, WAIT).await.err().unwrap();
-            assert_eq!(read.backoff(), backoff);
-            let deleted = inbox().acknowledge(&host, &mut receipt).await;
-            assert_eq!(deleted.unwrap_err().backoff(), backoff);
-        }
+        let date = "Thu, 01 Jan 1970 00:00:12 GMT";
+        let host = Fake::new(move |request| {
+            Some(RelayResponse {
+                headers: vec![Header::new("Retry-After", date)],
+                ..answer(request, 429, &[])
+            })
+        });
+        let backoff = Some(Duration::from_secs(10));
+        let read = inbox().read(&host, WAIT).await.err().unwrap();
+        assert_eq!(read.backoff(), backoff);
+        let deleted = inbox().acknowledge(&host, &mut receipt).await;
+        assert_eq!(deleted.unwrap_err().backoff(), backoff);
     }
 
     #[tokio::test]
@@ -511,7 +460,7 @@ mod tests {
     fn test_inbox_status_depends_on_operation() {
         for method in ["GET", "POST", "DELETE"] {
             check_status(method, 200, &[], 0).unwrap();
-            for status in [302, 307] {
+            for status in [0, 302, 307] {
                 assert!(check_status(method, status, &[], 0).is_err());
             }
             let gone = check_status(method, 404, &[], 0);

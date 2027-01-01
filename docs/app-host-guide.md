@@ -55,10 +55,9 @@ The [Rust host example](../crates/pubky-dispatch-client/examples/app_host.rs) jo
 
 Enable `approval-inbox`. On native targets, supply a reqwest 0.13 client with `redirect::Policy::none()`. Checking the final URL cannot prevent a redirect. Use a dedicated client if the host's normal client follows redirects. Set extra Dispatch ports only from the local operator's configuration.
 
-On `wasm32-unknown-unknown`, turn off the client's default features, because `http` doesn't build there. Implement `InboxRelay` with `fetch`, `setTimeout` and `Date.now()`. Use the `fetch` options and follow the rules listed on the trait. In a browser page:
+On `wasm32-unknown-unknown`, turn off the client's default features, because `http` doesn't build there. Implement `InboxRelay` with `fetch`, `setTimeout` and `Date.now()`. Use the `fetch` options and follow the rules listed on the trait. `FetchRelay` in the [browser test page](../crates/pubky-dispatch-browser-tests/examples/approval_page.rs) is a tested example. In a browser page:
 
 - The relay must allow the page's origin through CORS for `GET` and `DELETE`, on error statuses too. It should also expose `Retry-After`. If the page can't read that header, `backoff()` is one second.
-- If the page can't read an answer, for example because CORS refuses it, return `Error::Unavailable`.
 - Allow the relay in `connect-src` of the page's Content Security Policy. An HTTPS page needs an HTTPS relay.
 - The link and the app's keys are secrets, and the receipt is trusted only as far as the storage it comes from. Any script on the page's origin can read and change what the page stores there. Run no untrusted script on that origin. Once cleanup succeeds, remove the link, the receipt and any copy of the app's keys outside the client's store.
 - The client zeroizes secrets in wasm memory. That doesn't clear the copies JavaScript holds.

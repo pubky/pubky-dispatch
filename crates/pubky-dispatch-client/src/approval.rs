@@ -8,8 +8,7 @@
 //! reqwest can supply its own HTTP, timer and clock. On `wasm32-unknown-unknown` this is
 //! the only way: the module holds the app's side alone, without the signer's delivery, and
 //! uses no Tokio runtime and no system clock. A browser page implements [`InboxRelay`] with
-//! `fetch`. The app host guide says what the page and the relay must set up. Secrets are
-//! zeroized in wasm memory only, which doesn't clear the copies JavaScript holds.
+//! `fetch`. The app host guide says what the page and the relay must set up.
 //!
 //! The host owns consent, storage, grant issuance and enrollment verification.
 //! Reading never acknowledges a message. Store the receipt with the accepted

@@ -1,12 +1,9 @@
 //! An app in a browser page that is approved over a Pubky Auth inbox (Dispatch wire 3.10.1).
 //!
-//! The first load asks for the approval, accepts it, saves the acceptance with the receipt and
-//! reloads the page. The second load deletes the messages, with nothing but what was saved.
-//! `tests/approval.rs` serves the page and plays everything around it: the relay, the signer
-//! and the Dispatch.
-//!
-//! Loaded from `/steps`, the page takes single steps from the test instead, which shows what
-//! each failure of the relay does to it.
+//! `tests/approval.rs` serves the page, tells it each step to take, and plays everything around
+//! it: the relay, the signer and the Dispatch. The page asks for the approval, accepts it, saves
+//! the acceptance with the receipt and reloads. After that it deletes the messages, with nothing
+//! but what was saved.
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {}
@@ -80,7 +77,7 @@ mod page {
         receipt: Receipt,
     }
 
-    /// What the test asks of the page on `/steps`. It hears how each step ended.
+    /// What the test asks of the page. It hears how each step ended.
     #[derive(Deserialize)]
     #[serde(rename_all = "snake_case")]
     enum Step {
@@ -92,8 +89,12 @@ mod page {
         },
         /// Delete the message of the saved receipt, and save how far that got.
         Acknowledge { relay: String, secret: [u8; 32] },
-        /// Ask for an approval and accept it, as the first load does.
-        Approve,
+        /// Ask for an approval and accept it. Then the page reloads, and the next load takes the
+        /// next step. `issuer` is the identity that the completed sign-in authenticated, which
+        /// the test stands for.
+        Approve { relay: String, issuer: String },
+        /// Delete the messages of the saved acceptance, and tell the App ID it is for.
+        CleanUp,
         /// Tell whether an acceptance is saved.
         Accepted,
         /// Reload the page. The next load takes the next step.
@@ -107,21 +108,10 @@ mod page {
             let _ = request("POST", "/failed", Some(&format!("a panic at {place}")));
         }));
         spawn_local(async {
-            if let Err(failure) = run().await {
+            if let Err(failure) = take_steps().await {
                 let _ = call("POST", "/failed", Some(&failure.to_string())).await;
             }
         });
-    }
-
-    async fn run() -> Result<(), Failure> {
-        let path = window()?.location().pathname();
-        if path.is_ok_and(|path| path == "/steps") {
-            return take_steps().await;
-        }
-        match load(SAVED)? {
-            Some(saved) => clean_up(saved).await,
-            None => approve().await,
-        }
     }
 
     async fn take_steps() -> Result<(), Failure> {
@@ -151,10 +141,11 @@ mod page {
                     save(RECEIPT, &receipt)?;
                     done.map_or_else(|error| describe(&error), |()| "deleted".into())
                 }
-                Step::Approve => match approve().await {
+                Step::Approve { relay, issuer } => match approve(&relay, issuer).await {
                     Ok(()) => return Ok(()),
                     Err(failure) => failure.to_string(),
                 },
+                Step::CleanUp => clean_up().await?,
                 Step::Accepted => {
                     let saved: Option<Saved> = load(SAVED)?;
                     saved.is_some_and(|s| s.accepted.is_some()).to_string()
@@ -174,15 +165,15 @@ mod page {
     }
 
     /// Ask for the approval, show the link and accept what comes.
-    async fn approve() -> Result<(), Failure> {
-        let asked = ask().await?;
+    async fn approve(relay: &str, issuer: String) -> Result<(), Failure> {
+        let asked = ask(relay)?;
         save(SAVED, &asked)?;
         call("POST", "/link", Some(&asked.link)).await?;
-        accept(asked).await
+        accept(asked, issuer).await
     }
 
-    /// Make the app's keys and the link that asks for its approval.
-    async fn ask() -> Result<Saved, Failure> {
+    /// Make the app's keys and the link that asks for its approval over `relay`.
+    fn ask(relay: &str) -> Result<Saved, Failure> {
         let keys = AppKeys::generate()?;
         let auth = AuthRequest {
             client_id: "app.example".into(),
@@ -196,7 +187,7 @@ mod page {
         grant
             .query_pairs_mut()
             .append_pair("caps", &auth.caps)
-            .append_pair("relay", &call("GET", "/relay", None).await?)
+            .append_pair("relay", relay)
             .append_pair("cid", &auth.client_id)
             .append_pair("cpk", &enc::pubky_id(&auth.client_key))
             .append_pair("secret", &enc::b64(&auth.secret));
@@ -209,15 +200,13 @@ mod page {
     }
 
     /// Read the claim, join with it, save the acceptance with the receipt, and reload.
-    async fn accept(asked: Saved) -> Result<(), Failure> {
+    async fn accept(asked: Saved, issuer: String) -> Result<(), Failure> {
         let link = ApprovalLink::parse(&asked.link)?;
         let delivery = loop {
             if let Some(delivery) = link.inbox().read(&FetchRelay, READ_WAIT).await? {
                 break delivery;
             }
         };
-        // The identity that the completed sign-in authenticated, which the test stands for.
-        let issuer = call("GET", "/issuer", None).await?;
         let identity = enc::pubky_key(&issuer)?;
         let claim = ApprovalClaim::from_plaintext(&delivery.claim)?;
         let approval = claim.verify(&identity, link.auth())?.to_vec();
@@ -255,7 +244,8 @@ mod page {
     }
 
     /// Delete the messages of an accepted approval, then forget its secrets.
-    async fn clean_up(saved: Saved) -> Result<(), Failure> {
+    async fn clean_up() -> Result<String, Failure> {
+        let saved: Saved = load(SAVED)?.ok_or("no approval is saved")?;
         let mut accepted = saved.accepted.ok_or("reloaded before the acceptance")?;
         let link = ApprovalLink::parse(&saved.link)?;
         link.inbox()
@@ -264,8 +254,7 @@ mod page {
         storage()?
             .remove_item(SAVED)
             .map_err(|_| "storage failed")?;
-        call("POST", "/done", Some(&accepted.app_id)).await?;
-        Ok(())
+        Ok(accepted.app_id)
     }
 
     fn window() -> Result<Window, &'static str> {
@@ -412,8 +401,7 @@ mod page {
         })
     }
 
-    /// The headers CORS lets the page read. The browser may have decoded the body, and doesn't
-    /// tell, so its declared length is left out.
+    /// The headers CORS lets the page read.
     fn headers(answer: &web_sys::Response) -> Vec<Header> {
         let entries = js_sys::try_iter(&answer.headers()).ok().flatten();
         entries
@@ -422,7 +410,7 @@ mod page {
             .filter_map(|entry| {
                 let entry: Array = entry.ok()?.unchecked_into();
                 let (name, value) = (entry.get(0).as_string()?, entry.get(1).as_string()?);
-                (name != "content-length").then(|| Header::new(&name, &value))
+                Some(Header::new(&name, &value))
             })
             .collect()
     }

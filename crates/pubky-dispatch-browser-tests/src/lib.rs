@@ -6,6 +6,4 @@
 //! - `tests/approval.rs`: serves the page and a relay on loopback, and approves the app with
 //!   the real signer.
 //!
-//! Build the page for `wasm32-unknown-unknown` and run `wasm-bindgen --target web` on it. Then
-//! set `PUBKY_DISPATCH_BROWSER_TEST_DIR` to the output folder and `PUBKY_DISPATCH_TEST_CHROME`
-//! to a Chrome binary. Without the folder, the test is skipped.
+//! The repository's README says how to build the page and run the test.

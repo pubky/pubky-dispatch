@@ -270,7 +270,7 @@ async fn test_approval_cleanup_persists_progress_on_throttle() {
 /// Long enough that only a relay that never answers reaches it.
 const WAIT: Duration = Duration::from_secs(30);
 
-fn client() -> Client {
+pub(super) fn client() -> Client {
     // A workspace build gives this client TLS, which needs a provider even for plain HTTP.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let none = inbox_http::redirect::Policy::none();
