@@ -266,6 +266,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_admin_sends_no_cors_headers() {
+        // The listener isn't authenticated, so no web page may read it.
+        for (method, status) in [
+            ("GET", StatusCode::OK),
+            ("OPTIONS", StatusCode::METHOD_NOT_ALLOWED),
+        ] {
+            let response = router(state())
+                .oneshot(
+                    Request::builder()
+                        .method(method)
+                        .uri("/health/ready")
+                        .header(header::ORIGIN, "https://page.example")
+                        .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), status, "{method}");
+            assert!(
+                response
+                    .headers()
+                    .keys()
+                    .all(|name| !name.as_str().starts_with("access-control-")),
+                "{method}: {:?}",
+                response.headers()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_admin_metrics_without_recorder_is_not_found() {
         let (status, _) = get_json(router(state()), "/metrics").await;
         assert_eq!(status, StatusCode::NOT_FOUND);

@@ -67,6 +67,8 @@ The listener can still bind to an IPv6 address.
 
 **Large requests.** The body of a recovery upload can have 16 MiB, that of a hand-over 12 MiB and that of a batch 4 MiB (Dispatch wire 7.1). Let the proxy accept 16 MiB (`client_max_body_size 16m` in nginx, 1 MB by default), or those above its limit fail.
 
+**Web pages.** A web page of any origin may call the service and read its answers (Dispatch wire 7.1). The service sends the CORS headers itself, and there is no setting for it. Let the proxy pass `OPTIONS` requests on, and don't let it add an `Access-Control-Allow-Origin` of its own: browsers refuse an answer with two values. An error the proxy makes itself, such as a `502`, carries none of these headers, so a page sees a network failure instead of the status. The operator listener sends none either.
+
 A request's network source, which the limits on failed authentications, public reads and new accounts count by, is an IPv4 address or an IPv6 /64 (Dispatch wire 7.2). Behind a trusted proxy it is the nearest address in the header that isn't a trusted proxy; otherwise it is the connection's peer.
 
 Account and app endpoints include `GET /v1/{id}/account` and `POST /v1/enroll`; `PUT /v1/{id}/identity` and the public `GET /v1/{id}/identity`; `POST /v1/{id}/ops`; `GET /v1/{id}/feed`; `GET /v1/{id}/claims/{key}` and `GET /v1/{id}/claims`; `GET /v1/{id}/apps` and `POST /v1/{id}/apps/{app_id}/revoke`; `PUT /v1/{id}/peers`; `POST /v1/{id}/inbox`; `GET /v1/{id}/directory`; `GET` and `POST /v1/{id}/apps/{app_id}/keys`; `POST /v1/{id}/apps/{app_id}/leave`; `GET /v1/{id}/allow`; `GET /v1/{id}/records/{key}` and `GET /v1/{id}/records`; `POST`, `GET` and `DELETE /v1/{id}/connect`; `POST /v1/{id}/recovery/admission` and `POST /v1/{id}/recovery/upload`; `PUT` and `GET /v1/{id}/handover`; `POST /v1/{id}/erase`; `PUT /v1/{id}/push`, whose registrations receive webhooks for notifying entries and for connect requests when the account enables them. The freeze, the export and the import (the cooperative move) are answered `503 unavailable` until they land. `GET /v1/{id}/apps` fills `recovery` once the account has recovered from a provider loss. The sweeps of Dispatch wire 9.1 run once a minute at a request to the account, with one part not yet: forgetting a deleted key doesn't check that the account isn't frozen, since freezes aren't served (it comes with the cooperative move).
@@ -495,7 +497,7 @@ It reads the configuration file as the service does (it needs `server.origin`, `
 
 | Metric | Type | Meaning |
 |---|---|---|
-| `pubky_dispatch_http_requests_total{call,status}` | counter | requests handled, by call and HTTP status |
+| `pubky_dispatch_http_requests_total{call,status}` | counter | requests handled, by call and HTTP status; `call` is `preflight` for a browser's preflight (Dispatch wire 7.1) and `unknown` for a request without a route |
 | `pubky_dispatch_http_request_seconds{call}` | histogram | time to handle a request, in seconds |
 | `pubky_dispatch_failed_authentications_total` | counter | requests whose authentication failed, from any source; `limits.auth_failures_per_source_per_min` limits them per network source |
 | `pubky_dispatch_push_webhooks_total{result}` | counter | completed webhook attempts, by delivery or failure outcome |
