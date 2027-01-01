@@ -683,7 +683,7 @@ impl Signer {
             &state,
             &plan.copy,
             |body| take_earliest_ends(body, &plan.others.ends),
-            super::SizeCheck::LeaveRemovalRoom,
+            crate::signer::SizeCheck::LeaveRemovalRoom,
         )?;
         let doc = {
             // The version naming this install that the rebuilt records owe, until its delivery

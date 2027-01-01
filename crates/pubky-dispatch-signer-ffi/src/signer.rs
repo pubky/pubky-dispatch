@@ -862,7 +862,7 @@ where
     C: StoreCall,
     Prepare: FnOnce(&C, &CallKey, &StopAsked) -> Result<HostEnv, SignerFfiError> + Send + 'static,
     Finish: FnOnce(C::Native) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<C::Native, SignerFfiError>> + Send,
+    Fut: Future<Output = Result<C::Native, SignerFfiError>> + Send + 'static,
 {
     let waiter = stop.clone();
     let opened = runtime::run_call_unless(

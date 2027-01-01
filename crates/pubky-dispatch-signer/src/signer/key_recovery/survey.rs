@@ -308,7 +308,7 @@ pub(super) struct PublishedCopies {
 }
 
 /// A survey, with what the recovery signs on.
-pub(super) struct KeyPlan {
+pub(in crate::signer) struct KeyPlan {
     pub(super) survey: KeyRecoverySurvey,
     pub(super) observation: AccountObservation,
     pub(super) created: u64,

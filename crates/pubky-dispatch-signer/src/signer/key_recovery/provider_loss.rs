@@ -2,7 +2,7 @@
 
 use pubky_dispatch_client::ClientError;
 use pubky_dispatch_client::client::answers::AppsAnswer;
-use pubky_dispatch_core::enc::{hash, random_bytes};
+use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::records::{
     AccountAssociation, AccountObservation, CLOCK_TOLERANCE_MS, Enrollment, EnrollmentBody,
     IdentityDoc, IdentityPolicy, Limits,

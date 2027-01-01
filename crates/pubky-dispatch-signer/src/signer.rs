@@ -2634,14 +2634,7 @@ impl Signer {
         }
     }
 
-    /// What a step returns for `error`, the answer it got from the service. A creation
-    /// conflict says that the service holds another account than these records name, as after
-    /// another install set the identity up there again. That is the service's word alone, so
-    /// what the identity key signed on the Homeserver decides ([`Signer::judge_signed_copies`]):
-    /// a copy that shows another install as the signer, or a newer version of this install's
-    /// own, stops this one as it does anywhere else. Where none does, or the Homeserver can't
-    /// be read, the conflict is the error and nothing changes (Dispatch spec 12.8). A hand-over
-    /// in progress judges its copies itself, and so does a restore that comes next.
+    /// Whether a restore or take-over follows so copy checks return without mutating records.
     pub(super) fn restores_next(&self) -> bool {
         self.restores_next.load(Ordering::Relaxed)
     }
@@ -2659,6 +2652,14 @@ impl Signer {
         FlagGuard::clear_for_scope(&self.conflict_judged)
     }
 
+    /// What a step returns for `error`, the answer it got from the service. A creation
+    /// conflict says that the service holds another account than these records name, as after
+    /// another install set the identity up there again. That is the service's word alone, so
+    /// what the identity key signed on the Homeserver decides ([`Signer::judge_signed_copies`]):
+    /// a copy that shows another install as the signer, or a newer version of this install's
+    /// own, stops this one as it does anywhere else. Where none does, or the Homeserver can't
+    /// be read, the conflict is the error and nothing changes (Dispatch spec 12.8). A hand-over
+    /// in progress judges its copies itself, and so does a restore that comes next.
     pub(super) async fn judged(&mut self, error: ClientError) -> SignerError {
         if !error.is_creation_conflict()
             || self.state.handover.handing_over.is_some()
