@@ -998,6 +998,47 @@ async fn test_reads_at_once_list_alone_what_the_service_refused_beside_others() 
     assert_eq!(*code, ErrorCode::Unavailable);
 }
 
+/// Once its time is spent, as while a call waits for the app, a listing asks for one page a call,
+/// so that the call waits for one answer, and every call gets on by one.
+#[tokio::test]
+async fn test_reads_at_once_list_one_page_once_the_time_is_spent() {
+    let (mut s, targets, paths) = with_collections(4).await;
+    s.app.config.call_budget_ms = 0;
+    for place in 0..4 {
+        s.arrivals.arm(&[]);
+        assert_eq!(s.app.list_collections().await.unwrap(), place < 3);
+        assert_eq!(s.pages_asked(&paths), [place]);
+        assert_eq!(s.first_held(&targets).await, place + 1);
+    }
+}
+
+/// A page refused beside others isn't asked for again in the same call once the call's time is
+/// spent: the next one does.
+#[tokio::test]
+async fn test_reads_at_once_leave_a_refused_page_once_the_time_is_spent() {
+    let (mut s, targets, paths) = with_collections(4).await;
+    for path in &paths[1..] {
+        s.w.dispatch.fail_next(Fault::Error {
+            path: path.clone(),
+            code: ErrorCode::Unavailable,
+            current: json!(null),
+        });
+    }
+    let all: Vec<_> = paths.iter().map(String::as_str).collect();
+    s.arrivals.arm(&all);
+    let (clock, budget) = (s.w.clock.clone(), s.app.config.call_budget_ms);
+    s.before(3, move || {
+        clock.advance_ms(budget);
+    });
+    assert!(s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3]);
+    assert_eq!(s.first_held(&targets).await, 1);
+    s.arrivals.arm(&[]);
+    assert!(!s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [1, 2, 3]);
+    assert_eq!(s.first_held(&targets).await, 4);
+}
+
 /// Another app's write between two of the answers gives pages of two heads. The listing takes those
 /// of the head its own directory entry was checked at and asks for the others again, and a page of
 /// the earlier head after one of the later isn't a rollback.

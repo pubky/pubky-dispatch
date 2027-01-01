@@ -3300,6 +3300,12 @@ impl App {
                 // The service didn't take it beside the others: it is asked for alone, and was
                 // counted then.
                 Some(_) => {
+                    if budget.is_some_and(|budget| self.spent(budget)) {
+                        return Ok(Listed::Paused {
+                            records: listed,
+                            record_unread: false,
+                        });
+                    }
                     self.client
                         .records(&id, after.as_ref(), Some(LIST_PAGE))
                         .await
@@ -3477,6 +3483,9 @@ impl App {
     /// state the pages before it left. Where one pauses or fails, those asked for after it
     /// aren't taken: `progress` doesn't have them, so the next listing asks for them again.
     ///
+    /// Once the read's time budget is spent, as while a call waits for the app, one page is asked
+    /// for at most, so that the call waits for no more than one.
+    ///
     /// A page the service refused as one too many beside the others is asked for again alone
     /// (Dispatch wire 7.4.9). And pages asked for together share the connection, where each has
     /// one timeout for its whole answer: over a slow one large pages could all reach it at every
@@ -3502,11 +3511,12 @@ impl App {
         let mut left = left.as_slice();
         while !left.is_empty() {
             let room = usize::try_from(*pages).unwrap_or(usize::MAX);
-            let at_once = match self.lists_one_by_one {
-                true => 1,
-                false => COLLECTIONS_LISTED_AT_ONCE,
-            };
-            let count = left.len().min(at_once).min(room);
+            let mut count = left.len().min(COLLECTIONS_LISTED_AT_ONCE).min(room);
+            if count > 1
+                && (self.lists_one_by_one || budget.is_some_and(|budget| self.spent(budget)))
+            {
+                count = 1;
+            }
             // One alone is asked for in its turn, and so is the pause where none may be.
             let (now, later) = left.split_at(count.max(1));
             let mut asked = Vec::new();
