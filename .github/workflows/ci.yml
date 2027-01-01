@@ -333,6 +333,21 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo check --workspace --all-targets --all-features --locked
 
+  # A host can run the signer in a browser with a transport of its own. No other job would
+  # notice a dependency that doesn't build there.
+  signer-wasm:
+    name: Signer on wasm32
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: cargo check -p pubky-dispatch-signer --target wasm32-unknown-unknown --locked
+
   container:
     name: Container image
     runs-on: ubuntu-latest
