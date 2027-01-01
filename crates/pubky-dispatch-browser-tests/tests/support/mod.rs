@@ -11,9 +11,16 @@ use std::sync::Arc;
 pub struct Request {
     pub method: String,
     pub path: String,
-    /// The value of `Origin`, which a page sends with a request to another origin.
-    pub origin: Option<String>,
+    /// The headers, with their names in lower case.
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
+}
+
+impl Request {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        let mut headers = self.headers.iter();
+        headers.find_map(|(n, value)| (n == name).then_some(value.as_str()))
+    }
 }
 
 pub struct Answer {
@@ -33,11 +40,19 @@ impl Answer {
     }
 }
 
-/// Answer requests with `handler`, each on a thread of its own, on a loopback port of its own.
-/// Returns the origin. It serves until the test process ends.
-pub fn serve(handler: impl Fn(Request) -> Answer + Send + Sync + 'static) -> String {
+/// A loopback port of its own, and the origin it is reached at.
+pub fn listen() -> (TcpListener, String) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
+    (listener, origin)
+}
+
+/// Hand each request to `handler`, on a thread of its own, with the connection to answer on.
+/// It serves until the test process ends.
+pub fn serve(
+    listener: TcpListener,
+    handler: impl Fn(Request, TcpStream) -> io::Result<()> + Send + Sync + 'static,
+) {
     let handler = Arc::new(handler);
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
@@ -45,12 +60,11 @@ pub fn serve(handler: impl Fn(Request) -> Answer + Send + Sync + 'static) -> Str
             std::thread::spawn(move || {
                 // A browser opens connections it doesn't use, and closes those it gave up.
                 if let Ok(request) = read_request(&stream) {
-                    let _ = respond(stream, &handler(request));
+                    let _ = handler(request, stream);
                 }
             });
         }
     });
-    origin
 }
 
 fn read_request(stream: &TcpStream) -> io::Result<Request> {
@@ -61,30 +75,29 @@ fn read_request(stream: &TcpStream) -> io::Result<Request> {
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
         return Err(io::ErrorKind::InvalidData.into());
     };
-    let (mut length, mut origin) = (0, None);
+    let mut headers = Vec::new();
     loop {
         let mut header = String::new();
         reader.read_line(&mut header)?;
         let Some((name, value)) = header.trim().split_once(':') else {
             break;
         };
-        match name.to_ascii_lowercase().as_str() {
-            "content-length" => length = value.trim().parse().unwrap(),
-            "origin" => origin = Some(value.trim().to_owned()),
-            _ => {}
-        }
+        headers.push((name.to_ascii_lowercase(), value.trim().to_owned()));
     }
-    let mut body = vec![0; length];
-    reader.read_exact(&mut body)?;
-    Ok(Request {
+    let mut request = Request {
         method,
         path,
-        origin,
-        body,
-    })
+        headers,
+        body: Vec::new(),
+    };
+    if let Some(length) = request.header("content-length") {
+        request.body = vec![0; length.parse().unwrap()];
+        reader.read_exact(&mut request.body)?;
+    }
+    Ok(request)
 }
 
-fn respond(mut stream: TcpStream, answer: &Answer) -> io::Result<()> {
+pub fn respond(mut stream: TcpStream, answer: &Answer) -> io::Result<()> {
     write!(
         stream,
         "HTTP/1.1 {} answer\r\ncontent-length: {}\r\n{}connection: close\r\n\r\n",

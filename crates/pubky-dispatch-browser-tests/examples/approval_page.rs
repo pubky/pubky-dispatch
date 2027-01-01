@@ -4,6 +4,9 @@
 //! reloads the page. The second load deletes the messages, with nothing but what was saved.
 //! `tests/approval.rs` serves the page and plays everything around it: the relay, the signer
 //! and the Dispatch.
+//!
+//! Loaded from `/steps`, the page takes single steps from the test instead, which shows what
+//! each failure of the relay does to it.
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() {}
@@ -26,7 +29,7 @@ mod page {
         ReceivedMessage, ResendNeeded, StoreFailure,
     };
     use pubky_dispatch_client::approval::{
-        ApprovalLink, Error, InboxRelay, Receipt, RelayBody, RelayRequest, RelayResponse,
+        ApprovalLink, Error, Inbox, InboxRelay, Receipt, RelayBody, RelayRequest, RelayResponse,
     };
     use pubky_dispatch_client::clock::Clock;
     use pubky_dispatch_client::store::{MemoryStore, StoreHandle};
@@ -37,6 +40,7 @@ mod page {
     use pubky_dispatch_core::records::{
         AppCert, AppRequest, AppRequestBody, ApprovalClaim, AuthRequest, app_record_path,
     };
+    use serde::de::DeserializeOwned;
     use serde::{Deserialize, Serialize};
     use tokio::sync::{mpsc, oneshot};
     use url::Url;
@@ -49,6 +53,9 @@ mod page {
 
     /// Where `localStorage` keeps the approval.
     const SAVED: &str = "approval";
+
+    /// Where `localStorage` keeps the receipt of the last message a [`Step`] read.
+    const RECEIPT: &str = "receipt";
 
     /// How long one read waits for the claim. The page reads again until it is there.
     const READ_WAIT: Duration = Duration::from_secs(10);
@@ -73,6 +80,26 @@ mod page {
         receipt: Receipt,
     }
 
+    /// What the test asks of the page on `/steps`. It hears how each step ended.
+    #[derive(Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum Step {
+        /// Read the message of an inbox once, and save its receipt.
+        Read {
+            relay: String,
+            secret: [u8; 32],
+            wait_ms: u64,
+        },
+        /// Delete the message of the saved receipt, and save how far that got.
+        Acknowledge { relay: String, secret: [u8; 32] },
+        /// Ask for an approval and accept it, as the first load does.
+        Approve,
+        /// Tell whether an acceptance is saved.
+        Accepted,
+        /// Reload the page. The next load takes the next step.
+        Reload,
+    }
+
     pub fn start() {
         // A panic ends the page's code. The message may quote data, so only its place is told.
         std::panic::set_hook(Box::new(|info| {
@@ -87,15 +114,71 @@ mod page {
     }
 
     async fn run() -> Result<(), Failure> {
-        let Some(saved) = storage()?.get_item(SAVED).map_err(|_| "storage failed")? else {
-            let asked = ask().await?;
-            save(&asked)?;
-            call("POST", "/link", Some(&asked.link)).await?;
-            return accept(asked).await;
-        };
-        // A parser's error may quote what it read.
-        let saved = serde_json::from_str(&saved).map_err(|_| "the saved approval doesn't read")?;
-        clean_up(saved).await
+        let path = window()?.location().pathname();
+        if path.is_ok_and(|path| path == "/steps") {
+            return take_steps().await;
+        }
+        match load(SAVED)? {
+            Some(saved) => clean_up(saved).await,
+            None => approve().await,
+        }
+    }
+
+    async fn take_steps() -> Result<(), Failure> {
+        loop {
+            let step = call("GET", "/step", None).await?;
+            let ended = match serde_json::from_str(&step).map_err(|_| "the step doesn't read")? {
+                Step::Read {
+                    relay,
+                    secret,
+                    wait_ms,
+                } => {
+                    let inbox = Inbox::new(Url::parse(&relay)?, secret)?;
+                    let wait = Duration::from_millis(wait_ms);
+                    match inbox.read(&FetchRelay, wait).await {
+                        Ok(Some(delivery)) => {
+                            save(RECEIPT, &delivery.receipt)?;
+                            "delivered".into()
+                        }
+                        Ok(None) => "pending".into(),
+                        Err(error) => describe(&error),
+                    }
+                }
+                Step::Acknowledge { relay, secret } => {
+                    let mut receipt: Receipt = load(RECEIPT)?.ok_or("no receipt is saved")?;
+                    let inbox = Inbox::new(Url::parse(&relay)?, secret)?;
+                    let done = inbox.acknowledge(&FetchRelay, &mut receipt).await;
+                    save(RECEIPT, &receipt)?;
+                    done.map_or_else(|error| describe(&error), |()| "deleted".into())
+                }
+                Step::Approve => match approve().await {
+                    Ok(()) => return Ok(()),
+                    Err(failure) => failure.to_string(),
+                },
+                Step::Accepted => {
+                    let saved: Option<Saved> = load(SAVED)?;
+                    saved.is_some_and(|s| s.accepted.is_some()).to_string()
+                }
+                Step::Reload => return reload(),
+            };
+            call("POST", "/ended", Some(&ended)).await?;
+        }
+    }
+
+    /// The error, and how long the page has to wait because of it.
+    fn describe(error: &Error) -> String {
+        match error.backoff() {
+            Some(backoff) => format!("{error:?}, wait {backoff:?}"),
+            None => format!("{error:?}"),
+        }
+    }
+
+    /// Ask for the approval, show the link and accept what comes.
+    async fn approve() -> Result<(), Failure> {
+        let asked = ask().await?;
+        save(SAVED, &asked)?;
+        call("POST", "/link", Some(&asked.link)).await?;
+        accept(asked).await
     }
 
     /// Make the app's keys and the link that asks for its approval.
@@ -154,14 +237,19 @@ mod page {
         };
         let protocol: Arc<dyn Protocol> = Arc::new(Notes);
         App::join(env, protocol, AppConfig::default(), join).await?;
-        save(&Saved {
+        let accepted = Saved {
             accepted: Some(Accepted {
                 issuer,
                 app_id: asked.keys.app_id(),
                 receipt: delivery.receipt,
             }),
             ..asked
-        })?;
+        };
+        save(SAVED, &accepted)?;
+        reload()
+    }
+
+    fn reload() -> Result<(), Failure> {
         let reload = window()?.location().reload();
         reload.map_err(|_| "the page doesn't reload".into())
     }
@@ -188,10 +276,17 @@ mod page {
         window()?.local_storage().ok().flatten().ok_or("no storage")
     }
 
-    fn save(approval: &Saved) -> Result<(), Failure> {
+    fn save(name: &str, value: &impl Serialize) -> Result<(), Failure> {
         storage()?
-            .set_item(SAVED, &serde_json::to_string(approval)?)
+            .set_item(name, &serde_json::to_string(value)?)
             .map_err(|_| "storage failed".into())
+    }
+
+    fn load<T: DeserializeOwned>(name: &str) -> Result<Option<T>, Failure> {
+        let saved = storage()?.get_item(name).map_err(|_| "storage failed")?;
+        // A parser's error may quote what it read.
+        let read = saved.map(|saved| serde_json::from_str(&saved)).transpose();
+        read.map_err(|_| "what was saved doesn't read".into())
     }
 
     /// Start a request to the test's own server.
