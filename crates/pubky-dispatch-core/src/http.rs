@@ -785,7 +785,7 @@ pub fn frozen_refuses(method: &str, path: &str) -> bool {
             | ("POST", ["connect"])
             | ("DELETE", ["connect", _])
             | ("POST", ["ops"])
-            | ("POST", ["apps", _, "leave" | "revoke"])
+            | ("POST", ["apps", _, "keys" | "leave" | "revoke"])
             | ("POST", ["recovery", "upload"])
             | ("PUT", ["push"])
             | ("PUT", ["handover"])

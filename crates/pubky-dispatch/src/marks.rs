@@ -186,6 +186,12 @@ impl AccountMark {
         self.seq != 0
     }
 
+    /// Whether it records anything acknowledged: a head, or a count above 0 (Dispatch wire
+    /// 7.3, Table 1, the rows without an account).
+    pub fn records_acknowledged(&self) -> bool {
+        self.records_head() || self.state_version != 0
+    }
+
     /// Whether it is a mark some writer stores: (0, 0) with the zero hash, count 0 and the
     /// zero tag; a head at a generation and a `seq` of at least 1 each; or a generation of
     /// at least 1 with `seq` 0 and the zero hash, before the first head.
@@ -2776,7 +2782,9 @@ mod tests {
         else {
             panic!("not moved");
         };
+        assert!(!AccountMark::zero(KEY, 100).records_acknowledged());
         assert!(!moved.records_head());
+        assert!(moved.records_acknowledged());
         assert_eq!(moved.time_floor_ms, 250);
         assert_eq!((moved.generation, moved.seq), (2, 0));
         // It reads back as a mark after a restart, and moves on to the count and to the
@@ -2803,7 +2811,7 @@ mod tests {
         };
         assert!(matches!(
             store.advance(ALICE, first, KEY, 100).await,
-            Ok(Advance::Moved(mark)) if mark.records_head()
+            Ok(Advance::Moved(mark)) if mark.records_head() && mark.records_acknowledged()
         ));
         // `seq` 0 with another hash than the zero hash, or generation 0, is no position.
         for bad in [

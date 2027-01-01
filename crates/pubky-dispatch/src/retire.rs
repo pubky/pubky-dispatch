@@ -8,7 +8,7 @@
 //!
 //! The step refuses, and records nothing, unless the generation is above 0 and the target
 //! is a failing account that its newest `identity.json` names (serving or frozen), or a
-//! lost identity: no account, with a mark that records a head. Every staged account and
+//! lost identity: no account, with a mark that records a head or a count. Every staged account and
 //! every healthy one is refused: a staged account's ways out stay the abort and the erasure
 //! (Dispatch wire 7.3, Table 2). The generation retired is the mark's, or the account's
 //! (Dispatch wire 7.6) where the mark is lost; the one given must be that one.
@@ -78,7 +78,7 @@ pub enum Refusal {
     ServiceRunning(String),
     /// The identity isn't one a mark can be kept for.
     InvalidIdentity,
-    /// No account and no mark that records a head, or only an erasure's leftover.
+    /// No account and no mark that records a head or a count, or only an erasure's leftover.
     NotHosted,
     /// The account was created at or before an erasure's record: the service erases it
     /// again.
@@ -112,7 +112,7 @@ impl fmt::Display for Refusal {
             Self::InvalidIdentity => f.write_str("not a Pubky ID a mark is kept for"),
             Self::NotHosted => f.write_str(
                 "the service doesn't host the identity: no account, and no mark that records a \
-                 head",
+                 head or a count",
             ),
             Self::ErasedAgain => f.write_str(
                 "the account was created at or before an erasure's record, and is erased again \
@@ -213,7 +213,7 @@ pub(crate) fn retirable(
                 .ok_or(Refusal::NotHosted)?
         }
         Verdict::Lost { .. } => match mark {
-            Some(mark) if mark.records_head() => judged
+            Some(mark) if mark.records_acknowledged() => judged
                 .judgement
                 .decision
                 .retirement_generation
