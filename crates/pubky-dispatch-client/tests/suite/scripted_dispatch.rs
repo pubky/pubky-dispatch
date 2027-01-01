@@ -252,7 +252,15 @@ async fn test_testing_app_writes_a_claim_attempt_and_done() {
             ObligationDeadline::At(deadline),
         )
         .await;
-    assert!(refused.is_err());
+    assert!(matches!(
+        refused,
+        Err(pubky_dispatch_client::app::AppError::Dispatch(
+            pubky_dispatch_client::ClientError::Dispatch {
+                code: pubky_dispatch_core::http::ErrorCode::Conflict,
+                ..
+            }
+        ))
+    ));
 }
 
 #[tokio::test]

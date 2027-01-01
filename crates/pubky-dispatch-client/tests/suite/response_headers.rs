@@ -1,14 +1,13 @@
 //! Protected response headers through the production HTTP transport.
 use pubky_dispatch_client::client::{SentRequest, check_response};
 use pubky_dispatch_client::transport::{
-    HttpConfig, HttpTransport, Request, TimeoutClass, Transport,
+    HttpConfig, HttpTransport, Request, TimeoutClass, Transport, TransportError,
 };
 use pubky_dispatch_core::http::{ResponseParts, sign_response};
 use std::io::{Read, Write};
 
 #[tokio::test]
 async fn test_http_response_unreadable_protected_headers_fail() {
-    let mut outcomes = Vec::new();
     for extra in [
         b"".as_slice(),
         b"Dispatch-Head: \x80\r\n",
@@ -53,16 +52,17 @@ async fn test_http_response_unreadable_protected_headers_fail() {
                 .unwrap();
         let result = transport.send(request).await;
         server.join().unwrap();
-        outcomes.push(match result {
-            Ok(response) => {
-                check_response(&key.verifying_key().to_bytes(), &[1; 32], &sent, &response).is_ok()
-            }
-            Err(_) => false,
-        });
+        if extra.is_empty() {
+            let response = result.expect("valid signed response");
+            check_response(&key.verifying_key().to_bytes(), &[1; 32], &sent, &response)
+                .expect("signed response verifies");
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                TransportError::UnreadableSignedHeader { status: 200 },
+                "{}",
+                String::from_utf8_lossy(extra)
+            );
+        }
     }
-    assert_eq!(
-        outcomes,
-        vec![true, false, false, false],
-        "signed answer, invalid head, duplicate unreadable time, duplicate unreadable signature"
-    );
 }

@@ -369,7 +369,12 @@ async fn test_protocol_api_unknown_identity_is_not_found_at_any_dispatch() {
     let protocol = Arc::new(NotesProtocol::default());
     let mut wallet = w.join(&w.alice, "wallet", &["notes"], &protocol).await;
     let stranger = TestIdentity::new(&Seeds::default(), "stranger").public();
-    assert!(wallet.identity_of(&stranger, false).await.is_err());
+    assert!(matches!(
+        wallet.identity_of(&stranger, false).await,
+        Err(AppError::Refused(
+            pubky_dispatch_client::app::Refusal::NotNow(_)
+        ))
+    ));
 }
 
 #[tokio::test]
