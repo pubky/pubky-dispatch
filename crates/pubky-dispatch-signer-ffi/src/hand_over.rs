@@ -346,7 +346,9 @@ impl StoreCall for Receiving {
 
     #[cfg(feature = "sqlite-store")]
     fn origin(&self) -> Option<&str> {
-        self.received.as_ref().map(|facts| facts.origin.as_str())
+        // `Receiving::receive` already validates `app.origin` synchronously before constructing
+        // the call, so `bind_signer_sqlite` need not validate it again.
+        None
     }
 
     #[cfg(feature = "sqlite-store")]
@@ -597,7 +599,7 @@ impl SignerEnvironment {
         hand_over_key_vault: Box<dyn HostVault>,
         app: ReceivingAppInfo,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        crate::sqlite_store::validate_store_dir(&store_dir)?;
+        crate::sqlite_store::prevalidate_sqlite(&store_dir, None)?;
         let call = Receiving::receive(app, app_keys_vault, hand_over_key_vault)?;
         bind_receiving_sqlite(
             self.signer_env_factory(),
@@ -620,7 +622,7 @@ impl SignerEnvironment {
         hand_over_key_vault: Box<dyn HostVault>,
         identity: Vec<u8>,
     ) -> Result<Arc<Signer>, TakeOverError> {
-        crate::sqlite_store::validate_store_dir(&store_dir)?;
+        crate::sqlite_store::prevalidate_sqlite(&store_dir, None)?;
         let call = Receiving::resume(identity, hand_over_key_vault)?;
         bind_receiving_sqlite(
             self.signer_env_factory(),

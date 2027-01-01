@@ -1,13 +1,16 @@
 //! Disposition of an ordinary existing enrollment before the recovery signs its version
 //! (Dispatch spec 12.8, Dispatch account binding 3).
 
+use pubky_dispatch_client::ClientError;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::records::{AccountObservation, Enrollment, EnrollmentAnswer};
 
-use super::{
-    AccountObservation, ClientError, Enrollment, EnrollmentAnswer, Flow, Held, KeyEnrollmentStep,
-    KeyRecoveryStop, RecordsFault, RecoveryEnrollment, Refusal, RequestClient, Result, Signer,
-    SignerError, Target, UserConfirmed, gate, stop,
-};
+use super::survey::{Held, stop};
+use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
+use crate::signer::clients::{RequestClient, Target};
+use crate::signer::revocation::UserConfirmed;
+use crate::signer::{Signer, gate};
+use crate::state::{Flow, KeyEnrollmentStep, RecoveryEnrollment};
 
 impl Signer {
     /// The original service for a locally pending ordinary recovery, before the install
