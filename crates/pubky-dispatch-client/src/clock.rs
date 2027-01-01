@@ -67,7 +67,8 @@ pub struct SystemClock;
 
 impl Clock for SystemClock {
     fn now_ms(&self) -> u64 {
-        // A clock set before 1970 reads as 0; one past `u64` milliseconds saturates.
+        // A clock set before 1970 reads as 0 on native targets; in a browser `web_time`
+        // itself panics on one. A clock past `u64` milliseconds saturates.
         web_time::SystemTime::now()
             .duration_since(web_time::UNIX_EPOCH)
             .map_or(0, |elapsed| {
