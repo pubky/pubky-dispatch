@@ -64,6 +64,7 @@ use pubky_dispatch_core::shared::{ApplicationRef, WriteVersion, date_write};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
+use super::at_once::PageAsked;
 use super::batch::OpBatch;
 use super::checked::CheckedWrites;
 use super::error::{Alarm, Refusal};
@@ -229,7 +230,12 @@ pub struct CollectionListed {
 }
 
 /// The most records one listing page asks for (Dispatch wire 7.4.9).
-const LIST_PAGE: u32 = 1000;
+pub(super) const LIST_PAGE: u32 = 1000;
+
+/// Of how many collections a listing asks for the next page at the same time
+/// ([`App::list_each`]): as many as a service takes of one app (Dispatch wire 7.4.9). Their
+/// answers are in memory together, each at most the service's `max_page_bytes` (wire 9.2).
+const COLLECTIONS_LISTED_AT_ONCE: usize = pubky_dispatch_core::http::LIST_READS_AT_ONCE;
 
 /// What taking one listed record writes, at most: its cached write (its operation, 512 KiB,
 /// and opened value, 256 KiB, in base64, with its proof: 1.2 MiB), its mark as stored
@@ -3243,6 +3249,7 @@ impl App {
                     &mut pages,
                     (&mut progress, &key),
                     Some(&budget),
+                    None,
                 )
                 .await?;
             Ok(match listed {
@@ -3267,6 +3274,9 @@ impl App {
     /// List `collection` from after the key `after`, at most `pages` pages, each counted
     /// off as it is asked for. With `progress`, each page's commit records how far the
     /// listing got under its store key, so the listing goes on from there at the next call.
+    /// `asked` is its first page, where that was asked for beside those of other collections
+    /// and counted then ([`App::list_each`]).
+    #[allow(clippy::too_many_arguments)]
     async fn list_from(
         &mut self,
         collection: &Collection,
@@ -3275,27 +3285,38 @@ impl App {
         pages: &mut u32,
         (progress, progress_key): (&mut ListProgress, &str),
         budget: Option<&super::CallBudget>,
+        mut asked: Option<PageAsked>,
     ) -> Result<Listed, AppError> {
         let id = collection.id(&self.state.meta.identity, &self.state.naming);
         let upload = self.listing_upload(&collection.name).await?;
         let scope = listing_scope(&id, collection, members)?;
         let mut listed = 0u64;
         loop {
-            // Past a read's time budget, once it asked for one page, it pauses as on its
-            // page budget.
-            let spent =
-                budget.is_some_and(|budget| *pages < LISTING_PAGES_PER_READ && self.spent(budget));
-            if *pages == 0 || spent {
-                return Ok(Listed::Paused {
-                    records: listed,
-                    record_unread: false,
-                });
-            }
-            *pages -= 1;
-            let result = self
-                .client
-                .records(&id, after.as_ref(), Some(LIST_PAGE))
-                .await;
+            let result = match asked.take() {
+                Some(asked) if !asked.was_one_too_many() => {
+                    self.next_answer_of(&asked.client).await?;
+                    asked.answer
+                }
+                // The service didn't take it beside the others: it is asked for alone, and was
+                // counted then.
+                Some(_) => {
+                    self.client
+                        .records(&id, after.as_ref(), Some(LIST_PAGE))
+                        .await
+                }
+                None => {
+                    if !self.may_ask_listing_page(*pages, budget) {
+                        return Ok(Listed::Paused {
+                            records: listed,
+                            record_unread: false,
+                        });
+                    }
+                    *pages -= 1;
+                    self.client
+                        .records(&id, after.as_ref(), Some(LIST_PAGE))
+                        .await
+                }
+            };
             let page = self.take(result).await?;
             self.peer_requests.forget_rest();
             // A page is current at its `seq`, in the generation of the head it came with,
@@ -3436,6 +3457,84 @@ impl App {
                 None => return Ok(Listed::Done(listed)),
             }
         }
+    }
+
+    /// Whether a listing with `pages` left may ask for one more. Past a read's time budget,
+    /// once it asked for one page, it pauses as on its page budget.
+    fn may_ask_listing_page(&self, pages: u32, budget: Option<&super::CallBudget>) -> bool {
+        let spent =
+            budget.is_some_and(|budget| pages < LISTING_PAGES_PER_READ && self.spent(budget));
+        pages > 0 && !spent
+    }
+
+    /// List each of `collections` that `progress` doesn't have as listed to its end, in their
+    /// order, each from where it got. Returns the pause of one that couldn't end, `None` once
+    /// all of them have.
+    ///
+    /// The next pages of up to [`COLLECTIONS_LISTED_AT_ONCE`] of them are asked for at the same
+    /// time, since none needs another's answer, and each is counted off `pages`. Each is taken
+    /// when its collection's turn comes, through every check of a page asked for alone, on the
+    /// state the pages before it left. Where one pauses or fails, those asked for after it
+    /// aren't taken: `progress` doesn't have them, so the next listing asks for them again.
+    ///
+    /// A page the service refused as one too many beside the others is asked for again alone
+    /// (Dispatch wire 7.4.9). And pages asked for together share the connection, where each has
+    /// one timeout for its whole answer: over a slow one large pages could all reach it at every
+    /// try, where one alone wouldn't. So once either happened the app lists one collection at a
+    /// time while it runs.
+    async fn list_each(
+        &mut self,
+        collections: &[Collection],
+        pages: &mut u32,
+        progress: &mut ListProgress,
+        budget: Option<&super::CallBudget>,
+    ) -> Result<Option<Listed>, AppError> {
+        let mut left = Vec::new();
+        let mut scopes = BTreeSet::new();
+        for collection in collections {
+            let id = collection.id(&self.state.meta.identity, &self.state.naming);
+            let scope = listing_scope(&id, collection, Some(collections))?;
+            // Members of one collection share a listing, which is made once.
+            if !progress.done.contains(&b64(&scope)) && scopes.insert(scope) {
+                left.push((collection, (id, progress.after(&scope)?)));
+            }
+        }
+        let mut left = left.as_slice();
+        while !left.is_empty() {
+            let room = usize::try_from(*pages).unwrap_or(usize::MAX);
+            let at_once = match self.lists_one_by_one {
+                true => 1,
+                false => COLLECTIONS_LISTED_AT_ONCE,
+            };
+            let count = left.len().min(at_once).min(room);
+            // One alone is asked for in its turn, and so is the pause where none may be.
+            let (now, later) = left.split_at(count.max(1));
+            let mut asked = Vec::new();
+            if count > 1 && self.may_ask_listing_page(*pages, budget) {
+                let targets: Vec<_> = now.iter().map(|(_, target)| *target).collect();
+                *pages = pages.saturating_sub(u32::try_from(count).unwrap_or(u32::MAX));
+                asked = self.ask_pages_at_once(&targets).await?;
+            }
+            let mut asked = asked.into_iter();
+            for (collection, (_, after)) in now {
+                let listed = self
+                    .list_from(
+                        collection,
+                        Some(collections),
+                        *after,
+                        pages,
+                        (&mut *progress, LIST_AT),
+                        budget,
+                        asked.next(),
+                    )
+                    .await?;
+                if matches!(listed, Listed::Paused { .. }) {
+                    return Ok(Some(listed));
+                }
+            }
+            left = later;
+        }
+        Ok(None)
     }
 
     /// How far the listing of the collections got (`list_at`), or a new one, which notes
@@ -3579,26 +3678,11 @@ impl App {
         let before = *pages;
         for name in &listing {
             let collections = self.readable_collections(name);
-            for collection in &collections {
-                let id = collection.id(&self.state.meta.identity, &self.state.naming);
-                let scope = listing_scope(&id, collection, Some(&collections))?;
-                if progress.done.contains(&b64(&scope)) {
-                    continue;
-                }
-                let after = progress.after(&scope)?;
-                if let Listed::Paused { record_unread, .. } = self
-                    .list_from(
-                        collection,
-                        Some(&collections),
-                        after,
-                        pages,
-                        (&mut progress, LIST_AT),
-                        budget,
-                    )
-                    .await?
-                {
-                    return Ok(Listing::Unfinished { record_unread });
-                }
+            if let Some(Listed::Paused { record_unread, .. }) = self
+                .list_each(&collections, pages, &mut progress, budget)
+                .await?
+            {
+                return Ok(Listing::Unfinished { record_unread });
             }
         }
         // A grant can acquire its first readable collection while the app is
@@ -3778,26 +3862,12 @@ impl App {
         let has_collections = !registered.is_empty();
         let collections = self.to_list(registered);
         let before = *pages;
-        for collection in &collections {
-            let id = collection.id(&self.state.meta.identity, &self.state.naming);
-            let scope = listing_scope(&id, collection, Some(&collections))?;
-            if progress.done.contains(&b64(&scope)) {
-                continue;
-            }
-            let after = progress.after(&scope)?;
-            if let Listed::Paused { .. } = self
-                .list_from(
-                    collection,
-                    Some(&collections),
-                    after,
-                    pages,
-                    (&mut progress, LIST_AT),
-                    budget,
-                )
-                .await?
-            {
-                return Ok(false);
-            }
+        if self
+            .list_each(&collections, pages, &mut progress, budget)
+            .await?
+            .is_some()
+        {
+            return Ok(false);
         }
         if has_collections && *pages == before {
             let due = self.reader().get::<ListDue>(LIST_DUE).await?;
