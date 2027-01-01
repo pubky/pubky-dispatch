@@ -1987,6 +1987,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "pubky-dispatch-browser-tests"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "pubky-dispatch-client",
+ "pubky-dispatch-core",
+ "pubky-dispatch-signer",
+ "reqwest 0.13.5",
+ "rustls",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "pubky-dispatch-client"
 version = "0.1.0"
 dependencies = [

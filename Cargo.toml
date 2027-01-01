@@ -8,9 +8,11 @@ members = [
     "crates/pubky-dispatch-harness",
     "crates/pubky-dispatch-signer-ffi",
     "crates/pubky-dispatch-store-sqlite",
+    "crates/pubky-dispatch-browser-tests",
 ]
-# The harness is for tests only, and turns on the other crates' test-only features: a
-# plain build or test at the root leaves it out. `--workspace` takes it in.
+# The harness and the browser tests are for tests only, and turn on the other crates'
+# test-only features: a plain build or test at the root leaves them out. `--workspace` takes
+# them in.
 default-members = [
     "crates/pubky-dispatch-core",
     "crates/pubky-dispatch-client",
