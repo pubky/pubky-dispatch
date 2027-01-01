@@ -169,7 +169,7 @@ pub struct FirstSend {
     local_ms: u64,
     service_ms: u64,
     before_ms: u64,
-    observed: std::time::Instant,
+    observed: web_time::Instant,
     confirmed: std::sync::atomic::AtomicBool,
 }
 
@@ -188,7 +188,7 @@ impl FirstSend {
         offset_ms: i64,
         before_ms: u64,
     ) -> Self {
-        let observed = std::time::Instant::now();
+        let observed = web_time::Instant::now();
         let local_ms = clock.now_ms();
         Self {
             local_ms,

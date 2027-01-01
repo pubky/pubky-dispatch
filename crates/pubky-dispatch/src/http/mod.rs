@@ -5,8 +5,11 @@
 //! (Dispatch wire 7.1), finds the request's network source (Dispatch wire 7.2), and hands the
 //! request to a [`Handler`], which runs the processing order of Dispatch wire 7.3 and signs
 //! every answer. The method, path and query reach the handler exactly as sent, since the
-//! request signature covers them.
+//! request signature covers them. A browser's preflight never reaches the handler: the
+//! transport answers it itself, unsigned, and lets web pages read every other answer
+//! (Dispatch wire 7.1).
 
+mod cors;
 pub mod error;
 pub mod route;
 pub mod source;
@@ -203,7 +206,8 @@ pub struct DispatchResponse {
     /// The HTTP status.
     pub status: u16,
     /// Headers, such as `Dispatch-Service-Signature`, `Dispatch-Server-Time` and `Dispatch-Head`.
-    /// `Content-Type: application/json` is added when absent.
+    /// `Content-Type: application/json` is added when absent, and the transport sets the
+    /// headers that let web pages read the answer (Dispatch wire 7.1).
     pub headers: Vec<(HeaderName, HeaderValue)>,
     /// The body.
     pub body: Vec<u8>,
@@ -245,7 +249,8 @@ pub enum Refusal {
 pub type HandlerFuture<'a> = Pin<Box<dyn Future<Output = DispatchResponse> + Send + 'a>>;
 
 /// The service behind the transport: it runs a request's processing order and signs every
-/// answer.
+/// answer. It never sees a browser's preflight, which the transport answers unsigned (Dispatch
+/// wire 7.1).
 pub trait Handler: Send + Sync + 'static {
     /// Answer a routed request.
     fn handle(&self, request: DispatchRequest) -> HandlerFuture<'_>;
@@ -324,12 +329,31 @@ async fn read_body_bounded(
         .map_err(|_| BodyReadError::Timeout)?
 }
 
+/// Answer a request. A preflight is answered before routing, the body and the handler
+/// (Dispatch wire 7.3); web pages may read every other answer (Dispatch wire 7.1).
 async fn dispatch(
     State(shared): State<Shared>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     request: axum::extract::Request,
 ) -> Response {
     let started = Instant::now();
+    if cors::is_preflight(&request) {
+        let response = cors::preflight_answer();
+        record_http_metrics("preflight", response.status(), started, "preflight");
+        return response;
+    }
+    let mut response = route_and_answer(shared, peer, request, started).await;
+    cors::expose(&mut response);
+    response
+}
+
+/// Route a request, read its body and answer it through the handler.
+async fn route_and_answer(
+    shared: Shared,
+    peer: SocketAddr,
+    request: axum::extract::Request,
+    started: Instant,
+) -> Response {
     let (parts, body) = request.into_parts();
     let method = parts.method.as_str().to_string();
     let path_and_query = parts.uri.path_and_query().map_or_else(
@@ -496,7 +520,11 @@ mod tests {
         net::{IpAddr, Ipv4Addr},
         time::Duration,
     };
-    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
     use tower::ServiceExt;
 
     /// A handled request: its call, path and query, body length and source.
@@ -965,5 +993,271 @@ mod tests {
         );
         let _ = stop_tx.send(());
         let _ = timeout(Duration::from_secs(5), server).await;
+    }
+
+    /// The value of `Access-Control-Expose-Headers`.
+    const EXPOSED: &str =
+        "dispatch-service-signature, dispatch-server-time, dispatch-head, retry-after";
+
+    /// A browser's preflight of a `POST` to `path`.
+    fn preflight(path: &str) -> axum::http::request::Builder {
+        Request::options(path)
+            .header(header::ORIGIN, "https://page.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+    }
+
+    /// `headers`' CORS headers, as names and values, in the order of their names.
+    fn cors_headers(headers: &HeaderMap) -> Vec<(&str, &str)> {
+        let mut found: Vec<_> = headers
+            .iter()
+            .filter(|(name, _)| name.as_str().starts_with("access-control-"))
+            .map(|(name, value)| (name.as_str(), value.to_str().expect("text")))
+            .collect();
+        found.sort_unstable();
+        found
+    }
+
+    /// Exactly the two CORS headers of an answer that isn't a preflight's, one value each.
+    fn assert_exposed(headers: &HeaderMap, name: &str) {
+        assert_eq!(
+            cors_headers(headers),
+            [
+                ("access-control-allow-origin", "*"),
+                ("access-control-expose-headers", EXPOSED),
+            ],
+            "{name}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_http_preflight_is_answered_without_the_handler() {
+        let metrics = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let _metrics = metrics::set_default_local_recorder(&metrics);
+        let recorder = Arc::new(Recorder::default());
+        let paths = route::CALLS
+            .iter()
+            .map(|(_, template)| template.replace(['{', '}'], ""))
+            .chain(["/v1/abc/nowhere".to_string()]);
+        for path in paths {
+            let (status, headers, body) = send(
+                app(recorder.clone(), ProxyConfig::default(), [127, 0, 0, 1]),
+                preflight(&path).body(Body::empty()).expect("request"),
+            )
+            .await;
+            assert_eq!(status, StatusCode::NO_CONTENT, "{path}");
+            assert!(body.is_empty(), "{path}");
+            assert_eq!(
+                cors_headers(&headers),
+                [
+                    (
+                        "access-control-allow-headers",
+                        "dispatch-identity, dispatch-app, dispatch-cert, dispatch-invite-code, \
+                         dispatch-transfer, dispatch-timestamp, dispatch-signature, \
+                         dispatch-created, content-type"
+                    ),
+                    ("access-control-allow-methods", "GET, POST, PUT, DELETE"),
+                    ("access-control-allow-origin", "*"),
+                    ("access-control-max-age", "7200"),
+                ],
+                "{path}"
+            );
+            // No other header, of the Dispatch's or not; the router itself adds the length.
+            assert_eq!(headers.len(), 5, "{path}: {headers:?}");
+            assert_eq!(headers[header::CONTENT_LENGTH], "0", "{path}");
+        }
+        assert!(recorder.handled.lock().is_empty());
+        assert!(recorder.refused.lock().is_empty());
+        let text = metrics.handle().render();
+        let counted = format!(
+            "pubky_dispatch_http_requests_total{{call=\"preflight\",status=\"204\"}} {}",
+            route::CALLS.len() + 1
+        );
+        assert!(text.contains(&counted), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_http_preflight_answer_has_no_length_on_the_wire() {
+        // A 204 carries neither header (RFC 9110 8.6, RFC 9112 6.1).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let router = router(Arc::new(Recorder::default()), ProxyConfig::default());
+        let server = tokio::spawn(serve(listener, router, async {
+            let _ = stop_rx.await;
+        }));
+        let mut client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        client
+            .write_all(
+                b"OPTIONS /v1/abc/ops HTTP/1.1\r\nHost: dispatch\r\nOrigin: https://page.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("send");
+        let mut answer = String::new();
+        timeout(Duration::from_secs(5), client.read_to_string(&mut answer))
+            .await
+            .expect("answer deadline")
+            .expect("read");
+        let answer = answer.to_ascii_lowercase();
+        assert!(answer.starts_with("http/1.1 204 "), "{answer}");
+        assert!(
+            answer.contains("\r\naccess-control-allow-origin: *\r\n"),
+            "{answer}"
+        );
+        assert!(!answer.contains("\r\ncontent-length:"), "{answer}");
+        assert!(!answer.contains("\r\ntransfer-encoding:"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\n"), "a body: {answer}");
+        let _ = stop_tx.send(());
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server deadline")
+            .expect("server task")
+            .expect("server");
+    }
+
+    #[test]
+    fn test_http_preflight_allows_every_signed_header_and_method() {
+        let response = cors::preflight_answer();
+        let list = |name: HeaderName| -> Vec<&str> {
+            let value = response.headers()[name].to_str().expect("text");
+            value.split(", ").collect()
+        };
+        let allowed = list(header::ACCESS_CONTROL_ALLOW_HEADERS);
+        for name in pubky_dispatch_core::http::RECEIVED_HEADERS {
+            assert!(allowed.contains(&name), "{name}");
+        }
+        let methods = list(header::ACCESS_CONTROL_ALLOW_METHODS);
+        for (method, path) in route::CALLS {
+            assert!(methods.contains(method), "{method} {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_other_options_requests_are_unknown_routes() {
+        let origin = (header::ORIGIN, "https://page.example");
+        let asks = (header::ACCESS_CONTROL_REQUEST_METHOD, "POST");
+        for (method, sent) in [
+            ("OPTIONS", vec![]),
+            ("OPTIONS", vec![origin.clone()]),
+            ("OPTIONS", vec![asks.clone()]),
+            ("options", vec![origin, asks]),
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let mut request = Request::builder().method(method).uri("/v1/abc/ops");
+            for (name, value) in &sent {
+                request = request.header(name, *value);
+            }
+            let (status, headers, _) = send(
+                app(recorder.clone(), ProxyConfig::default(), [127, 0, 0, 1]),
+                request.body(Body::empty()).expect("request"),
+            )
+            .await;
+            let name = format!("{method} {sent:?}");
+            assert_eq!(status, StatusCode::NOT_FOUND, "{name}");
+            assert_exposed(&headers, &name);
+            assert_eq!(*recorder.refused.lock(), ["not_found"], "{name}");
+            assert!(recorder.handled.lock().is_empty(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_preflight_reads_no_body() {
+        // Neither a body that never arrives nor a declared length over every cap matters.
+        let stalled = futures_util::stream::pending::<Result<Bytes, std::io::Error>>();
+        let request = preflight("/v1/abc/ops")
+            .header(header::CONTENT_LENGTH, u64::MAX)
+            .body(Body::from_stream(stalled))
+            .expect("request");
+        let recorder = Arc::new(Recorder::default());
+        let (status, _, _) = timeout(
+            Duration::from_secs(5),
+            send(
+                app(recorder.clone(), ProxyConfig::default(), [127, 0, 0, 1]),
+                request,
+            ),
+        )
+        .await
+        .expect("answered without the body");
+        assert_eq!(status, StatusCode::NO_CONTENT);
+        assert!(recorder.refused.lock().is_empty());
+    }
+
+    #[test]
+    fn test_http_exposing_an_answer_keeps_its_other_headers() {
+        // A CORS header the handler set itself is replaced, never repeated.
+        let mut response = to_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            DispatchResponse {
+                status: 429,
+                headers: vec![
+                    (
+                        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                        HeaderValue::from_static("https://other.example"),
+                    ),
+                    (header::RETRY_AFTER, HeaderValue::from_static("7")),
+                ],
+                body: Vec::new(),
+            },
+        );
+        cors::expose(&mut response);
+        assert_exposed(response.headers(), "429");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "7");
+    }
+
+    #[tokio::test]
+    async fn test_http_web_pages_can_read_refusals() {
+        let streamed = futures_util::stream::iter([Ok::<_, std::io::Error>(vec![0u8; 65_537])]);
+        for (name, expected, request) in [
+            (
+                "unknown route",
+                StatusCode::NOT_FOUND,
+                Request::get("/v1/abc/nowhere").body(Body::empty()),
+            ),
+            (
+                "declared length",
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Request::post("/v1/abc/inbox")
+                    .header(header::CONTENT_LENGTH, "65537")
+                    .body(Body::empty()),
+            ),
+            (
+                "streamed body",
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Request::post("/v1/abc/inbox").body(Body::from_stream(streamed)),
+            ),
+        ] {
+            let recorder = Arc::new(Recorder::default());
+            let (status, headers, _) = send(
+                app(recorder, ProxyConfig::default(), [127, 0, 0, 1]),
+                request.expect("request"),
+            )
+            .await;
+            assert_eq!(status, expected, "{name}");
+            assert_exposed(&headers, name);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_http_answer_does_not_depend_on_the_origin() {
+        let mut answers = Vec::new();
+        for origin in [None, Some("https://page.example"), Some("null")] {
+            let mut request = Request::get("/v1/abc/identity");
+            if let Some(origin) = origin {
+                request = request.header(header::ORIGIN, origin);
+            }
+            let recorder = Arc::new(Recorder::default());
+            let answer = send(
+                app(recorder, ProxyConfig::default(), [127, 0, 0, 1]),
+                request.body(Body::empty()).expect("request"),
+            )
+            .await;
+            // No credentials, and nothing a cache would have to keep apart.
+            assert_exposed(&answer.1, "the two headers only");
+            assert!(!answer.1.contains_key(header::VARY));
+            answers.push(answer);
+        }
+        assert_eq!(answers[0], answers[1]);
+        assert_eq!(answers[0], answers[2]);
     }
 }

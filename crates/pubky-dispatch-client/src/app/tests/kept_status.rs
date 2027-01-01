@@ -18,6 +18,7 @@ use crate::app::{
 };
 use crate::store::{Fault as StoreFault, FaultStore};
 use crate::testing::Fault;
+use crate::transport::{BoxFuture, Request, Response, Transport, TransportError};
 
 /// A third service's origin.
 const THIRD: &str = "https://third.example";
@@ -1219,4 +1220,51 @@ async fn test_first_send_lost_answer_needs_every_original_operation_proof() {
             .iter()
             .any(|r| r.starts_with("POST ") && r.ends_with("/ops"))
     );
+}
+
+/// A transport that can't check a deadline at its handoff: it keeps the default `send_before`.
+struct WithoutFirstSend(Arc<dyn Transport>);
+
+impl Transport for WithoutFirstSend {
+    fn sleep(&self, ms: u64) -> BoxFuture<'static, ()> {
+        self.0.sleep(ms)
+    }
+
+    fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+        self.0.send(request)
+    }
+}
+
+#[tokio::test]
+async fn test_first_send_over_a_transport_without_it_sends_nothing() {
+    let w = World::new();
+    let router = Router::of(&w);
+    let app_id = join_app(&w, &router).await.app_id();
+    let transport = Arc::new(WithoutFirstSend(router.transport()));
+    let mut app = App::load(
+        w.signer.env_with(w.store.clone(), transport),
+        w.protocol.clone(),
+        World::config(),
+        app_id,
+    )
+    .await
+    .unwrap();
+    let before = w.clock.now_ms() + 600_000;
+    let n = router.log().len();
+    let error = app
+        .submit_batch(kept_peer_batch(carol()).first_send_before(before))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            error.unkept(),
+            AppError::Transport(TransportError::FirstSendUnavailable)
+        ),
+        "{error:?}"
+    );
+    assert!(!router.log()[n..].iter().any(|r| r.ends_with("/ops")));
+    assert!(matches!(
+        app.kept_batch(error.kept_batch().unwrap()).await.unwrap(),
+        Some(KeptBatchStatus::Kept { .. })
+    ));
 }
