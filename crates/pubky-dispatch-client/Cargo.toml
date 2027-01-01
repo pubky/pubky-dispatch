@@ -54,6 +54,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
+# The clocks of `std::time`, which panic on wasm32: there it reads the browser's, and on
+# every other target it is `std::time` itself.
+web-time.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 crypto_secretbox = { version = "0.1.1", optional = true }
