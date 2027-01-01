@@ -598,7 +598,9 @@ async fn test_response_binding_real_transport_web_page_reads_a_signed_answer() {
     replay_chain_through_revoke(&replay).await;
     let (address, stop, server) = serve(&replay).await;
     let honest = honest_apps();
-    let options = support::request("OPTIONS", &honest.path_and_query, &[], Vec::new());
+    // No route takes `OPTIONS`, so the request is made with a method one takes.
+    let mut options = support::request("GET", &honest.path_and_query, &[], Vec::new());
+    options.method = "OPTIONS".into();
     for (request, status, key) in [
         (&honest, 200, alice_service_key()),
         (&options, 404, service_public(&replay)),
@@ -631,6 +633,23 @@ async fn test_response_binding_real_transport_web_page_reads_a_signed_answer() {
             "{status}"
         );
     }
+    // With both headers of a preflight it is one, and its answer is unsigned.
+    let asks = sent_headers(
+        &options,
+        &[
+            ("origin", b"https://page.example"),
+            ("access-control-request-method", b"GET"),
+        ],
+    );
+    let (status, headers, body) = raw_call(address, &options, &asks).await;
+    assert_eq!(status, 204);
+    assert!(body.is_empty());
+    assert!(headers.contains(&("access-control-allow-origin".into(), b"*".to_vec())));
+    assert!(
+        !headers
+            .iter()
+            .any(|(name, _)| name.starts_with("dispatch-"))
+    );
     let _ = stop.send(());
     server.await.expect("server").expect("served");
     replay.db.drop_database().await.expect("drop");

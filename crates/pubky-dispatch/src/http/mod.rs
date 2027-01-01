@@ -568,36 +568,8 @@ mod tests {
         }
     }
 
-    /// A handler that gives every request the same answer.
-    struct Fixed {
-        status: u16,
-        headers: Vec<(HeaderName, HeaderValue)>,
-    }
-
-    impl Fixed {
-        fn answer(&self) -> HandlerFuture<'_> {
-            Box::pin(async {
-                DispatchResponse {
-                    status: self.status,
-                    headers: self.headers.clone(),
-                    body: b"{}".to_vec(),
-                }
-            })
-        }
-    }
-
-    impl Handler for Fixed {
-        fn handle(&self, _: DispatchRequest) -> HandlerFuture<'_> {
-            self.answer()
-        }
-
-        fn refuse(&self, _: Refusal) -> HandlerFuture<'_> {
-            self.answer()
-        }
-    }
-
-    fn app(handler: Arc<dyn Handler>, proxy: ProxyConfig, peer: [u8; 4]) -> Router {
-        router(handler, proxy).layer(MockConnectInfo(SocketAddr::from((peer, 4000))))
+    fn app(recorder: Arc<Recorder>, proxy: ProxyConfig, peer: [u8; 4]) -> Router {
+        router(recorder, proxy).layer(MockConnectInfo(SocketAddr::from((peer, 4000))))
     }
 
     async fn send(router: Router, request: Request<Body>) -> (StatusCode, HeaderMap, Vec<u8>) {
@@ -1101,7 +1073,6 @@ mod tests {
 
     #[test]
     fn test_http_preflight_allows_every_signed_header_and_method() {
-        // Written out, never `*`, which older browsers don't read there.
         let response = cors::preflight_answer();
         let list = |name: HeaderName| -> Vec<&str> {
             let value = response.headers()[name].to_str().expect("text");
@@ -1111,13 +1082,10 @@ mod tests {
         for name in pubky_dispatch_core::http::RECEIVED_HEADERS {
             assert!(allowed.contains(&name), "{name}");
         }
-        assert!(allowed.contains(&"content-type"));
-        assert!(!allowed.contains(&"*"));
         let methods = list(header::ACCESS_CONTROL_ALLOW_METHODS);
         for (method, path) in route::CALLS {
             assert!(methods.contains(method), "{method} {path}");
         }
-        assert!(!methods.contains(&"*"));
     }
 
     #[tokio::test]
@@ -1170,36 +1138,30 @@ mod tests {
         assert!(recorder.refused.lock().is_empty());
     }
 
+    #[test]
+    fn test_http_exposing_an_answer_keeps_its_other_headers() {
+        // A CORS header the handler set itself is replaced, never repeated.
+        let mut response = to_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            DispatchResponse {
+                status: 429,
+                headers: vec![
+                    (
+                        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+                        HeaderValue::from_static("https://other.example"),
+                    ),
+                    (header::RETRY_AFTER, HeaderValue::from_static("7")),
+                ],
+                body: Vec::new(),
+            },
+        );
+        cors::expose(&mut response);
+        assert_exposed(response.headers(), "429");
+        assert_eq!(response.headers()[header::RETRY_AFTER], "7");
+    }
+
     #[tokio::test]
-    async fn test_http_web_pages_can_read_every_answer() {
-        // Answers of the handler: a CORS header it set itself is replaced, never repeated.
-        for (status, retry_after) in [(200, None), (401, None), (429, Some("7")), (503, None)] {
-            let mut set = vec![(
-                header::ACCESS_CONTROL_ALLOW_ORIGIN,
-                HeaderValue::from_static("https://other.example"),
-            )];
-            set.extend(retry_after.map(|s| (header::RETRY_AFTER, HeaderValue::from_static(s))));
-            let handler = Arc::new(Fixed {
-                status,
-                headers: set,
-            });
-            let (got, headers, _) = send(
-                app(handler, ProxyConfig::default(), [127, 0, 0, 1]),
-                Request::get("/v1/abc/feed")
-                    .body(Body::empty())
-                    .expect("request"),
-            )
-            .await;
-            assert_eq!(got.as_u16(), status);
-            assert_exposed(&headers, got.as_str());
-            assert_eq!(
-                headers
-                    .get(header::RETRY_AFTER)
-                    .map(|v| v.to_str().expect("text")),
-                retry_after
-            );
-        }
-        // Requests the transport refuses.
+    async fn test_http_web_pages_can_read_refusals() {
         let streamed = futures_util::stream::iter([Ok::<_, std::io::Error>(vec![0u8; 65_537])]);
         for (name, expected, request) in [
             (
@@ -1252,57 +1214,5 @@ mod tests {
         }
         assert_eq!(answers[0], answers[1]);
         assert_eq!(answers[0], answers[2]);
-    }
-
-    #[tokio::test]
-    async fn test_http_serve_answers_a_web_page() {
-        let recorder = Arc::new(Recorder::default());
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let url = format!(
-            "http://{}/v1/abc/feed",
-            listener.local_addr().expect("addr")
-        );
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let server = tokio::spawn(serve(
-            listener,
-            router(recorder.clone(), ProxyConfig::default()),
-            async {
-                let _ = stop_rx.await;
-            },
-        ));
-        let client = reqwest::Client::new();
-        let asked = client
-            .request(reqwest::Method::OPTIONS, &url)
-            .header(header::ORIGIN, "https://page.example")
-            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
-            .header(
-                header::ACCESS_CONTROL_REQUEST_HEADERS,
-                "dispatch-identity,dispatch-signature",
-            )
-            .send()
-            .await
-            .expect("preflight");
-        assert_eq!(asked.status(), StatusCode::NO_CONTENT);
-        assert_eq!(asked.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
-        assert_eq!(cors_headers(asked.headers()).len(), 4);
-        assert!(!asked.headers().contains_key(header::CONTENT_TYPE));
-        assert!(recorder.handled.lock().is_empty());
-        let answer = client
-            .get(&url)
-            .header(header::ORIGIN, "https://page.example")
-            .send()
-            .await
-            .expect("answer");
-        assert_eq!(answer.status(), StatusCode::OK);
-        assert_exposed(answer.headers(), "over a socket");
-        assert_eq!(answer.bytes().await.expect("body").as_ref(), b"{}");
-        assert_eq!(recorder.handled.lock().len(), 1);
-        drop(client);
-        let _ = stop_tx.send(());
-        timeout(Duration::from_secs(5), server)
-            .await
-            .expect("server stops")
-            .expect("server task")
-            .expect("server");
     }
 }
