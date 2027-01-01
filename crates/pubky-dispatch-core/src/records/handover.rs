@@ -2039,10 +2039,13 @@ mod tests {
                 .open(&id, &target, &one_time)
                 .is_err()
         );
-        assert!(
-            SignerHandover::from_parts(vec![envs[0].clone(); 65], h.sig())
+        let err =
+            SignerHandover::from_parts(vec![envs[0].clone(); MAX_HANDOVER_ENVELOPES + 1], h.sig())
                 .verify(&id, &target)
-                .is_err()
+                .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(ref msg) if msg.contains("1 to 128 envelopes")),
+            "{err}"
         );
         // Parts that don't parse once joined, under a valid signature.
         let half =

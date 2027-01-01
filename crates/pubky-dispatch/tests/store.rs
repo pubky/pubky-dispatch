@@ -14,7 +14,7 @@ use pubky_dispatch::{
     store::{
         AccountTxn, DatabaseConfig, ErasedKey, HeldIdentity, NewAccount, RECOVERY_KEEPS, Recovery,
         Store, StoreError, recovery_clears,
-        testing::{TestDatabase, test_database},
+        testing::{TestDatabase, test_database, test_database_with},
     },
 };
 use sqlx::{Connection, Executor, PgConnection};
@@ -698,13 +698,12 @@ async fn test_store_other_accounts_proceed_while_one_is_locked() {
 
 #[tokio::test]
 async fn test_store_lock_timeout_is_reported() {
-    let Some(db) = TestDatabase::create(&DatabaseConfig {
+    let Some(db) = test_database_with(&DatabaseConfig {
         lock_timeout_ms: 100,
         ..DatabaseConfig::default()
     })
     .await
-    .ok() else {
-        eprintln!("skipped: no test database");
+    else {
         return;
     };
     let fx = Fixture { db };

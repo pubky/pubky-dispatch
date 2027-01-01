@@ -333,16 +333,18 @@ pub enum TestDatabaseError {
     Store(#[from] StoreError),
 }
 
+fn test_database_url() -> Result<String, TestDatabaseError> {
+    match std::env::var(TEST_DATABASE_URL_ENV) {
+        Ok(url) if !url.is_empty() => Ok(url),
+        _ if std::env::var_os(REQUIRE_DB_ENV).is_some() => Err(TestDatabaseError::Required),
+        _ => Err(TestDatabaseError::Skipped),
+    }
+}
+
 impl TestDatabase {
     /// Create a database with `config`'s pool settings, and migrate it.
     pub async fn create(config: &DatabaseConfig) -> Result<Self, TestDatabaseError> {
-        let url = match std::env::var(TEST_DATABASE_URL_ENV) {
-            Ok(url) if !url.is_empty() => url,
-            _ if std::env::var_os(REQUIRE_DB_ENV).is_some() => {
-                return Err(TestDatabaseError::Required);
-            }
-            _ => return Err(TestDatabaseError::Skipped),
-        };
+        let url = test_database_url()?;
         let admin = PgConnectOptions::from_str(&url).map_err(StoreError::Database)?;
         if !SWEPT.swap(true, std::sync::atomic::Ordering::SeqCst) {
             sweep_stale(&admin).await;
@@ -776,8 +778,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_testing_creation_waits_for_a_free_slot() {
-        if std::env::var(TEST_DATABASE_URL_ENV).map_or(true, |url| url.is_empty()) {
-            return;
+        match test_database_url() {
+            Ok(_) => {}
+            Err(TestDatabaseError::Skipped) => return,
+            Err(error) => panic!("test database: {error}"),
         }
         // Every slot taken: a creation waits, and goes on once one is free. The test's own
         // work never holds a slot, or it couldn't make its database at all.
@@ -793,9 +797,8 @@ mod tests {
             "a creation ran with every slot taken"
         );
         drop(held);
-        if let Some(db) = creating.await {
-            let _ = db.drop_database().await;
-        }
+        let db = creating.await.expect("database created once slot freed");
+        let _ = db.drop_database().await;
     }
 
     async fn exists(conn: &mut PgConnection, name: &str) -> bool {

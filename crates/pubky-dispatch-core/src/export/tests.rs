@@ -1841,14 +1841,70 @@ fn test_activation_revoke_in_chain_marks_the_app() {
     let f = fixture();
     let import = f.run().unwrap();
     assert!(!import.apps[0].revoked);
-    let mut part = f.parts[f.index("app")].clone();
-    if let Part::App(a) = &mut part {
-        a.revoked_at_ms = Some(START);
+
+    let mut tip = ChainTip {
+        generation: 1,
+        seq: 6,
+        chain_hash: f.stubs[4].chain_hash,
+    };
+    let revoke_at = START + 3_500;
+    let revoke = ServiceTransition::Revoke {
+        app_id: app().app_id_bytes(),
+        at: revoke_at,
     }
+    .sign(&old_key(), &f.id)
+    .unwrap();
+    let revoke_hash = item_hash(ItemType::Service, &revoke.doc_bytes().unwrap());
+    let (revoke_stub, next) = tip
+        .append(7, revoke_at, ItemType::Service, revoke_hash, None)
+        .unwrap();
+    tip = next;
+    let freeze_idx = f
+        .parts
+        .iter()
+        .position(|part| matches!(part, Part::Chain(c) if c.seq == 7))
+        .unwrap();
+    let freeze_doc = match &f.parts[freeze_idx] {
+        Part::Chain(c) => c.doc.clone().unwrap(),
+        _ => unreachable!(),
+    };
+    let freeze_hash = item_hash(ItemType::Service, &freeze_doc.doc_bytes().unwrap());
+    let (freeze_stub, tip) = tip
+        .append(8, f.now, ItemType::Service, freeze_hash, None)
+        .unwrap();
+    let head = SignedHead::sign(&old_key(), &f.id, &tip);
     let parts = f.with(|p| {
-        let ai = p.iter().position(|x| x.kind() == "app").unwrap();
-        p[ai] = part;
+        let Part::Meta(meta) = &mut p[0] else {
+            unreachable!();
+        };
+        meta.seq = 8;
+        p[freeze_idx] = Part::Chain(ChainPart {
+            seq: 7,
+            stub: revoke_stub,
+            item_type: ItemType::Service,
+            doc: Some(revoke),
+        });
+        p.insert(
+            freeze_idx + 1,
+            Part::Chain(ChainPart {
+                seq: 8,
+                stub: freeze_stub,
+                item_type: ItemType::Service,
+                doc: Some(freeze_doc),
+            }),
+        );
+        assert_eq!(app_mut(p).revoked_at_ms, None);
     });
+    let manifest = f.resign(|b| {
+        b.head = head;
+        b.parts = parts.len() as u64;
+    });
+    let import = f.run_manifest(&manifest, &parts).unwrap();
+    assert!(import.apps[0].revoked);
+    assert!(import.reachable.is_empty());
+
+    // Setting `revoked_at_ms` on the app part alone also marks the app revoked.
+    let parts = f.with(|p| app_mut(p).revoked_at_ms = Some(START));
     let import = f.run_with(&parts).unwrap();
     assert!(import.apps[0].revoked);
     assert!(import.reachable.is_empty());

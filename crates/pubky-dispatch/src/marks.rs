@@ -4829,7 +4829,9 @@ mod tests {
             store::testing::test_database,
             time::{ManualClock, TrustedTime, TrustedTimeConfig},
         };
-        let db = test_database().await.expect("required database");
+        let Some(db) = test_database().await else {
+            return;
+        };
         let (dir, marks) = open();
         let keys = Arc::new(FileKeyStore::open(dir.path()).expect("keys"));
         let time = Arc::new(TrustedTime::new(
