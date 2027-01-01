@@ -484,8 +484,18 @@ impl App {
             .zip(answers)
             .map(|(client, answer)| PageAsked { client, answer })
             .collect();
-        for page in asked.iter().filter_map(|page| page.answer.as_ref().ok()) {
-            self.current_at(page.head, None).await?;
+        // In the order of the chain: an answer that still showed an earlier head bounds when the
+        // items after it were written.
+        let mut heads: Vec<_> = asked
+            .iter()
+            .filter_map(|asked| {
+                let page = asked.answer.as_ref().ok()?;
+                Some((page.head, asked.client.last_server_time()))
+            })
+            .collect();
+        heads.sort_by_key(|(head, answered)| (head.seq, *answered));
+        for (head, answered) in heads {
+            self.check_head(head, answered).await?;
         }
         self.lists_one_by_one |= took_too_long
             || asked.iter().any(|page| {

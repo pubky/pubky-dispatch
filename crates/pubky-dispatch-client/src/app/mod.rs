@@ -3788,12 +3788,22 @@ impl App {
         head: pubky_dispatch_core::chain::SignedHead,
         proofs: &[TransitionProof],
     ) -> Result<(), Alarm> {
-        let time = self.client.last_server_time();
+        self.note_head_at(head, proofs, self.client.last_server_time())
+    }
+
+    /// [`App::note_answer_head`] for an answer stamped `answered`, which needn't be the last one
+    /// of the app's client.
+    fn note_head_at(
+        &mut self,
+        head: pubky_dispatch_core::chain::SignedHead,
+        proofs: &[TransitionProof],
+        answered: Option<u64>,
+    ) -> Result<(), Alarm> {
         let Some(chain) = self.state.chain.as_mut() else {
             return Ok(());
         };
         chain
-            .observe_answer(head, proofs, time)
+            .observe_answer(head, proofs, answered)
             .map_err(|error| match error {
                 AppError::Alarm(alarm) => alarm,
                 other => Alarm::Rollback {

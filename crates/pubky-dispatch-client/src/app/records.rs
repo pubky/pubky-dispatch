@@ -3192,17 +3192,29 @@ impl App {
     /// first checked against the verified chain, as every head of an own answer is (Dispatch
     /// spec 10.1): one that contradicts it is the Dispatch's rollback, raised here. A head of
     /// another generation than the one the app follows isn't compared with its chain.
-    pub(super) async fn current_at(
+    async fn current_at(
         &mut self,
         head: SignedHead,
         seq: Option<u64>,
     ) -> Result<CurrentAt, AppError> {
+        let answered = self.client.last_server_time();
+        self.check_head(head, answered).await?;
+        Ok(CurrentAt::of(&head, seq))
+    }
+
+    /// Hold the head of an own answer, stamped `answered`, against the verified chain, as
+    /// [`App::current_at`] says.
+    pub(super) async fn check_head(
+        &mut self,
+        head: SignedHead,
+        answered: Option<u64>,
+    ) -> Result<(), AppError> {
         if head.generation == self.state.meta.generation
-            && let Err(alarm) = self.note_answer_head(head, &[])
+            && let Err(alarm) = self.note_head_at(head, &[], answered)
         {
             return Err(self.raise(alarm).await);
         }
-        Ok(CurrentAt::of(&head, seq))
+        Ok(())
     }
 
     /// List `collection`'s current records at the Dispatch, page by page (Dispatch wire

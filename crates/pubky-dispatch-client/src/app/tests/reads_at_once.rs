@@ -1142,7 +1142,8 @@ async fn test_reads_at_once_list_the_rest_of_a_long_collection_alone() {
 
 /// Another app's write between two of the answers gives pages of two heads. The listing takes those
 /// of the head its own directory entry was checked at and asks for the others again, and a page of
-/// the earlier head after one of the later isn't a rollback.
+/// the earlier head after one of the later isn't a rollback. What was written in between is known
+/// to be no older than the last answer that showed the earlier head, by that answer's own time.
 #[tokio::test]
 async fn test_reads_at_once_list_pages_of_two_heads() {
     for order in [[0, 1, 2, 3], [3, 2, 1, 0]] {
@@ -1150,11 +1151,18 @@ async fn test_reads_at_once_list_pages_of_two_heads() {
         let desk = s.w.other_app("desk", &Permission::ALL);
         s.arrivals.arm(&order.map(|place| paths[place].as_str()));
         let dispatch = Arc::clone(&s.w.dispatch);
+        let (clock, answered) = (Arc::clone(&s.w.clock), Arc::new(AtomicU64::new(0)));
+        let second = Arc::clone(&answered);
         s.before(2, move || {
+            second.store(clock.now_ms() - STEP_MS, Ordering::SeqCst);
             let kind = OpKind::DenyPut { pubky: [8; 32] };
             dispatch.app_op(&desk, kind).unwrap();
         });
         assert!(s.app.list_collections().await.unwrap(), "{order:?}");
+        let (chain, _, _) = s.app.state.chain.as_ref().unwrap().export();
+        let written = chain.held.values().next_back().unwrap();
+        let answered = answered.load(Ordering::SeqCst);
+        assert_eq!(written.since, Some(answered), "{order:?}");
         // Each page up to the first of another head than the directory entry.
         let taken = if order[0] == 0 { 1 } else { 3 };
         assert_eq!(s.first_held(&targets).await, taken, "{order:?}");
