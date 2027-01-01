@@ -1,7 +1,7 @@
 //! Checks on the workspace's shape, read from its tracked files: the direction of the
 //! dependencies between its crates, test-only features kept out of production builds, the
-//! core crate kept pure, no clock in the client that panics on wasm32, relative links in the
-//! docs that resolve, and ASCII files.
+//! core crate kept pure, no clock in the client or the signer that panics on wasm32, relative
+//! links in the docs that resolve, and ASCII files.
 
 // The helpers read the repository's own files, where a failure is a test failure: the
 // workspace's no-panic lints don't apply to them.
@@ -396,8 +396,9 @@ fn production_sources(name: &str) -> Vec<(String, String)> {
     let mut skip = Vec::new();
     let mut sources: Vec<(String, String)> = tracked(&[&format!("{src_dir}*.rs")])
         .into_iter()
-        .map(|rel| {
-            let code = non_test_source(Path::new(&rel), &read(&rel), &mut skip);
+        .map(|path| {
+            let rel = path[src_dir.len()..].to_owned();
+            let code = non_test_source(Path::new(&rel), &read(&path), &mut skip);
             (rel, code)
         })
         .collect();
@@ -407,9 +408,6 @@ fn production_sources(name: &str) -> Vec<(String, String)> {
         "the scan found only {} source files of {name}",
         sources.len()
     );
-    for (rel, _) in &mut sources {
-        *rel = rel.split_off(src_dir.len());
-    }
     sources
 }
 
@@ -492,17 +490,19 @@ fn std_clocks(code: &str) -> Vec<&'static str> {
 }
 
 #[test]
-fn test_workspace_client_reads_no_std_clock_on_wasm() {
+fn test_workspace_no_std_clock_on_wasm() {
     // `now` of both clocks of `std::time` panics on wasm32, which ends the whole instance.
-    for (rel, code) in production_sources(CLIENT) {
-        if CLIENT_NATIVE.iter().any(|native| rel.starts_with(native)) {
-            continue;
+    for name in [CLIENT, SIGNER] {
+        for (rel, code) in production_sources(name) {
+            if name == CLIENT && CLIENT_NATIVE.iter().any(|native| rel.starts_with(native)) {
+                continue;
+            }
+            let found = std_clocks(&code);
+            assert!(
+                found.is_empty(),
+                "{name} src/{rel} uses {found:?}: name them as `web_time::..`"
+            );
         }
-        let found = std_clocks(&code);
-        assert!(
-            found.is_empty(),
-            "client src/{rel} uses {found:?}: name them as `web_time::..`"
-        );
     }
 }
 
