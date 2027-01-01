@@ -340,6 +340,38 @@ jobs:
           cargo clippy -p pubky-dispatch-client --no-default-features --features approval-inbox \
             --target wasm32-unknown-unknown --locked -- -D warnings
 
+  # The same feature in a real browser: a page is approved by the signer over a relay on
+  # loopback, and reloads before it cleans up.
+  approval-browser:
+    name: Approval inbox in a browser
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      # The tool has to match the library's version exactly.
+      - name: Install wasm-bindgen
+        run: |
+          version=$(cargo pkgid --locked wasm-bindgen | sed 's/.*@//')
+          cargo install --locked wasm-bindgen-cli --version "=$version"
+        shell: bash
+      - name: Build the page
+        run: |
+          cargo build -p pubky-dispatch-browser-tests --example approval_page \
+            --target wasm32-unknown-unknown --locked
+          wasm-bindgen --target web --no-typescript --out-dir "$RUNNER_TEMP/approval-page" \
+            target/wasm32-unknown-unknown/debug/examples/approval_page.wasm
+      # With the folder set, a missing page or browser fails the test rather than skipping it.
+      - name: Run the test
+        env:
+          PUBKY_DISPATCH_BROWSER_TEST_DIR: ${{ runner.temp }}/approval-page
+          PUBKY_DISPATCH_TEST_CHROME: google-chrome
+        run: cargo test -p pubky-dispatch-browser-tests --locked -- --nocapture
+
   msrv:
     name: MSRV (1.91.1)
     runs-on: ubuntu-latest
