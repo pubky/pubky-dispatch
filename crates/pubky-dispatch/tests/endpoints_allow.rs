@@ -777,14 +777,15 @@ async fn test_allow_and_directory_reads_go_on_while_strangers_loop() {
     replay.db.drop_database().await.expect("drop");
 }
 
-/// The executor's reads hold one place of alice's queue at most. With `revoke`, the signer
-/// revokes it first; its request still verifies before the lock, so it takes a place and is
-/// refused under the lock. Without, it stays current but lacks `lists.read`.
+/// The executor's reads hold [`LIST_READS_AT_ONCE`] places of alice's queue at most. With
+/// `revoke`, the signer revokes it first; its requests still verify before the lock, so they take
+/// their places and are refused under the lock. Without, it stays current but lacks `lists.read`.
 ///
 /// Its first read is held where it waits for the account's lock, which the test holds from
-/// a connection of its own. Meanwhile every further read of the executor is refused at
-/// once, and the wallet's read takes a place of its own and waits its turn; once the lock
-/// is free, the executor's read is refused, the wallet's answered, and the queue is empty.
+/// a connection of its own, and the others wait behind it. Meanwhile every further read of the
+/// executor is refused at once, and the wallet's read takes a place of its own and waits its
+/// turn; once the lock is free, the executor's reads are refused, the wallet's answered, and the
+/// queue is empty.
 async fn refused_reads_are_bounded(revoke: bool) {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;

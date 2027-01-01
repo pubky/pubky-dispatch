@@ -623,7 +623,8 @@ async fn test_records_lists_of_an_account_wait_their_turn() {
     for list in [&first, &wallet, &second, &third] {
         assert_ok(list);
     }
-    assert_ne!(allow.status, 503);
+    // The phone may not read the allow list, but its read had its turn.
+    assert_eq!(code_of(&allow), (403, json!("permission_missing")));
     replay.db.drop_database().await.expect("drop");
 }
 
