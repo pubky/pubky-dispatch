@@ -463,12 +463,14 @@ impl App {
             all.push((place, client, page.as_mut()));
         }
         let ahead_of_the_store = self.guard_step();
+        let began = self.now();
         while self.next_ended(&mut all).await.is_some() {}
         drop(all);
         ahead_of_the_store.done();
         if let Some(alarm) = self.alarm().cloned() {
             return Err(self.raise(alarm).await);
         }
+        let took_too_long = self.now().saturating_sub(began) >= self.config.call_budget_ms;
         let answers: Vec<_> = pages
             .iter_mut()
             .filter_map(|page| page.as_mut().take_output())
@@ -479,13 +481,14 @@ impl App {
             .zip(answers)
             .map(|(client, answer)| PageAsked { client, answer })
             .collect();
-        self.lists_one_by_one |= asked.iter().any(|page| {
-            page.was_one_too_many()
-                || matches!(
-                    page.answer,
-                    Err(ClientError::Transport(TransportError::Timeout))
-                )
-        });
+        self.lists_one_by_one |= took_too_long
+            || asked.iter().any(|page| {
+                page.was_one_too_many()
+                    || matches!(
+                        page.answer,
+                        Err(ClientError::Transport(TransportError::Timeout))
+                    )
+            });
         Ok(asked)
     }
 

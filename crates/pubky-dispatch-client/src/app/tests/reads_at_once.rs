@@ -848,13 +848,24 @@ async fn test_reads_at_once_failed_commit_leaves_the_next_answer_the_stored_stat
 /// The wallet with `count` collections, one record of another app in each, which the wallet
 /// hasn't read, and the ends of the paths of their first listing pages, in their order.
 async fn with_collections(count: usize) -> (Setup, Vec<RecordTarget>, Vec<String>) {
+    with_histories(count, 0).await
+}
+
+/// As [`with_collections`], with `histories` more collections of permanent records after them,
+/// which a listing reads last.
+async fn with_histories(count: usize, histories: usize) -> (Setup, Vec<RecordTarget>, Vec<String>) {
     let w = World::new();
     let named = |n: usize| {
         let policy = Policy::new("sample-a", &["sample-a"]);
+        let policy = if n < count {
+            policy
+        } else {
+            policy.permanent(None)
+        };
         Collection::new(&format!("sample.more-{n}"), policy)
     };
     // `Setup` adds `items()` after these.
-    let mut collections: Vec<_> = (1..count).map(named).collect();
+    let mut collections: Vec<_> = (1..count + histories).map(named).collect();
     w.protocol
         .collections
         .lock()
@@ -862,7 +873,7 @@ async fn with_collections(count: usize) -> (Setup, Vec<RecordTarget>, Vec<String
         .extend(collections.iter().cloned());
     let store = Arc::clone(&w.store) as Arc<dyn StateStore>;
     let mut s = Setup::with_store(w, store, &Permission::ALL).await;
-    collections.push(items());
+    collections.insert(count - 1, items());
     let spec = AppSpec::new(&["sample-a"]).with_permissions(&Permission::ALL);
     let request = s.w.signer.approve(&app_keys("phone"), &spec).unwrap();
     let env =
@@ -973,7 +984,8 @@ async fn test_reads_at_once_list_one_by_one_after_a_timeout() {
 }
 
 /// Where the service doesn't take a page beside others, the same listing asks for it alone, and
-/// for each one after it, so an app lists everything at a service that takes one at a time.
+/// for each one after it, so an app lists everything at a service that takes one at a time. One
+/// asked for again counts as one page more.
 #[tokio::test]
 async fn test_reads_at_once_list_alone_what_the_service_refused_beside_others() {
     let (mut s, targets, paths) = with_collections(6).await;
@@ -986,8 +998,11 @@ async fn test_reads_at_once_list_alone_what_the_service_refused_beside_others() 
     };
     (1..4).for_each(&refuse);
     s.arrivals.arm(&[]);
+    assert!(s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3, 1, 2, 3, 4]);
+    s.arrivals.arm(&[]);
     assert!(!s.app.list_collections().await.unwrap());
-    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3, 1, 2, 3, 4, 5]);
+    assert_eq!(s.pages_asked(&paths), [5]);
     assert_eq!(s.first_held(&targets).await, 6);
     // One refused when asked for alone fails the listing, as any page does.
     refuse(1);
@@ -1012,30 +1027,91 @@ async fn test_reads_at_once_list_one_page_once_the_time_is_spent() {
     }
 }
 
-/// A page refused beside others isn't asked for again in the same call once the call's time is
-/// spent: the next one does.
+/// Pages that together take as long as a whole call may leave all but the first to the next calls,
+/// each of which then asks for one at a time.
 #[tokio::test]
-async fn test_reads_at_once_leave_a_refused_page_once_the_time_is_spent() {
+async fn test_reads_at_once_list_one_by_one_after_a_slow_answer() {
     let (mut s, targets, paths) = with_collections(4).await;
-    for path in &paths[1..] {
-        s.w.dispatch.fail_next(Fault::Error {
-            path: path.clone(),
-            code: ErrorCode::Unavailable,
-            current: json!(null),
-        });
-    }
     let all: Vec<_> = paths.iter().map(String::as_str).collect();
     s.arrivals.arm(&all);
-    let (clock, budget) = (s.w.clock.clone(), s.app.config.call_budget_ms);
+    let (clock, budget) = (Arc::clone(&s.w.clock), s.app.config.call_budget_ms);
     s.before(3, move || {
         clock.advance_ms(budget);
     });
     assert!(s.app.list_collections().await.unwrap());
     assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3]);
     assert_eq!(s.first_held(&targets).await, 1);
+    // This order, which waits for two at once, answers neither.
+    s.arrivals.arm(&[&paths[2], &paths[1]]);
+    s.app.list_collections().await.unwrap_err();
+    assert_eq!(s.pages_asked(&paths), [1]);
     s.arrivals.arm(&[]);
     assert!(!s.app.list_collections().await.unwrap());
     assert_eq!(s.pages_asked(&paths), [1, 2, 3]);
+    assert_eq!(s.first_held(&targets).await, 4);
+}
+
+/// A call that comes while the pages are under way waits for the first of them only: the read takes
+/// that one and ends. The next read asks for the others again, still together.
+#[tokio::test]
+async fn test_reads_at_once_leave_the_later_pages_to_a_call_that_waits() {
+    let (mut s, _, paths) = with_collections(4).await;
+    let now = s.w.clock.now_ms();
+    s.w.dispatch.push_missed(1, now, now);
+    let calls = WaitingCalls::default();
+    let waiting = Arc::new(Mutex::new(None));
+    let all: Vec<_> = paths.iter().map(String::as_str).collect();
+    s.arrivals.arm(&all);
+    let (coming, call) = (calls.clone(), Arc::clone(&waiting));
+    s.before(3, move || *call.lock().unwrap() = Some(coming.add()));
+    let read = s.app.receive_until_called(&calls).await.unwrap();
+    assert!(read.more, "{read:?}");
+    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3]);
+    assert!(s.app.listing_owed().await.unwrap());
+    assert!(waiting.lock().unwrap().take().is_some());
+    s.arrivals.arm(&[&paths[3], &paths[2], &paths[1]]);
+    s.app.receive_until_called(&calls).await.unwrap();
+    assert_eq!(s.pages_asked(&paths), [1, 2, 3]);
+    assert!(!s.app.listing_owed().await.unwrap());
+}
+
+/// The histories are read last, so none of them is asked for before the answers to the other
+/// collections are there (Dispatch spec 10.4).
+#[tokio::test]
+async fn test_reads_at_once_list_the_histories_after_the_others() {
+    let (mut s, targets, paths) = with_histories(2, 2).await;
+    // Answered only once a history is asked for, so never.
+    s.arrivals.arm(&[&paths[2], &paths[1], &paths[0]]);
+    s.app.list_collections().await.unwrap_err();
+    assert_eq!(s.pages_asked(&paths), [0, 1]);
+    s.arrivals.arm(&[]);
+    assert!(!s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3]);
+    assert_eq!(s.first_held(&targets).await, 4);
+}
+
+/// The next page of a collection with many is asked for alone: it may use up the pages of the
+/// call, and those asked for beside it would be asked for in vain at each call.
+#[tokio::test]
+async fn test_reads_at_once_list_the_rest_of_a_long_collection_alone() {
+    let (mut s, targets, paths) = with_collections(4).await;
+    let long = Collection::new("sample.more-1", Policy::new("sample-a", &["sample-a"]));
+    for n in 1..12 {
+        let target = RecordTarget::new(long.clone(), format!("own-{n}").as_bytes());
+        let written = s.app.put_record(&target, &value(&["p"]), vec![]).await;
+        written.unwrap();
+    }
+    // One record a page, so the first collection has twelve.
+    s.w.dispatch.lock().max_page_bytes = 1;
+    s.arrivals.arm(&[]);
+    assert!(s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3]);
+    s.arrivals.arm(&[]);
+    assert!(s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [1]);
+    s.arrivals.arm(&[]);
+    assert!(!s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [2, 3]);
     assert_eq!(s.first_held(&targets).await, 4);
 }
 

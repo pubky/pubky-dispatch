@@ -1013,8 +1013,8 @@ pub struct App {
     /// Which local certificate a checked own directory establishes at one signed service head.
     record_page_reader: Option<records::PageReader>,
     /// The service refused a listing page asked for beside others, or one took longer than its
-    /// timeout, so a listing asks for one at a time from then on ([`App::list_each`]). In memory
-    /// only.
+    /// timeout, or all of them as long as a whole read may, so a listing asks for one at a time
+    /// from then on ([`App::list_each`]). In memory only.
     lists_one_by_one: bool,
     /// The sequence and highest held cursor reported ahead with
     /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by

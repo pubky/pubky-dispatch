@@ -3292,24 +3292,12 @@ impl App {
         let scope = listing_scope(&id, collection, members)?;
         let mut listed = 0u64;
         loop {
-            let result = match asked.take() {
-                Some(asked) if !asked.was_one_too_many() => {
+            let result = match asked.take().filter(|asked| !asked.was_one_too_many()) {
+                Some(asked) => {
                     self.next_answer_of(&asked.client).await?;
                     asked.answer
                 }
-                // The service didn't take it beside the others: it is asked for alone, and was
-                // counted then.
-                Some(_) => {
-                    if budget.is_some_and(|budget| self.spent(budget)) {
-                        return Ok(Listed::Paused {
-                            records: listed,
-                            record_unread: false,
-                        });
-                    }
-                    self.client
-                        .records(&id, after.as_ref(), Some(LIST_PAGE))
-                        .await
-                }
+                // Also one the service didn't take beside the others, which is one page more.
                 None => {
                     if !self.may_ask_listing_page(*pages, budget) {
                         return Ok(Listed::Paused {
@@ -3477,20 +3465,23 @@ impl App {
     /// order, each from where it got. Returns the pause of one that couldn't end, `None` once
     /// all of them have.
     ///
-    /// The next pages of up to [`COLLECTIONS_LISTED_AT_ONCE`] of them are asked for at the same
+    /// The first pages of up to [`COLLECTIONS_LISTED_AT_ONCE`] of them are asked for at the same
     /// time, since none needs another's answer, and each is counted off `pages`. Each is taken
     /// when its collection's turn comes, through every check of a page asked for alone, on the
     /// state the pages before it left. Where one pauses or fails, those asked for after it
-    /// aren't taken: `progress` doesn't have them, so the next listing asks for them again.
+    /// aren't taken: `progress` doesn't have them, so the next listing asks for them again. Nor are
+    /// they once the read's time budget is spent, as while a call waits for the app: that call
+    /// waits for one page.
     ///
-    /// Once the read's time budget is spent, as while a call waits for the app, one page is asked
-    /// for at most, so that the call waits for no more than one.
+    /// Two are never asked for beside others: the next page of a collection that got part of its
+    /// way, which may have many more, and a history's beside a collection that isn't one, since
+    /// the histories are read last (Dispatch spec 10.4).
     ///
     /// A page the service refused as one too many beside the others is asked for again alone
     /// (Dispatch wire 7.4.9). And pages asked for together share the connection, where each has
     /// one timeout for its whole answer: over a slow one large pages could all reach it at every
-    /// try, where one alone wouldn't. So once either happened the app lists one collection at a
-    /// time while it runs.
+    /// try, where one alone wouldn't. So once either happened, or together they took as long as a
+    /// whole read may, the app lists one collection at a time while it runs.
     async fn list_each(
         &mut self,
         collections: &[Collection],
@@ -3508,25 +3499,36 @@ impl App {
                 left.push((collection, (id, progress.after(&scope)?)));
             }
         }
+        let histories = self.protocols.history_collections();
+        let is_history = |collection: &Collection| histories.contains(&collection.name);
         let mut left = left.as_slice();
-        while !left.is_empty() {
-            let room = usize::try_from(*pages).unwrap_or(usize::MAX);
-            let mut count = left.len().min(COLLECTIONS_LISTED_AT_ONCE).min(room);
-            if count > 1
-                && (self.lists_one_by_one || budget.is_some_and(|budget| self.spent(budget)))
-            {
+        while let Some((first, (_, after))) = left.first() {
+            let mut count = 1;
+            if after.is_none() && !self.lists_one_by_one {
+                let room = usize::try_from(*pages).unwrap_or(usize::MAX);
+                let alike = |next: &&(&Collection, _)| is_history(next.0) == is_history(first);
+                let group = left.iter().take(COLLECTIONS_LISTED_AT_ONCE.min(room));
+                count = group.take_while(alike).count().max(1);
+            }
+            if count > 1 && budget.is_some_and(|budget| self.spent(budget)) {
                 count = 1;
             }
             // One alone is asked for in its turn, and so is the pause where none may be.
-            let (now, later) = left.split_at(count.max(1));
+            let (now, later) = left.split_at(count);
             let mut asked = Vec::new();
-            if count > 1 && self.may_ask_listing_page(*pages, budget) {
+            if count > 1 {
                 let targets: Vec<_> = now.iter().map(|(_, target)| *target).collect();
                 *pages = pages.saturating_sub(u32::try_from(count).unwrap_or(u32::MAX));
                 asked = self.ask_pages_at_once(&targets).await?;
             }
             let mut asked = asked.into_iter();
-            for (collection, (_, after)) in now {
+            for (place, (collection, (_, after))) in now.iter().enumerate() {
+                if place > 0 && budget.is_some_and(|budget| self.spent(budget)) {
+                    return Ok(Some(Listed::Paused {
+                        records: 0,
+                        record_unread: false,
+                    }));
+                }
                 let listed = self
                     .list_from(
                         collection,
