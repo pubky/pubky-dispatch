@@ -1,6 +1,7 @@
 //! Checks on the workspace's shape, read from its tracked files: the direction of the
 //! dependencies between its crates, test-only features kept out of production builds, the
-//! core crate kept pure, relative links in the docs that resolve, and ASCII files.
+//! core crate kept pure, no clock in the client that panics on wasm32, relative links in the
+//! docs that resolve, and ASCII files.
 
 // The helpers read the repository's own files, where a failure is a test failure: the
 // workspace's no-panic lints don't apply to them.
@@ -388,6 +389,30 @@ fn non_test_source(file: &Path, src: &str, skip: &mut Vec<PathBuf>) -> String {
     out
 }
 
+/// The source files of the crate `name` without their tests: each one's path under `src/`, and
+/// its code ([`non_test_source`]).
+fn production_sources(name: &str) -> Vec<(String, String)> {
+    let src_dir = format!("crates/{name}/src/");
+    let mut skip = Vec::new();
+    let mut sources: Vec<(String, String)> = tracked(&[&format!("{src_dir}*.rs")])
+        .into_iter()
+        .map(|rel| {
+            let code = non_test_source(Path::new(&rel), &read(&rel), &mut skip);
+            (rel, code)
+        })
+        .collect();
+    sources.retain(|(rel, _)| !skip.iter().any(|s| Path::new(rel).starts_with(s)));
+    assert!(
+        sources.len() > 10,
+        "the scan found only {} source files of {name}",
+        sources.len()
+    );
+    for (rel, _) in &mut sources {
+        *rel = rel.split_off(src_dir.len());
+    }
+    sources
+}
+
 /// Whether `code` holds `word` as a whole word: `Instant` but not `Instantiate`.
 fn uses(code: &str, word: &str) -> bool {
     let ident = |c: char| c.is_alphanumeric() || c == '_';
@@ -446,34 +471,54 @@ fn test_workspace_core_stays_pure() {
         "SystemTime",
         "Instant",
     ];
-    let src_dir = root().join("crates/pubky-dispatch-core/src");
-    let mut files: Vec<PathBuf> = tracked(&["crates/pubky-dispatch-core/src/*.rs"])
-        .into_iter()
-        .map(|rel| root().join(rel))
-        .collect();
-    files.sort();
-    let mut skip = Vec::new();
-    let sources: Vec<(&PathBuf, String)> = files
-        .iter()
-        .map(|file| {
-            let src = std::fs::read_to_string(file).expect("read a source file");
-            (file, non_test_source(file, &src, &mut skip))
-        })
-        .collect();
-    let mut scanned = 0;
-    for (file, code) in sources {
-        if skip.iter().any(|s| file.starts_with(s)) {
-            continue;
-        }
-        let rel = file.strip_prefix(&src_dir).unwrap_or(file).display();
+    for (rel, code) in production_sources(CORE) {
         for pattern in forbidden {
             assert!(!uses(&code, pattern), "core src/{rel} uses {pattern}");
         }
-        scanned += 1;
     }
-    assert!(
-        scanned > 10,
-        "the scan found only {scanned} core source files"
+}
+
+/// The client's source files that are native only: the HTTPS transport (`http`) and the
+/// approval inbox (`approval-inbox`).
+const CLIENT_NATIVE: [&str; 2] = ["transport/http", "approval"];
+
+/// The clock types `code` takes from elsewhere than `web_time`. Only the full path counts,
+/// `web_time::Instant`, so that an import of the type from `std::time` can't pass for it.
+fn std_clocks(code: &str) -> Vec<&'static str> {
+    ["Instant", "SystemTime"]
+        .into_iter()
+        .filter(|clock| uses(&code.replace(&format!("web_time::{clock}"), ""), clock))
+        .collect()
+}
+
+#[test]
+fn test_workspace_client_reads_no_std_clock_on_wasm() {
+    // `now` of both clocks of `std::time` panics on wasm32, which ends the whole instance.
+    for (rel, code) in production_sources(CLIENT) {
+        if CLIENT_NATIVE.iter().any(|native| rel.starts_with(native)) {
+            continue;
+        }
+        let found = std_clocks(&code);
+        assert!(
+            found.is_empty(),
+            "client src/{rel} uses {found:?}: name them as `web_time::..`"
+        );
+    }
+}
+
+#[test]
+fn test_workspace_std_clocks_caught() {
+    assert!(std_clocks("let t = web_time::Instant::now(); web_time::SystemTime::now()").is_empty());
+    assert!(std_clocks("use std::time::Duration; SystemClock.now_ms()").is_empty());
+    assert_eq!(std_clocks("std::time::Instant::now()"), ["Instant"]);
+    assert_eq!(
+        std_clocks("use std::time::{Duration, Instant, SystemTime};"),
+        ["Instant", "SystemTime"]
+    );
+    // One of each: the one of `web_time` doesn't hide the other.
+    assert_eq!(
+        std_clocks("web_time::SystemTime::now(); std::time::SystemTime::now()"),
+        ["SystemTime"]
     );
 }
 

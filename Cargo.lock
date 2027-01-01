@@ -2011,6 +2011,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "url",
+ "web-time",
  "webpki-roots 1.0.11",
  "zeroize",
 ]
