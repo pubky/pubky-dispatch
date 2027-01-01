@@ -83,7 +83,7 @@ use crate::state::{
 
 /// What a recovery with the identity key alone would do, read before the user confirms it
 /// (Dispatch spec 12.8). Reading it writes nothing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct KeyRecoverySurvey {
     /// The service the recovery goes to: the one the newest copy of `identity.json` names.
     pub origin: String,
@@ -151,17 +151,62 @@ fn backup_matches(view: &BackupView, copy: &IdentityDoc, created: u64) -> bool {
 }
 
 /// What a provider loss's survey read ([`LossPlan`]), carried to the declaration with the
-/// user's confirmation of it. Surveys compare by everything they show, not by this.
+/// user's confirmation of it. Surveys compare by everything they show, not by what this holds.
 #[derive(Clone)]
 struct Carried(std::sync::Arc<LossPlan>);
 
-impl PartialEq for Carried {
-    fn eq(&self, _: &Self) -> bool {
-        true
+impl PartialEq for KeyRecoverySurvey {
+    fn eq(&self, other: &Self) -> bool {
+        let Self {
+            origin,
+            version,
+            generation,
+            signer,
+            apps,
+            renewals_dropped,
+            revoked,
+            backup,
+            kind,
+            origin_supplied,
+            service_key,
+            identity,
+            copy,
+            discovery,
+            certs_dropped,
+            earlier,
+            versions,
+            carried,
+            matched_backup,
+            matched_published,
+            matched_signer,
+            digest,
+        } = self;
+        *origin == other.origin
+            && *version == other.version
+            && *generation == other.generation
+            && *signer == other.signer
+            && *apps == other.apps
+            && *renewals_dropped == other.renewals_dropped
+            && *revoked == other.revoked
+            && *backup == other.backup
+            && *kind == other.kind
+            && *origin_supplied == other.origin_supplied
+            && *service_key == other.service_key
+            && *identity == other.identity
+            && *copy == other.copy
+            && *discovery == other.discovery
+            && *certs_dropped == other.certs_dropped
+            && *earlier == other.earlier
+            && *versions == other.versions
+            && carried.is_some() == other.carried.is_some()
+            && *matched_backup == other.matched_backup
+            && *matched_published == other.matched_published
+            && *matched_signer == other.matched_signer
+            && *digest == other.digest
     }
 }
 
-impl Eq for Carried {}
+impl Eq for KeyRecoverySurvey {}
 
 impl std::fmt::Debug for Carried {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -979,7 +1024,7 @@ impl Signer {
     /// version that removes the apps it revokes, those whose certificate wasn't found among
     /// them. Returns the newest version.
     async fn finish_key_recovery(&mut self) -> Result<IdentityDoc> {
-        Box::pin(self.resume()).await?;
+        self.resume().await?;
         Box::pin(self.complete_removals()).await?;
         self.state
             .newest_doc()?
@@ -1998,7 +2043,7 @@ impl Signer {
             },
         };
         signer.commit(signer.state.clone(), Some(flow)).await?;
-        Box::pin(signer.resume()).await?;
+        signer.resume().await?;
         Box::pin(signer.complete_listed_revocations()).await?;
         Ok(signer)
     }

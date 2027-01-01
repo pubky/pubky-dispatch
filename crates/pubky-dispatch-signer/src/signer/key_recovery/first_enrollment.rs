@@ -120,7 +120,7 @@ impl Signer {
             return Err(Refusal::FirstEnrollmentUnavailable.into());
         }
         match Box::pin(self.enroll(&original, observed_key(&original)?)).await {
-            Ok(()) => return Box::pin(self.resume()).await,
+            Ok(()) => return self.resume().await,
             Err(SignerError::Dispatch(error)) if answers_binding(&error, "changed") => {
                 self.keep_first_enrollment_held().await?;
             }

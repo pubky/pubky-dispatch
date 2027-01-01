@@ -638,27 +638,21 @@ impl Signer {
                     continue;
                 }
             };
-            let mut state = self.state.clone();
-            for revoking in state.revoking.iter_mut().filter(|r| &r.app_id == app_id) {
-                revoking.taken_at = Some(to.clone());
-            }
-            if state.revoking != self.state.revoking {
-                self.commit(state, self.flow.clone()).await?;
-            }
             // The proof the client verified dates the revocation; one sent again gets none.
             let at = answer
                 .proofs
                 .first()
                 .and_then(|proof| proof.body().chain.open().ok())
                 .map(|envelope| envelope.server_time);
-            if let Some(at) = at {
-                let mut state = self.state.clone();
-                for revoking in state.revoking.iter_mut().filter(|r| &r.app_id == app_id) {
+            let mut state = self.state.clone();
+            for revoking in state.revoking.iter_mut().filter(|r| &r.app_id == app_id) {
+                revoking.taken_at = Some(to.clone());
+                if let Some(at) = at {
                     revoking.revoked_at.get_or_insert(at);
                 }
-                if state.revoking != self.state.revoking {
-                    self.commit(state, self.flow.clone()).await?;
-                }
+            }
+            if state.revoking != self.state.revoking {
+                self.commit(state, self.flow.clone()).await?;
             }
         }
         Ok(failures)

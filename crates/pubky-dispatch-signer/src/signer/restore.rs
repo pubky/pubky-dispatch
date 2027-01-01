@@ -919,7 +919,7 @@ impl Signer {
         if matches!(*flow, Flow::Enroll { .. }) {
             Box::pin(self.repair_first_origin(state, *flow, own)).await?;
         } else {
-            Box::pin(self.restore_renewal(state, *flow)).await?;
+            self.restore_renewal(state, *flow).await?;
         }
         Ok(true)
     }
@@ -1000,7 +1000,7 @@ impl Signer {
         self.state.clone_from(&state);
         Box::pin(self.bind_renewal_predecessor(&mut state, &flow)).await?;
         self.commit(state, Some(flow)).await?;
-        Box::pin(self.resume()).await
+        self.resume().await
     }
 
     /// Recover the binding of the exact predecessor from its sealed backup. The original
@@ -1465,12 +1465,12 @@ impl Signer {
         // and leaves no version owed: nothing more is signed, and that version is the one this
         // install delivers (Dispatch wire 3.13).
         if !self.state.owes_own_version {
-            Box::pin(self.resume()).await?;
+            self.resume().await?;
             return Ok(doc);
         }
         self.revoke_first().await?;
         let next = self.sign_own_version().await?;
-        Box::pin(self.resume()).await?;
+        self.resume().await?;
         Ok(next)
     }
 

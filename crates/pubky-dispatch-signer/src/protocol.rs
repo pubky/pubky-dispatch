@@ -396,9 +396,12 @@ impl Protocols {
             .collect()
     }
 
-    /// The scopes of `scopes` that no registered protocol owns, in their order. A certificate
-    /// holding one blocks every step that needs its app's keys, and a hand-over or a backup
-    /// whose certificates hold one is refused.
+    /// The scopes of `scopes` that no registered protocol owns, in their order. A new request
+    /// or renewal keeping one is refused with [`Refusal::UnknownScopes`]. A restored backup or
+    /// received hand-over keeps such certificates and surfaces them in
+    /// [`crate::AppSummary::unowned_scopes`]; once in the records, a certificate holding one
+    /// skips rotations ([`crate::Alert::RotationSkipped`]) and automatic renewals
+    /// ([`crate::Alert::RenewalSkipped`]) instead of guessing its keys.
     pub fn unowned(&self, scopes: &[String]) -> Vec<String> {
         scopes
             .iter()
