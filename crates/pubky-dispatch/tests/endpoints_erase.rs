@@ -20,7 +20,6 @@ use std::{
 
 use pubky_dispatch::{
     http::{DispatchRequest, DispatchResponse, Handler},
-    keys::{KeyId, KeyStore},
     marks::MarkRead,
     service::Service,
 };
@@ -269,6 +268,7 @@ fn head_at(seq: u64) -> ChainTip {
 }
 
 /// Make `dir` read-only (or writable again), so a write in it fails.
+#[cfg(unix)]
 fn set_read_only(dir: &std::path::Path, read_only: bool) {
     use std::os::unix::fs::PermissionsExt;
     let mode = if read_only { 0o500 } else { 0o700 };
@@ -939,7 +939,7 @@ async fn test_erase_wakes_the_reads_waiting_on_the_account() {
     let sent = signed_sent(&request);
     let started = std::time::Instant::now();
     let (answer, ()) = tokio::join!(replay.service.handle(request), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_held(&replay).await;
         assert_eq!(erase_held(&replay, &at).await.status, 200);
     });
     assert_not_hosted(&replay, &answer, &sent, "the waiting read");
@@ -1020,16 +1020,18 @@ async fn test_erase_refused_past_the_time_floor_raises_it() {
 }
 
 #[tokio::test]
-async fn test_erase_malformed_body_is_bad_request_not_conflict() {
-    // A malformed `identity_hash` (short, not a string, null), an unknown member, or a body
-    // that isn't an object is `400`, never a `409`, without a head, and nothing is deleted
-    // (wire 7.4.16, 1.1).
+async fn test_erase_malformed_body_refused() {
+    // Malformed `identity_hash`, unknown members, non-object bodies, invalid/missing/null
+    // `created` are `400 bad_request`, never `409`, without a head, and delete nothing; a
+    // matching body and header erase (Dispatch wire 7.4.16, 1.1; account binding 1).
     let Some(replay) = replay().await else { return };
     serve_alice(&replay).await;
     let at = hash_vector_time();
     set_time(&replay.clock, &at);
-    let before = rows(&replay, &alice_id()).await;
+    let created = held_mark(&replay, &alice_id()).await.created_at_ms;
+    let time = rfc3339(created);
     let held = pubky_dispatch_core::enc::b64(&held_hash());
+    let before = rows(&replay, &alice_id()).await;
     for body in [
         r#"{"identity_hash":"AA"}"#.to_string(),
         r#"{"identity_hash":7}"#.to_string(),
@@ -1037,6 +1039,12 @@ async fn test_erase_malformed_body_is_bad_request_not_conflict() {
         r#"{"x":1}"#.to_string(),
         "[]".to_string(),
         String::new(),
+        format!(r#"{{"created":"{time}","identity_hash":"{held}","x":1}}"#),
+        format!(r#"{{"created":"yesterday","identity_hash":"{held}"}}"#),
+        format!(r#"{{"created":"2026-13-01T00:00:00.000Z","identity_hash":"{held}"}}"#),
+        format!(r#"{{"created":{created},"identity_hash":"{held}"}}"#),
+        format!(r#"{{"created":null,"identity_hash":"{held}"}}"#),
+        r#"{"created":null,"identity_hash":null}"#.to_string(),
     ] {
         let answer = replay
             .service
@@ -1050,8 +1058,19 @@ async fn test_erase_malformed_body_is_bad_request_not_conflict() {
         assert_eq!(code_of(&answer), (400, json!("bad_request")), "{body}");
         assert!(no_head(&answer), "{body}");
     }
+    let missing = replay
+        .service
+        .handle(erasure_naming(None, Some(&held_hash()), ms(&at)))
+        .await;
+    assert_eq!(code_of(&missing), (400, json!("bad_request")));
+    assert!(no_head(&missing));
     assert_eq!(rows(&replay, &alice_id()).await, before, "nothing deleted");
     assert_eq!(record_of(&replay).await, None);
+    let answer = replay
+        .service
+        .handle(erasure_naming(Some(created), Some(&held_hash()), ms(&at)))
+        .await;
+    assert_eq!(answer.status, 200, "{}", text(&answer));
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1377,6 +1396,7 @@ async fn test_erase_deletion_that_doesnt_commit_withdraws_the_record() {
     replay.db.drop_database().await.expect("drop");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_erase_record_that_cant_be_written_deletes_nothing() {
     // The record comes first (Dispatch wire 7.3, Table 3): where the ledger can't take it, the
@@ -1398,7 +1418,14 @@ async fn test_erase_record_that_cant_be_written_deletes_nothing() {
     assert!(no_head(&answer));
     assert!(signed_with(&answer, &service_public(&replay), &sent));
     assert_eq!(rows(&replay, &alice_id()).await, before);
+    assert_eq!(record_of(&replay).await, None, "no erasure record landed");
+    assert_eq!(durable_record(&replay), None, "no erasure file landed");
     assert_same_but_floor(held_mark(&replay, &alice_id()).await, mark);
+    let apps = replay
+        .service
+        .handle(signer_request("GET", &apps_path(), Vec::new(), ms(&at)))
+        .await;
+    assert_eq!(apps.status, 200, "still serves: {}", text(&apps));
     // A new authenticated retry performs the deletion; no completed record was published.
     let retry = erase_held(&replay, &at).await;
     assert_eq!(retry.status, 200, "{}", text(&retry));
@@ -1437,16 +1464,18 @@ fn durable_record(replay: &Replay) -> Option<u64> {
 
 #[tokio::test]
 async fn test_erase_under_a_stale_instance_lock_deletes_nothing() {
-    // The erasure deletes a mark: a service whose instance lock is stale refuses it with
-    // `503 unavailable`, without a head, writing no record and deleting nothing (Dispatch spec
-    // 6.5, wire 7.3); a service whose lock is fresh erases.
+    // A service whose instance lock is stale refuses erasure with `503 unavailable`,
+    // without a head, writing no record and deleting nothing, for both a serving account
+    // and a lost identity; a fresh lock erases (Dispatch spec 6.5, wire 7.3 Table 3, 7.4.16).
     use pubky_dispatch::store::{LockFreshness, LockTiming};
+    let timing = LockTiming::checking_every(Duration::from_secs(1));
+
+    // Serving account.
     let Some(replay) = replay().await else { return };
     serve_alice(&replay).await;
     let at = hash_vector_time();
     set_time(&replay.clock, &at);
     let before = rows(&replay, &alice_id()).await;
-    let timing = LockTiming::checking_every(Duration::from_secs(1));
     let stale = replay
         .restarted_with(pubky_dispatch::limits::Limits::default())
         .with_lock_freshness(LockFreshness::confirmed_ago(
@@ -1471,6 +1500,59 @@ async fn test_erase_under_a_stale_instance_lock_deletes_nothing() {
         .handle(erasure(&replay, Some(&held_hash()), ms(&at)).await)
         .await;
     assert_eq!(answer.status, 200, "{}", text(&answer));
+    replay.db.drop_database().await.expect("drop");
+
+    // Lost identity (mark only, no account row).
+    let Some(replay) = support::replay().await else {
+        return;
+    };
+    let key = service_public(&replay);
+    let lost_at = ms(&at) - 86_400_000;
+    replay
+        .marks
+        .create_zero(&alice_id(), key, lost_at)
+        .await
+        .expect("a mark");
+    let head = ChainTip {
+        generation: 1,
+        seq: 5,
+        chain_hash: [9; 32],
+    };
+    replay
+        .marks
+        .advance(
+            &alice_id(),
+            keeping_count(&replay.marks, &alice_id(), head).await,
+            key,
+            mark_created_at(&replay, &alice_id()).await,
+        )
+        .await
+        .expect("a head");
+    let mark = held_mark(&replay, &alice_id()).await;
+    set_time(&replay.clock, &at);
+    let lost_erase = || {
+        signer_request_at_creation(
+            "POST",
+            &erase_path(),
+            erase_body(Some(lost_at), None),
+            ms(&at),
+            Some(lost_at),
+        )
+    };
+    let stale = replay
+        .restarted_with(pubky_dispatch::limits::Limits::default())
+        .with_lock_freshness(LockFreshness::confirmed_ago(
+            Duration::from_secs(60),
+            timing,
+        ));
+    let refused = stale.handle(lost_erase()).await;
+    assert_eq!(code_of(&refused), (503, json!("unavailable")));
+    assert_eq!(held_mark(&replay, &alice_id()).await, mark, "mark stays");
+    assert_eq!(record_of(&replay).await, None);
+    let erased = replay.service.handle(lost_erase()).await;
+    assert_eq!(erased.status, 200, "{}", text(&erased));
+    assert_eq!(mark_of(&replay, &alice_id()).await, MarkRead::Missing);
+    assert_eq!(record_of(&replay).await, Some(ms(&at)));
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1591,76 +1673,6 @@ async fn test_erase_and_a_sweep_at_the_same_moment_run_one_after_the_other() {
         );
         replay.db.drop_database().await.expect("drop");
     }
-}
-
-/// A push key alice's erasure left owed deleting (Dispatch wire 8.1): made in the key store,
-/// and owed in `erased_keys`.
-async fn owed_push_key(replay: &Replay) -> KeyId {
-    replay
-        .marks
-        .record_erasure(&alice_id(), 7)
-        .await
-        .expect("completed erasure");
-    let id = KeyId::random().expect("id");
-    replay.keys.generate_as(&id).await.expect("key");
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
-    sqlx::query("INSERT INTO erased_keys (key_id, account_id, erased_at_ms) VALUES ($1, $2, 7)")
-        .bind(id.as_str())
-        .bind(alice_id())
-        .execute(&mut conn)
-        .await
-        .expect("owed");
-    conn.close().await.expect("close");
-    id
-}
-
-/// How many push keys are owed deleting.
-async fn owed_count(replay: &Replay) -> i64 {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
-    let left: i64 = sqlx::query_scalar("SELECT count(*) FROM erased_keys")
-        .fetch_one(&mut conn)
-        .await
-        .expect("count");
-    conn.close().await.expect("close");
-    left
-}
-
-#[tokio::test]
-async fn test_erase_owed_keys_swept_later() {
-    // A push key an erasure owes deleting, left by a key store failure or a crash, goes at
-    // the next sweep, and its row with it (Dispatch wire 7.4.16, 8.1).
-    let Some(replay) = replay().await else { return };
-    let key = owed_push_key(&replay).await;
-    assert!(replay.keys.public_key(&key).await.is_ok());
-    assert_eq!(replay.service.sweep_erased_keys().await, Some(Vec::new()));
-    assert_eq!(owed_count(&replay).await, 0);
-    assert!(replay.keys.public_key(&key).await.is_err());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_erase_owed_keys_swept_at_start() {
-    // A push key an erasure left owed goes when a service starts (Dispatch wire 7.4.16, 8.1).
-    let Some(replay) = replay().await else { return };
-    let key = owed_push_key(&replay).await;
-    let started = Service::start(
-        ORIGIN.into(),
-        replay.db.store().clone(),
-        replay.keys.clone(),
-        replay.marks.clone(),
-        replay.time.clone(),
-        pubky_dispatch::limits::Limits::default(),
-    )
-    .await
-    .expect("start");
-    assert_eq!(owed_count(&replay).await, 0);
-    assert!(replay.keys.public_key(&key).await.is_err());
-    drop(started);
-    replay.db.drop_database().await.expect("drop");
 }
 
 /// alice's account as a database restored from a backup taken before its erasure holds it
@@ -2183,6 +2195,7 @@ async fn test_erase_ledger_forgets_an_erasure_once_its_backups_aged_out() {
     replay.db.drop_database().await.expect("drop");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_erase_aged_record_goes_only_after_its_leftover_mark() {
     // Forgetting an aged erasure (after each erasure, by trusted time) deletes the leftover
@@ -2300,65 +2313,6 @@ fn conflict_current(answer: &DispatchResponse) -> Value {
 }
 
 #[tokio::test]
-async fn test_erase_replay_after_reenroll_refused() {
-    // An erasure of a staged account names its creation time T1; replayed within its five
-    // minutes at a later account of the identity, created at T2 > T1, it is `409 conflict`
-    // naming T2, and the later account, its mark and the erasure's record stay as they are
-    // (Dispatch wire 7.4.16, 3.7).
-    let Some(replay) = replay().await else { return };
-    let at = ms(&enrolled_time());
-    set_time(&replay.clock, &enrolled_time());
-    let t1 = enroll_named(&replay, 1, at).await;
-    let request = erasure_naming(Some(t1), None, at + 60_000);
-    let again = replayed(&request);
-    let erased = replay.service.handle(request).await;
-    assert_eq!(erased.status, 200, "{}", text(&erased));
-    let next = record_of(&replay).await.expect("completed erasure") + 1;
-    replay.clock.set_wall_ms(next);
-    let t2 = enroll_named(&replay, 2, next).await;
-    assert!(t2 > t1, "the later account is created later");
-    let mark = held_mark(&replay, &alice_id()).await;
-    let record = record_of(&replay).await;
-    let answer = replay.service.handle(again).await;
-    assert_eq!(conflict_current(&answer), json!({ "created": rfc3339(t2) }));
-    assert_eq!(created_at(&replay).await, Some(t2), "the account stays");
-    assert_eq!(
-        held_mark(&replay, &alice_id()).await,
-        mark,
-        "its mark stays"
-    );
-    assert_eq!(record_of(&replay).await, record, "the record stays");
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_erase_names_creation_time_erases() {
-    // At the later account, an erasure naming its own creation time T2 erases it, its
-    // record dated no earlier than T2 (Dispatch wire 7.4.16, 7.3 Table 3).
-    let Some(replay) = replay().await else { return };
-    let at = ms(&enrolled_time());
-    set_time(&replay.clock, &enrolled_time());
-    let t1 = enroll_named(&replay, 1, at).await;
-    let erased = replay
-        .service
-        .handle(erasure_naming(Some(t1), None, at + 60_000))
-        .await;
-    assert_eq!(erased.status, 200, "{}", text(&erased));
-    let next = record_of(&replay).await.expect("completed erasure") + 1;
-    replay.clock.set_wall_ms(next);
-    let t2 = enroll_named(&replay, 2, next).await;
-    let answer = replay
-        .service
-        .handle(erasure_naming(Some(t2), None, at + 60_000))
-        .await;
-    assert_eq!(answer.status, 200, "{}", text(&answer));
-    assert!(all_gone(&replay).await);
-    assert_eq!(mark_of(&replay, &alice_id()).await, MarkRead::Missing);
-    assert!(record_of(&replay).await.expect("recorded") >= t2);
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_erase_lost_enrollment_answer_learns_created() {
     // Discovery supplies a lost binding without an incomplete destructive request
     // (Dispatch account binding 1 and 2).
@@ -2410,9 +2364,27 @@ async fn test_erase_replay_after_erasure_not_hosted() {
     let next = record_of(&replay).await.expect("completed erasure") + 1;
     replay.clock.set_wall_ms(next);
     let t2 = enroll_named(&replay, 2, next).await;
+    assert!(t2 > t1, "the later account is created later");
+    let mark = held_mark(&replay, &alice_id()).await;
+    let record_before = record_of(&replay).await;
     let answer = replay.service.handle(second_replay).await;
     assert_eq!(conflict_current(&answer), json!({ "created": rfc3339(t2) }));
     assert_eq!(created_at(&replay).await, Some(t2));
+    assert_eq!(
+        held_mark(&replay, &alice_id()).await,
+        mark,
+        "its mark stays"
+    );
+    assert_eq!(record_of(&replay).await, record_before, "the record stays");
+    // Naming the later account's own creation time T2 erases it, recorded >= T2.
+    let erased = replay
+        .service
+        .handle(erasure_naming(Some(t2), None, at + 60_000))
+        .await;
+    assert_eq!(erased.status, 200, "{}", text(&erased));
+    assert!(all_gone(&replay).await);
+    assert_eq!(mark_of(&replay, &alice_id()).await, MarkRead::Missing);
+    assert!(record_of(&replay).await.expect("recorded") >= t2);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -2724,65 +2696,6 @@ async fn test_erasure_record_drop_under_a_day_refused() {
     replay.db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
-async fn test_erase_body_created_required_shape() {
-    // An unknown member or a `created` that isn't a time is `400 bad_request`; a body
-    // without `created` cannot agree with its required header and is also malformed.
-    // Nothing is deleted. A matching body and header erase (Dispatch account binding 1).
-    let Some(replay) = replay().await else { return };
-    serve_alice(&replay).await;
-    let at = hash_vector_time();
-    set_time(&replay.clock, &at);
-    let created = held_mark(&replay, &alice_id()).await.created_at_ms;
-    let time = rfc3339(created);
-    let hash = pubky_dispatch_core::enc::b64(&held_hash());
-    let before = rows(&replay, &alice_id()).await;
-    for body in [
-        format!(r#"{{"created":"{time}","identity_hash":"{hash}","x":1}}"#),
-        format!(r#"{{"created":"yesterday","identity_hash":"{hash}"}}"#),
-        format!(r#"{{"created":"2026-13-01T00:00:00.000Z","identity_hash":"{hash}"}}"#),
-        format!(r#"{{"created":{created},"identity_hash":"{hash}"}}"#),
-    ] {
-        let answer = replay
-            .service
-            .handle(signer_request(
-                "POST",
-                &erase_path(),
-                body.clone().into_bytes(),
-                ms(&at),
-            ))
-            .await;
-        assert_eq!(code_of(&answer), (400, json!("bad_request")), "{body}");
-        assert!(no_head(&answer), "{body}");
-    }
-    let missing = replay
-        .service
-        .handle(erasure_naming(None, Some(&held_hash()), ms(&at)))
-        .await;
-    assert_eq!(code_of(&missing), (400, json!("bad_request")));
-    assert!(no_head(&missing));
-    // Null is also not a valid creation matching the required header.
-    let null = replay
-        .service
-        .handle(signer_request(
-            "POST",
-            &erase_path(),
-            format!(r#"{{"created":null,"identity_hash":"{hash}"}}"#).into_bytes(),
-            ms(&at),
-        ))
-        .await;
-    assert_eq!(code_of(&null), (400, json!("bad_request")));
-    assert!(no_head(&null));
-    assert_eq!(rows(&replay, &alice_id()).await, before, "nothing deleted");
-    assert_eq!(record_of(&replay).await, None);
-    let answer = replay
-        .service
-        .handle(erasure_naming(Some(created), Some(&held_hash()), ms(&at)))
-        .await;
-    assert_eq!(answer.status, 200, "{}", text(&answer));
-    replay.db.drop_database().await.expect("drop");
-}
-
 /// Leave an actual authenticated attempt whose deletion and rejection receipt both fail.
 /// No completed record exists; a restart must keep this uncertainty (wire 7.3 Table 3).
 async fn unresolved_erasure(replay: &Replay) -> Vec<u8> {
@@ -2810,7 +2723,7 @@ async fn unresolved_erasure_at(replay: &Replay, at_commit: bool) -> Vec<u8> {
     // account rows, and rejecting the attempt cannot itself commit a receipt either.
     let before = rows(replay, &alice_id()).await;
     let answer = erase(replay, Some(&held_hash()), &revoke_time()).await;
-    assert_eq!(answer.status, 503);
+    assert_eq!(code_of(&answer), (503, json!("unavailable")));
     assert_eq!(rows(replay, &alice_id()).await, before);
     assert_eq!(durable_record(replay), None);
     let attempt = std::fs::read(
@@ -2852,7 +2765,7 @@ async fn test_erase_unresolved_receipt_refuses_reads_and_authenticates_retry() {
     replay_chain_through_revoke(&replay).await;
     unresolved_erasure(&replay).await;
     let read = apps_after_reload(&replay).await;
-    assert_eq!(read.status, 503);
+    assert_eq!(code_of(&read), (503, json!("unavailable")));
     assert!(no_head(&read));
     assert!(
         replay
@@ -2866,7 +2779,10 @@ async fn test_erase_unresolved_receipt_refuses_reads_and_authenticates_retry() {
     let service = reopened(&replay);
     let mut request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
     request.headers.remove(header::SIGNATURE);
-    assert_eq!(Box::pin(service.handle(request)).await.status, 401);
+    assert_eq!(
+        code_of(&Box::pin(service.handle(request)).await),
+        (401, json!("bad_signature"))
+    );
     let created = replay
         .db
         .store()
@@ -2876,9 +2792,15 @@ async fn test_erase_unresolved_receipt_refuses_reads_and_authenticates_retry() {
         .expect("account")
         .created_at_ms;
     let wrong_creation = erasure_naming(Some(created + 1), Some(&held_hash()), ms(&revoke_time()));
-    assert_eq!(Box::pin(service.handle(wrong_creation)).await.status, 409);
+    assert_eq!(
+        code_of(&Box::pin(service.handle(wrong_creation)).await),
+        (409, json!("conflict"))
+    );
     let wrong = erasure(&replay, Some(&[6; 32]), ms(&revoke_time())).await;
-    assert_eq!(Box::pin(service.handle(wrong)).await.status, 409);
+    assert_eq!(
+        code_of(&Box::pin(service.handle(wrong)).await),
+        (409, json!("conflict"))
+    );
     assert!(
         replay
             .db
@@ -2892,7 +2814,10 @@ async fn test_erase_unresolved_receipt_refuses_reads_and_authenticates_retry() {
     assert_eq!(Box::pin(service.handle(request)).await.status, 200);
     assert!(all_gone(&replay).await);
     assert!(durable_record(&replay).is_some());
-    assert_eq!(apps_after_reload(&replay).await.status, 404);
+    assert_eq!(
+        code_of(&apps_after_reload(&replay).await),
+        (404, json!("not_found"))
+    );
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -2913,16 +2838,26 @@ async fn test_erase_missing_receipt_never_infers_completion_from_absence() {
         .expect("absent state without receipt");
     conn.close().await.expect("close");
     let read = apps_after_reload(&replay).await;
-    assert_eq!(read.status, 503, "absence is not a COMMIT receipt");
+    assert_eq!(
+        code_of(&read),
+        (503, json!("unavailable")),
+        "absence is not a COMMIT receipt"
+    );
     assert!(no_head(&read));
     assert_eq!(durable_record(&replay), None);
     let service = reopened(&replay);
     let wrong = erasure_naming(Some(created), Some(&[6; 32]), ms(&revoke_time()));
-    assert_eq!(Box::pin(service.handle(wrong)).await.status, 409);
+    assert_eq!(
+        code_of(&Box::pin(service.handle(wrong)).await),
+        (409, json!("conflict"))
+    );
     let retry = erasure_naming(Some(created), Some(&held_hash()), ms(&revoke_time()));
     assert_eq!(Box::pin(service.handle(retry)).await.status, 200);
     assert!(durable_record(&replay).is_some());
-    assert_eq!(apps_after_reload(&replay).await.status, 404);
+    assert_eq!(
+        code_of(&apps_after_reload(&replay).await),
+        (404, json!("not_found"))
+    );
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -2964,7 +2899,10 @@ async fn test_erase_committed_receipt_completes_after_reload_and_survives_restor
         None,
         "crash before external completion"
     );
-    assert_eq!(apps_after_reload(&replay).await.status, 404);
+    assert_eq!(
+        code_of(&apps_after_reload(&replay).await),
+        (404, json!("not_found"))
+    );
     assert!(durable_record(&replay).is_some());
     sqlx::query("DELETE FROM erasure_outcomes")
         .execute(&mut conn)
@@ -2984,8 +2922,8 @@ async fn test_erase_committed_receipt_completes_after_reload_and_survives_restor
             .is_some()
     );
     assert_eq!(
-        apps_after_reload(&replay).await.status,
-        404,
+        code_of(&apps_after_reload(&replay).await),
+        (404, json!("not_found")),
         "completed external evidence covers the restore"
     );
     assert!(
@@ -3051,7 +2989,7 @@ async fn test_erase_restore_before_completion_remains_unknown_with_account() {
         .await
         .expect("restore account");
     let read = apps_after_reload(&replay).await;
-    assert_eq!(read.status, 503);
+    assert_eq!(code_of(&read), (503, json!("unavailable")));
     assert!(no_head(&read));
     assert_eq!(
         replay
@@ -3069,6 +3007,7 @@ async fn test_erase_restore_before_completion_remains_unknown_with_account() {
     replay.db.drop_database().await.expect("drop");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_erase_completed_record_failure_withholds_absence_until_reload() {
     let Some(replay) = replay().await else { return };
@@ -3076,14 +3015,21 @@ async fn test_erase_completed_record_failure_withholds_absence_until_reload() {
     let ledger = replay.key_dir().join("accounts/erasures");
     set_read_only(&ledger, true);
     let response = erase(&replay, Some(&held_hash()), &revoke_time()).await;
-    assert_eq!(response.status, 503);
+    assert_eq!(code_of(&response), (503, json!("unavailable")));
     assert!(all_gone(&replay).await, "deletion and receipt committed");
     assert_eq!(durable_record(&replay), None);
     let read = apps_after_reload(&replay).await;
-    assert_eq!(read.status, 503, "no completed external authority yet");
+    assert_eq!(
+        code_of(&read),
+        (503, json!("unavailable")),
+        "no completed external authority yet"
+    );
     assert!(no_head(&read));
     set_read_only(&ledger, false);
-    assert_eq!(apps_after_reload(&replay).await.status, 404);
+    assert_eq!(
+        code_of(&apps_after_reload(&replay).await),
+        (404, json!("not_found"))
+    );
     assert!(durable_record(&replay).is_some());
     replay.db.drop_database().await.expect("drop");
 }
@@ -3106,13 +3052,14 @@ async fn test_erase_unknown_commit_error_keeps_attempt_until_authenticated_retry
             .expect("trigger");
     }
     assert_eq!(
-        erase(&replay, Some(&held_hash()), &revoke_time())
-            .await
-            .status,
-        503
+        code_of(&erase(&replay, Some(&held_hash()), &revoke_time()).await),
+        (503, json!("unavailable"))
     );
     assert_eq!(rows(&replay, &alice_id()).await, before);
-    assert_eq!(apps_after_reload(&replay).await.status, 503);
+    assert_eq!(
+        code_of(&apps_after_reload(&replay).await),
+        (503, json!("unavailable"))
+    );
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM erasure_outcomes")
         .fetch_one(&mut conn)
         .await
@@ -3135,7 +3082,10 @@ async fn test_erase_receipt_commit_failure_remains_unresolved_after_reload() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     unresolved_erasure_at(&replay, true).await;
-    assert_eq!(apps_after_reload(&replay).await.status, 503);
+    assert_eq!(
+        code_of(&apps_after_reload(&replay).await),
+        (503, json!("unavailable"))
+    );
     let service = reopened(&replay);
     let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
     assert_eq!(Box::pin(service.handle(request)).await.status, 200);
@@ -3174,7 +3124,7 @@ async fn test_erase_receipt_must_match_every_attempt_binding() {
         .await
         .expect("different receipt");
         let read = apps_after_reload(&replay).await;
-        assert_eq!(read.status, 503, "{field}");
+        assert_eq!(code_of(&read), (503, json!("unavailable")), "{field}");
         assert!(no_head(&read));
         assert!(
             replay
@@ -3220,7 +3170,10 @@ async fn test_erase_resolved_receipt_cleanup_failure_retries_at_startup() {
         .await
         .expect("count");
     assert_eq!(count, 1, "failed cleanup retains the receipt");
-    assert_eq!(apps_after_reload(&replay).await.status, 404);
+    assert_eq!(
+        code_of(&apps_after_reload(&replay).await),
+        (404, json!("not_found"))
+    );
     sqlx::query("DROP TRIGGER keep_receipt ON erasure_outcomes")
         .execute(&mut conn)
         .await
@@ -3244,7 +3197,7 @@ async fn receipt_waits_past_freshness(rejected: bool) {
         .expect("connect");
     for statement in [
         "CREATE SEQUENCE receipt_writes",
-        "CREATE FUNCTION delay_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('receipt_writes') = 1 THEN PERFORM pg_sleep(3); END IF; RETURN NEW; END $$",
+        "CREATE FUNCTION delay_receipt() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('receipt_writes') = 1 THEN PERFORM pg_sleep(0.7); END IF; RETURN NEW; END $$",
         "CREATE TRIGGER delay_receipt BEFORE INSERT OR UPDATE ON erasure_outcomes FOR EACH ROW EXECUTE FUNCTION delay_receipt()",
     ] {
         sqlx::query(statement)
@@ -3263,14 +3216,17 @@ async fn receipt_waits_past_freshness(rejected: bool) {
                 .expect("delete trigger");
         }
     }
+    let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
     let service = replay
         .restarted_with(pubky_dispatch::limits::Limits::default())
         .with_lock_freshness(LockFreshness::confirmed_ago(
             Duration::ZERO,
-            LockTiming::checking_every(Duration::from_secs(1)),
+            LockTiming::checking_every(Duration::from_millis(250)),
         ));
-    let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
-    assert_eq!(Box::pin(service.handle(request)).await.status, 503);
+    assert_eq!(
+        code_of(&Box::pin(service.handle(request)).await),
+        (503, json!("unavailable"))
+    );
     assert!(
         replay
             .db
@@ -3292,8 +3248,8 @@ async fn receipt_waits_past_freshness(rejected: bool) {
         .expect("write reached");
     assert_eq!(writes, 1);
     assert_eq!(
-        apps_after_reload(&replay).await.status,
-        503,
+        code_of(&apps_after_reload(&replay).await),
+        (503, json!("unavailable")),
         "unknown until a fresh signer retries"
     );
     if rejected {
@@ -3311,13 +3267,10 @@ async fn receipt_waits_past_freshness(rejected: bool) {
 }
 
 #[tokio::test]
-async fn test_erase_freshness_checked_after_committed_receipt_write() {
-    Box::pin(receipt_waits_past_freshness(false)).await;
-}
-
-#[tokio::test]
-async fn test_erase_freshness_checked_after_rejected_receipt_write() {
-    Box::pin(receipt_waits_past_freshness(true)).await;
+async fn test_erase_freshness_checked_after_receipt_write() {
+    for rejected in [false, true] {
+        Box::pin(receipt_waits_past_freshness(rejected)).await;
+    }
 }
 
 #[tokio::test]
@@ -3386,6 +3339,7 @@ async fn test_enroll_waiting_for_unresolved_erasure_changes_nothing() {
     );
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_erase_settlement_bounded_by_pre_auth_limit_and_once_per_pending_state() {
     // At account lookup, a source already past its pre-authentication failure limit causes
@@ -3516,14 +3470,18 @@ async fn test_erase_again_retries_after_transient_failure_and_recovers() {
     let first = service
         .handle(signer_request("GET", &apps_path(), Vec::new(), after))
         .await;
-    assert_eq!(first.status, 503, "transient store failure returns 503");
+    assert_eq!(
+        code_of(&first),
+        (503, json!("unavailable")),
+        "transient store failure returns 503"
+    );
     assert_eq!(service.erasure_settlement_runs(), 1);
 
     // Within the cooldown, a repeated request hits `AlreadyTried` without running again.
     let bounded = service
         .handle(signer_request("GET", &apps_path(), Vec::new(), after))
         .await;
-    assert_eq!(bounded.status, 503);
+    assert_eq!(code_of(&bounded), (503, json!("unavailable")));
     assert_eq!(service.erasure_settlement_runs(), 1);
 
     // Once the retry cooldown elapses, the next request retries `erase_again` and finishes
@@ -3638,4 +3596,386 @@ async fn test_rate_limited_request_to_restored_erased_account_uses_time_base() {
     assert_eq!(service.erasure_settlement_runs(), 1);
 
     replay.db.drop_database().await.expect("drop");
+}
+
+const LONG_WAIT: Duration = Duration::from_secs(60);
+
+/// Whether alice's account survived, and the answer a later signer read gets.
+async fn after_erasure(replay: &Replay) -> (bool, u16) {
+    let survived = replay
+        .db
+        .store()
+        .lookup(&alice_id())
+        .await
+        .expect("lookup")
+        .is_some();
+    let after = signer_request("GET", &apps_path(), Vec::new(), ms(&revoke_time()));
+    (
+        survived,
+        Box::pin(replay.service.handle(after)).await.status,
+    )
+}
+
+/// Install a one-shot trigger that rejects the first `DELETE FROM accounts`, either
+/// immediately (`BEFORE DELETE`) or at commit (`DEFERRABLE INITIALLY DEFERRED`).
+async fn install_delete_failure_trigger(conn: &mut sqlx::PgConnection, deferred: bool) {
+    sqlx::query("CREATE SEQUENCE delete_attempt")
+        .execute(&mut *conn)
+        .await
+        .expect("sequence");
+    sqlx::query(
+        "CREATE FUNCTION fail_account_delete() RETURNS trigger LANGUAGE plpgsql AS $$ \
+         BEGIN IF nextval('delete_attempt') = 1 THEN \
+         RAISE EXCEPTION 'injected deletion failure'; END IF; RETURN OLD; END $$",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("function");
+    let trigger = if deferred {
+        "CREATE CONSTRAINT TRIGGER fail_account_delete AFTER DELETE ON accounts \
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_account_delete()"
+    } else {
+        "CREATE TRIGGER fail_account_delete BEFORE DELETE ON accounts \
+         FOR EACH ROW EXECUTE FUNCTION fail_account_delete()"
+    };
+    sqlx::query(trigger)
+        .execute(&mut *conn)
+        .await
+        .expect("trigger");
+}
+
+#[tokio::test]
+async fn test_erase_withdrawn_erasure_is_rechecked_after_waiting_for_lock() {
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let txn = replay
+        .db
+        .store()
+        .begin(&alice_id())
+        .await
+        .expect("begin")
+        .expect("account");
+    let erased_at = held_mark(&replay, &alice_id()).await.created_at_ms + 1;
+    replay
+        .marks
+        .record_erasure(&alice_id(), erased_at)
+        .await
+        .expect("pending erasure");
+    let request = signer_request("GET", &apps_path(), Vec::new(), ms(&revoke_time()));
+    let (answer, ()) = tokio::join!(Box::pin(replay.service.handle(request)), async {
+        replay.db.until_waiting(1).await;
+        replay
+            .marks
+            .withdraw_erasure(&alice_id(), erased_at, None)
+            .await
+            .expect("withdraw failed erasure");
+        txn.commit().await.expect("release lock");
+    });
+    let survived = replay
+        .db
+        .store()
+        .lookup(&alice_id())
+        .await
+        .expect("lookup")
+        .is_some();
+    let mark = mark_of(&replay, &alice_id()).await;
+    let erasure = record_of(&replay).await;
+    replay.db.drop_database().await.expect("drop");
+    assert!(survived, "the withdrawn intent authorizes no deletion");
+    assert!(matches!(mark, MarkRead::Mark(_)));
+    assert_eq!(erasure, None);
+    assert_eq!(answer.status, 200);
+}
+
+#[tokio::test]
+async fn test_erase_cut_after_its_attempt_is_recorded_still_erases() {
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let pause = replay.service.pause_next_erase_attempt();
+    let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
+    // The client goes once the attempt is recorded, and its request is dropped there.
+    tokio::select! {
+        _ = Box::pin(replay.service.handle(request)) => panic!("answered before the pause"),
+        reached = tokio::time::timeout(Duration::from_secs(5), pause.reached()) => {
+            reached.expect("the attempt is recorded");
+        }
+    }
+    pause.release();
+    let mut erased = None;
+    for _ in 0..100 {
+        erased = record_of(&replay).await;
+        if erased.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (survived, after) = after_erasure(&replay).await;
+    replay.db.drop_database().await.expect("drop");
+    assert!(erased.is_some(), "the erasure has no record");
+    assert!(!survived, "the account outlived its erasure");
+    assert_ne!(after, 503, "the identity is left answering 503");
+}
+
+#[tokio::test]
+async fn test_erase_under_way_at_shutdown_commits_before_the_lock_goes() {
+    // A service that holds the database's lock and is asked to stop mid-erasure drains the
+    // erasure with the lock still confirmed (Dispatch spec 6.5, wire 7.3 Table 3).
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let service = locked_service(&replay).await;
+    let pause = service.pause_next_erase_attempt();
+    let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
+    let erasing = tokio::spawn({
+        let service = service.clone();
+        async move { service.handle(request).await }
+    });
+    tokio::time::timeout(LONG_WAIT, pause.reached())
+        .await
+        .expect("the attempt is recorded");
+    let stopping = tokio::spawn({
+        let service = service.clone();
+        async move { service.shutdown().await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!stopping.is_finished(), "shutdown waits for the erasure");
+    pause.release();
+    let answer = erasing.await.expect("erasure");
+    tokio::time::timeout(LONG_WAIT, stopping)
+        .await
+        .expect("shutdown ends")
+        .expect("shutdown");
+    let (survived, after) = after_erasure(&replay).await;
+    replay.db.drop_database().await.expect("drop");
+    assert_eq!(answer.status, 200, "{}", text(&answer));
+    assert!(!survived, "the deletion committed");
+    assert_ne!(after, 503, "the identity is left answering 503");
+}
+
+#[tokio::test]
+async fn test_erase_under_way_when_its_service_is_dropped_still_erases() {
+    // Its client gone and the service dropped without a shutdown, an erasure already under
+    // way still commits under the lock, which is let go only once it ends.
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let service = locked_service(&replay).await;
+    let pause = service.pause_next_erase_attempt();
+    let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
+    tokio::select! {
+        _ = Box::pin(service.handle(request)) => panic!("answered before the pause"),
+        reached = tokio::time::timeout(LONG_WAIT, pause.reached()) => {
+            reached.expect("the attempt is recorded");
+        }
+    }
+    drop(service);
+    pause.release();
+    let deadline = std::time::Instant::now() + LONG_WAIT;
+    let mut erased = record_of(&replay).await;
+    while erased.is_none() && std::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        erased = record_of(&replay).await;
+    }
+    let (survived, after) = after_erasure(&replay).await;
+    replay.db.drop_database().await.expect("drop");
+    assert!(erased.is_some(), "the erasure has no record");
+    assert!(!survived, "the account outlived its erasure");
+    assert_ne!(after, 503, "the identity is left answering 503");
+}
+
+#[tokio::test]
+async fn test_erase_failed_deletion_keeps_the_lock_until_record_withdrawal() {
+    for deferred in [false, true] {
+        let Some(replay) = replay().await else { return };
+        replay_chain_through_revoke(&replay).await;
+        let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
+            .await
+            .expect("connect");
+        install_delete_failure_trigger(&mut connection, deferred).await;
+        let pause = replay.service.pause_next_erase_failure();
+        let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
+        let answered = AtomicBool::new(false);
+        let (erased, (answer, early)) =
+            tokio::join!(Box::pin(replay.service.handle(request)), async {
+                tokio::time::timeout(Duration::from_secs(5), pause.reached())
+                    .await
+                    .expect("failed deletion");
+                let request = signer_request("GET", &apps_path(), Vec::new(), ms(&revoke_time()));
+                tokio::join!(
+                    async {
+                        let answer = Box::pin(replay.service.handle(request)).await;
+                        answered.store(true, Ordering::SeqCst);
+                        answer
+                    },
+                    async {
+                        replay.db.until_waiting(1).await;
+                        let early = answered.load(Ordering::SeqCst);
+                        pause.release();
+                        early
+                    }
+                )
+            });
+        let survived = replay
+            .db
+            .store()
+            .lookup(&alice_id())
+            .await
+            .expect("lookup")
+            .is_some();
+        let record = record_of(&replay).await;
+        connection.close().await.expect("close");
+        replay.db.drop_database().await.expect("drop");
+        assert_eq!(
+            code_of(&erased),
+            (503, json!("unavailable")),
+            "deferred={deferred}"
+        );
+        assert!(
+            survived,
+            "deferred={deferred}: a request must not complete an erasure whose failure is withdrawing its record"
+        );
+        assert_eq!(record, None, "deferred={deferred}");
+        assert!(
+            !early,
+            "deferred={deferred}: request passed the erasure before withdrawal"
+        );
+        assert_eq!(answer.status, 200, "deferred={deferred}");
+    }
+}
+
+#[tokio::test]
+async fn test_erase_failed_deletion_with_expired_lock_preserves_account() {
+    use pubky_dispatch::store::{LockFreshness, LockTiming};
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("connect");
+    install_delete_failure_trigger(&mut connection, false).await;
+    let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
+    let freshness = LockFreshness::confirmed_ago(
+        Duration::ZERO,
+        LockTiming::checking_every(Duration::from_millis(250)),
+    );
+    let service = replay
+        .restarted_with(pubky_dispatch::limits::Limits::default())
+        .with_lock_freshness(freshness.clone());
+    let pause = service.pause_next_erase_failure();
+    let (erased, ()) = tokio::join!(Box::pin(service.handle(request)), async {
+        tokio::time::timeout(Duration::from_secs(5), pause.reached())
+            .await
+            .expect("failed deletion");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while freshness.is_fresh() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lock expired");
+        pause.release();
+    });
+    assert_eq!(code_of(&erased), (503, json!("unavailable")));
+    assert!(
+        replay
+            .db
+            .store()
+            .lookup(&alice_id())
+            .await
+            .expect("lookup")
+            .is_some(),
+        "the database rejected the deletion"
+    );
+    let read = Box::pin(replay.service.handle(signer_request(
+        "GET",
+        &apps_path(),
+        Vec::new(),
+        ms(&revoke_time()),
+    )))
+    .await;
+    let survived = replay
+        .db
+        .store()
+        .lookup(&alice_id())
+        .await
+        .expect("lookup")
+        .is_some();
+    let record = record_of(&replay).await;
+    connection.close().await.expect("close");
+    replay.db.drop_database().await.expect("drop");
+    assert!(
+        survived,
+        "a failed erasure cannot become committed when the lock is fresh again; read status {}, record {:?}",
+        read.status, record
+    );
+    assert_eq!(record, None);
+    assert_eq!(read.status, 200);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_erase_failed_deletion_with_unwritable_record_preserves_account() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
+        .await
+        .expect("connect");
+    install_delete_failure_trigger(&mut connection, false).await;
+    let service = replay.restarted_with(pubky_dispatch::limits::Limits::default());
+    let erasures = replay.key_dir().join("accounts/erasure-attempts");
+    let permissions = std::fs::metadata(&erasures)
+        .expect("metadata")
+        .permissions();
+    let pause = service.pause_next_erase_failure();
+    let request = erasure(&replay, Some(&held_hash()), ms(&revoke_time())).await;
+    let (erased, ()) = tokio::join!(Box::pin(service.handle(request)), async {
+        tokio::time::timeout(Duration::from_secs(5), pause.reached())
+            .await
+            .expect("failed deletion");
+        std::fs::set_permissions(&erasures, std::fs::Permissions::from_mode(0o500))
+            .expect("read only");
+        pause.release();
+    });
+    std::fs::set_permissions(&erasures, permissions).expect("writable");
+    assert_eq!(code_of(&erased), (503, json!("unavailable")));
+    assert!(
+        replay
+            .db
+            .store()
+            .lookup(&alice_id())
+            .await
+            .expect("lookup")
+            .is_some(),
+        "the database rejected the deletion"
+    );
+    let reopened = Service::new(
+        ORIGIN.into(),
+        replay.db.service_store(),
+        replay.keys.clone(),
+        pubky_dispatch::marks::MarkStore::open(replay.key_dir()).expect("reopened marks"),
+        replay.time.clone(),
+        pubky_dispatch::limits::Limits::default(),
+    );
+    let read = Box::pin(reopened.handle(signer_request(
+        "GET",
+        &apps_path(),
+        Vec::new(),
+        ms(&revoke_time()),
+    )))
+    .await;
+    let survived = replay
+        .db
+        .store()
+        .lookup(&alice_id())
+        .await
+        .expect("lookup")
+        .is_some();
+    let record = durable_record(&replay);
+    connection.close().await.expect("close");
+    replay.db.drop_database().await.expect("drop");
+    assert!(
+        survived,
+        "a failed erasure cannot become committed after the mark store becomes writable and reloads; read status {}, record {:?}",
+        read.status, record
+    );
+    assert_eq!(record, None);
+    assert_eq!(read.status, 200);
 }

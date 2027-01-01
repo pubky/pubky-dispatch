@@ -267,43 +267,6 @@ async fn test_connect_request_needs_the_senders_document() {
 }
 
 #[tokio::test]
-async fn test_connect_request_of_a_denied_sender_is_answered_alike_and_not_kept() {
-    // A denied sender gets the very answer a stranger gets, and its request isn't kept.
-    let Some(replay) = serving(Limits::default(), 50).await else {
-        return;
-    };
-    wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 70).await;
-    let asked = ask(&replay).await;
-    assert!(pending(&asked), "{}", String::from_utf8_lossy(&asked.body));
-    assert!(requested(&list(&replay, "wallet").await).is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_connect_requests_full_refuse_a_new_sender_before_the_deny_list() {
-    // At `max_pending` 0 the list is always full: a new sender gets `429 quota_exceeded`
-    // naming connect requests, and a denied one gets the same.
-    let Some(replay) = serving(Limits::default(), 0).await else {
-        return;
-    };
-    let asked = ask(&replay).await;
-    assert_eq!(code(&asked), (429, json!("quota_exceeded")));
-    assert_eq!(body(&asked)["current"]["limit"], json!("connect_requests"));
-    wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 71).await;
-    let denied = ask(&replay).await;
-    assert_eq!((denied.status, body(&denied)), (asked.status, body(&asked)));
-    let listed = list(&replay, "wallet").await;
-    assert_eq!(
-        (
-            body(&listed)["max_pending"].clone(),
-            body(&listed)["full"].clone()
-        ),
-        (json!(0), json!(true))
-    );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_connect_requests_full_keep_the_one_waiting_and_answer_it_pending() {
     // At `max_pending` 1, the one waiting fills the list: it stays, and asking again is
     // still answered pending.
@@ -322,19 +285,28 @@ async fn test_connect_requests_full_keep_the_one_waiting_and_answer_it_pending()
 }
 
 #[tokio::test]
-async fn test_connect_requests_cap_is_the_operators_at_most() {
-    // A policy's `max_pending` above the operator's `max_connect_pending` is capped there.
+async fn test_connect_cap_is_clamped_by_operator_limit() {
+    // A policy's `max_pending` above the operator's `max_connect_pending` is capped at
+    // both `GET /connect` and `POST /connect`.
     let limits = Limits {
-        max_connect_pending: 3,
+        max_connect_pending: 1,
         ..Limits::default()
     };
-    let Some(replay) = serving(limits, 50).await else {
+    let Some(replay) = replay_with(limits).await else {
         return;
     };
+    replay_chain_through_revoke(&replay).await;
+    alice_policy(&replay, None, 4, true, 50).await;
     assert_eq!(
         body(&list(&replay, "wallet").await)["max_pending"],
-        json!(3)
+        json!(1)
     );
+    let (f1, f2) = (fresh(71), fresh(72));
+    for f in [&f1, &f2] {
+        assert_eq!(f.deliver(&replay, &f.doc(1, |_| {})).await.status, 200);
+    }
+    assert!(pending(&f1.ask(&replay).await));
+    assert_eq!(code(&f2.ask(&replay).await), (429, json!("quota_exceeded")));
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -668,10 +640,11 @@ async fn answer_to(asker: Asker, max_pending: Option<u64>, copy: bool) -> Option
 }
 
 #[tokio::test]
-async fn test_connect_answers_dont_show_the_deny_list_or_a_removal() {
-    // At each step the spec names, a denied sender gets the stranger's very bytes, and a
-    // removed app the bytes of a stranger whose document the Dispatch doesn't hold: the
-    // policy off; on without a copy held; on with one; full; not full.
+async fn test_connect_denied_and_removed_indistinguishable_from_stranger() {
+    // At each policy/copy/full combination, a denied sender gets the stranger's exact bytes
+    // (without being kept in GET /connect), a removed app matches a stranger with no copy,
+    // a denied kept peer at a full list gets the stranger's 429, and a sender denied before
+    // its first delivery matches a stranger byte for byte on both delivery and ask.
     let cases: [(Option<u64>, bool, u16); 4] = [
         (None, false, 403),
         (Some(50), false, 409),
@@ -693,7 +666,6 @@ async fn test_connect_answers_dont_show_the_deny_list_or_a_removal() {
             .expect("db");
         assert_eq!(denied, stranger, "denied, {max_pending:?} {copy}");
     }
-    // A removed app: as a stranger with no copy held, whatever the Dispatch holds.
     let Some(no_copy) = answer_to(Asker::Stranger, Some(50), false).await else {
         return;
     };
@@ -706,6 +678,67 @@ async fn test_connect_answers_dont_show_the_deny_list_or_a_removal() {
     let off = answer_to(Asker::Stranger, None, false).await.expect("db");
     let removed_off = answer_to(Asker::Removed, None, false).await.expect("db");
     assert_eq!(removed_off, off, "removed, off");
+
+    // Denied before delivery vs stranger at the same Dispatch: identical delivery and asks,
+    // and only the stranger's request is kept.
+    let Some(replay) = replay_with(Limits::default()).await else {
+        return;
+    };
+    replay_chain_through_revoke(&replay).await;
+    alice_policy(&replay, None, 4, true, 50).await;
+    let (denied, stranger) = (fresh(41), fresh(42));
+    wallet_op(
+        &replay,
+        OpKind::DenyPut {
+            pubky: denied.pubky(),
+        },
+        60,
+    )
+    .await;
+    let d1 = denied.deliver(&replay, &denied.doc(1, |_| {})).await;
+    let s1 = stranger.deliver(&replay, &stranger.doc(1, |_| {})).await;
+    assert_eq!(status_body(&d1), status_body(&s1));
+    for _ in 0..2 {
+        let d = denied.ask(&replay).await;
+        let s = stranger.ask(&replay).await;
+        assert_eq!(status_body(&d), status_body(&s));
+        assert!(header_text(&d, header::HEAD).is_none());
+    }
+    assert_eq!(
+        requested(&list(&replay, "wallet").await),
+        [pubky_id(&stranger.pubky())]
+    );
+    replay.db.drop_database().await.expect("drop");
+
+    // Full list (max_pending 0): stranger, denied stranger, and denied kept peer all get
+    // the exact same `429 quota_exceeded` naming `connect_requests`.
+    let Some(replay) = serving(Limits::default(), 0).await else {
+        return;
+    };
+    let asked = ask(&replay).await;
+    assert_eq!(code(&asked), (429, json!("quota_exceeded")));
+    assert_eq!(body(&asked)["current"]["limit"], json!("connect_requests"));
+    let listed = list(&replay, "wallet").await;
+    assert_eq!(
+        (
+            body(&listed)["max_pending"].clone(),
+            body(&listed)["full"].clone()
+        ),
+        (json!(0), json!(true))
+    );
+    wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 71).await;
+    assert_eq!(status_body(&ask(&replay).await), status_body(&asked));
+    wallet_op(
+        &replay,
+        OpKind::AllowPut {
+            pubky: bob(),
+            reason: PeerReason::Kept,
+        },
+        72,
+    )
+    .await;
+    assert_eq!(status_body(&ask(&replay).await), status_body(&asked));
+    replay.db.drop_database().await.expect("drop");
 }
 
 const DAY: u64 = 86_400_000;
@@ -989,40 +1022,6 @@ async fn test_connect_check_five_by_certificate() {
 }
 
 #[tokio::test]
-async fn test_connect_denied_before_it_delivers_reads_like_a_stranger() {
-    // Denied before its first delivery: its delivery and its asks read byte for byte as a
-    // stranger's at the same Dispatch, and only the stranger's request is kept.
-    let Some(replay) = replay_with(Limits::default()).await else {
-        return;
-    };
-    replay_chain_through_revoke(&replay).await;
-    alice_policy(&replay, None, 4, true, 50).await;
-    let (denied, stranger) = (fresh(41), fresh(42));
-    wallet_op(
-        &replay,
-        OpKind::DenyPut {
-            pubky: denied.pubky(),
-        },
-        60,
-    )
-    .await;
-    let d1 = denied.deliver(&replay, &denied.doc(1, |_| {})).await;
-    let s1 = stranger.deliver(&replay, &stranger.doc(1, |_| {})).await;
-    assert_eq!(status_body(&d1), status_body(&s1));
-    for _ in 0..2 {
-        let d = denied.ask(&replay).await;
-        let s = stranger.ask(&replay).await;
-        assert_eq!(status_body(&d), status_body(&s));
-        assert!(header_text(&d, header::HEAD).is_none());
-    }
-    assert_eq!(
-        requested(&list(&replay, "wallet").await),
-        [pubky_id(&stranger.pubky())]
-    );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_connect_strangers_flood_flags_no_admitted_sender() {
     // `stranger_per_min` 3, spent by fresh identities (bob's delivery in `serving` took
     // one). Then bob, a kept peer by now, asks three times: each a `429`, but the strangers'
@@ -1150,50 +1149,6 @@ async fn test_connect_get_and_delete_edges() {
             "other {method}"
         );
     }
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_connect_cap_is_clamped_at_post_too() {
-    // `max_connect_pending` 1 under a policy of 50: the second new sender is refused.
-    let limits = Limits {
-        max_connect_pending: 1,
-        ..Limits::default()
-    };
-    let Some(replay) = replay_with(limits).await else {
-        return;
-    };
-    replay_chain_through_revoke(&replay).await;
-    alice_policy(&replay, None, 4, true, 50).await;
-    let (f1, f2) = (fresh(71), fresh(72));
-    for f in [&f1, &f2] {
-        assert_eq!(f.deliver(&replay, &f.doc(1, |_| {})).await.status, 200);
-    }
-    assert!(pending(&f1.ask(&replay).await));
-    assert_eq!(code(&f2.ask(&replay).await), (429, json!("quota_exceeded")));
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_connect_denied_kept_peer_at_a_full_list_reads_like_a_stranger() {
-    // A kept peer the deny list overrides isn't admitted: at a full list it gets the
-    // stranger's `429`, not `pending`.
-    let Some(replay) = serving(Limits::default(), 0).await else {
-        return;
-    };
-    let stranger = ask(&replay).await;
-    assert_eq!(code(&stranger), (429, json!("quota_exceeded")));
-    wallet_op(
-        &replay,
-        OpKind::AllowPut {
-            pubky: bob(),
-            reason: PeerReason::Kept,
-        },
-        62,
-    )
-    .await;
-    wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 63).await;
-    assert_eq!(status_body(&ask(&replay).await), status_body(&stranger));
     replay.db.drop_database().await.expect("drop");
 }
 

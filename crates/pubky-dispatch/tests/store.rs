@@ -1232,6 +1232,7 @@ async fn test_store_record_taken_from_an_upload_keeps_no_proof() {
     );
     assert_eq!(held.origin.proof(), None);
     assert!(!held.divergent);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1289,6 +1290,7 @@ async fn test_store_record_write_of_another_policy_is_refused() {
         .expect("put");
     txn.commit().await.expect("commit");
     assert!(!record_at(&fx, key).await.state.deleted);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1316,6 +1318,7 @@ async fn test_store_record_written_here_keeps_its_upload_base() {
         txn.commit().await.expect("commit");
     }
     assert_eq!(record_at(&fx, key).await.origin, record.origin);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1396,6 +1399,7 @@ async fn test_store_divergent_uploads_keep_their_order_until_a_write_here() {
         txn.commit().await.expect("commit");
     }
     assert!(!record_at(&fx, key).await.divergent);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1463,6 +1467,8 @@ async fn test_store_record_origin_checks_refuse_mixed_rows() {
             .await
             .expect(columns);
     }
+    conn.close().await.expect("close");
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1486,6 +1492,7 @@ async fn test_store_kept_proof_generations_leave_out_uploaded_records() {
         vec![1]
     );
     drop(txn);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1535,6 +1542,8 @@ async fn test_store_kept_proof_generations_name_each_generation_once() {
         (vec![1, 3], vec![1, 3])
     );
     drop(txn);
+    conn.close().await.expect("close");
+    fx.finish().await;
 }
 
 #[tokio::test]

@@ -600,7 +600,7 @@ async fn test_records_lists_of_an_account_wait_their_turn() {
                         std::time::Instant::now() < deadline,
                         "the other reads never queued"
                     );
-                    tokio::task::yield_now().await;
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
                 }
                 // The phone holds all its places, whichever calls it made: another list and
                 // another GET /allow are refused at once, so no app takes more by mixing them.
@@ -1576,6 +1576,57 @@ async fn update(
     )
     .await;
     last_seq(replay).await
+}
+
+/// The documents and proofs account `account`'s chain items keep now, by `seq`, added to
+/// `into` where it holds none for that `seq` yet.
+async fn capture_documents(
+    replay: &Replay,
+    account: &str,
+    into: &mut std::collections::BTreeMap<i64, (Vec<u8>, Option<Vec<u8>>)>,
+) {
+    let mut conn = replay.fresh_connection().await;
+    let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
+        "SELECT seq, item_bytes, proof FROM chain_items WHERE account_id = $1 \
+         AND item_bytes IS NOT NULL \
+         AND generation = (SELECT generation FROM accounts WHERE id = $1)",
+    )
+    .bind(account)
+    .fetch_all(&mut conn)
+    .await
+    .expect("documents");
+    sqlx::Connection::close(conn).await.expect("close");
+    for (seq, item, proof) in rows {
+        into.entry(seq).or_insert((item, proof));
+    }
+}
+
+/// Put back the documents `from` holds into account `account`'s chain items that lost
+/// theirs; the number put back.
+async fn restore_documents(
+    replay: &Replay,
+    account: &str,
+    from: &std::collections::BTreeMap<i64, (Vec<u8>, Option<Vec<u8>>)>,
+) -> u64 {
+    let mut conn = replay.fresh_connection().await;
+    let mut restored = 0;
+    for (seq, (item, proof)) in from {
+        restored += sqlx::query(
+            "UPDATE chain_items SET item_bytes = $3, proof = $4 WHERE account_id = $1 \
+             AND seq = $2 AND item_bytes IS NULL \
+             AND generation = (SELECT generation FROM accounts WHERE id = $1)",
+        )
+        .bind(account)
+        .bind(seq)
+        .bind(item)
+        .bind(proof)
+        .execute(&mut conn)
+        .await
+        .expect("restore")
+        .rows_affected();
+    }
+    sqlx::Connection::close(conn).await.expect("close");
+    restored
 }
 
 #[tokio::test]

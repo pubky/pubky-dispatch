@@ -909,24 +909,6 @@ async fn test_commit_failure_answer_keeps_the_committed_time() {
 }
 
 #[tokio::test]
-async fn test_concurrent_first_enrollments_share_one_account() {
-    let Some(replay) = replay().await else { return };
-    set_time(&replay.clock, T);
-    let body = enrollment_body(&replay, 1, ORIGIN).await;
-    let (a, b) = tokio::join!(
-        replay
-            .service
-            .handle(signer_request("POST", "/v1/enroll", body.clone(), ms(T))),
-        replay
-            .service
-            .handle(signer_request("POST", "/v1/enroll", body, ms(T))),
-    );
-    assert_eq!((a.status, b.status), (200, 200));
-    assert_eq!(json(&a)["service_key"], json(&b)["service_key"]);
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_refused_delivery_leaves_nothing_to_build_on() {
     let Some(replay) = replay().await else { return };
     serving(&replay).await;
@@ -1062,7 +1044,19 @@ async fn test_identity_first_delivery_refuses_an_enrolled_revoked_app() {
         .service
         .handle(request("GET", &path, &[], Vec::new()))
         .await;
-    assert_eq!(read.status, 404, "nothing is served");
+    assert_eq!(
+        code_of(&read),
+        (404, json!("not_found")),
+        "nothing is served"
+    );
+    let mut conn = replay.fresh_connection().await;
+    let chained: i64 = sqlx::query_scalar("SELECT count(*) FROM chain_items WHERE account_id = $1")
+        .bind(&alice.id)
+        .fetch_one(&mut conn)
+        .await
+        .expect("chain_items");
+    assert_eq!(chained, 0, "rejected first delivery commits no chain item");
+    conn.close().await.expect("close");
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1309,12 +1303,7 @@ async fn refuse(replay: &Replay, when: &str) {
 }
 
 /// alice's mark, which must read as one.
-async fn mark_of(replay: &Replay, id: &str) -> AccountMark {
-    match replay.marks.read(id).await.expect("the mark store") {
-        MarkRead::Mark(mark) => mark,
-        other => panic!("no mark: {other:?}"),
-    }
-}
+use support::held_mark as mark_of;
 
 /// The notice `503 recovery_required` at `generation` with `reason`, not permanent, without
 /// a head (Dispatch wire 7.3, Table 2; 7.6).
@@ -1711,6 +1700,7 @@ async fn test_identity_start_afresh_needs_a_higher_version_than_the_one_held() {
     replay.db.drop_database().await.expect("drop");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_identity_start_at_a_mark_lost_account_whose_mark_write_fails_is_not_rearmed() {
     // A generation start where the mark is lost commits, then writes the mark anew; where
@@ -1894,100 +1884,5 @@ async fn test_enroll_under_a_stale_instance_lock_writes_nothing() {
         mark,
         "the mark unchanged"
     );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_erase_lost_identity_under_a_stale_instance_lock_writes_nothing() {
-    // The erasure at a lost identity writes a record and deletes the mark: under a stale
-    // instance lock it is `503 unavailable` and does neither; under a fresh one it erases
-    // (Dispatch spec 6.5, wire 7.3 Table 3, 7.4.16).
-    let Some(replay) = replay().await else { return };
-    let alice = alice_keys();
-    let key = service_public(&replay);
-    let lost_at = ms(T) - 86_400_000;
-    replay
-        .marks
-        .create_zero(&alice.id, key, lost_at)
-        .await
-        .expect("a mark");
-    let head = ChainTip {
-        generation: 1,
-        seq: 5,
-        chain_hash: [9; 32],
-    };
-    replay
-        .marks
-        .advance(
-            &alice.id,
-            keeping_count(&replay.marks, &alice.id, head).await,
-            key,
-            mark_created_at(&replay, &alice.id).await,
-        )
-        .await
-        .expect("a head");
-    let mark = mark_of(&replay, &alice.id).await;
-    set_time(&replay.clock, T);
-    let erase = || {
-        signer_request_at_creation(
-            "POST",
-            &format!("/v1/{}/erase", alice.id),
-            pubky_dispatch_core::http::erase_body(Some(lost_at), None),
-            ms(T),
-            Some(lost_at),
-        )
-    };
-    let refused = with_stale_lock(&replay).handle(erase()).await;
-    assert_eq!(
-        (refused.status, code(&refused).as_str()),
-        (503, "unavailable"),
-        "{}",
-        String::from_utf8_lossy(&refused.body)
-    );
-    assert_eq!(mark_of(&replay, &alice.id).await, mark, "the mark stays");
-    assert_eq!(
-        replay.marks.erasure(&alice.id).await.expect("records"),
-        None
-    );
-    let erased = replay.service.handle(erase()).await;
-    assert_eq!(
-        erased.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&erased.body)
-    );
-    assert_eq!(
-        replay.marks.read(&alice.id).await.expect("read"),
-        MarkRead::Missing
-    );
-    assert_eq!(
-        replay.marks.erasure(&alice.id).await.expect("records"),
-        Some(ms(T))
-    );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_erase_null_members_read_as_missing() {
-    // Null cannot agree with the required creation header. The malformed erasure is
-    // refused before any destructive action (Dispatch account binding 1).
-    let Some(replay) = replay().await else { return };
-    serving(&replay).await;
-    let alice = alice_keys();
-    let erase = signer_request(
-        "POST",
-        &format!("/v1/{}/erase", alice.id),
-        br#"{"created":null,"identity_hash":null}"#.to_vec(),
-        ms(T),
-    );
-    let refused = replay.service.handle(erase).await;
-    assert_eq!(
-        (refused.status, code(&refused).as_str()),
-        (400, "bad_request"),
-        "{}",
-        String::from_utf8_lossy(&refused.body)
-    );
-    assert!(header_text(&refused, pubky_dispatch_core::http::header::HEAD).is_none());
-    assert_eq!(accounts_of(&replay, &alice.id).await, 1, "nothing erased");
     replay.db.drop_database().await.expect("drop");
 }

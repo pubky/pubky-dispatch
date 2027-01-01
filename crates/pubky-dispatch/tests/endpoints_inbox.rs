@@ -1563,7 +1563,10 @@ async fn test_inbox_flags_only_rate_refusals_of_authenticated_senders() {
         None,
         ms(&at()),
     );
-    assert_eq!(replay.service.handle(request).await.status, 401);
+    assert_eq!(
+        code_of(&replay.service.handle(request).await),
+        (401, json!("bad_signature"))
+    );
     // A refusal other than a rate's: 400, and no hit.
     assert_eq!(
         from_shop(&replay, vec![0; 10], Some(version), None)
@@ -1700,6 +1703,7 @@ async fn test_inbox_enrollment_at_a_restored_account_behind_its_mark_stays_faili
     replay.db.drop_database().await.expect("drop");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_inbox_restored_image_at_the_marks_count_with_another_history_is_a_fork() {
     // An append commits and the process stops before its mark moves: no answer went out.

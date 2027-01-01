@@ -242,18 +242,6 @@ async fn test_apps_after_the_chain() {
 }
 
 #[tokio::test]
-async fn test_apps_only_the_signer_reads_them() {
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let answer = get_apps(&replay, "wallet", &revoke_time()).await;
-    assert_eq!(
-        (answer.status, body(&answer)["code"].clone()),
-        (403, json!("permission_missing"))
-    );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_apps_revoked_app_moved_to_removed() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;

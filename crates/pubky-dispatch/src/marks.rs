@@ -4880,6 +4880,7 @@ mod tests {
             after <= before + 16,
             "2048 unsigned never-hosted identity reads grew retained mark observations from {before} to {after}"
         );
+        db.drop_database().await.expect("drop");
     }
     #[tokio::test]
     async fn test_marks_negative_reads_keep_known_durable_authority() {
