@@ -790,7 +790,7 @@ pub fn frozen_refuses(method: &str, path: &str) -> bool {
             | ("POST", ["connect"])
             | ("DELETE", ["connect", _])
             | ("POST", ["ops"])
-            | ("POST", ["apps", _, "leave" | "revoke"])
+            | ("POST", ["apps", _, "keys" | "leave" | "revoke"])
             | ("POST", ["recovery", "upload"])
             | ("PUT", ["push"])
             | ("PUT", ["handover"])
@@ -1955,6 +1955,38 @@ mod tests {
         assert!(frozen_refuses("POST", "/v1/id/ops"));
         assert!(!frozen_refuses("POST", "/v1/id/unfreeze"));
         assert!(!frozen_refuses("GET", "/v1/id/feed"));
+    }
+
+    #[test]
+    fn test_frozen_refuses_matches_wire_writes() {
+        // Dispatch wire 7.3 step 8: every write a frozen account answers with `410 moved`.
+        for (method, path) in [
+            ("POST", "/v1/id/inbox"),
+            ("PUT", "/v1/id/peers"),
+            ("POST", "/v1/id/connect"),
+            ("DELETE", "/v1/id/connect/p"),
+            ("POST", "/v1/id/ops"),
+            ("POST", "/v1/id/apps/a/keys"),
+            ("POST", "/v1/id/apps/a/leave"),
+            ("POST", "/v1/id/apps/a/revoke"),
+            ("POST", "/v1/id/recovery/upload"),
+            ("PUT", "/v1/id/push"),
+            ("PUT", "/v1/id/handover"),
+        ] {
+            assert!(frozen_refuses(method, path), "{method} {path}");
+        }
+        for (method, path) in [
+            ("GET", "/v1/id/apps/a/keys"),
+            ("GET", "/v1/id/apps"),
+            ("GET", "/v1/id/feed"),
+            ("GET", "/v1/id/export"),
+            ("GET", "/v1/id/export/chunks/c"),
+            ("POST", "/v1/id/unfreeze"),
+            ("POST", "/v1/id/erase"),
+            ("GET", "/v1/id/identity"),
+        ] {
+            assert!(!frozen_refuses(method, path), "{method} {path}");
+        }
     }
 
     #[test]

@@ -8,7 +8,7 @@
 //!
 //! The step refuses, and records nothing, unless the generation is above 0 and the target
 //! is a failing account that its newest `identity.json` names (serving or frozen), or a
-//! lost identity: no account, with a mark that records a head. Every staged account and
+//! lost identity: no account, with a mark that records a head or a count. Every staged account and
 //! every healthy one is refused: a staged account's ways out stay the abort and the erasure
 //! (Dispatch wire 7.3, Table 2). The generation retired is the mark's, or the account's
 //! (Dispatch wire 7.6) where the mark is lost; the one given must be that one.
@@ -78,7 +78,7 @@ pub enum Refusal {
     ServiceRunning(String),
     /// The identity isn't one a mark can be kept for.
     InvalidIdentity,
-    /// No account and no mark that records a head, or only an erasure's leftover.
+    /// No account and no mark that records a head or a count, or only an erasure's leftover.
     NotHosted,
     /// The account was created at or before an erasure's record: the service erases it
     /// again.
@@ -112,7 +112,7 @@ impl fmt::Display for Refusal {
             Self::InvalidIdentity => f.write_str("not a Pubky ID a mark is kept for"),
             Self::NotHosted => f.write_str(
                 "the service doesn't host the identity: no account, and no mark that records a \
-                 head",
+                 head or a count",
             ),
             Self::ErasedAgain => f.write_str(
                 "the account was created at or before an erasure's record, and is erased again \
@@ -213,7 +213,7 @@ pub(crate) fn retirable(
                 .ok_or(Refusal::NotHosted)?
         }
         Verdict::Lost { .. } => match mark {
-            Some(mark) if mark.records_head() => judged
+            Some(mark) if mark.records_acknowledged() => judged
                 .judgement
                 .decision
                 .retirement_generation
@@ -304,7 +304,7 @@ pub async fn run(options: &RetireOptions) -> Result<Retired, RetireError> {
 
 #[cfg(test)]
 mod tests {
-    use pubky_dispatch_core::chain::ChainTip;
+    use pubky_dispatch_core::chain::{ChainTip, ZERO_HASH};
 
     use super::*;
     use crate::{
@@ -485,5 +485,35 @@ mod tests {
             retirable(&judged(Some(staged), &behind), &behind),
             Err(Refusal::Staged)
         );
+    }
+
+    /// A lost identity whose mark records only a count (`seq` 0, count above 0) is retirable
+    /// at the mark's generation (Dispatch wire 7.3, Tables 1 and 3).
+    #[test]
+    fn test_retire_count_only_lost_identity_is_retirable() {
+        let count_only = MarkInput::Mark(AccountMark {
+            state_tag: [9; 16],
+            generation: 2,
+            seq: 0,
+            chain_hash: ZERO_HASH,
+            key: KEY,
+            creation_anchor: Default::default(),
+            state_version: 1,
+            time_floor_ms: 0,
+            created_at_ms: 10,
+        });
+        let lost = judged(None, &count_only);
+        assert!(matches!(
+            lost.judgement.decision.verdict,
+            Verdict::Lost { .. }
+        ));
+        let (generation, notice) = retirable(&lost, &count_only).expect("retirable");
+        assert_eq!(generation, 2);
+        assert_eq!(notice.generation, 2);
+        assert_eq!(
+            notice.reason,
+            pubky_dispatch_core::http::NoticeReason::Behind
+        );
+        assert!(!notice.permanent);
     }
 }

@@ -113,11 +113,9 @@ impl Service {
         else {
             return Err(not_found());
         };
-        // A claim that is due is gone, whatever step 4's batch reached (Dispatch wire 7.3).
+        // A claim that is due is gone, whatever step 4's batch reached (Dispatch wire 7.3);
+        // step 4 sweeps remaining due claims on later requests.
         if claim.deletable(base_ms, self.limits.max_claim_age_ms) {
-            txn.delete_claim(&claim_key)
-                .await
-                .map_err(|e| store_error(&e))?;
             return Err(not_found());
         }
         let apps = batch::load_apps(txn, held, time_ms)
