@@ -1,16 +1,25 @@
 //! Approval delivery over a retained Pubky Auth inbox (Dispatch wire 3.10.1).
 //!
-//! Enable `approval-inbox` on native targets. Run the asynchronous calls on
+//! Enable `approval-inbox`. On native targets, run the asynchronous calls on
 //! a Tokio runtime with timers enabled. The host supplies a reqwest 0.13
 //! client with its TLS settings and redirects disabled.
+//!
+//! [`Inbox::read`] and [`Inbox::acknowledge`] take any [`InboxRelay`], so a host without
+//! reqwest can supply its own HTTP, timer and clock. On `wasm32-unknown-unknown` this is
+//! the only way: the module holds the app's side alone, without the signer's delivery, and
+//! uses no Tokio runtime and no system clock. A browser page implements [`InboxRelay`] with
+//! `fetch`. The app host guide says what the page and the relay must set up.
 //!
 //! The host owns consent, storage, grant issuance and enrollment verification.
 //! Reading never acknowledges a message. Store the receipt with the accepted
 //! enrollment so cleanup can resume without repeating acceptance or issuing a grant.
 
+#[cfg(not(target_arch = "wasm32"))]
 mod http;
 mod link;
 mod message;
+mod relay;
+#[cfg(not(target_arch = "wasm32"))]
 mod send;
 #[cfg(test)]
 mod tests;
@@ -23,9 +32,12 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 use zeroize::Zeroizing;
 
+#[cfg(not(target_arch = "wasm32"))]
 pub use http::InboxHttp;
 pub use link::ApprovalLink;
 use message::Index;
+pub use relay::{InboxRelay, RelayBody, RelayRequest, RelayResponse};
+#[cfg(not(target_arch = "wasm32"))]
 pub use send::{Abandoned, DeliveryWindow, check_capacity};
 
 const PART: usize = 2048;
@@ -119,6 +131,12 @@ pub struct Receipt {
     next: usize,
 }
 
+impl Receipt {
+    fn pieces(&self) -> usize {
+        self.index.as_ref().map_or(0, Index::count)
+    }
+}
+
 fn check_claim(bytes: &[u8]) -> Result<(), Error> {
     if bytes.len() <= MAX_BYTES
         && ApprovalClaim::from_plaintext(bytes).is_ok_and(|claim| !claim.json().is_empty())
@@ -169,18 +187,14 @@ impl Inbox {
     /// A GET returning 404 is an [`Error::Server`], not a long-poll timeout.
     pub async fn read(
         &self,
-        client: &impl InboxHttp,
+        host: &(impl InboxRelay + ?Sized),
         wait: Duration,
     ) -> Result<Option<Delivery>, Error> {
         if wait.is_zero() {
             return Ok(None);
         }
-        tokio::time::timeout(
-            wait,
-            self.receive(|url, limit| http::get(client, url, limit)),
-        )
-        .await
-        .unwrap_or(Ok(None))
+        let read = self.receive(|url, limit| relay::get(host, url, limit));
+        relay::within(host, wait, read).await.unwrap_or(Ok(None))
     }
 
     async fn receive<F>(&self, get: impl Fn(Url, usize) -> F) -> Result<Option<Delivery>, Error>
@@ -255,10 +269,14 @@ impl Inbox {
     /// Fails on a mismatched receipt or if any deletion fails or times out.
     pub async fn acknowledge(
         &self,
-        client: &impl InboxHttp,
+        host: &(impl InboxRelay + ?Sized),
         receipt: &mut Receipt,
     ) -> Result<(), Error> {
-        self.cleanup(receipt, |url| http::delete(client, url)).await
+        let budget = delete_budget(receipt.pieces().saturating_sub(receipt.next));
+        let cleanup = self.cleanup(receipt, |url| relay::delete(host, url));
+        relay::within(host, budget, cleanup)
+            .await
+            .unwrap_or(Err(Error::Timeout))
     }
 
     async fn cleanup<F>(
@@ -271,26 +289,22 @@ impl Inbox {
     {
         let delete = &delete;
         let root = self.channel()?;
-        let count = receipt.index.as_ref().map_or(0, Index::count);
+        let count = receipt.pieces();
         if receipt.channel != fingerprint(&root) || receipt.next > count {
             return Err(Error::InvalidMessage);
         }
-        tokio::time::timeout(delete_budget(count - receipt.next), async {
-            if let Some(index) = &receipt.index {
-                while receipt.next < count {
-                    let end = count.min(receipt.next + PARALLEL);
-                    stream::iter(receipt.next..end)
-                        .map(Ok)
-                        .try_for_each_concurrent(PARALLEL, |i| async move {
-                            delete(index.piece(self, i)?).await
-                        })
-                        .await?;
-                    receipt.next = end;
-                }
+        if let Some(index) = &receipt.index {
+            while receipt.next < count {
+                let end = count.min(receipt.next + PARALLEL);
+                stream::iter(receipt.next..end)
+                    .map(Ok)
+                    .try_for_each_concurrent(PARALLEL, |i| async move {
+                        delete(index.piece(self, i)?).await
+                    })
+                    .await?;
+                receipt.next = end;
             }
-            delete(root).await
-        })
-        .await
-        .map_err(|_| Error::Timeout)?
+        }
+        delete(root).await
     }
 }

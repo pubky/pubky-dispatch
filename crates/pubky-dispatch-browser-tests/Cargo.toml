@@ -1,0 +1,42 @@
+[package]
+name = "pubky-dispatch-browser-tests"
+description = "Tests of the Pubky Dispatch client in a browser"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+# Test-only: everything is a dev-dependency, so no production build takes it.
+[dev-dependencies]
+pubky-dispatch-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+
+# The test, with the signer and its fixtures.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+inbox-http = { package = "reqwest", version = "0.13", default-features = false }
+pubky-dispatch-client = { workspace = true, features = ["test-support", "tokio"] }
+pubky-dispatch-signer = { workspace = true, features = ["approval-inbox"] }
+rustls.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+
+# The page. The client is named by its path, since an inherited dependency keeps its default
+# features, and `http` doesn't build for this target.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+js-sys = "0.3"
+pubky-dispatch-client = { path = "../pubky-dispatch-client", default-features = false, features = ["approval-inbox"] }
+tokio = { workspace = true, features = ["macros", "sync"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = { version = "0.3", features = [
+    "AbortController", "AbortSignal", "Headers", "Location", "ReadableStream",
+    "ReadableStreamDefaultReader", "ReadableStreamReadResult", "ReferrerPolicy", "RequestCache",
+    "RequestCredentials", "RequestInit", "RequestRedirect", "Response", "Storage", "Window",
+] }
+
+[lints]
+workspace = true
