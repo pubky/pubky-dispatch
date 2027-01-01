@@ -1495,8 +1495,11 @@ impl Service {
                 verdict::Verdict::Failing { .. } | verdict::Verdict::Bounded { .. }
             )
         {
-            let swept = match self.step_four(&mut txn, base_ms).await {
-                Ok(()) => self.retain_chain(&mut txn, &signer, healthy, base_ms).await,
+            let swept = match self.step_four(&mut txn, held.as_ref(), base_ms).await {
+                Ok(()) => {
+                    self.retain_chain(&mut txn, &signer, held.as_ref(), healthy, base_ms)
+                        .await
+                }
                 Err(error) => Err(error),
             };
             if let Err(error) = swept {
@@ -1755,23 +1758,23 @@ impl Service {
             // Not authenticated: no head.
             batch::Stop::Unauthenticated(error) => Refused { error, head: false },
         };
-        let own;
-        let app = match caller {
+        let own_writer = match caller {
             PreLock::PublicRead => {
                 return self
                     .public_identity(held, serving)
                     .map(AccountOutcome::ready)
                     .map_err(Refused::with_head);
             }
-            PreLock::Signer => None,
-            PreLock::OwnApp(verified) => {
-                own = self
-                    .own_app_writer(txn, held, verified, time_ms)
+            PreLock::OwnApp(verified) => Some(
+                self.own_app_writer(txn, held, verified, time_ms)
                     .await
-                    .map_err(stop)?;
-                Some(CallingApp::Own(&own))
-            }
-            PreLock::OtherApp(cert) => {
+                    .map_err(stop)?,
+            ),
+            PreLock::Signer | PreLock::OtherApp(_) => None,
+        };
+        let app = match (caller, own_writer.as_ref()) {
+            (_, Some(own)) => Some(CallingApp::Own(own.cert())),
+            (PreLock::OtherApp(cert), None) => {
                 // Expiry at the committed time precedes an endpoint refusal (Dispatch wire
                 // 3.8, 7.2). The refusal is signed at that time.
                 if cert.expired_at(time_ms) {
@@ -1785,6 +1788,7 @@ impl Service {
                 }
                 Some(CallingApp::Other(cert))
             }
+            (PreLock::Signer | PreLock::PublicRead | PreLock::OwnApp(_), None) => None,
         };
         let writer = match app {
             Some(CallingApp::Own(cert)) => Some(cert),
@@ -1819,7 +1823,7 @@ impl Service {
                         request,
                         held,
                         caller.own_app(),
-                        writer,
+                        own_writer.as_ref(),
                         base_ms,
                         time_ms,
                     )

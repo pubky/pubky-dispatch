@@ -306,6 +306,31 @@ impl AccountTxn {
         rows.iter().map(app_of).collect()
     }
 
+    /// One own app's stored row and whether its App ID is in `kept_app_ids`, read under the
+    /// account's lock without loading every app row of the account (Dispatch wire 7.2).
+    pub(crate) async fn own_app_row(
+        &mut self,
+        app_id: &[u8; 16],
+    ) -> Result<(Option<StoredApp>, bool), StoreError> {
+        let id = self.head().id.clone();
+        let row = sqlx::query(
+            "SELECT p.app_id, p.record, p.record_at_ms, p.renewed_cert, p.receive_key, \
+             p.receive_key_cutoff_n, p.cursor_generation, p.cursor_seq, p.reachable_since, \
+             p.full_requested_ms, p.full_completed_seq, EXISTS (SELECT 1 FROM kept_app_ids k \
+             WHERE k.account_id = $1 AND k.app_id = $2) AS kept \
+             FROM (SELECT 1) AS _one \
+             LEFT JOIN apps p ON p.account_id = $1 AND p.app_id = $2",
+        )
+        .bind(id)
+        .bind(app_id.as_slice())
+        .fetch_one(self.conn())
+        .await
+        .map_err(db)?;
+        let app: Option<Vec<u8>> = row.try_get("app_id")?;
+        let app = app.map(|_| app_of(&row)).transpose()?;
+        Ok((app, row.try_get("kept")?))
+    }
+
     /// Whether any listed app with a receive key and no permanent exclusion passes the
     /// caller's certificate check (Dispatch wire 7.4.10). Read one candidate at a time.
     pub(crate) async fn any_listed_receiver(
