@@ -3558,3 +3558,73 @@ fn carries_app_put(body: &[u8], app: &[u8; 16]) -> bool {
         .filter_map(|doc| SignedOp::peek(doc).ok())
         .any(|op| matches!((&op.body().kind, op.body().app_id), (OpKind::AppPut { .. }, Some(id)) if &id == app))
 }
+
+#[cfg(test)]
+mod tests {
+    use pubky_dispatch_core::records::{FreezeBody, Inbox};
+
+    use super::*;
+    use crate::testing::{
+        AppSpec, ProtocolSpec, START_MS, Seeds, TestHomeserver, TestIdentity, TestSigner,
+    };
+
+    #[test]
+    fn test_scripted_dispatch_frozen_account_refuses_request_full_bundle() {
+        // Dispatch wire 7.3 step 8: a frozen account answers `POST /v1/{id}/apps/{app_id}/keys`
+        // with `410 moved` carrying the freeze, while `GET /v1/{id}/apps/{app_id}/keys` goes on.
+        let seeds = Seeds::default();
+        let signer = TestSigner::new(
+            TestIdentity::new(&seeds, "alice"),
+            Arc::new(TestClock::new(START_MS)),
+            Arc::new(TestHomeserver::new()),
+            ProtocolSpec::default(),
+        );
+        let keys = signer.identity().app_keys("phone");
+        signer
+            .register_app(&keys, &AppSpec::new(&["notes"]))
+            .unwrap();
+        let next_key = SigningKey::from_bytes(&[9; 32]).verifying_key().to_bytes();
+        let freeze = Freeze::sign(
+            signer.identity().key(),
+            FreezeBody {
+                identity: signer.identity().public(),
+                inbox: Inbox::new("https://next.example", next_key),
+                next_generation: 2,
+                issued_at: START_MS,
+                nonce: [2; 16],
+            },
+        )
+        .unwrap();
+        signer.dispatch().freeze(&freeze).unwrap();
+
+        let app = zbase32_encode(&keys.app_id_bytes());
+        let path = format!("/v1/{}/apps/{app}/keys", signer.identity().key().id());
+        let request = |method: &str| Request {
+            method: method.into(),
+            origin: DISPATCH_ORIGIN.into(),
+            path_and_query: path.clone(),
+            headers: vec![Header::new(header::APP, &app)],
+            body: Vec::new(),
+            timeout: crate::transport::TimeoutClass::Bulk,
+        };
+
+        let answer = signer.dispatch().handle(&request("POST")).unwrap();
+        assert_eq!(answer.status, 410);
+        let body: Value = serde_json::from_slice(&answer.body).unwrap();
+        assert_eq!(body["code"], "moved");
+        assert_eq!(body["current"]["freeze"], json!(freeze.signed()));
+        assert!(
+            signer
+                .dispatch()
+                .app(&keys.app_id_bytes())
+                .full_requested
+                .is_none()
+        );
+
+        // Reads still pass the freeze gate (no parts stored yet: `404 not_found`).
+        let read = signer.dispatch().handle(&request("GET")).unwrap();
+        assert_eq!(read.status, 404);
+        let read_body: Value = serde_json::from_slice(&read.body).unwrap();
+        assert_eq!(read_body["code"], "not_found");
+    }
+}

@@ -13,16 +13,17 @@ mod support;
 use std::{fs, path::Path};
 
 use pubky_dispatch::{
+    check_marks::{self, CheckOptions, DatabaseChoice, MarkState},
     http::Handler,
     keys::FileKeyStore,
     limits::Limits,
-    marks::{Advance, MarkStore},
+    marks::{Advance, MarkStore, MarkTarget},
     retire::{self, Refusal, RetireError, RetireOptions, Retired},
     service::Service,
     store::{NewAccount, testing::TestDatabase},
 };
 use pubky_dispatch_core::{
-    chain::ChainTip,
+    chain::{ChainTip, ZERO_HASH},
     http::NoticeReason,
     keys::IdentityKey,
     records::{IdentityBody, IdentityDoc, IdentityPolicy, Inbox},
@@ -179,6 +180,91 @@ async fn test_retire_lost_identity() {
         (1, NoticeReason::Behind, true)
     );
     assert_eq!(retirements(replay.key_dir()), vec![format!("{alice}.1")]);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_retire_count_only_lost_identity() {
+    // No account row, and a mark recording only a count (`seq` 0, count above 0): a lost
+    // identity, reported as `lost` by `check-marks` and retired at the mark's generation
+    // (Dispatch wire 7.3, Tables 1 and 3).
+    let Some(replay) = replay().await else { return };
+    let alice = alice_id();
+    replay
+        .marks
+        .create_zero(&alice, service_public(&replay), T0)
+        .await
+        .expect("mark");
+    let moved = replay
+        .marks
+        .advance(
+            &alice,
+            MarkTarget {
+                head: ChainTip {
+                    generation: 1,
+                    seq: 0,
+                    chain_hash: ZERO_HASH,
+                },
+                state_version: 1,
+                state_tag: [9; 16],
+                stamped_ms: T0,
+            },
+            service_public(&replay),
+            T0,
+        )
+        .await
+        .expect("advance");
+    assert!(matches!(moved, Advance::Moved(_)), "{moved:?}");
+
+    let check_options = CheckOptions {
+        database: replay.db.options().clone(),
+        choice: DatabaseChoice::Configured,
+        key_dir: replay.key_dir().to_path_buf(),
+        origin: ORIGIN.into(),
+        all: false,
+    };
+    let report = check_marks::run(&check_options).await.expect("check");
+    let line = report
+        .accounts
+        .iter()
+        .find(|line| line.account == alice)
+        .expect("lost line");
+    assert_eq!(
+        (
+            line.state,
+            line.hosted,
+            line.generation,
+            line.permanent,
+            line.mark_seq,
+            line.mark_count,
+        ),
+        (MarkState::Lost, false, Some(1), false, Some(0), Some(1))
+    );
+
+    let retired = retire(&replay, &alice, 1).await.expect("retired");
+    assert_eq!((retired.retired, retired.already_retired), (1, false));
+    assert_eq!(
+        (
+            retired.notice.generation,
+            retired.notice.reason,
+            retired.notice.permanent,
+        ),
+        (1, NoticeReason::Behind, true)
+    );
+    assert_eq!(retirements(replay.key_dir()), vec![format!("{alice}.1")]);
+
+    let after = check_marks::run(&check_options)
+        .await
+        .expect("check after retire");
+    let line = after
+        .accounts
+        .iter()
+        .find(|line| line.account == alice)
+        .expect("lost line");
+    assert_eq!(
+        (line.state, line.generation, line.permanent),
+        (MarkState::Lost, Some(1), true)
+    );
     replay.db.drop_database().await.expect("drop");
 }
 
