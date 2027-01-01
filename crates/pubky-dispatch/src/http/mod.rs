@@ -520,7 +520,11 @@ mod tests {
         net::{IpAddr, Ipv4Addr},
         time::Duration,
     };
-    use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::timeout,
+    };
     use tower::ServiceExt;
 
     /// A handled request: its call, path and query, body length and source.
@@ -1069,6 +1073,47 @@ mod tests {
             route::CALLS.len() + 1
         );
         assert!(text.contains(&counted), "{text}");
+    }
+
+    #[tokio::test]
+    async fn test_http_preflight_answer_has_no_length_on_the_wire() {
+        // A 204 carries neither header (RFC 9110 8.6, RFC 9112 6.1).
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let address = listener.local_addr().expect("address");
+        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+        let router = router(Arc::new(Recorder::default()), ProxyConfig::default());
+        let server = tokio::spawn(serve(listener, router, async {
+            let _ = stop_rx.await;
+        }));
+        let mut client = tokio::net::TcpStream::connect(address)
+            .await
+            .expect("connect");
+        client
+            .write_all(
+                b"OPTIONS /v1/abc/ops HTTP/1.1\r\nHost: dispatch\r\nOrigin: https://page.example\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n",
+            )
+            .await
+            .expect("send");
+        let mut answer = String::new();
+        timeout(Duration::from_secs(5), client.read_to_string(&mut answer))
+            .await
+            .expect("answer deadline")
+            .expect("read");
+        let answer = answer.to_ascii_lowercase();
+        assert!(answer.starts_with("http/1.1 204 "), "{answer}");
+        assert!(
+            answer.contains("\r\naccess-control-allow-origin: *\r\n"),
+            "{answer}"
+        );
+        assert!(!answer.contains("\r\ncontent-length:"), "{answer}");
+        assert!(!answer.contains("\r\ntransfer-encoding:"), "{answer}");
+        assert!(answer.ends_with("\r\n\r\n"), "a body: {answer}");
+        let _ = stop_tx.send(());
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server deadline")
+            .expect("server task")
+            .expect("server");
     }
 
     #[test]
