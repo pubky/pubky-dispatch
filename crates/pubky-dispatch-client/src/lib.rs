@@ -22,11 +22,14 @@
 //! - [`app`]: the app layer, which runs one app of an identity on top of the Dispatch: its
 //!   keys, its own `identity.json`, its receive keys, its key bundles and its feed, with all
 //!   durable state in the [`store::StateStore`] (Dispatch spec 3, 8, 11, 12).
+//! - `approval` (`approval-inbox` feature): an app's approval over a Pubky Auth inbox
+//!   (Dispatch wire 3.10.1). The app's side also builds for `wasm32-unknown-unknown`, where
+//!   the host supplies the HTTP. Delivery from the signer is native only.
 //!
 //! Async is used only at the network edge; every public type is plain owned data.
 
 pub mod app;
-#[cfg(all(feature = "approval-inbox", not(target_arch = "wasm32")))]
+#[cfg(feature = "approval-inbox")]
 pub mod approval;
 pub mod client;
 pub mod clock;

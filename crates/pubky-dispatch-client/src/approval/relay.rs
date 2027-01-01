@@ -10,7 +10,7 @@ use super::{Error, PART};
 use crate::transport::{BoxFuture, Header, header_value};
 
 /// The host's HTTP, timer and clock for reading and deleting approval messages.
-/// Every [`InboxHttp`](super::InboxHttp) is one. A host without reqwest, such as a
+/// On native targets, every `InboxHttp` is one. A host without reqwest, such as a
 /// browser page, implements this trait.
 ///
 /// The URL of a request names a secret channel. Whoever learns it can read or delete the

@@ -321,6 +321,25 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
       - run: cargo doc --workspace --no-deps --all-features --locked
 
+  # An app in a browser receives its approval with a relay client of its own. No other job
+  # builds the feature for that target.
+  approval-wasm:
+    name: Approval inbox on wasm32
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          # The version of the Clippy job.
+          toolchain: "1.100.1"
+          components: clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+      - run: |
+          cargo clippy -p pubky-dispatch-client --no-default-features --features approval-inbox \
+            --target wasm32-unknown-unknown --locked -- -D warnings
+
   msrv:
     name: MSRV (1.91.1)
     runs-on: ubuntu-latest
