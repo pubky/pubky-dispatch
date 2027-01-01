@@ -519,14 +519,14 @@ fn sent_headers(request: &DispatchRequest, extra: &[(&str, &[u8])]) -> Vec<(Stri
     headers
 }
 
-#[tokio::test]
-async fn test_response_binding_real_transport_refuses_signed_headers_it_cant_read() {
-    // Through the real transport: a signed request header whose value isn't printable ASCII,
-    // alone or as a second copy beside a valid one, is `400 bad_request` at routing, never
-    // read as absent or as the valid copy; the public read, which binds no header, gets the
-    // bare read's answer (Dispatch wire 7.1 "Each header once, as text").
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
+/// `replay`'s service behind the real transport: its address, what stops it, and its task.
+async fn serve(
+    replay: &Replay,
+) -> (
+    std::net::SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    tokio::task::JoinHandle<std::io::Result<()>>,
+) {
     let service = replay.restarted_with(pubky_dispatch::limits::Limits::default());
     let router = pubky_dispatch::http::router(std::sync::Arc::new(service), Default::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -537,6 +537,18 @@ async fn test_response_binding_real_transport_refuses_signed_headers_it_cant_rea
     let server = tokio::spawn(pubky_dispatch::http::serve(listener, router, async {
         let _ = stopped.await;
     }));
+    (address, stop, server)
+}
+
+#[tokio::test]
+async fn test_response_binding_real_transport_refuses_signed_headers_it_cant_read() {
+    // Through the real transport: a signed request header whose value isn't printable ASCII,
+    // alone or as a second copy beside a valid one, is `400 bad_request` at routing, never
+    // read as absent or as the valid copy; the public read, which binds no header, gets the
+    // bare read's answer (Dispatch wire 7.1 "Each header once, as text").
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let (address, stop, server) = serve(&replay).await;
     let honest = honest_apps();
     let (status, _, _) = raw_call(address, &honest, &sent_headers(&honest, &[])).await;
     assert_eq!(status, 200, "the honest request");
@@ -572,6 +584,72 @@ async fn test_response_binding_real_transport_refuses_signed_headers_it_cant_rea
         ];
         assert_eq!(raw_call(address, &read, &headers).await, bare, "{name}");
     }
+    let _ = stop.send(());
+    server.await.expect("server").expect("served");
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_response_binding_real_transport_web_page_reads_a_signed_answer() {
+    // The headers that let a web page read an answer are outside the response signature, and
+    // an `OPTIONS` request that is no preflight is an unknown route like any other (Dispatch
+    // wire 7.1 "Requests from web pages").
+    let Some(replay) = replay().await else { return };
+    replay_chain_through_revoke(&replay).await;
+    let (address, stop, server) = serve(&replay).await;
+    let honest = honest_apps();
+    // No route takes `OPTIONS`, so the request is made with a method one takes.
+    let mut options = support::request("GET", &honest.path_and_query, &[], Vec::new());
+    options.method = "OPTIONS".into();
+    for (request, status, key) in [
+        (&honest, 200, alice_service_key()),
+        (&options, 404, service_public(&replay)),
+    ] {
+        let sent = sent_headers(request, &[("origin", b"https://page.example")]);
+        let (got, headers, body) = raw_call(address, request, &sent).await;
+        assert_eq!(got, status);
+        let answer = DispatchResponse {
+            status: got,
+            headers: headers
+                .iter()
+                .map(|(name, value)| {
+                    (
+                        HeaderName::from_bytes(name.as_bytes()).expect("name"),
+                        HeaderValue::from_bytes(value).expect("value"),
+                    )
+                })
+                .collect(),
+            body,
+        };
+        assert!(signed_with(&answer, &key, &Sent::of(request)), "{status}");
+        assert_eq!(
+            header_text(&answer, "access-control-allow-origin"),
+            Some("*"),
+            "{status}"
+        );
+        assert_eq!(
+            header_text(&answer, "access-control-expose-headers"),
+            Some("dispatch-service-signature, dispatch-server-time, dispatch-head, retry-after"),
+            "{status}"
+        );
+    }
+    // With both headers of a preflight it is one, and its answer is unsigned.
+    let asks = sent_headers(
+        &options,
+        &[
+            ("origin", b"https://page.example"),
+            ("access-control-request-method", b"GET"),
+        ],
+    );
+    let (status, headers, body) = raw_call(address, &options, &asks).await;
+    assert_eq!(status, 204);
+    assert!(body.is_empty());
+    assert!(headers.contains(&("access-control-allow-origin".into(), b"*".to_vec())));
+    assert!(
+        !headers
+            .iter()
+            .any(|(name, _)| name.starts_with("dispatch-"))
+    );
     let _ = stop.send(());
     server.await.expect("server").expect("served");
     replay.db.drop_database().await.expect("drop");

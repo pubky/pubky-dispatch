@@ -266,6 +266,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_admin_sends_no_cors_headers() {
+        // The listener isn't authenticated, so no web page may read it.
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let mut state = state();
+        state.metrics = Some(recorder.handle());
+        for path in ["/health/live", "/health/ready", "/metrics"] {
+            for (method, status) in [
+                ("GET", StatusCode::OK),
+                ("OPTIONS", StatusCode::METHOD_NOT_ALLOWED),
+            ] {
+                let response = router(state.clone())
+                    .oneshot(
+                        Request::builder()
+                            .method(method)
+                            .uri(path)
+                            .header(header::ORIGIN, "https://page.example")
+                            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                            .body(Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("response");
+                assert_eq!(response.status(), status, "{method} {path}");
+                assert!(
+                    response
+                        .headers()
+                        .keys()
+                        .all(|name| !name.as_str().starts_with("access-control-")),
+                    "{method} {path}: {:?}",
+                    response.headers()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn test_admin_metrics_without_recorder_is_not_found() {
         let (status, _) = get_json(router(state()), "/metrics").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
