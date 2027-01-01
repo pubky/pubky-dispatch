@@ -319,14 +319,27 @@ mod page {
         Box::pin(result)
     }
 
+    /// Clears its timer when dropped. After the end it changes nothing.
+    struct ClearOnDrop(i32);
+
+    impl Drop for ClearOnDrop {
+        fn drop(&mut self) {
+            if let Ok(window) = window() {
+                window.clear_timeout_with_handle(self.0);
+            }
+        }
+    }
+
     fn timer(ms: u64) -> BoxFuture<'static, ()> {
         // `setTimeout` takes a signed 32-bit number and fires at once above it.
         let ms = i32::try_from(ms).unwrap_or(i32::MAX);
         let ended = bridge(async move {
+            let mut _clear = None;
             let set = Promise::new(&mut |resolve, _| {
                 if let Ok(window) = window() {
-                    let _ =
+                    let id =
                         window.set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+                    _clear = id.ok().map(ClearOnDrop);
                 }
             });
             let _ = JsFuture::from(set).await;
@@ -367,6 +380,8 @@ mod page {
         }
     }
 
+    /// The test's relay is on loopback, over HTTP. The client takes such a URL, so a production
+    /// host first refuses, with `Error::InvalidInbox`, all but HTTPS URLs of relays it allows.
     async fn fetch(request: RelayRequest) -> Result<RelayResponse, Error> {
         // A failed `fetch` rejects with an error that may name the URL: none is passed on.
         let unavailable = |_| Error::Unavailable;
