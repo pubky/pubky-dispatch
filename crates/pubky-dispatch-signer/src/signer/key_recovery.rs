@@ -880,7 +880,7 @@ impl Signer {
         let read = Some(plan.published.clone());
         let restored =
             Box::pin(self.restore_from_copy(view, answer, local, None, read, None)).await?;
-        if self.state.revoking.is_empty() {
+        if self.state.revocation.revoking.is_empty() {
             return Ok(Some(restored));
         }
         Box::pin(self.complete_removals()).await?;
@@ -1168,7 +1168,10 @@ impl Signer {
         });
         // No content is added, and the document still leaves a removal its room (Dispatch spec 19
         // question 26; Dispatch wire 3.3).
-        state.earlier_distrust.clone_from(&plan.survey.earlier);
+        state
+            .revocation
+            .earlier_distrust
+            .clone_from(&plan.survey.earlier);
         state.epoch_through = state.epoch_through.max(plan.others.epochs);
         let body = Self::body_on(
             &state,
@@ -1700,10 +1703,10 @@ fn loss_found(records: state::ReadRecords, fresh: &SignerState) -> LossFound {
         marks.push(doc);
     }
     let mut kept = state.unwrap_or_else(|| fresh.clone());
-    let withheld = std::mem::take(&mut kept.withheld_removals);
+    let withheld = std::mem::take(&mut kept.revocation.withheld_removals);
     for app in enrolled_revoked.into_iter().chain(withheld) {
-        if !kept.tombstones.contains(&app) {
-            kept.tombstones.push(app);
+        if !kept.revocation.tombstones.contains(&app) {
+            kept.revocation.tombstones.push(app);
         }
     }
     kept.signed_through = local
@@ -1714,6 +1717,7 @@ fn loss_found(records: state::ReadRecords, fresh: &SignerState) -> LossFound {
     kept.epoch_through = local.epoch_through.unwrap_or(0);
     // A hand-over in progress lets its target sign the next version, which nothing may show.
     if let Some(handed) = kept
+        .handover
         .handing_over
         .as_ref()
         .and_then(|h| state::stored_identity(&h.doc, &identity).ok())
@@ -1723,8 +1727,9 @@ fn loss_found(records: state::ReadRecords, fresh: &SignerState) -> LossFound {
     // A recovery declared already may have sent a start for the generation after the lost
     // one, and the records may have seen a version of their own at a higher one.
     let generations = kept
+        .recovery
         .lost_generation
-        .filter(|_| kept.recovering)
+        .filter(|_| kept.recovery.recovering)
         .map_or(0, |lost| lost.saturating_add(1))
         .max(kept.generation_seen);
     LossFound {
@@ -2013,6 +2018,7 @@ impl Signer {
         signer.recovery_body(base, plan.lost, &to, [0; 32], until)?;
         let mut revoked: Vec<[u8; 16]> = signer
             .state
+            .revocation
             .tombstones
             .iter()
             .copied()
@@ -2469,7 +2475,7 @@ impl Signer {
                     published: false,
                     delivered_at: None,
                 });
-                state.recovery_base = Some(base.signed().clone());
+                state.recovery.base = Some(base.signed().clone());
                 state
             }
             _ => {
@@ -2477,13 +2483,17 @@ impl Signer {
                 // With no version to build on, there is none these records show as signed here.
                 let mut state = SignerState::new(kept.identity, random_bytes()?);
                 state.restore_alerts(kept);
-                state.tombstones.clone_from(&plan.survey.revoked);
-                state.cleanup.clone_from(&kept.cleanup);
-                state.deletion_checks = state
+                state.revocation.tombstones.clone_from(&plan.survey.revoked);
+                state
+                    .revocation
+                    .cleanup
+                    .clone_from(&kept.revocation.cleanup);
+                state.revocation.deletion_checks = state
+                    .revocation
                     .tombstones
                     .iter()
                     .copied()
-                    .filter(|app| !state.cleanup.contains(app))
+                    .filter(|app| !state.revocation.cleanup.contains(app))
                     .collect();
                 state
             }
@@ -2496,11 +2506,14 @@ impl Signer {
             .epoch_through
             .max(found.local.epoch_through.unwrap_or(0))
             .max(plan.others.epochs);
-        state.key_loss = Some(KeyLoss {
+        state.recovery.key_loss = Some(KeyLoss {
             backup: plan.backup,
             ends: plan.others.ends.clone(),
         });
-        state.earlier_distrust.clone_from(&plan.survey.earlier);
+        state
+            .revocation
+            .earlier_distrust
+            .clone_from(&plan.survey.earlier);
         // Only the App IDs the survey kept: the enrollment names them all (Dispatch wire 3.7).
         let listed = |app: &[u8; 16]| {
             plan.base
@@ -2508,14 +2521,15 @@ impl Signer {
                 .is_some_and(|base| base.listed_cert(app).is_some())
         };
         state
+            .revocation
             .tombstones
             .retain(|app| listed(app) || plan.survey.revoked.contains(app));
-        state.recovering = true;
-        state.lost_generation = Some(plan.lost);
-        state.recovery_origin = Some(to.to_owned());
+        state.recovery.recovering = true;
+        state.recovery.lost_generation = Some(plan.lost);
+        state.recovery.origin = Some(to.to_owned());
         // The survey the user confirmed read the Homeserver's copy, and took it as one of the
         // copies to build on: a missing or unreadable one is no reason to stop.
-        state.homeserver_copy_waived = true;
+        state.recovery.homeserver_copy_waived = true;
         Ok(state)
     }
 }
@@ -2577,6 +2591,7 @@ pub(super) fn verified_removals(
     let listed = |app: &[u8; 16]| copy.listed_cert(app).is_some();
     let mut revoked: Vec<[u8; 16]> = kept.revoked().copied().collect();
     let mut times: Vec<RemovedApp> = kept
+        .revocation
         .revoking
         .iter()
         .filter_map(|r| {
@@ -2587,8 +2602,8 @@ pub(super) fn verified_removals(
         })
         .collect();
     // Earlier times the records hold for apps a version already removes.
-    revoked.extend(kept.earlier_distrust.iter().map(|r| r.app_id));
-    times.extend(kept.earlier_distrust.iter().copied());
+    revoked.extend(kept.revocation.earlier_distrust.iter().map(|r| r.app_id));
+    times.extend(kept.revocation.earlier_distrust.iter().copied());
     if let Some(view) = backed_up {
         revoked.extend(view.revoked_apps.iter().copied());
         times.extend(view.pending_distrust.iter().copied());
@@ -2682,7 +2697,7 @@ fn account_key(origin: &str, copy: [u8; 32], answered: [u8; 32]) -> ([u8; 32], O
 /// The copies the records `state` hold: the newest version and a declared recovery's base.
 pub(super) fn marks_of(state: &SignerState) -> Result<Vec<IdentityDoc>> {
     let mut marks: Vec<IdentityDoc> = state.newest_doc()?.into_iter().collect();
-    if let Some(base) = &state.recovery_base {
+    if let Some(base) = &state.recovery.base {
         marks.push(state::stored_identity(base, &state.identity)?);
     }
     Ok(marks)
@@ -2711,10 +2726,19 @@ fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
     if let Some(kept) = &local.state {
         state.records_behind = kept.records_behind;
         state.restore_alerts(kept);
-        state.tombstones = kept.revoked().copied().collect();
-        state.revoking.clone_from(&kept.revoking);
-        state.cleanup.clone_from(&kept.cleanup);
-        state.earlier_distrust.clone_from(&kept.earlier_distrust);
+        state.revocation.tombstones = kept.revoked().copied().collect();
+        state
+            .revocation
+            .revoking
+            .clone_from(&kept.revocation.revoking);
+        state
+            .revocation
+            .cleanup
+            .clone_from(&kept.revocation.cleanup);
+        state
+            .revocation
+            .earlier_distrust
+            .clone_from(&kept.revocation.earlier_distrust);
         state.clients.clone_from(&kept.clients);
         state.certs = kept
             .certs
@@ -2727,24 +2751,25 @@ fn fresh_records(mut state: SignerState, local: &RestoreLocal) -> SignerState {
         state.alert(Alert::RecordsReplaced);
     }
     for app in &local.flow_revoked {
-        if !state.tombstones.contains(app) {
-            state.tombstones.push(*app);
+        if !state.revocation.tombstones.contains(app) {
+            state.revocation.tombstones.push(*app);
         }
     }
     // The removals of a version a damaged flow or a take-over signed, kept as the records' own:
     // as removed App IDs and their times, never as a copy a service must have reached.
     if let Some(signed) = &local.flow_signed {
         for removed in &signed.body().removed {
-            if !state.tombstones.contains(&removed.app_id) {
-                state.tombstones.push(removed.app_id);
+            if !state.revocation.tombstones.contains(&removed.app_id) {
+                state.revocation.tombstones.push(removed.app_id);
             }
             match state
+                .revocation
                 .earlier_distrust
                 .iter_mut()
                 .find(|r| r.app_id == removed.app_id)
             {
                 Some(r) => r.distrust_from = r.distrust_from.min(removed.distrust_from),
-                None => state.earlier_distrust.push(*removed),
+                None => state.revocation.earlier_distrust.push(*removed),
             }
         }
     }

@@ -253,7 +253,7 @@ pub(super) fn move_enrollment_measure(
         return Ok(None);
     };
     let doc = signed_placeholder(body)?;
-    let mut revoked = state.tombstones.clone();
+    let mut revoked = state.revocation.tombstones.clone();
     revoked.extend(body.removed.iter().map(|removed| removed.app_id));
     // And every app the version lists, as if revoked already: a later removal moves its
     // App ID into `revoked_apps`, which an enrollment carries whatever the version shrinks
@@ -280,6 +280,7 @@ pub(super) fn loss_enrollment_measure(
         return Ok(None);
     };
     let mut revoked: Vec<[u8; 16]> = state
+        .revocation
         .tombstones
         .iter()
         .copied()

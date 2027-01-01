@@ -643,7 +643,7 @@ impl Signer {
         let Some(newest) = self.state.newest_doc()? else {
             return Ok(false);
         };
-        if self.state.recovering || pending.generation() != newest.generation() {
+        if self.state.recovery.recovering || pending.generation() != newest.generation() {
             return Ok(false);
         }
         Ok(pending.body().apps.iter().any(|app| {
@@ -964,7 +964,7 @@ impl Signer {
         // While a hand-over or a take-over is in progress, only its own step runs: nothing
         // routine is signed, and what is owed stays owed (Dispatch wire 3.12).
         self.refresh().await?;
-        if self.state.handing_over.is_some() || self.state.taking_over {
+        if self.state.handover.handing_over.is_some() || self.state.handover.taking_over {
             self.resume().await?;
             return Ok(self.left);
         }

@@ -244,7 +244,7 @@ impl RestoreLocal {
         let copies = match &state {
             Some(state) => [
                 KeptCopy::read(state.newest.as_ref().map(|newest| &newest.doc), identity),
-                KeptCopy::read(state.recovery_base.as_ref(), identity),
+                KeptCopy::read(state.recovery.base.as_ref(), identity),
             ],
             None => [KeptCopy::Unusable, KeptCopy::Unusable],
         };
@@ -385,7 +385,7 @@ impl RestoreLocal {
         });
         let mut local = Self::from_state(state, identity);
         if given_up && let Some(state) = &mut local.state {
-            state.taking_over = false;
+            state.handover.taking_over = false;
         }
         local.unusable = damaged;
         local.first_account_origin = verified_flow
@@ -407,7 +407,7 @@ impl RestoreLocal {
         }
         if pending
             && local.state.as_ref().is_none_or(|state| {
-                !state.recovering
+                !state.recovery.recovering
                     && !state.dispatch_unconfirmed
                     && state.managed_by.is_none()
                     && gate::held_alarm(state).is_none()
@@ -416,7 +416,7 @@ impl RestoreLocal {
             match flow {
                 Some(renewal @ Flow::Renew { .. })
                     if local.state.as_ref().is_some_and(|state| {
-                        state.handed_over_to.is_none()
+                        state.handover.handed_over_to.is_none()
                             && gate::refusal(state).is_none()
                             && state.newest.as_ref().is_some_and(|n| n.account.is_none())
                     }) =>
@@ -483,16 +483,16 @@ pub(super) fn check_local_restore(state: &SignerState, has_flow: bool) -> Result
     if has_flow {
         return Err(Refusal::FlowInProgress.into());
     }
-    if let Some(handing) = &state.handing_over {
+    if let Some(handing) = &state.handover.handing_over {
         return Err(Refusal::HandingOver {
             to_app: handing.to_app,
         }
         .into());
     }
-    if state.taking_over {
+    if state.handover.taking_over {
         return Err(Refusal::TakingOver.into());
     }
-    if let Some(install) = state.handed_over_to {
+    if let Some(install) = state.handover.handed_over_to {
         return Err(SignerError::NotNamed { install });
     }
     Ok(())
@@ -578,7 +578,7 @@ fn confirm_rotation(
                 })
                 || backup.revoked_apps.iter().any(|id| {
                     successor.listed_cert(id).is_some()
-                        && !state.revoking.iter().any(|r| &r.app_id == id)
+                        && !state.revocation.revoking.iter().any(|r| &r.app_id == id)
                 })
                 || backup.pending_distrust.iter().any(|pending| {
                     !kept_times.iter().any(|kept| {
@@ -598,7 +598,7 @@ fn confirm_rotation(
                 let id = &removed.app_id;
                 let status = answer.apps.iter().find(|status| &status.app_id == id);
                 if !state.revoked().any(|kept| kept == id)
-                    || !state.cleanup.contains(id)
+                    || !state.revocation.cleanup.contains(id)
                     || status.is_none_or(|s| {
                         (s.revoked_at.is_none() && s.departed_at.is_none())
                             || s.keys_through.is_some_and(|through| through >= epoch)
@@ -693,7 +693,11 @@ fn confirm_rotation(
             || status.revoked_at.is_some()
             || status.departed_at.is_some()
             || state.revoked().any(|kept| *kept == listed.app_id)
-            || state.revoking.iter().any(|r| r.app_id == listed.app_id)
+            || state
+                .revocation
+                .revoking
+                .iter()
+                .any(|r| r.app_id == listed.app_id)
         {
             return Err(Refusal::FlowInProgress.into());
         }
@@ -1376,9 +1380,14 @@ impl Signer {
                 }
                 // One the records hold already is owed there again too: whatever a service
                 // answered for it before, this copy still lists the app.
-                match state.revoking.iter_mut().find(|r| r.app_id == app) {
+                match state
+                    .revocation
+                    .revoking
+                    .iter_mut()
+                    .find(|r| r.app_id == app)
+                {
                     Some(revoking) => revoking.owed_again_at_service(),
-                    None => state.revoking.push(Revoking {
+                    None => state.revocation.revoking.push(Revoking {
                         app_id: app,
                         distrust_from: None,
                         revoked_at: None,
@@ -1395,27 +1404,27 @@ impl Signer {
             && is_recovery(&view)
             && let Some(lost) = doc.body().recovery_from
         {
-            state.recovering = true;
-            state.recovery_base = Some(doc.signed().clone());
-            state.lost_generation = Some(lost);
+            state.recovery.recovering = true;
+            state.recovery.base = Some(doc.signed().clone());
+            state.recovery.lost_generation = Some(lost);
             // The services this recovery enrolled at, kept in place for the same lost
             // generation, and the one the backup's version names, under its key: declared
             // again at one, it is read under that key first.
             if let Some(kept) = kept
-                && kept.recovering
-                && kept.lost_generation == Some(lost)
+                && kept.recovery.recovering
+                && kept.recovery.lost_generation == Some(lost)
             {
-                state.recovery_services.clone_from(&kept.recovery_services);
+                state.recovery.services.clone_from(&kept.recovery.services);
             }
             if let Some(service) = state.service.clone()
-                && !state.recovery_services.contains(&service)
+                && !state.recovery.services.contains(&service)
             {
-                state.recovery_services.push(service);
+                state.recovery.services.push(service);
             }
             // In place after a service key change, the service answers under the key it
             // served the lost generation with until it takes the version: that key is pinned
             // for it meanwhile (Dispatch wire 3.13, 7.4.2).
-            state.recovery_serving = serving.and_then(|key| {
+            state.recovery.serving = serving.and_then(|key| {
                 state.service.clone().map(|service| Service {
                     service_key: key,
                     ..service
@@ -1452,7 +1461,7 @@ impl Signer {
                 .map(|delivery| delivery.backup),
             step: DeliverStep::BackupWritten,
         });
-        let recovering = state.recovering;
+        let recovering = state.recovery.recovering;
         self.commit(state, deliver_first).await?;
         match Box::pin(self.finish_flow()).await {
             Ok(()) => {}
@@ -1567,7 +1576,7 @@ impl Signer {
         let kept = local.and_then(|local| local.state.as_ref());
         let cleanup = if let Some(kept) = kept {
             tombstones.extend(kept.revoked().copied());
-            kept.cleanup.clone()
+            kept.revocation.cleanup.clone()
         } else {
             Vec::new()
         };
@@ -1611,9 +1620,14 @@ impl Signer {
         // an app from, the earlier wins: after a compromise it trusts less, and two installs
         // that disagree never trust more than either asked (Dispatch wire 3.12).
         if let Some(kept) = kept {
-            for carried in &kept.revoking {
+            for carried in &kept.revocation.revoking {
                 let app = carried.app_id;
-                if let Some(rebuilt) = state.revoking.iter_mut().find(|r| r.app_id == app) {
+                if let Some(rebuilt) = state
+                    .revocation
+                    .revoking
+                    .iter_mut()
+                    .find(|r| r.app_id == app)
+                {
                     let backed_up = rebuilt.distrust_from;
                     rebuilt.clone_from(carried);
                     rebuilt.distrust_from = match (carried.distrust_from, backed_up) {
@@ -1633,7 +1647,7 @@ impl Signer {
                         });
                     }
                 } else {
-                    state.revoking.push(carried.clone());
+                    state.revocation.revoking.push(carried.clone());
                 }
             }
         }
@@ -1747,7 +1761,7 @@ impl Signer {
         state.ever_published = true;
         state.bundle_parts = view.bundle_parts.clone();
         state.clients = view.clients.clone();
-        state.cleanup = cleanup;
+        state.revocation.cleanup = cleanup;
         tombstones.sort_unstable();
         tombstones.dedup();
         state.listed_at = doc.body().apps.iter().map(|a| (a.app_id, 0)).collect();
@@ -1770,12 +1784,12 @@ impl Signer {
             });
         }
         state.epoch_through = claimed.min(most);
-        state.deletion_checks = tombstones
+        state.revocation.deletion_checks = tombstones
             .iter()
             .copied()
-            .filter(|app| doc.listed_cert(app).is_none() && !state.cleanup.contains(app))
+            .filter(|app| doc.listed_cert(app).is_none() && !state.revocation.cleanup.contains(app))
             .collect();
-        state.tombstones = tombstones;
+        state.revocation.tombstones = tombstones;
         // A revocation the records named but no version carried out yet: its App ID is a
         // tombstone the document still lists. It is pending again, sent to the Dispatch and
         // completed by the version removing the app, its alert shown meanwhile (Dispatch spec
@@ -1790,8 +1804,8 @@ impl Signer {
             .collect();
         keep_found_removals(&mut state, doc, &found, &view.pending_distrust);
         // In App ID order, as a restore has always kept them: the owed checks run in it.
-        state.tombstones.sort_unstable();
-        state.deletion_checks.sort_unstable();
+        state.revocation.tombstones.sort_unstable();
+        state.revocation.deletion_checks.sort_unstable();
         state
     }
 
@@ -2039,7 +2053,7 @@ impl Signer {
         };
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let written = self.put_backup(bytes, kept).await.is_ok();
-        let confirmed = if written && self.state.handover_outcome {
+        let confirmed = if written && self.state.handover.outcome {
             // A hand-over take-over or abort reads the Homeserver signer backup back to
             // confirm its own document stands before publishing or signing again (Dispatch
             // spec 12.8; wire 3.12, 3.13). Only a read back holding every removal the backup
@@ -2085,7 +2099,7 @@ impl Signer {
             // Written, and confirmed where a hand-over's outcome asks it.
             state.backed_up = holds;
             state.backup_owed = false;
-            state.key_loss = None;
+            state.recovery.key_loss = None;
             state.retain_alerts(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
@@ -2100,16 +2114,17 @@ impl Signer {
     /// on the Homeserver, and owe its deletion if it is (Dispatch spec 12.2 step 4). A read that
     /// fails postpones the rest to the next run.
     pub(super) async fn check_owed_deletions(&mut self) -> Result<()> {
-        if self.state.deletion_checks.is_empty() {
+        if self.state.revocation.deletion_checks.is_empty() {
             return Ok(());
         }
         // The run's budget, shared with every other check this run makes.
         let allowed = self.allowance().checks;
-        if self.state.deletion_checks.len() > allowed {
+        if self.state.revocation.deletion_checks.len() > allowed {
             self.left.deletions_left = true;
         }
         let mut state = self.state.clone();
         let batch: Vec<[u8; 16]> = state
+            .revocation
             .deletion_checks
             .iter()
             .take(allowed)
@@ -2120,16 +2135,16 @@ impl Signer {
             tried += 1;
             match self.env.homeserver.get(&app_record_path(&app_id)).await {
                 Ok(found) => {
-                    state.deletion_checks.retain(|a| *a != app_id);
-                    if found.is_some() && !state.cleanup.contains(&app_id) {
-                        state.cleanup.push(app_id);
+                    state.revocation.deletion_checks.retain(|a| *a != app_id);
+                    if found.is_some() && !state.revocation.cleanup.contains(&app_id) {
+                        state.revocation.cleanup.push(app_id);
                     }
                 }
                 // The Homeserver failed: the rest wait for the next run, and this one goes
                 // behind them, so a path that keeps failing holds none of them back.
                 Err(_) => {
-                    state.deletion_checks.retain(|a| *a != app_id);
-                    state.deletion_checks.push(app_id);
+                    state.revocation.deletion_checks.retain(|a| *a != app_id);
+                    state.revocation.deletion_checks.push(app_id);
                     break;
                 }
             }
@@ -2268,12 +2283,18 @@ impl Signer {
     /// The alarm the reads before that revocation raised, which ends the flow in progress; the
     /// store's errors, and those of [`Signer::revoke_at_dispatch`].
     pub(super) async fn keep_verified(&mut self, copies: VerifiedCopies) -> Result<Option<Kept>> {
-        let known: Vec<[u8; 16]> = self.state.revoking.iter().map(|r| r.app_id).collect();
+        let known: Vec<[u8; 16]> = self
+            .state
+            .revocation
+            .revoking
+            .iter()
+            .map(|r| r.app_id)
+            .collect();
         let mut state = self.state.clone();
         self.keep_shown(&mut state, copies)?;
         // A version in flight ends first; the next one carries the time as every version does.
-        if state.publish_after_backup
-            && !state.handover_outcome
+        if state.handover.publish_after_backup
+            && !state.handover.outcome
             && self.flow.is_none()
             && earlier_times_not_shown(&state)? != earlier_times_not_shown(&self.state)?
         {
@@ -2285,6 +2306,7 @@ impl Signer {
         }
         let revokes_more = self
             .state
+            .revocation
             .revoking
             .iter()
             .any(|revoking| !known.contains(&revoking.app_id));
@@ -2331,34 +2353,40 @@ impl Signer {
         // record of an app the enrollment doesn't yet refuse; the declaration keeps both.
         // A loss declared with the key alone reads the backup it gave up once more after its
         // delivery: a removal there that its enrollment had no room for is held apart too.
-        let base = match &state.recovery_base {
-            Some(base) if self.state.recovering => {
+        let base = match &state.recovery.base {
+            Some(base) if self.state.recovery.recovering => {
                 Some(state::stored_identity(base, &state.identity)?)
             }
-            _ if self.state.key_loss.is_some() => state.newest_doc()?,
+            _ if self.state.recovery.key_loss.is_some() => state.newest_doc()?,
             _ => None,
         };
         if let Some(base) = base {
             let withheld: Vec<[u8; 16]> = state
+                .revocation
                 .tombstones
                 .iter()
                 .filter(|app| {
-                    !self.state.tombstones.contains(app) && base.listed_cert(app).is_none()
+                    !self.state.revocation.tombstones.contains(app)
+                        && base.listed_cert(app).is_none()
                 })
                 .copied()
                 .collect();
-            state.tombstones.retain(|app| !withheld.contains(app));
             state
-                .deletion_checks
-                .retain(|app| self.state.deletion_checks.contains(app) || !withheld.contains(app));
-            state.withheld_removals.extend(withheld);
-            state.withheld_removals.sort_unstable();
-            state.withheld_removals.dedup();
+                .revocation
+                .tombstones
+                .retain(|app| !withheld.contains(app));
+            state.revocation.deletion_checks.retain(|app| {
+                self.state.revocation.deletion_checks.contains(app) || !withheld.contains(app)
+            });
+            state.revocation.withheld_removals.extend(withheld);
+            state.revocation.withheld_removals.sort_unstable();
+            state.revocation.withheld_removals.dedup();
         }
         // A removal held apart is revoked in no backup written so far, and the one that showed
         // it may not stay: a backup revoking it is owed, which a delivery's own, still to be
         // written, settles (Dispatch spec 12.8; wire 3.13).
-        state.backup_owed |= state.withheld_removals != before.withheld_removals;
+        state.backup_owed |=
+            state.revocation.withheld_removals != before.revocation.withheld_removals;
         Ok(())
     }
 }
@@ -2396,13 +2424,16 @@ pub(super) fn keep_found_removals(
     for &app in found {
         let listed = newest.listed_cert(&app).is_some();
         if !state.revoked().any(|kept| *kept == app) {
-            state.tombstones.push(app);
-            if !listed && !state.cleanup.contains(&app) && !state.deletion_checks.contains(&app) {
-                state.deletion_checks.push(app);
+            state.revocation.tombstones.push(app);
+            if !listed
+                && !state.revocation.cleanup.contains(&app)
+                && !state.revocation.deletion_checks.contains(&app)
+            {
+                state.revocation.deletion_checks.push(app);
             }
         }
-        if listed && !state.revoking.iter().any(|r| r.app_id == app) {
-            state.revoking.push(Revoking {
+        if listed && !state.revocation.revoking.iter().any(|r| r.app_id == app) {
+            state.revocation.revoking.push(Revoking {
                 app_id: app,
                 distrust_from: None,
                 revoked_at: None,
@@ -2417,6 +2448,7 @@ pub(super) fn keep_found_removals(
     for time in picked {
         let listed = newest.listed_cert(&time.app_id).is_some();
         if let Some(revoking) = state
+            .revocation
             .revoking
             .iter_mut()
             .find(|r| r.app_id == time.app_id)
@@ -2436,12 +2468,13 @@ pub(super) fn keep_found_removals(
             .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
         {
             match state
+                .revocation
                 .earlier_distrust
                 .iter_mut()
                 .find(|e| e.app_id == time.app_id)
             {
                 Some(e) => e.distrust_from = e.distrust_from.min(time.distrust_from),
-                None => state.earlier_distrust.push(*time),
+                None => state.revocation.earlier_distrust.push(*time),
             }
         }
     }
@@ -2462,7 +2495,7 @@ fn owe_again_where_not_taken(
     held: Option<&IdentityDoc>,
 ) {
     let mut owed = Vec::new();
-    for revoking in &mut state.revoking {
+    for revoking in &mut state.revocation.revoking {
         let app = revoking.app_id;
         let served = super::revocation::served_in(&answer.apps, &app);
         let elsewhere = doc.listed_cert(&app).is_some() && !revoking.taken_by(here);

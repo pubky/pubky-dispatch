@@ -442,7 +442,7 @@ impl Signer {
         let (state, flow) = state::load(&store, &identity)
             .await?
             .ok_or(Refusal::NotSetUp)?;
-        let handed_over = state.handed_over_to;
+        let handed_over = state.handover.handed_over_to;
         let mut signer = Self {
             store,
             env,
@@ -504,7 +504,7 @@ impl Signer {
             // A recovery whose version no service took waits to be declared again: that
             // version isn't published, and nothing else is owed before one is delivered
             // (Dispatch spec 12.6 step 1).
-            if self.state.recovering {
+            if self.state.recovery.recovering {
                 return Ok(());
             }
             // `publish` is reached from this loop alone, so always past this.
@@ -539,11 +539,11 @@ impl Signer {
             }
             // While a hand-over is in progress nothing routine is signed: its own step only,
             // and owed work stays owed (Dispatch wire 3.12).
-            if self.state.handing_over.is_some() {
+            if self.state.handover.handing_over.is_some() {
                 self.continue_hand_over().await?;
                 // Still handing over: nothing more this run. Over, as when its own abort or
                 // take-back is found to have won: the run goes on.
-                if self.state.handing_over.is_some() {
+                if self.state.handover.handing_over.is_some() {
                     return Ok(());
                 }
                 continue;
@@ -565,12 +565,12 @@ impl Signer {
                 // A restore's backup is written once its delivery has won, and one that lacks a
                 // removal the records hold is written again, before publication, so a failed
                 // publication doesn't hold it back (Dispatch wire 3.13).
-                let revoking = self.state.revoking.clone();
+                let revoking = self.state.revocation.revoking.clone();
                 self.write_owed_backup().await?;
                 // The backup's check may have found that the service forgot a revocation of an
                 // app the version lists: it goes there again before publication, as every such
                 // revocation does (Dispatch spec 12.6 step 1).
-                if self.state.revoking != revoking {
+                if self.state.revocation.revoking != revoking {
                     self.revoke_first().await?;
                 }
                 self.publish().await?;
@@ -590,7 +590,7 @@ impl Signer {
                 // Only once published: a version waiting for an alarm to be cleared waits
                 // with it (Dispatch wire 7.4.14).
                 let published = self.state.newest.as_ref().is_some_and(|n| n.published);
-                if published && self.state.admission_owed {
+                if published && self.state.recovery.admission_owed {
                     match self.end_owed_admission().await {
                         Ok(()) => {}
                         // The service holds another account, or a copy stops this install, as
@@ -678,7 +678,7 @@ impl Signer {
         if !restored {
             self.judge_backup(&found).await?;
         }
-        if self.state.owes_own_version || self.state.recovering {
+        if self.state.owes_own_version || self.state.recovery.recovering {
             return Ok(Some(restore::VerifiedCopies::of(None).and_backup(found)));
         }
         Ok(None)
@@ -835,7 +835,7 @@ impl Signer {
             return Ok(false);
         };
         let closing = crate::state::stored_identity(doc, &self.state.identity)?;
-        if self.state.recovering
+        if self.state.recovery.recovering
             || closing.generation() != newest.generation()
             || self.state.backup_owed
             || newest.body().signer != self.state.install
@@ -846,7 +846,12 @@ impl Signer {
         }
         Ok(self.owed_in(&newest)?.iter().any(|app| {
             closing.listed_cert(app).is_some()
-                && self.state.revoking.iter().any(|r| &r.app_id == app)
+                && self
+                    .state
+                    .revocation
+                    .revoking
+                    .iter()
+                    .any(|r| &r.app_id == app)
         }))
     }
 
@@ -881,7 +886,7 @@ impl Signer {
         }
         // A recovery shows as one while its own gate lets it go on: another install named,
         // records behind, a hand-over or a take-over stop it as they stop every step.
-        if self.state.recovering
+        if self.state.recovery.recovering
             && matches!(
                 gate::recovery_refusal(&self.state, gate::Step::Routine),
                 Ok(None)
@@ -891,7 +896,8 @@ impl Signer {
                 Some(Flow::Recover { origin, .. }) => Some(origin.clone()),
                 _ => self
                     .state
-                    .recovery_origin
+                    .recovery
+                    .origin
                     .clone()
                     .or_else(|| self.state.service.as_ref().map(|s| s.origin.clone())),
             }
@@ -1186,7 +1192,7 @@ impl Signer {
         }
         // A recovery in progress has no Dispatch whose copy to read: the lost one can't be
         // asked, and the new one holds nothing yet (Dispatch spec 12.6 step 1).
-        if self.state.recovering {
+        if self.state.recovery.recovering {
             return Err(Refusal::Recovering.into());
         }
         // A restore that owes the version naming this install signs that one first: the
@@ -1263,7 +1269,12 @@ impl Signer {
     async fn judge_backup(&mut self, found: &BackupView) -> Result<()> {
         let doc = &found.identity_doc;
         // The very backup the user gave up with the provider loss they confirmed.
-        let given_up = self.state.key_loss.as_ref().and_then(|loss| loss.backup);
+        let given_up = self
+            .state
+            .recovery
+            .key_loss
+            .as_ref()
+            .and_then(|loss| loss.backup);
         if given_up.is_some() && given_up == found.file {
             return Ok(());
         }
@@ -1273,7 +1284,9 @@ impl Signer {
         // take-over and no records behind. A revocation or an earlier time it holds beyond
         // the records is kept by the read before signing, which every read while recovering
         // goes through ([`Signer::backup_read_before_signing`]; Dispatch spec 12.6 step 1).
-        if mark.as_ref().is_some_and(|mark| mark.hash() == doc.hash()) && self.state.recovering {
+        if mark.as_ref().is_some_and(|mark| mark.hash() == doc.hash())
+            && self.state.recovery.recovering
+        {
             return Ok(());
         }
         let newest = self.state.newest.as_ref();
@@ -1281,8 +1294,8 @@ impl Signer {
         let created = newest
             .and_then(|n| n.account.as_ref())
             .map(|account| account.created);
-        if self.state.handover_conflict == Some(doc.hash())
-            || self.state.handover_outcome
+        if self.state.handover.conflict == Some(doc.hash())
+            || self.state.handover.outcome
                 && found.handover_conflict(&self.state.install, mark.as_ref(), mark_prev)
         {
             return self.handover_conflict_alarm(found).await;
@@ -1311,7 +1324,7 @@ impl Signer {
     /// version, and a revocation's ([`Signer::backup_read_before_signing`];
     /// [`gate::owed_version_refusal`] holds back every other step meanwhile).
     fn restored_from(&self, doc: &IdentityDoc) -> Result<bool> {
-        if !(self.state.recovering || self.state.owes_own_version) {
+        if !(self.state.recovery.recovering || self.state.owes_own_version) {
             return Ok(false);
         }
         Ok(self
@@ -1336,7 +1349,7 @@ impl Signer {
         };
         let mut state = self.state.clone();
         state.signed_through = state.signed_through.max(version);
-        state.handover_conflict = Some(conflicting.identity_doc.hash());
+        state.handover.conflict = Some(conflicting.identity_doc.hash());
         let shown = restore::VerifiedCopies::of(None).and_backup(conflicting.clone());
         Err(self.alarm(state, alert, shown).await?)
     }
@@ -1374,7 +1387,7 @@ impl Signer {
         // spent: a backup of this install's own at that version must still show the records
         // behind once the alarm is cleared (Dispatch wire 3.13).
         let mark_prev = self.state.newest.as_ref().and_then(|n| n.prev);
-        if self.state.handover_outcome
+        if self.state.handover.outcome
             && copy.body().signer != self.state.install
             && copy.generation() == mine.generation()
             && copy.version() >= mine.version().saturating_sub(1)
@@ -1519,11 +1532,13 @@ impl Signer {
         // (Dispatch spec 12.2, 12.8).
         for removed in &mut body.removed {
             let found = state
+                .revocation
                 .earlier_distrust
                 .iter()
                 .filter(|e| e.app_id == removed.app_id)
                 .map(|e| e.distrust_from);
             let picked = state
+                .revocation
                 .revoking
                 .iter()
                 .filter(|r| r.app_id == removed.app_id)
@@ -1625,7 +1640,7 @@ impl Signer {
             self.unsure = false;
         }
         // A hand-over that took effect: what is left of the key and the records goes first.
-        if let Some(install) = self.state.handed_over_to {
+        if let Some(install) = self.state.handover.handed_over_to {
             return self.delete_handed_over(install).await;
         }
         Ok(())
@@ -1711,7 +1726,8 @@ impl Signer {
         let service = self.service()?;
         Ok(self
             .state
-            .recovery_serving
+            .recovery
+            .serving
             .as_ref()
             .is_some_and(|serving| serving.origin == service.origin))
     }
@@ -1755,7 +1771,7 @@ impl Signer {
     /// with the new key the version names (Dispatch wire 3.13, 7.4.2): no answer under a third
     /// key is taken, and none under the earlier key as the new generation's.
     fn service_target<'a>(&self, service: &'a Service) -> Target<'a> {
-        let serving = self.state.recovery_serving.as_ref().filter(|serving| {
+        let serving = self.state.recovery.serving.as_ref().filter(|serving| {
             serving.origin == service.origin && serving.created == service.created
         });
         Target {
@@ -2307,7 +2323,7 @@ impl Signer {
             .map_err(SignerError::Homeserver)?;
         // A newer backup replaces one a restore owed.
         state.backup_owed = false;
-        state.key_loss = None;
+        state.recovery.key_loss = None;
         state.backed_up = holds;
         state.retain_alerts(|a| *a != Alert::BackupNotWritten);
         let flow = Flow::Deliver {
@@ -2386,12 +2402,12 @@ impl Signer {
                     // backup, or none. The generation tells it, not the account, which the
                     // service can keep over such a loss.
                     let newest = self.state.newest.as_ref();
-                    let handed_over = self.state.handover_outcome
+                    let handed_over = self.state.handover.outcome
                         && newest.and_then(|n| n.prev) == Some(found.identity_doc.hash());
                     let lost_generation = (self.state.newest_doc()?)
                         .is_some_and(|mark| found.identity_doc.generation() < mark.generation());
                     if (found.identity_doc.body().signer != self.state.install || lost_generation)
-                        && !self.state.recovering
+                        && !self.state.recovery.recovering
                         && !handed_over
                     {
                         self.dispatch_at_mark().await?;
@@ -2405,7 +2421,7 @@ impl Signer {
                 }
                 // A recovery can't ask the lost service whether another install took over:
                 // the Homeserver's copy is asked instead (Dispatch spec 12.6 step 1).
-                None if self.state.recovering => self
+                None if self.state.recovery.recovering => self
                     .homeserver_agrees()
                     .await
                     .map(|()| (Some(Alert::BackupUnreadable), None)),
@@ -2414,7 +2430,7 @@ impl Signer {
                     Ok((Some(Alert::BackupUnreadable), None))
                 }
             },
-            None if self.state.recovering => self
+            None if self.state.recovery.recovering => self
                 .homeserver_agrees()
                 .await
                 .map(|()| (Some(Alert::BackupMissing), None)),
@@ -2439,7 +2455,7 @@ impl Signer {
     /// only when the declaration waived it: the records explained it, or the user confirmed
     /// them (Dispatch spec 12.6 step 1).
     async fn homeserver_agrees(&mut self) -> Result<()> {
-        let waived = self.state.homeserver_copy_waived;
+        let waived = self.state.recovery.homeserver_copy_waived;
         let copy = match self.read_homeserver_identity().await? {
             HomeserverIdentity::Missing => {
                 return if waived {
@@ -2564,7 +2580,7 @@ impl Signer {
                     if let Some(newest) = state.newest_doc()?
                         && !self.listed_may_manage_lists(&newest)?
                     {
-                        state.admission_owed = true;
+                        state.recovery.admission_owed = true;
                     }
                 }
                 _ => state.admission_settled(),
@@ -2575,7 +2591,7 @@ impl Signer {
         // step selects a removal or delivers one (Dispatch spec 12.2). The lost service a
         // recovery reads is no service a revocation goes to (Dispatch spec 12.6 step 1).
         if let Ok((answer, _)) = &read
-            && !state.recovering
+            && !state.recovery.recovering
         {
             let newest = state.newest_doc()?;
             let held = answer
@@ -2645,7 +2661,7 @@ impl Signer {
 
     pub(super) async fn judged(&mut self, error: ClientError) -> SignerError {
         if !error.is_creation_conflict()
-            || self.state.handing_over.is_some()
+            || self.state.handover.handing_over.is_some()
             || self.restores_next()
         {
             return error.into();
@@ -2791,7 +2807,7 @@ impl Signer {
             // its next declaration and its backup keep (Dispatch spec 12.6 step 1, 12.8).
             let owed_delivery =
                 gate::owed_version_refusal(&self.state).is_some() && self.flow.is_some();
-            if owed_delivery || self.state.recovering {
+            if owed_delivery || self.state.recovery.recovering {
                 return self.backup_read_kept(found?).await;
             }
             self.judge_backup(&found?).await?;
@@ -2856,7 +2872,7 @@ impl Signer {
         let limits = account.limits;
         // Sealing signs the backup, so it takes the gated key: a recovery's, while one is
         // delivered (Dispatch spec 12.6 step 1).
-        let key = if state.recovering {
+        let key = if state.recovery.recovering {
             gate::recovery_key(&self.keyring, state, &self.store)?
         } else if state.handover_backup_unconfirmed() {
             gate::owed_backup_key(&self.keyring, state, &self.store)?
@@ -2931,7 +2947,7 @@ impl Signer {
             {
                 if self.version_key_signs().await? {
                     let mut state = self.state.clone();
-                    state.recovery_serving = None;
+                    state.recovery.serving = None;
                     return self.commit(state, self.flow.clone()).await;
                 }
                 // Not the version's key either: it may still be the key an earlier
@@ -2950,7 +2966,7 @@ impl Signer {
             // declaration enrolled at: one that took that version answers under the key it
             // serves, so it is read under that key (Dispatch wire 3.7, 7.4.2).
             Err(error @ ClientError::BadServiceSignature { status: 409 })
-                if self.state.recovering =>
+                if self.state.recovery.recovering =>
             {
                 if self.taken_under_a_remembered_key().await? {
                     return Ok(());
@@ -3065,7 +3081,7 @@ impl Signer {
         // A recovery's version, the only delivery while one is declared: the new service's
         // account is the one served from here (Dispatch spec 12.6 step 1). Whether the end of
         // its staged admission is owed, the next `GET /apps` says, publication's check first.
-        let recovered = state.recovering;
+        let recovered = state.recovery.recovering;
         if recovered {
             Self::recovered_in(&mut state, &delivered);
         } else if self.gives_lists_manage(&delivered)? {
@@ -3073,7 +3089,7 @@ impl Signer {
             // them, and it may be gone for good. The app this version gives `lists.manage`
             // manages the lists from now on. Where no wait is staged, publication's `GET /apps`
             // settles it (Dispatch spec 12.6 step 2).
-            state.admission_owed = true;
+            state.recovery.admission_owed = true;
         }
         // Where a restore's owed version is settled by a win (Dispatch wire 3.13; a refusal for
         // good settles it in `own_version_lost`): a version naming this install that isn't the
@@ -3191,7 +3207,9 @@ impl Signer {
                     // version a restored install owes is still the delivery in flight: the flow
                     // is kept as it is, and the next run sends that same version again, rather
                     // than signing another over an outcome not known.
-                    Err(error) if self.state.owes_own_version && !self.state.recovering => {
+                    Err(error)
+                        if self.state.owes_own_version && !self.state.recovery.recovering =>
+                    {
                         return Err(error.into());
                     }
                     Err(error) => {
@@ -3228,7 +3246,7 @@ impl Signer {
                 Some(copy) => self.adopt(copy, Source::Dispatch).await,
                 // No copy above no mark: the outcome isn't known, and the owed version stays
                 // the delivery in flight, as above.
-                None if self.state.owes_own_version && !self.state.recovering => {
+                None if self.state.owes_own_version && !self.state.recovery.recovering => {
                     Err(stale_without_copy())
                 }
                 None => {
@@ -3304,16 +3322,16 @@ impl Signer {
     pub(super) fn own_recovery_version(&self, copy: &IdentityDoc) -> bool {
         // A restore's recovery is built on the backup's version itself, which the install
         // the backup came from signed (Dispatch wire 3.13).
-        let restored = self.state.recovery_base.as_ref().is_some_and(|base| {
+        let restored = self.state.recovery.base.as_ref().is_some_and(|base| {
             base == copy.signed()
                 && copy.body().recovery_from.is_some()
-                && copy.body().recovery_from == self.state.lost_generation
+                && copy.body().recovery_from == self.state.recovery.lost_generation
         });
-        self.state.recovering
+        self.state.recovery.recovering
             && (restored
                 || (copy.body().signer == self.state.install
                     && copy.body().recovery_from.is_some()
-                    && copy.body().recovery_from == self.state.lost_generation
+                    && copy.body().recovery_from == self.state.recovery.lost_generation
                     && copy.version() <= self.state.signed_through))
     }
 
@@ -3398,12 +3416,13 @@ impl Signer {
     async fn adopt(&mut self, copy: IdentityDoc, source: Source) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
-        if self.state.handing_over.is_some() && !self.take_back_lost(&copy, source)? {
+        if self.state.handover.handing_over.is_some() && !self.take_back_lost(&copy, source)? {
             if source == Source::Dispatch {
                 if let Some(prev) = self.own_hand_over_delivery(&copy)? {
                     return self
                         .delivered(
                             self.state
+                                .handover
                                 .handing_over
                                 .as_ref()
                                 .ok_or(Refusal::NotSetUp)?
@@ -3450,7 +3469,7 @@ impl Signer {
         if source == Source::Dispatch {
             state.revocations_done_in(copy);
         }
-        state.handing_over = None;
+        state.handover.handing_over = None;
         state.newest = Some(Newest {
             account: None,
             doc: copy.signed().clone(),
@@ -3459,9 +3478,9 @@ impl Signer {
             delivered_at: None,
         });
         state.signed_through = state.signed_through.max(version);
-        state.publish_after_backup = false;
-        state.handover_outcome = false;
-        state.handover_conflict = None;
+        state.handover.publish_after_backup = false;
+        state.handover.outcome = false;
+        state.handover.conflict = None;
         Self::managed_in(&mut state, signer);
         // An erasure in progress ends without erasing, in the same commit (Dispatch spec 12.7).
         self.end_erasure_in(&mut state)?;
@@ -3616,7 +3635,7 @@ impl Signer {
         let Some(newest) = self.state.newest.as_ref() else {
             return Ok(false);
         };
-        if newest.published || self.state.recovering || self.state.managed_by.is_some() {
+        if newest.published || self.state.recovery.recovering || self.state.managed_by.is_some() {
             return Ok(false);
         }
         let doc = state::stored_identity(&newest.doc, &self.state.identity)?;
@@ -3625,6 +3644,7 @@ impl Signer {
         }
         Ok(self
             .state
+            .revocation
             .revoking
             .iter()
             .any(|r| doc.listed_cert(&r.app_id).is_some()))
@@ -3737,7 +3757,7 @@ impl Signer {
         let mine = state::stored_identity(&newest.doc, &self.state.identity)?;
         // A take-over's first version waits for its backup (Dispatch wire 3.12), and so does
         // a restored recovery's version of this install's own.
-        if self.state.publish_after_backup && self.state.backup_owed {
+        if self.state.handover.publish_after_backup && self.state.backup_owed {
             return Ok(());
         }
         if self.published_without(&mine)?.is_none() {
@@ -3752,7 +3772,7 @@ impl Signer {
         let mut not_carried = Vec::new();
         // The copy this publication would write over is kept at once, as soon as it is
         // judged, also when an alarm then holds the publication (Dispatch spec 12.8).
-        let revoking = self.state.revoking.clone();
+        let revoking = self.state.revocation.revoking.clone();
         let kept = if already {
             None
         } else {
@@ -3781,7 +3801,7 @@ impl Signer {
             // A revocation of an app a recovery's version lists, kept from the backup or
             // forgotten by the service, goes there before the version is published (Dispatch
             // spec 12.6 step 1): then the publication starts over, its checks read again.
-            if self.state.revoking != revoking && self.revoke_before_publication()? {
+            if self.state.revocation.revoking != revoking && self.revoke_before_publication()? {
                 drop(kept);
                 self.revoke_at_dispatch().await?;
                 return self.publish().await;
@@ -3805,7 +3825,7 @@ impl Signer {
         state.homeserver_other = None;
         state.republish_over = None;
         state.ever_published = true;
-        state.publish_after_backup = false;
+        state.handover.publish_after_backup = false;
         for time in not_carried {
             let published = mine
                 .body()
@@ -3837,7 +3857,7 @@ impl Signer {
         &self,
         mine: &IdentityDoc,
     ) -> Result<Option<Vec<pubky_dispatch_core::records::RemovedApp>>> {
-        if !self.state.publish_after_backup {
+        if !self.state.handover.publish_after_backup {
             return Ok(Some(Vec::new()));
         }
         let held_back = revocation::earlier_picks(&self.state, mine);
@@ -3869,7 +3889,7 @@ enum OwnVersionLoss {
 }
 
 fn classify_own_version_loss(state: &SignerState, doc: &SignedDoc) -> Result<OwnVersionLoss> {
-    if !state.owes_own_version || state.recovering {
+    if !state.owes_own_version || state.recovery.recovering {
         return Ok(OwnVersionLoss::Unchanged);
     }
     let refused = IdentityDoc::verify(doc, &state.identity)?;
@@ -4273,7 +4293,7 @@ mod tests {
         let mut state = SignerState::new(key.public(), [4; 16]);
         let later = 1_767_225_600_000;
         let app = [0x7a; 16];
-        state.earlier_distrust = vec![RemovedApp {
+        state.revocation.earlier_distrust = vec![RemovedApp {
             app_id: app,
             distrust_from: later - 5_000,
         }];
@@ -4514,7 +4534,7 @@ mod tests {
         let mut state = SignerState::new(key.public(), [4; 16]);
         let later = 1_767_225_600_000;
         let app = [0x7a; 16];
-        state.earlier_distrust = vec![RemovedApp {
+        state.revocation.earlier_distrust = vec![RemovedApp {
             app_id: app,
             distrust_from: later - 5_000,
         }];
@@ -4623,14 +4643,14 @@ mod tests {
             distrust_from: later,
         });
         let mut state = signer.state.clone();
-        state.earlier_distrust = vec![RemovedApp {
+        state.revocation.earlier_distrust = vec![RemovedApp {
             app_id: removed,
             distrust_from: earlier,
         }];
-        state.tombstones.push(removed);
+        state.revocation.tombstones.push(removed);
         state.owes_own_version = true;
         state.backup_owed = true;
-        state.publish_after_backup = true;
+        state.handover.publish_after_backup = true;
         // Removed apps up to the largest version a recovery's own size check takes, then a
         // record age limit and a connect request limit whose digits take up what is left.
         let with = |count: u128, age: u32, pending: u32| {
@@ -4962,7 +4982,7 @@ mod tests {
             .map(|pad| {
                 let (mut state, body) = removal_at_roll_over(listed, pad);
                 let mut fits_move = |count| {
-                    state.tombstones = tombstones(count);
+                    state.revocation.tombstones = tombstones(count);
                     let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
                     Signer::over_limit(&state, &kept, SizeCheck::Growing)
                         .unwrap()
@@ -4989,7 +5009,7 @@ mod tests {
                 // One tombstone over the move cap: dropping buys no enrollment fit while the
                 // conservatively priced delivery already fits, so all closed entries of `[6; 16]`
                 // are kept and `SizeCheck::Growing` still reports the enrollment over cap.
-                state.tombstones = tombstones(low + 1);
+                state.revocation.tombstones = tombstones(low + 1);
                 let over = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
                 assert_eq!(over.renewed, body.renewed, "pad {pad}");
                 assert!(matches!(
@@ -5004,7 +5024,7 @@ mod tests {
                     None,
                     "pad {pad}"
                 );
-                state.tombstones = tombstones(low);
+                state.revocation.tombstones = tombstones(low);
                 let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
                 (state, kept)
             })
@@ -5146,7 +5166,7 @@ mod tests {
             cert: [13; 32],
         });
         let mut state = SignerState::new(key.public(), [4; 16]);
-        state.tombstones = vec![[9; 16], [10; 16]];
+        state.revocation.tombstones = vec![[9; 16], [10; 16]];
         let doc = IdentityDoc::sign(&key, body.clone()).unwrap();
         let delivery = IdentityDelivery {
             identity: doc.signed().clone(),
@@ -5292,7 +5312,7 @@ mod tests {
             SignerStatus::ManagedBy { install: [7; 16] }
         );
         let mut state = SignerState::new([1; 32], [2; 16]);
-        state.taking_over = true;
+        state.handover.taking_over = true;
         assert_eq!(status_of(&state), SignerStatus::TakingOver);
         // Also once it ended without winning, until what it received is deleted.
         state.managed_by = Some([7; 16]);
@@ -5594,7 +5614,10 @@ mod tests {
         // Too many tombstones pushes loss enrollment past 256 KiB -> refused on Enrollment.
         let mut huge_tombstones = state;
         for n in 0..7_000u128 {
-            huge_tombstones.tombstones.push((10_000 + n).to_be_bytes());
+            huge_tombstones
+                .revocation
+                .tombstones
+                .push((10_000 + n).to_be_bytes());
         }
         assert!(matches!(
             Signer::measured_recovery(&huge_tombstones, recovery),
@@ -5661,12 +5684,12 @@ mod tests {
         );
 
         // Recovering -> Unchanged.
-        state.recovering = true;
+        state.recovery.recovering = true;
         assert_eq!(
             classify_own_version_loss(&state, v2_a.signed()).unwrap(),
             OwnVersionLoss::Unchanged
         );
-        state.recovering = false;
+        state.recovery.recovering = false;
 
         // Another install stands -> ManagedBy(install_b).
         state.newest.as_mut().unwrap().doc = v1_b.signed().clone();

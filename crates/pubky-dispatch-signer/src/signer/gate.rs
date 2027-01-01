@@ -72,7 +72,7 @@ fn pre_owed_refusal(state: &SignerState, purpose: GatePurpose) -> Option<SignerE
     // A recovery in progress signs only its own steps, through [`recovery_key`]: a routine
     // version would build on the lost generation (Dispatch spec 12.6 step 1).
     if !is_recovery {
-        if state.recovering {
+        if state.recovery.recovering {
             return Some(Refusal::Recovering.into());
         }
         if let Some(alarm) = held_alarm(state) {
@@ -83,7 +83,7 @@ fn pre_owed_refusal(state: &SignerState, purpose: GatePurpose) -> Option<SignerE
         }
     }
     if !matches!(purpose, GatePurpose::HandOver | GatePurpose::TakingOver) {
-        if let Some(handing) = &state.handing_over {
+        if let Some(handing) = &state.handover.handing_over {
             return Some(
                 Refusal::HandingOver {
                     to_app: handing.to_app,
@@ -91,7 +91,7 @@ fn pre_owed_refusal(state: &SignerState, purpose: GatePurpose) -> Option<SignerE
                 .into(),
             );
         }
-        if state.taking_over {
+        if state.handover.taking_over {
             return Some(Refusal::TakingOver.into());
         }
     }
@@ -129,10 +129,12 @@ pub(crate) fn refusal_for(
         return Ok(Some(refused));
     }
     match purpose {
-        GatePurpose::HandOver if state.handing_over.is_none() => {
+        GatePurpose::HandOver if state.handover.handing_over.is_none() => {
             Ok(Some(Refusal::NotHandingOver.into()))
         }
-        GatePurpose::TakingOver if !state.taking_over => Ok(Some(Refusal::TakingOver.into())),
+        GatePurpose::TakingOver if !state.handover.taking_over => {
+            Ok(Some(Refusal::TakingOver.into()))
+        }
         _ => Ok(None),
     }
 }
@@ -262,7 +264,7 @@ pub(crate) fn signing_key_for(
 /// keyring no longer holds (the host gives it back). During a recovery, [`recovery_refusal`]
 /// decides.
 pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
-    (state.owes_own_version && !state.recovering).then(|| Refusal::FlowInProgress.into())
+    (state.owes_own_version && !state.recovery.recovering).then(|| Refusal::FlowInProgress.into())
 }
 
 /// End what the records `state` owe when the version naming this install can't be signed for
@@ -277,7 +279,7 @@ pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
 ///
 /// The records' error, for a newest version that doesn't read.
 pub(crate) fn end_debt_that_cant_be_paid(state: &mut SignerState) -> Result<()> {
-    if !state.owes_own_version || state.recovering {
+    if !state.owes_own_version || state.recovery.recovering {
         return Ok(());
     }
     let names_this_install = state
@@ -475,7 +477,7 @@ mod tests {
         );
         // A take-over that ended without winning still shows as one until it is deleted.
         assert_eq!(
-            held(&|s| (s.managed_by, s.taking_over) = (Some([7; 16]), true)),
+            held(&|s| (s.managed_by, s.handover.taking_over) = (Some([7; 16]), true)),
             Some(Refusal::TakingOver.into())
         );
         assert_eq!(
@@ -500,7 +502,7 @@ mod tests {
         let fresh = SignerState::new(keyring.public_key(), [1; 16]);
         let recovering = |change: &dyn Fn(&mut SignerState)| {
             let mut state = fresh.clone();
-            state.recovering = true;
+            state.recovery.recovering = true;
             change(&mut state);
             (
                 signing_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
@@ -528,11 +530,11 @@ mod tests {
             Some(SignerError::NotNamed { install: [7; 16] })
         );
         assert_eq!(
-            recovering(&|s| s.handing_over = Some(handing_over())).1,
+            recovering(&|s| s.handover.handing_over = Some(handing_over())).1,
             Some(Refusal::HandingOver { to_app: [4; 16] }.into())
         );
         assert_eq!(
-            recovering(&|s| s.taking_over = true).1,
+            recovering(&|s| s.handover.taking_over = true).1,
             Some(Refusal::TakingOver.into())
         );
     }
@@ -563,7 +565,7 @@ mod tests {
             Some(Refusal::DispatchUnconfirmed.into())
         );
         // During a recovery its own steps go on, and routine ones are refused as before.
-        owed.recovering = true;
+        owed.recovery.recovering = true;
         assert!(recovery_key(&keyring, &owed, &store).is_ok());
         assert_eq!(
             signing_key(&keyring, &owed, &store).err(),
@@ -603,7 +605,7 @@ mod tests {
             Some(Refusal::NotHandingOver.into())
         );
         let mut state = fresh.clone();
-        state.handing_over = Some(handing_over());
+        state.handover.handing_over = Some(handing_over());
         assert_eq!(
             signing_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
             Some(Refusal::HandingOver { to_app: [4; 16] }.into())
@@ -628,7 +630,7 @@ mod tests {
             Some(Refusal::TakingOver.into())
         );
         assert!(taking_over_key(&keyring, &state, &crate::key::tests::owned_store()).is_err());
-        state.taking_over = true;
+        state.handover.taking_over = true;
         assert_eq!(
             signing_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
             Some(Refusal::TakingOver.into())
@@ -649,7 +651,7 @@ mod tests {
         let store = crate::key::tests::owned_store();
         let mut state = SignerState::new(keyring.public_key(), [1; 16]);
         state.backup_owed = true;
-        state.handover_outcome = true;
+        state.handover.outcome = true;
         assert_eq!(
             key(
                 &keyring,
@@ -679,7 +681,7 @@ mod tests {
         // A received key on an active hand-over still yields NotHandingOver, not TakingOver.
         let received = crate::key::tests::received_keyring([7; 32]);
         let mut handing = SignerState::new(received.public_key(), [1; 16]);
-        handing.handing_over = Some(handing_over());
+        handing.handover.handing_over = Some(handing_over());
         assert_eq!(
             key(&received, &handing, &store, GatePurpose::HandOver).err(),
             Some(Refusal::NotHandingOver.into())

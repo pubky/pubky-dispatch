@@ -23,7 +23,7 @@ use pubky_dispatch_core::records::{
 };
 use pubky_dispatch_core::scopes;
 use pubky_dispatch_core::sig::SignedDoc;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::alert::{Alert, AlertOccurrence};
 use crate::error::{RecordsFault, Result, SignerError, SignerRecord};
@@ -108,32 +108,13 @@ impl AskedRenewal {
     /// either asks to remove or to add, the earlier of two earlier expiries and the later of
     /// two later ones.
     pub(crate) fn merge(&mut self, later: &AskedRenewal) {
-        self.remove.retain(|scope| !later.add.contains(scope));
-        self.add.retain(|scope| !later.remove.contains(scope));
-        self.remove_permissions
-            .retain(|permission| !later.add_permissions.contains(permission));
-        self.add_permissions
-            .retain(|permission| !later.remove_permissions.contains(permission));
-        for scope in &later.remove {
-            if !self.remove.contains(scope) {
-                self.remove.push(scope.clone());
-            }
-        }
-        for permission in &later.remove_permissions {
-            if !self.remove_permissions.contains(permission) {
-                self.remove_permissions.push(permission.clone());
-            }
-        }
-        for scope in &later.add {
-            if !self.add.contains(scope) {
-                self.add.push(scope.clone());
-            }
-        }
-        for permission in &later.add_permissions {
-            if !self.add_permissions.contains(permission) {
-                self.add_permissions.push(permission.clone());
-            }
-        }
+        merge_pair(&mut self.remove, &mut self.add, &later.remove, &later.add);
+        merge_pair(
+            &mut self.remove_permissions,
+            &mut self.add_permissions,
+            &later.remove_permissions,
+            &later.add_permissions,
+        );
         if later.expires_from.is_some() {
             self.expires_by = None;
         }
@@ -185,6 +166,29 @@ impl AskedRenewal {
                 && self
                     .expires_from
                     .is_none_or(|from| cert.expires_at() >= from)
+        }
+    }
+}
+
+/// Merge one pair of opposing change lists (`remove` vs `add`): items in the newer opposing
+/// list cancel older ones, and remaining items from the newer lists are appended without
+/// duplicates in their original order.
+fn merge_pair(
+    remove: &mut Vec<String>,
+    add: &mut Vec<String>,
+    later_remove: &[String],
+    later_add: &[String],
+) {
+    remove.retain(|item| !later_add.contains(item));
+    add.retain(|item| !later_remove.contains(item));
+    for item in later_remove {
+        if !remove.contains(item) {
+            remove.push(item.clone());
+        }
+    }
+    for item in later_add {
+        if !add.contains(item) {
+            add.push(item.clone());
         }
     }
 }
@@ -326,8 +330,258 @@ pub(crate) struct KeyLoss {
     pub(crate) ends: Vec<RenewedCert>,
 }
 
+mod alert_ledger {
+    use crate::alert::Alert;
+
+    /// Held alerts paired with their occurrence numbers and monotonic counter,
+    /// encapsulated so callers cannot mutate the vectors or counter independently.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub(crate) struct AlertLedger {
+        alerts: Vec<Alert>,
+        numbers: Vec<u64>,
+        next: u64,
+    }
+
+    impl AlertLedger {
+        pub(super) fn from_wire(alerts: Vec<Alert>, numbers: Vec<u64>, next: u64) -> Self {
+            Self {
+                alerts,
+                numbers,
+                next,
+            }
+        }
+
+        pub(super) fn wire_parts(&self) -> (&[Alert], &[u64], u64) {
+            (&self.alerts, &self.numbers, self.next)
+        }
+
+        pub(super) fn as_slice(&self) -> &[Alert] {
+            &self.alerts
+        }
+
+        pub(super) fn numbered(&self) -> impl Iterator<Item = (&Alert, u64)> {
+            self.alerts.iter().zip(self.numbers.iter().copied())
+        }
+
+        pub(super) fn remove_at(&mut self, index: usize) {
+            self.alerts.remove(index);
+            if index < self.numbers.len() {
+                self.numbers.remove(index);
+            }
+        }
+
+        pub(super) fn retain(&mut self, keep: impl FnMut(&Alert) -> bool) {
+            self.alerts.retain(keep);
+        }
+
+        pub(super) fn retain_mut(&mut self, keep: impl FnMut(&mut Alert) -> bool) {
+            self.alerts.retain_mut(keep);
+        }
+
+        pub(super) fn push_unique(&mut self, alert: Alert) {
+            if !self.alerts.contains(&alert) {
+                self.alerts.push(alert);
+            }
+        }
+
+        pub(super) fn push_raw(&mut self, alert: Alert) {
+            self.alerts.push(alert);
+        }
+
+        pub(super) fn update(
+            &mut self,
+            fresh: Alert,
+            matches: impl Fn(&Alert) -> bool,
+            raise_if_missing: impl FnOnce() -> bool,
+        ) {
+            if let Some(held) = self.alerts.iter_mut().find(|alert| matches(alert)) {
+                *held = fresh;
+            } else if raise_if_missing() {
+                self.push_unique(fresh);
+            }
+        }
+
+        pub(super) fn replace_alerts(&mut self, alerts: Vec<Alert>) {
+            self.alerts = alerts;
+        }
+
+        pub(super) fn take_alerts(&mut self) -> Vec<Alert> {
+            std::mem::take(&mut self.alerts)
+        }
+
+        pub(super) fn number_against(&mut self, before: &Self) {
+            self.number_from(&before.alerts, &before.numbers, before.next);
+        }
+
+        pub(super) fn number_from(&mut self, alerts: &[Alert], numbers: &[u64], next: u64) {
+            let mut next = self.next.max(next);
+            let mut held: Vec<(&Alert, u64)> = alerts.iter().zip(numbers.iter().copied()).collect();
+            let assigned = self
+                .alerts
+                .iter()
+                .map(
+                    |alert| match held.iter().position(|(was, _)| *was == alert) {
+                        Some(at) => held.swap_remove(at).1,
+                        None => {
+                            let number = next;
+                            next = next.saturating_add(1);
+                            number
+                        }
+                    },
+                )
+                .collect();
+            self.numbers = assigned;
+            self.next = next;
+        }
+
+        pub(super) fn end_signing_alarms(&mut self) {
+            let before = std::mem::take(&mut self.alerts);
+            let numbers = std::mem::take(&mut self.numbers);
+            self.alerts = before
+                .iter()
+                .filter(|alert| !alert.is_signing_alarm())
+                .cloned()
+                .collect();
+            self.number_from(&before, &numbers, self.next);
+        }
+
+        pub(super) fn is_numbered(&self) -> bool {
+            self.numbers.len() == self.alerts.len()
+                && self
+                    .numbers
+                    .iter()
+                    .enumerate()
+                    .all(|(at, number)| *number < self.next && !self.numbers[..at].contains(number))
+        }
+
+        #[cfg(test)]
+        pub(super) fn numbers(&self) -> &[u64] {
+            &self.numbers
+        }
+
+        #[cfg(test)]
+        pub(super) fn next_number(&self) -> u64 {
+            self.next
+        }
+
+        #[cfg(test)]
+        pub(super) fn set_for_test(&mut self, alerts: Vec<Alert>, numbers: Vec<u64>, next: u64) {
+            self.alerts = alerts;
+            self.numbers = numbers;
+            self.next = next;
+        }
+    }
+}
+
+use alert_ledger::AlertLedger;
+
+/// Provider-loss recovery state carried across retries and declarations (Dispatch spec 12.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RecoveryState {
+    /// A provider loss is declared and its version not delivered yet (Dispatch spec 12.6 step
+    /// 1): its own steps pass the recovery's gate ([`crate::signer::gate::recovery_key`])
+    /// while an alarm about the lost service is held, and every other signing step is
+    /// refused ([`crate::error::Refusal::Recovering`]).
+    pub(crate) recovering: bool,
+    /// The document a declared recovery builds on (Dispatch spec 12.6 step 1): the newest this
+    /// install signed when it was first declared, a version in flight to the lost service
+    /// included, since that service may have taken it and apps seen it. Kept while the
+    /// recovery is declared again elsewhere, and dropped once its version is delivered.
+    pub(crate) base: Option<SignedDoc>,
+    /// The generation a declared recovery declares lost (Dispatch spec 12.6 step 1): its
+    /// version is the next one, with `recovery_from` this. Kept while the recovery is
+    /// declared again, since its base may be a recovery's own version not delivered yet, as
+    /// one restored from a backup written mid-recovery.
+    pub(crate) lost_generation: Option<u64>,
+    /// The Homeserver's `identity.json` was missing or didn't verify when the recovery was
+    /// declared, and the records explained it, or the user confirmed them anyway (Dispatch spec
+    /// 12.6 step 1): a backup missing or unreadable is then written over without that copy.
+    pub(crate) homeserver_copy_waived: bool,
+    /// A provider loss declared with the key alone, from its declaration until this install's
+    /// backup is written.
+    pub(crate) key_loss: Option<KeyLoss>,
+    /// The service the recovery in progress last went to, for its status (Dispatch spec 12.6
+    /// step 1).
+    pub(crate) origin: Option<String>,
+    /// Each service an earlier declaration of the recovery in progress enrolled at, with
+    /// the key its enrollment answered: declared again there, the signer reads under that
+    /// key whether the earlier version was taken, since a service that took it may have
+    /// changed its key since (Dispatch wire 3.7, 7.4.2, spec 12.5).
+    pub(crate) services: Vec<Service>,
+    /// A recovery declared in place, at the service that served the lost generation, after
+    /// that service changed its key (Dispatch spec 12.5): that service, under the key it served
+    /// the lost generation with. None where it kept its one key, which the version names
+    /// (Dispatch wire 3.7).
+    pub(crate) serving: Option<Service>,
+    /// The staged admission a recovery started is the signer's to end (Dispatch spec 12.6 step
+    /// 2): none of the listed apps holds `lists.manage`, a version delivered since gave one the
+    /// permission, or the user asked. `POST /recovery/admission` is owed, sent again at every
+    /// run, after publication, until `GET /apps` shows the wait ended or no wait, the next
+    /// recovery starts another, or another install signs.
+    pub(crate) admission_owed: bool,
+}
+
+/// Hand-over and take-over state (Dispatch wire 3.12, 3.13).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct HandoverState {
+    /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
+    /// 3.12): it signs nothing for the identity but the abort meanwhile.
+    pub(crate) handing_over: Option<HandingOver>,
+    /// This install is taking the identity over from a hand-over, until its first delivery
+    /// has won and the received secret is in the vault (Dispatch wire 3.12). With `managed_by`
+    /// it ended without winning ([`SignerState::ended_take_over`]).
+    pub(crate) taking_over: bool,
+    /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
+    /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
+    /// So does the publication of a recovery's version of this install's own that settled a
+    /// restore (`Signer::own_recovery_in_force`).
+    pub(crate) publish_after_backup: bool,
+    /// The newest version is a hand-over take-over or abort (Dispatch spec 12.8; Dispatch wire
+    /// 3.12, 3.13): another install's verified backup on the same `prev` at any version proves
+    /// a conflicting outcome rather than a losing delivery, and its backup must be written and
+    /// read back before publication or any further signing.
+    pub(crate) outcome: bool,
+    /// The document, by its hash, of the other install's signer backup that proved a conflict
+    /// with that take-over or abort (Dispatch wire 3.13).
+    pub(crate) conflict: Option<[u8; 32]>,
+    /// The hand-over took effect, naming this install as the signer: committed before the key
+    /// is deleted, so records a crash leaves behind are deleted on the next open and count as
+    /// none for a new set-up (Dispatch spec 12.8).
+    pub(crate) handed_over_to: Option<[u8; 16]>,
+}
+
+/// Revocation, tombstone, removal cutoff, and Homeserver cleanup state (Dispatch spec 12.2, 12.8).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RevocationState {
+    /// The App IDs revoked or seen departing, kept for good (Dispatch spec 12.2), but those
+    /// held apart in `withheld_removals`: [`SignerState::revoked`] gives them all.
+    pub(crate) tombstones: Vec<[u8; 16]>,
+    /// The revocations asked for whose removal isn't delivered yet, with the earlier
+    /// `distrust_from` the user picked, if any (Dispatch spec 12.2).
+    pub(crate) revoking: Vec<Revoking>,
+    /// The removed apps whose Homeserver record is still to be deleted (Dispatch spec 12.2
+    /// step 4).
+    pub(crate) cleanup: Vec<[u8; 16]>,
+    /// The apps of `cleanup` whose [`Alert::GrantRevocationOwed`] was raised: once for each
+    /// owed deletion, so the user can clear it while a deletion keeps failing.
+    pub(crate) grant_reminded: Vec<[u8; 16]>,
+    /// The removed apps a restore found whose record may still be on the Homeserver: the
+    /// routine run checks them, a few at a time, and owes the deletion of those it finds.
+    pub(crate) deletion_checks: Vec<[u8; 16]>,
+    /// For apps the newest version removes, earlier times to distrust them from than its
+    /// `removed` entries, picked and found by a recovery with the key alone, a provider loss
+    /// declared with the key, or a restore: every version built from then on takes them
+    /// (Dispatch spec 12.2, 12.8).
+    pub(crate) earlier_distrust: Vec<pubky_dispatch_core::records::RemovedApp>,
+    /// The removed App IDs, in order, that a backup read during the recovery in progress
+    /// showed and the recovery's base doesn't list, which its enrollment, refusing a fixed
+    /// set, can't refuse (Dispatch spec 12.6 step 1, 12.8): kept here, never also in
+    /// `tombstones`, until a declaration whose enrollment refuses them all moves them there.
+    pub(crate) withheld_removals: Vec<[u8; 16]>,
+}
+
 /// The signer's records.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SignerState {
     /// The layout version.
     pub(crate) v: u32,
@@ -348,9 +602,6 @@ pub(crate) struct SignerState {
     /// write of the records ([`save`]). It outlives a version refused for good, whose number
     /// alone doesn't tell it from another copy's (Dispatch spec 12.8).
     pub(crate) signed_last: Option<[u8; 32]>,
-    /// The App IDs revoked or seen departing, kept for good (Dispatch spec 12.2), but those
-    /// held apart in `withheld_removals`: [`SignerState::revoked`] gives them all.
-    pub(crate) tombstones: Vec<[u8; 16]>,
     /// The certificates the newest document references, as signed.
     pub(crate) certs: Vec<SignedDoc>,
     /// The key bundle parts stored for each listed app (Dispatch wire 3.5).
@@ -359,7 +610,7 @@ pub(crate) struct SignerState {
     /// without an entry is one whose client ID isn't known here (Dispatch wire 3.12 `clients`).
     pub(crate) clients: Vec<AppClient>,
     /// Another install that the newest document or the backup names as the signer. Beside
-    /// `taking_over`, the one that signs after a take-over ended without winning
+    /// `handover.taking_over`, the one that signs after a take-over ended without winning
     /// ([`SignerState::ended_take_over`]).
     pub(crate) managed_by: Option<[u8; 16]>,
     /// The version of a newer `identity.json` this install signed itself that the Dispatch or
@@ -372,18 +623,6 @@ pub(crate) struct SignerState {
     /// That copy, once the user has seen its alert: publication writes the Dispatch's copy over
     /// it (Dispatch wire 3.3 "Deliver, then publish").
     pub(crate) republish_over: Option<[u8; 32]>,
-    /// The revocations asked for whose removal isn't delivered yet, with the earlier
-    /// `distrust_from` the user picked, if any (Dispatch spec 12.2).
-    pub(crate) revoking: Vec<Revoking>,
-    /// The removed apps whose Homeserver record is still to be deleted (Dispatch spec 12.2
-    /// step 4).
-    pub(crate) cleanup: Vec<[u8; 16]>,
-    /// The apps of `cleanup` whose [`Alert::GrantRevocationOwed`] was raised: once for each
-    /// owed deletion, so the user can clear it while a deletion keeps failing.
-    pub(crate) grant_reminded: Vec<[u8; 16]>,
-    /// The removed apps a restore found whose record may still be on the Homeserver: the
-    /// routine run checks them, a few at a time, and owes the deletion of those it finds.
-    pub(crate) deletion_checks: Vec<[u8; 16]>,
     /// A restore's backup write is owed: it raced another signer, so it is written once its
     /// delivery has won (Dispatch wire 3.13).
     pub(crate) backup_owed: bool,
@@ -392,48 +631,14 @@ pub(crate) struct SignerState {
     /// lacks a removal the records hold is read off the two
     /// ([`SignerState::backup_behind`]), never noted by the step that took the removal.
     pub(crate) backed_up: BackedUp,
-    /// The hand-over this install is making, until it takes effect or is aborted (Dispatch wire
-    /// 3.12): it signs nothing for the identity but the abort meanwhile.
-    pub(crate) handing_over: Option<HandingOver>,
-    /// This install is taking the identity over from a hand-over, until its first delivery
-    /// has won and the received secret is in the vault (Dispatch wire 3.12). With `managed_by`
-    /// it ended without winning ([`SignerState::ended_take_over`]).
-    pub(crate) taking_over: bool,
-    /// A take-over's or abort's version won, and its publication waits for its backup (Dispatch
-    /// wire 3.12, 3.13): the old signer's deletion and split-brain check rely on that order.
-    /// So does the publication of a recovery's version of this install's own that settled a
-    /// restore (`Signer::own_recovery_in_force`). Such a version is held back until it is
-    /// published while the records hold an earlier time only the next version carries, also
-    /// one the checks right before its publication find.
-    pub(crate) publish_after_backup: bool,
-    /// The newest version is a hand-over take-over or abort (Dispatch spec 12.8; Dispatch wire
-    /// 3.12, 3.13): another install's verified backup on the same `prev` at any version proves
-    /// a conflicting outcome rather than a losing delivery, and its backup must be written and
-    /// read back before publication or any further signing.
-    pub(crate) handover_outcome: bool,
-    /// The document, by its hash, of the other install's signer backup that proved a conflict
-    /// with that take-over or abort (Dispatch wire 3.13). Each later check that finds the same
-    /// backup raises the same alarm, also once the user cleared the alert: it never counts as
-    /// another install's take-over, which would close the provider loss.
-    pub(crate) handover_conflict: Option<[u8; 32]>,
-    /// The hand-over took effect, naming this install as the signer: committed before the key
-    /// is deleted, so records a crash leaves behind are deleted on the next open and count as
-    /// none for a new set-up (Dispatch spec 12.8).
-    pub(crate) handed_over_to: Option<[u8; 16]>,
     /// The full-bundle requests whose answer the Dispatch refused, not tried again until the
     /// app asks anew.
     pub(crate) refused_requests: Vec<RefusedRequest>,
     /// The service time at which the Dispatch took the first version this signer delivered
     /// that lists each app: no app left or was revoked before it (Dispatch spec 12.3).
     pub(crate) listed_at: Vec<([u8; 16], u64)>,
-    /// The alerts the user hasn't cleared.
-    alerts: Vec<Alert>,
-    /// The number of each held alert, in the order of `alerts`: the occurrence it is, kept
-    /// for as long as it is held unchanged ([`SignerState::number_alerts`]).
-    alert_numbers: Vec<u64>,
-    /// The number the next new occurrence of an alert takes: no earlier occurrence in these
-    /// records had it.
-    next_alert_number: u64,
+    /// Held alerts, occurrence numbers, and monotonic counter ([`SignerState::number_alerts`]).
+    alerts: AlertLedger,
     /// The certificate lifetime new certificates get, in milliseconds (Dispatch spec 3.2).
     pub(crate) cert_lifetime_ms: u64,
     /// The automatic renewals in a row no record of their app has taken up, each by the app
@@ -460,9 +665,7 @@ pub(crate) struct SignerState {
     /// keys of an epoch no version raised: before its next rotation the signer completes that
     /// epoch, giving every current app holding each keyed scope its keys through it and
     /// delivering a version that raises `data_epoch` to it, then rotates by one (Dispatch spec
-    /// 3.2, 3.5). A restore or a hand-over takes it as the highest `last_epoch` of the parts
-    /// it receives and of `keys_through` and `bundle_ranges` in `GET /apps` (Dispatch wire 3.5,
-    /// 3.12, 7.4.12), never below the newest `data_epoch`.
+    /// 3.2, 3.5).
     pub(crate) epoch_through: u64,
     /// The data epoch the versions after a removal go on to, one rotation each: the app removed
     /// may hold the keys of every epoch below it (Dispatch spec 12.8).
@@ -474,33 +677,6 @@ pub(crate) struct SignerState {
     /// The identity's account at its Dispatch is erased (Dispatch spec 12.7): the records stay,
     /// and nothing more is signed for that account.
     pub(crate) erased: bool,
-    /// A provider loss is declared and its version not delivered yet (Dispatch spec 12.6 step
-    /// 1): its own steps pass the recovery's gate ([`crate::signer::gate::recovery_key`])
-    /// while an alarm about the lost service is held, and every other signing step is
-    /// refused ([`crate::error::Refusal::Recovering`]).
-    pub(crate) recovering: bool,
-    /// The document a declared recovery builds on (Dispatch spec 12.6 step 1): the newest this
-    /// install signed when it was first declared, a version in flight to the lost service
-    /// included, since that service may have taken it and apps seen it. Kept while the
-    /// recovery is declared again elsewhere, and dropped once its version is delivered.
-    pub(crate) recovery_base: Option<SignedDoc>,
-    /// The generation a declared recovery declares lost (Dispatch spec 12.6 step 1): its
-    /// version is the next one, with `recovery_from` this. Kept while the recovery is
-    /// declared again, since its base may be a recovery's own version not delivered yet, as
-    /// one restored from a backup written mid-recovery.
-    pub(crate) lost_generation: Option<u64>,
-    /// The Homeserver's `identity.json` was missing or didn't verify when the recovery was
-    /// declared, and the records explained it, or the user confirmed them anyway (Dispatch spec
-    /// 12.6 step 1): a backup missing or unreadable is then written over without that copy.
-    pub(crate) homeserver_copy_waived: bool,
-    /// A provider loss declared with the key alone, from its declaration until this install's
-    /// backup is written.
-    pub(crate) key_loss: Option<KeyLoss>,
-    /// For apps the newest version removes, earlier times to distrust them from than its
-    /// `removed` entries, picked and found by a recovery with the key alone, a provider loss
-    /// declared with the key, or a restore: every version built from then on takes them
-    /// (Dispatch spec 12.2, 12.8).
-    pub(crate) earlier_distrust: Vec<pubky_dispatch_core::records::RemovedApp>,
     /// The highest generation of a version of this install's own it saw ahead of its
     /// records, with `records_behind`: a recovery with the key alone starts above it, whatever
     /// copies it finds then (Dispatch spec 12.8).
@@ -519,62 +695,294 @@ pub(crate) struct SignerState {
     /// missing `identity.json` is explained without it only by an erasure (Dispatch spec 12.6
     /// step 1).
     pub(crate) ever_published: bool,
-    /// The service the recovery in progress last went to, for its status (Dispatch spec 12.6
-    /// step 1).
-    pub(crate) recovery_origin: Option<String>,
-    /// Each service an earlier declaration of the recovery in progress enrolled at, with
-    /// the key its enrollment answered: declared again there, the signer reads under that
-    /// key whether the earlier version was taken, since a service that took it may have
-    /// changed its key since (Dispatch wire 3.7, 7.4.2, spec 12.5).
-    pub(crate) recovery_services: Vec<Service>,
-    /// A recovery declared in place, at the service that served the lost generation, after
-    /// that service changed its key (Dispatch spec 12.5): that service, under the key it served
-    /// the lost generation with. None where it kept its one key, which the version names
-    /// (Dispatch wire 3.7). Until it takes the recovery's version it signs every answer with
-    /// that key, but the `200` of the delivery that starts the new generation, which the new
-    /// key the version names signs (Dispatch wire 3.13, 7.4.1, 7.4.2). So the signer pins this
-    /// key while the recovery goes there, and the delivery's `200` alone is checked with the
-    /// new key. Kept through
-    /// declarations at other origins, since only the service at its own origin is read under
-    /// it; when none is kept, taken from a signed copy of the lost generation naming the
-    /// declared origin: the version the recovery builds on, or the Homeserver's copy when that
-    /// version is a restored recovery's own (Dispatch wire 3.13). Dropped with the
-    /// recovery's other records once its version is delivered, and as soon as an answer under
-    /// the key the version names shows the lost generation served there no more: that version
-    /// taken, by this install or another, or the account one the enrollment made.
-    pub(crate) recovery_serving: Option<Service>,
-    /// The removed App IDs, in order, that a backup read during the recovery in progress
-    /// showed and the recovery's base doesn't list, which its enrollment, refusing a fixed
-    /// set, can't refuse (Dispatch spec 12.6 step 1, 12.8): kept here, never also in
-    /// `tombstones`, until a declaration whose enrollment refuses them all moves them there;
-    /// a recovery that ends without one keeps them here. Only a reconstruction of the records
-    /// takes them as tombstones, as it takes a backup's (Dispatch wire 3.13).
-    pub(crate) withheld_removals: Vec<[u8; 16]>,
     /// The later step of [`crate::Signer::run_due`] the next run starts from: the one a run
     /// whose time passed didn't start, so each comes in turn whatever the device clock does
     /// (design note, section 4.5). Zero, the first, otherwise.
     pub(crate) due_from: u8,
     /// This install's records came from a version naming another install, and the version
-    /// naming this install hasn't won yet (Dispatch wire 3.13): set by a restore's records, a
-    /// recovery with the key alone in place, and a recovery's version naming another install
-    /// that a service took (a restore's, from a backup written mid-recovery). It ends when the
-    /// delivery of that version ends, in the commit ending the flow: in `delivered`, once a
-    /// version naming this install that isn't the records' newest wins its delivery (the
-    /// version it signed for it, or an earlier recovery version of its own that a service
-    /// took, its answer lost, found when the loss is declared there again; a recovery's
-    /// version naming this install settles it too, replayed or not); or once the Dispatch
-    /// refuses that version for good, with this install managed by the one standing, or, when
-    /// the version in force already names this install, with nothing more owed
-    /// (`own_version_lost`). An install managed by another owes nothing. The replay of an
-    /// ordinary version restored settles nothing, even one naming this install. Until then
-    /// the install signs that version, or finishes its delivery, and nothing else.
+    /// naming this install hasn't won yet (Dispatch wire 3.13).
     pub(crate) owes_own_version: bool,
-    /// The staged admission a recovery started is the signer's to end (Dispatch spec 12.6 step
-    /// 2): none of the listed apps holds `lists.manage`, a version delivered since gave one the
-    /// permission, or the user asked. `POST /recovery/admission` is owed, sent again at every
-    /// run, after publication, until `GET /apps` shows the wait ended or no wait, the next
-    /// recovery starts another, or another install signs.
-    pub(crate) admission_owed: bool,
+    /// Provider-loss recovery state.
+    pub(crate) recovery: RecoveryState,
+    /// Hand-over and take-over state.
+    pub(crate) handover: HandoverState,
+    /// Revocation, tombstone, and cleanup state.
+    pub(crate) revocation: RevocationState,
+}
+
+/// Flat v1 JSON wire representation of [`SignerState`] (exact 58-field schema order, no
+/// `#[serde(flatten)]` so single-pass deserialization and error precedence stay intact).
+#[derive(Deserialize)]
+struct StateWire {
+    v: u32,
+    identity: [u8; 32],
+    install: [u8; 16],
+    service: Option<Service>,
+    newest: Option<Newest>,
+    signed_through: u64,
+    signed_last: Option<[u8; 32]>,
+    tombstones: Vec<[u8; 16]>,
+    certs: Vec<SignedDoc>,
+    bundle_parts: Vec<StoredPart>,
+    clients: Vec<AppClient>,
+    managed_by: Option<[u8; 16]>,
+    records_behind: Option<u64>,
+    homeserver_other: Option<[u8; 32]>,
+    republish_over: Option<[u8; 32]>,
+    revoking: Vec<Revoking>,
+    cleanup: Vec<[u8; 16]>,
+    grant_reminded: Vec<[u8; 16]>,
+    deletion_checks: Vec<[u8; 16]>,
+    backup_owed: bool,
+    backed_up: BackedUp,
+    handing_over: Option<HandingOver>,
+    taking_over: bool,
+    publish_after_backup: bool,
+    handover_outcome: bool,
+    handover_conflict: Option<[u8; 32]>,
+    handed_over_to: Option<[u8; 16]>,
+    refused_requests: Vec<RefusedRequest>,
+    listed_at: Vec<([u8; 16], u64)>,
+    alerts: Vec<Alert>,
+    alert_numbers: Vec<u64>,
+    next_alert_number: u64,
+    cert_lifetime_ms: u64,
+    untaken_renewals: Vec<([u8; 16], [u8; 32])>,
+    claims: Vec<PendingClaim>,
+    approvals: Vec<SavedApproval>,
+    dispatch_unconfirmed: bool,
+    epoch_through: u64,
+    rotates_to: u64,
+    time_asked: Option<u64>,
+    erased: bool,
+    recovering: bool,
+    recovery_base: Option<SignedDoc>,
+    lost_generation: Option<u64>,
+    homeserver_copy_waived: bool,
+    key_loss: Option<KeyLoss>,
+    earlier_distrust: Vec<pubky_dispatch_core::records::RemovedApp>,
+    generation_seen: u64,
+    user_renewals: Vec<([u8; 16], [u8; 32])>,
+    asked_renewals: Vec<AskedRenewal>,
+    ever_published: bool,
+    recovery_origin: Option<String>,
+    recovery_services: Vec<Service>,
+    recovery_serving: Option<Service>,
+    withheld_removals: Vec<[u8; 16]>,
+    due_from: u8,
+    owes_own_version: bool,
+    admission_owed: bool,
+}
+
+/// Borrowed v1 JSON wire view of [`SignerState`] for zero-clone serialization in exact v1
+/// field order.
+#[derive(Serialize)]
+struct StateWireRef<'a> {
+    v: u32,
+    identity: &'a [u8; 32],
+    install: &'a [u8; 16],
+    service: &'a Option<Service>,
+    newest: &'a Option<Newest>,
+    signed_through: u64,
+    signed_last: &'a Option<[u8; 32]>,
+    tombstones: &'a [[u8; 16]],
+    certs: &'a [SignedDoc],
+    bundle_parts: &'a [StoredPart],
+    clients: &'a [AppClient],
+    managed_by: &'a Option<[u8; 16]>,
+    records_behind: &'a Option<u64>,
+    homeserver_other: &'a Option<[u8; 32]>,
+    republish_over: &'a Option<[u8; 32]>,
+    revoking: &'a [Revoking],
+    cleanup: &'a [[u8; 16]],
+    grant_reminded: &'a [[u8; 16]],
+    deletion_checks: &'a [[u8; 16]],
+    backup_owed: bool,
+    backed_up: &'a BackedUp,
+    handing_over: &'a Option<HandingOver>,
+    taking_over: bool,
+    publish_after_backup: bool,
+    handover_outcome: bool,
+    handover_conflict: &'a Option<[u8; 32]>,
+    handed_over_to: &'a Option<[u8; 16]>,
+    refused_requests: &'a [RefusedRequest],
+    listed_at: &'a [([u8; 16], u64)],
+    alerts: &'a [Alert],
+    alert_numbers: &'a [u64],
+    next_alert_number: u64,
+    cert_lifetime_ms: u64,
+    untaken_renewals: &'a [([u8; 16], [u8; 32])],
+    claims: &'a [PendingClaim],
+    approvals: &'a [SavedApproval],
+    dispatch_unconfirmed: bool,
+    epoch_through: u64,
+    rotates_to: u64,
+    time_asked: &'a Option<u64>,
+    erased: bool,
+    recovering: bool,
+    recovery_base: &'a Option<SignedDoc>,
+    lost_generation: &'a Option<u64>,
+    homeserver_copy_waived: bool,
+    key_loss: &'a Option<KeyLoss>,
+    earlier_distrust: &'a [pubky_dispatch_core::records::RemovedApp],
+    generation_seen: u64,
+    user_renewals: &'a [([u8; 16], [u8; 32])],
+    asked_renewals: &'a [AskedRenewal],
+    ever_published: bool,
+    recovery_origin: &'a Option<String>,
+    recovery_services: &'a [Service],
+    recovery_serving: &'a Option<Service>,
+    withheld_removals: &'a [[u8; 16]],
+    due_from: u8,
+    owes_own_version: bool,
+    admission_owed: bool,
+}
+
+impl From<StateWire> for SignerState {
+    fn from(wire: StateWire) -> Self {
+        Self {
+            v: wire.v,
+            identity: wire.identity,
+            install: wire.install,
+            service: wire.service,
+            newest: wire.newest,
+            signed_through: wire.signed_through,
+            signed_last: wire.signed_last,
+            certs: wire.certs,
+            bundle_parts: wire.bundle_parts,
+            clients: wire.clients,
+            managed_by: wire.managed_by,
+            records_behind: wire.records_behind,
+            homeserver_other: wire.homeserver_other,
+            republish_over: wire.republish_over,
+            backup_owed: wire.backup_owed,
+            backed_up: wire.backed_up,
+            refused_requests: wire.refused_requests,
+            listed_at: wire.listed_at,
+            alerts: AlertLedger::from_wire(wire.alerts, wire.alert_numbers, wire.next_alert_number),
+            cert_lifetime_ms: wire.cert_lifetime_ms,
+            untaken_renewals: wire.untaken_renewals,
+            claims: wire.claims,
+            approvals: wire.approvals,
+            dispatch_unconfirmed: wire.dispatch_unconfirmed,
+            epoch_through: wire.epoch_through,
+            rotates_to: wire.rotates_to,
+            time_asked: wire.time_asked,
+            erased: wire.erased,
+            generation_seen: wire.generation_seen,
+            user_renewals: wire.user_renewals,
+            asked_renewals: wire.asked_renewals,
+            ever_published: wire.ever_published,
+            due_from: wire.due_from,
+            owes_own_version: wire.owes_own_version,
+            recovery: RecoveryState {
+                recovering: wire.recovering,
+                base: wire.recovery_base,
+                lost_generation: wire.lost_generation,
+                homeserver_copy_waived: wire.homeserver_copy_waived,
+                key_loss: wire.key_loss,
+                origin: wire.recovery_origin,
+                services: wire.recovery_services,
+                serving: wire.recovery_serving,
+                admission_owed: wire.admission_owed,
+            },
+            handover: HandoverState {
+                handing_over: wire.handing_over,
+                taking_over: wire.taking_over,
+                publish_after_backup: wire.publish_after_backup,
+                outcome: wire.handover_outcome,
+                conflict: wire.handover_conflict,
+                handed_over_to: wire.handed_over_to,
+            },
+            revocation: RevocationState {
+                tombstones: wire.tombstones,
+                revoking: wire.revoking,
+                cleanup: wire.cleanup,
+                grant_reminded: wire.grant_reminded,
+                deletion_checks: wire.deletion_checks,
+                earlier_distrust: wire.earlier_distrust,
+                withheld_removals: wire.withheld_removals,
+            },
+        }
+    }
+}
+
+impl<'a> From<&'a SignerState> for StateWireRef<'a> {
+    fn from(state: &'a SignerState) -> Self {
+        let (alerts, alert_numbers, next_alert_number) = state.alerts.wire_parts();
+        Self {
+            v: state.v,
+            identity: &state.identity,
+            install: &state.install,
+            service: &state.service,
+            newest: &state.newest,
+            signed_through: state.signed_through,
+            signed_last: &state.signed_last,
+            tombstones: &state.revocation.tombstones,
+            certs: &state.certs,
+            bundle_parts: &state.bundle_parts,
+            clients: &state.clients,
+            managed_by: &state.managed_by,
+            records_behind: &state.records_behind,
+            homeserver_other: &state.homeserver_other,
+            republish_over: &state.republish_over,
+            revoking: &state.revocation.revoking,
+            cleanup: &state.revocation.cleanup,
+            grant_reminded: &state.revocation.grant_reminded,
+            deletion_checks: &state.revocation.deletion_checks,
+            backup_owed: state.backup_owed,
+            backed_up: &state.backed_up,
+            handing_over: &state.handover.handing_over,
+            taking_over: state.handover.taking_over,
+            publish_after_backup: state.handover.publish_after_backup,
+            handover_outcome: state.handover.outcome,
+            handover_conflict: &state.handover.conflict,
+            handed_over_to: &state.handover.handed_over_to,
+            refused_requests: &state.refused_requests,
+            listed_at: &state.listed_at,
+            alerts,
+            alert_numbers,
+            next_alert_number,
+            cert_lifetime_ms: state.cert_lifetime_ms,
+            untaken_renewals: &state.untaken_renewals,
+            claims: &state.claims,
+            approvals: &state.approvals,
+            dispatch_unconfirmed: state.dispatch_unconfirmed,
+            epoch_through: state.epoch_through,
+            rotates_to: state.rotates_to,
+            time_asked: &state.time_asked,
+            erased: state.erased,
+            recovering: state.recovery.recovering,
+            recovery_base: &state.recovery.base,
+            lost_generation: &state.recovery.lost_generation,
+            homeserver_copy_waived: state.recovery.homeserver_copy_waived,
+            key_loss: &state.recovery.key_loss,
+            earlier_distrust: &state.revocation.earlier_distrust,
+            generation_seen: state.generation_seen,
+            user_renewals: &state.user_renewals,
+            asked_renewals: &state.asked_renewals,
+            ever_published: state.ever_published,
+            recovery_origin: &state.recovery.origin,
+            recovery_services: &state.recovery.services,
+            recovery_serving: &state.recovery.serving,
+            withheld_removals: &state.revocation.withheld_removals,
+            due_from: state.due_from,
+            owes_own_version: state.owes_own_version,
+            admission_owed: state.recovery.admission_owed,
+        }
+    }
+}
+
+impl Serialize for SignerState {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        StateWireRef::from(self).serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SignerState {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        StateWire::deserialize(deserializer).map(Self::from)
+    }
 }
 
 /// A hand-over this install is making (Dispatch wire 3.12).
@@ -770,7 +1178,7 @@ impl SignerState {
     /// apart included ([`SignerState::revoked`]), or a revocation asked for.
     pub(crate) fn cut_off(&self, app_id: &[u8; 16]) -> bool {
         self.revoked().any(|kept| kept == app_id)
-            || self.revoking.iter().any(|r| &r.app_id == app_id)
+            || self.revocation.revoking.iter().any(|r| &r.app_id == app_id)
     }
 
     /// Whether these records hold `claim`: only while they can still release it. They never
@@ -851,7 +1259,8 @@ impl SignerState {
         let identity = self.identity;
         let newest = self.newest_doc()?;
         let recovery_base = self
-            .recovery_base
+            .recovery
+            .base
             .as_ref()
             .map(|base| stored_identity(base, &identity))
             .transpose()?;
@@ -886,14 +1295,14 @@ impl SignerState {
 
     /// The earlier times to distrust apps from that `doc` doesn't show, the earliest for each
     /// app: those picked in a revocation, and those a restore, a repair or a recovery found
-    /// ([`SignerState::earlier_distrust`]), for each app revoked for good that `doc` still
+    /// ([`RevocationState::earlier_distrust`]), for each app revoked for good that `doc` still
     /// lists or removes from a later time. A backup of `doc` carries every one (Dispatch wire
     /// 3.12, 3.13).
     pub(crate) fn picked_distrust(
         &self,
         doc: &IdentityDoc,
     ) -> Vec<pubky_dispatch_core::records::RemovedApp> {
-        let asked = self.revoking.iter().filter_map(|r| {
+        let asked = self.revocation.revoking.iter().filter_map(|r| {
             r.distrust_from
                 .map(|distrust_from| pubky_dispatch_core::records::RemovedApp {
                     app_id: r.app_id,
@@ -901,7 +1310,7 @@ impl SignerState {
                 })
         });
         let mut picked: Vec<pubky_dispatch_core::records::RemovedApp> = Vec::new();
-        for time in asked.chain(self.earlier_distrust.iter().copied()) {
+        for time in asked.chain(self.revocation.earlier_distrust.iter().copied()) {
             if !doc.trusts_past(&time) || !self.revoked().any(|app| *app == time.app_id) {
                 continue;
             }
@@ -933,7 +1342,6 @@ impl SignerState {
             newest: None,
             signed_through: 0,
             signed_last: None,
-            tombstones: Vec::new(),
             certs: Vec::new(),
             bundle_parts: Vec::new(),
             clients: Vec::new(),
@@ -941,23 +1349,11 @@ impl SignerState {
             records_behind: None,
             homeserver_other: None,
             republish_over: None,
-            revoking: Vec::new(),
-            cleanup: Vec::new(),
-            grant_reminded: Vec::new(),
-            deletion_checks: Vec::new(),
             backup_owed: false,
             backed_up: BackedUp::default(),
-            handing_over: None,
-            taking_over: false,
-            handed_over_to: None,
-            publish_after_backup: false,
-            handover_outcome: false,
-            handover_conflict: None,
             refused_requests: Vec::new(),
             listed_at: Vec::new(),
-            alerts: Vec::new(),
-            alert_numbers: Vec::new(),
-            next_alert_number: 0,
+            alerts: AlertLedger::default(),
             cert_lifetime_ms: DEFAULT_CERT_LIFETIME_MS,
             untaken_renewals: Vec::new(),
             claims: Vec::new(),
@@ -967,23 +1363,15 @@ impl SignerState {
             rotates_to: 0,
             time_asked: None,
             erased: false,
-            recovering: false,
-            recovery_base: None,
-            lost_generation: None,
-            homeserver_copy_waived: false,
-            key_loss: None,
-            earlier_distrust: Vec::new(),
             generation_seen: 0,
             user_renewals: Vec::new(),
             asked_renewals: Vec::new(),
             ever_published: false,
-            recovery_origin: None,
-            recovery_services: Vec::new(),
-            recovery_serving: None,
-            withheld_removals: Vec::new(),
             due_from: 0,
             owes_own_version: false,
-            admission_owed: false,
+            recovery: RecoveryState::default(),
+            handover: HandoverState::default(),
+            revocation: RevocationState::default(),
         }
     }
 
@@ -1010,21 +1398,21 @@ impl SignerState {
     /// A take-over or abort won. Its backup must be confirmed before publication or
     /// further signing (Dispatch wire 3.12, 3.13).
     pub(crate) fn note_handover_outcome(&mut self) {
-        self.handover_outcome = true;
-        self.publish_after_backup = true;
+        self.handover.outcome = true;
+        self.handover.publish_after_backup = true;
     }
 
     /// A recovery can owe a backup too. Only an abort or take-over holds signing for
     /// confirmation of that backup (Dispatch wire 3.12).
     pub(crate) fn handover_backup_unconfirmed(&self) -> bool {
-        self.handover_outcome && self.backup_owed
+        self.handover.outcome && self.backup_owed
     }
 
     /// Settle this install's hand-over after delivery (Dispatch wire 3.12). An abort
     /// needs a backup read-back. A take-back names the install it replaced. Replaying
     /// the same version keeps any conflict already seen for it.
     pub(crate) fn settle_hand_over(&mut self, delivered: &IdentityDoc, replay: bool) {
-        let handing = self.handing_over.as_ref();
+        let handing = self.handover.handing_over.as_ref();
         let aborted = handing.is_some_and(|h| h.abort == Some(delivered.hash()));
         let taken_back_from = handing
             .and_then(|h| h.take_back.as_ref())
@@ -1033,11 +1421,11 @@ impl SignerState {
         if aborted {
             self.note_handover_outcome();
         } else if !replay {
-            self.handover_outcome = false;
-            self.handover_conflict = None;
+            self.handover.outcome = false;
+            self.handover.conflict = None;
         }
         if aborted || taken_back_from.is_some() {
-            self.handing_over = None;
+            self.handover.handing_over = None;
             self.retain_alerts(|a| !matches!(a, Alert::ManagedByOtherInstall { .. }));
         }
         if let Some(from) = taken_back_from {
@@ -1050,14 +1438,14 @@ impl SignerState {
     /// [`crate::Signer::resume_take_over`] finishes (Dispatch wire 3.12). They are written so
     /// before anything is deleted. Until then they refuse every step as during the take-over.
     pub(crate) fn ended_take_over(&self) -> bool {
-        self.taking_over && self.managed_by.is_some()
+        self.handover.taking_over && self.managed_by.is_some()
     }
 
     /// Whether only the deletion of these records is left: a hand-over that took effect, or a
     /// take-over that ended without winning. Records are written so before they are deleted,
     /// and that write keeps what they signed as spent ([`save`]).
     fn awaits_deletion(&self) -> bool {
-        self.handed_over_to.is_some() || self.ended_take_over()
+        self.handover.handed_over_to.is_some() || self.ended_take_over()
     }
 
     /// The account and generation these records send to now: the Dispatch they name and
@@ -1077,7 +1465,8 @@ impl SignerState {
         let Some(here) = here else {
             return false;
         };
-        self.revoking
+        self.revocation
+            .revoking
             .iter()
             .any(|r| &r.app_id == app_id && r.taken_by(Some(here)))
     }
@@ -1098,8 +1487,9 @@ impl SignerState {
     /// settles a revocation ([`SignerState::revocations_done_in`]).
     pub(crate) fn settle_revocation_alerts(&mut self) {
         let mut here: Option<Option<TakenAt>> = None;
-        let mut alerts = Vec::with_capacity(self.alerts.len());
-        for alert in std::mem::take(&mut self.alerts) {
+        let existing = self.alerts.take_alerts();
+        let mut alerts = Vec::with_capacity(existing.len());
+        for alert in existing {
             let alert = match alert {
                 Alert::RevocationPending {
                     app_id,
@@ -1118,7 +1508,7 @@ impl SignerState {
                 alerts.push(alert);
             }
         }
-        self.alerts = alerts;
+        self.alerts.replace_alerts(alerts);
     }
 
     /// The Dispatch holds `held`: it answered its delivery with success, or served it as its
@@ -1137,7 +1527,10 @@ impl SignerState {
     /// them (Dispatch spec 12.2, 12.6 step 1). Only an enrollment's body, sized against its
     /// cap, reads the tombstones alone.
     pub(crate) fn revoked(&self) -> impl Iterator<Item = &[u8; 16]> {
-        self.tombstones.iter().chain(&self.withheld_removals)
+        self.revocation
+            .tombstones
+            .iter()
+            .chain(&self.revocation.withheld_removals)
     }
 
     /// The newest document, verified.
@@ -1189,8 +1582,8 @@ impl SignerState {
         for service in self
             .service
             .iter()
-            .chain(self.recovery_serving.iter())
-            .chain(&self.recovery_services)
+            .chain(self.recovery.serving.iter())
+            .chain(&self.recovery.services)
         {
             service.check()?;
         }
@@ -1227,7 +1620,7 @@ impl SignerState {
         if preverified.is_none() {
             self.certificates()?;
         }
-        let recovery_base = match (&self.recovery_base, preverified) {
+        let recovery_base = match (&self.recovery.base, preverified) {
             (Some(base), Some(verified)) => {
                 let doc = verified
                     .recovery_base
@@ -1245,7 +1638,7 @@ impl SignerState {
             (Some(base), None) => Some(stored_identity(base, &self.identity)?),
             (None, None) => None,
         };
-        if let Some(handing) = &self.handing_over {
+        if let Some(handing) = &self.handover.handing_over {
             handing
                 .account
                 .check_document(&stored_identity(&handing.doc, &self.identity)?)?;
@@ -1262,12 +1655,12 @@ impl SignerState {
 
     /// Held alerts in display order.
     pub(crate) fn alerts(&self) -> &[Alert] {
-        &self.alerts
+        self.alerts.as_slice()
     }
 
     /// Read only on committed state. Staged edits get their numbers at commit.
     pub(crate) fn numbered_alerts(&self) -> impl Iterator<Item = (&Alert, u64)> {
-        self.alerts.iter().zip(self.alert_numbers.iter().copied())
+        self.alerts.numbered()
     }
 
     /// Clear only the occurrence shown and its renewal request (Dispatch spec 3.2).
@@ -1276,8 +1669,7 @@ impl SignerState {
             .numbered_alerts()
             .position(|(alert, number)| number == shown.number && alert == &shown.alert)?;
         let mut state = self.clone();
-        state.alerts.remove(at);
-        state.alert_numbers.remove(at);
+        state.alerts.remove_at(at);
         state.keep_asked_with_alerts();
         Some(state)
     }
@@ -1316,17 +1708,13 @@ impl SignerState {
         matches: impl Fn(&Alert) -> bool,
         raise_if_missing: impl FnOnce() -> bool,
     ) {
-        if let Some(held) = self.alerts.iter_mut().find(|alert| matches(alert)) {
-            *held = fresh;
-        } else if raise_if_missing() {
-            self.alert(fresh);
-        }
+        self.alerts.update(fresh, matches, raise_if_missing);
     }
 
     /// Keep what the user asked only beside the alert it goes with: an alert cleared, by the user
     /// or by its rule, takes it along (Dispatch spec 3.2).
     pub(crate) fn keep_asked_with_alerts(&mut self) {
-        let alerts = &self.alerts;
+        let alerts = self.alerts.as_slice();
         self.asked_renewals.retain(|asked| {
             alerts.iter().any(|alert| {
                 matches!(alert, Alert::RenewalRefused { app_id, by_user: true, .. }
@@ -1338,6 +1726,7 @@ impl SignerState {
     /// Leave out warnings tied to the old installation or its pending work.
     fn restorable_alerts(&self) -> impl Iterator<Item = Alert> {
         self.alerts
+            .as_slice()
             .iter()
             .filter(|alert| {
                 !matches!(
@@ -1359,7 +1748,8 @@ impl SignerState {
     /// Start rebuilt records with the alerts that survive restore, including
     /// their occurrence numbers and the counter for later alerts.
     pub(crate) fn restore_alerts(&mut self, kept: &Self) {
-        self.alerts = kept.restorable_alerts().collect();
+        self.alerts
+            .replace_alerts(kept.restorable_alerts().collect());
         self.number_alerts(kept);
     }
 
@@ -1378,83 +1768,52 @@ impl SignerState {
     /// cleared and raised again later is another occurrence, and clearing names the one the
     /// user saw ([`crate::Signer::clear_alert`]).
     pub(crate) fn number_alerts(&mut self, before: &SignerState) {
-        self.number_alerts_from(
-            &before.alerts,
-            &before.alert_numbers,
-            before.next_alert_number,
-        );
+        self.alerts.number_against(&before.alerts);
     }
 
     /// [`SignerState::number_alerts`], against alerts held with `numbers`, and a counter at
     /// `next`: never lowered.
     fn number_alerts_from(&mut self, alerts: &[Alert], numbers: &[u64], next: u64) {
-        let mut next = self.next_alert_number.max(next);
-        let mut held: Vec<(&Alert, u64)> = alerts.iter().zip(numbers.iter().copied()).collect();
-        let numbers = self
-            .alerts
-            .iter()
-            .map(
-                |alert| match held.iter().position(|(was, _)| *was == alert) {
-                    Some(at) => held.swap_remove(at).1,
-                    None => {
-                        let number = next;
-                        next = next.saturating_add(1);
-                        number
-                    }
-                },
-            )
-            .collect();
-        self.alert_numbers = numbers;
-        self.next_alert_number = next;
+        self.alerts.number_from(alerts, numbers, next);
     }
 
     /// End the signing alarms covered by a confirmed provider loss (Dispatch spec 12.6).
     /// Reconcile against the alerts before removal: rebuilding the records may have
     /// added alerts that don't have numbers yet.
     pub(crate) fn end_signing_alarms(&mut self) {
-        let before = std::mem::take(&mut self.alerts);
-        let numbers = std::mem::take(&mut self.alert_numbers);
-        self.alerts = before
-            .iter()
-            .filter(|alert| !alert.is_signing_alarm())
-            .cloned()
-            .collect();
-        self.number_alerts_from(&before, &numbers, self.next_alert_number);
+        self.alerts.end_signing_alarms();
     }
 
     /// Whether every held alert has a number of its own.
     fn alerts_numbered(&self) -> bool {
-        self.alert_numbers.len() == self.alerts.len()
-            && self.alert_numbers.iter().enumerate().all(|(at, number)| {
-                *number < self.next_alert_number && !self.alert_numbers[..at].contains(number)
-            })
+        self.alerts.is_numbered()
     }
 
     /// Whether the removals held apart are in strictly ascending order and none is also a
     /// tombstone.
     fn withheld_removals_kept_apart(&self) -> bool {
-        self.withheld_removals
+        self.revocation
+            .withheld_removals
             .windows(2)
             .all(|pair| pair[0] < pair[1])
             && !self
+                .revocation
                 .tombstones
                 .iter()
-                .any(|app| self.withheld_removals.binary_search(app).is_ok())
+                .any(|app| self.revocation.withheld_removals.binary_search(app).is_ok())
     }
 
     /// The end of a staged admission is owed no more: the wait ended, or was the one of an
     /// earlier recovery or signer (Dispatch spec 12.6 step 2).
     pub(crate) fn admission_settled(&mut self) {
-        self.admission_owed = false;
+        self.recovery.admission_owed = false;
         self.alerts
             .retain(|alert| *alert != Alert::AdmissionNotEnded);
     }
 
     /// Add `alert` unless it is held already.
     pub(crate) fn alert(&mut self, alert: Alert) {
-        if !self.alerts.contains(&alert) {
-            self.alerts.push(alert);
-        }
+        self.alerts.push_unique(alert);
     }
 
     /// Note the size of the newest version, `bytes` in the body it comes nearest to filling,
@@ -1475,7 +1834,8 @@ impl SignerState {
     pub(crate) fn warn_size(&mut self, bytes: u64, limit: u64) {
         self.alerts
             .retain(|alert| !matches!(alert, Alert::IdentityNearLimit { .. }));
-        self.alerts.push(Alert::IdentityNearLimit { bytes, limit });
+        self.alerts
+            .push_raw(Alert::IdentityNearLimit { bytes, limit });
     }
 }
 
@@ -1551,7 +1911,8 @@ impl RecoveryEnrollment {
     /// copy to build on (spec 12.8). Later revocations of listed apps remain deferred work.
     pub(crate) fn check_exclusions(&self, state: &SignerState, origin: &str) -> Result<()> {
         let base = state
-            .recovery_base
+            .recovery
+            .base
             .as_ref()
             .map(|base| stored_identity(base, &state.identity))
             .transpose()?;
@@ -1576,6 +1937,7 @@ impl RecoveryEnrollment {
         }
         let mut excluded = excluded()?;
         let mut expected: Vec<_> = state
+            .revocation
             .tombstones
             .iter()
             .copied()
@@ -1828,7 +2190,8 @@ impl Flow {
                 Some(base) => base,
                 None => {
                     owned = state
-                        .recovery_base
+                        .recovery
+                        .base
                         .as_ref()
                         .map(|base| stored_identity(base, &state.identity))
                         .transpose()?;
@@ -2087,7 +2450,7 @@ pub(crate) async fn fresh(
 pub(crate) async fn set_up(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Result<bool> {
     Ok(load(store, identity)
         .await?
-        .is_some_and(|(state, _)| state.handed_over_to.is_none()))
+        .is_some_and(|(state, _)| state.handover.handed_over_to.is_none()))
 }
 
 /// Read the records and the flow of `identity`; `None` when the store holds none.
@@ -2138,7 +2501,7 @@ impl ReadRecords {
             Ok(Some(state)) => {
                 state.before_first_version()
                     && state.signed_through <= spent
-                    && state.recovery_base.is_none()
+                    && state.recovery.base.is_none()
                     && gate::refusal(state).is_none()
                     && state.revoked().next().is_none()
                     && state.epoch_through == 0
@@ -2371,19 +2734,21 @@ mod tests {
     #[test]
     fn test_state_restore_keeps_alert_numbers_across_filtered_and_merged_alerts() {
         let mut kept = SignerState::new([1; 32], [2; 16]);
-        kept.alerts = vec![
-            Alert::ClockOff,
-            Alert::KeyNotInstalled,
-            Alert::BackupMissing,
-        ];
-        kept.alert_numbers = vec![7, 2, 5];
-        kept.next_alert_number = 12;
+        kept.alerts.set_for_test(
+            vec![
+                Alert::ClockOff,
+                Alert::KeyNotInstalled,
+                Alert::BackupMissing,
+            ],
+            vec![7, 2, 5],
+            12,
+        );
 
         let mut rebuilt = SignerState::new([1; 32], [2; 16]);
         rebuilt.restore_alerts(&kept);
         assert_eq!(rebuilt.alerts(), [Alert::ClockOff, Alert::BackupMissing]);
-        assert_eq!(rebuilt.alert_numbers, [7, 5]);
-        assert_eq!(rebuilt.next_alert_number, 12);
+        assert_eq!(rebuilt.alerts.numbers(), [7, 5]);
+        assert_eq!(rebuilt.alerts.next_number(), 12);
 
         let mut merged = SignerState::new([1; 32], [2; 16]);
         merged.alert(Alert::RecordsReplaced);
@@ -2397,8 +2762,8 @@ mod tests {
                 Alert::ClockOff
             ]
         );
-        assert_eq!(merged.alert_numbers, [12, 5, 7]);
-        assert_eq!(merged.next_alert_number, 13);
+        assert_eq!(merged.alerts.numbers(), [12, 5, 7]);
+        assert_eq!(merged.alerts.next_number(), 13);
     }
 
     #[test]
@@ -2408,19 +2773,21 @@ mod tests {
             source: crate::alert::Source::Dispatch,
             version: 4,
         };
-        state.alerts = vec![Alert::ClockOff, alarm, Alert::ClockOff];
-        state.alert_numbers = vec![7, 3, 9];
-        state.next_alert_number = 12;
+        state.alerts.set_for_test(
+            vec![Alert::ClockOff, alarm, Alert::ClockOff],
+            vec![7, 3, 9],
+            12,
+        );
         state.alert(Alert::RecordsReplaced);
 
         state.end_signing_alarms();
 
         assert_eq!(
-            state.alerts,
+            state.alerts(),
             [Alert::ClockOff, Alert::ClockOff, Alert::RecordsReplaced]
         );
-        assert_eq!(state.alert_numbers, [7, 9, 12]);
-        assert_eq!(state.next_alert_number, 13);
+        assert_eq!(state.alerts.numbers(), [7, 9, 12]);
+        assert_eq!(state.alerts.next_number(), 13);
     }
 
     /// The records a write replaces number its alerts: a state rebuilt for the same install,
@@ -2439,10 +2806,10 @@ mod tests {
         first.alert(missing.clone());
         first.number_alerts(&fresh());
         save(&mut owned, &mut first, None).await.unwrap();
-        assert_eq!(first.alert_numbers, [0, 1]);
+        assert_eq!(first.alerts.numbers(), [0, 1]);
         // The missing backup is cleared.
         let mut cleared = first.clone();
-        cleared.alerts.retain(|alert| *alert != missing);
+        cleared.retain_alerts(|alert| *alert != missing);
         cleared.number_alerts(&first);
         save(&mut owned, &mut cleared, None).await.unwrap();
 
@@ -2452,19 +2819,23 @@ mod tests {
         rebuilt.alert(clock.clone());
         rebuilt.alert(missing.clone());
         rebuilt.number_alerts(&rebuilt.clone());
-        assert_eq!(rebuilt.alert_numbers, [0, 1]);
+        assert_eq!(rebuilt.alerts.numbers(), [0, 1]);
         save(&mut owned, &mut rebuilt, None).await.unwrap();
         // Written, the clock alert keeps 0, and the missing backup is a new occurrence.
-        assert_eq!(rebuilt.alert_numbers[0], 0);
-        assert!(rebuilt.alert_numbers[1] >= 2, "{:?}", rebuilt.alert_numbers);
-        assert!(rebuilt.next_alert_number > rebuilt.alert_numbers[1]);
+        assert_eq!(rebuilt.alerts.numbers()[0], 0);
+        assert!(
+            rebuilt.alerts.numbers()[1] >= 2,
+            "{:?}",
+            rebuilt.alerts.numbers()
+        );
+        assert!(rebuilt.alerts.next_number() > rebuilt.alerts.numbers()[1]);
 
         // Another install's records give no numbers.
         let mut other = SignerState::new([1; 32], [3; 16]);
         other.alert(missing);
         other.number_alerts(&SignerState::new([1; 32], [3; 16]));
         save(&mut owned, &mut other, None).await.unwrap();
-        assert_eq!(other.alert_numbers, [0]);
+        assert_eq!(other.alerts.numbers(), [0]);
     }
 
     /// Every write drops the claim of an app the records cut off, one a recovery holds apart
@@ -2483,7 +2854,7 @@ mod tests {
         };
         let (held_apart, kept) = ([4; 16], [5; 16]);
         let mut state = SignerState::new([1; 32], [2; 16]);
-        state.withheld_removals.push(held_apart);
+        state.revocation.withheld_removals.push(held_apart);
         state.claims = vec![claim(held_apart), claim(kept)];
         assert!(state.cut_off(&held_apart));
         save(&mut owned, &mut state, None).await.unwrap();
@@ -2604,13 +2975,13 @@ mod tests {
         };
         let mut state = SignerState::new([1; 32], [2; 16]);
         state.note_size(limit * 3 / 4, limit);
-        assert!(state.alerts.is_empty());
+        assert!(state.alerts().is_empty());
         state.note_size(limit * 3 / 4 + 1, limit);
-        assert_eq!(state.alerts, [near(limit * 3 / 4 + 1)]);
+        assert_eq!(state.alerts(), [near(limit * 3 / 4 + 1)]);
         state.note_size(limit + 10, limit);
-        assert_eq!(state.alerts, [near(limit + 10)]);
+        assert_eq!(state.alerts(), [near(limit + 10)]);
         state.note_size(1_000, limit);
-        assert!(state.alerts.is_empty());
+        assert!(state.alerts().is_empty());
     }
 
     /// A renewal that asked for a permission and a later expiry isn't met by a certificate
@@ -2799,7 +3170,7 @@ mod tests {
     fn test_flow_check_state_skips_recovery_base_for_non_recover_flows() {
         let identity = [1; 32];
         let mut damaged_base = SignerState::new(identity, [2; 16]);
-        damaged_base.recovery_base = Some(SignedDoc::from_parts(b"bad", &[0; 64]));
+        damaged_base.recovery.base = Some(SignedDoc::from_parts(b"bad", &[0; 64]));
         let erase = Flow::Erase {
             account: Service {
                 origin: "https://dispatch.example".to_owned(),
@@ -2847,7 +3218,7 @@ mod tests {
             published: true,
             delivered_at: Some(1),
         });
-        state.recovery_base = None;
+        state.recovery.base = None;
         let ready = RecoveryEnrollment::Ready {
             observation: CarriedAccountObservation {
                 body: b"bad-obs".to_vec(),
@@ -2903,7 +3274,7 @@ mod tests {
             published: true,
             delivered_at: Some(10),
         });
-        state.recovery_base = Some(signed);
+        state.recovery.base = Some(signed);
 
         let mut baseline = state.clone();
         let verified = state.prune_unreferenced_verified().unwrap();
@@ -2918,7 +3289,7 @@ mod tests {
             )))
         ));
         let mut drifted_base = state.clone();
-        drifted_base.recovery_base = Some(SignedDoc::from_parts(b"tampered", &[0; 64]));
+        drifted_base.recovery.base = Some(SignedDoc::from_parts(b"tampered", &[0; 64]));
         assert!(matches!(
             drifted_base.check_copies_with(Some(&verified), false),
             Err(SignerError::Records(RecordsFault::Invariant(
@@ -2947,5 +3318,163 @@ mod tests {
             owned_fast.get(FLOW_KEY).await.unwrap(),
             owned_full.get(FLOW_KEY).await.unwrap()
         );
+    }
+
+    #[test]
+    fn test_state_wire_json_key_order_is_exact_v1_layout() {
+        let mut state = SignerState::new([1; 32], [2; 16]);
+        state.alerts.set_for_test(vec![Alert::ClockOff], vec![3], 4);
+        state.recovery.recovering = true;
+        state.recovery.lost_generation = Some(2);
+        state.recovery.homeserver_copy_waived = true;
+        state.recovery.origin = Some("https://dispatch.example".into());
+        state.recovery.admission_owed = true;
+        state.handover.taking_over = true;
+        state.handover.publish_after_backup = true;
+        state.handover.outcome = true;
+        state.handover.conflict = Some([8; 32]);
+        state.handover.handed_over_to = Some([9; 16]);
+        state.revocation.tombstones.push([5; 16]);
+        state.revocation.cleanup.push([6; 16]);
+        state.revocation.grant_reminded.push([6; 16]);
+        state.revocation.deletion_checks.push([7; 16]);
+        state.revocation.withheld_removals.push([10; 16]);
+
+        let bytes = encode(&state).unwrap();
+        let round_trip = decode_state(&bytes, &[1; 32]).unwrap();
+        assert_eq!(round_trip, state);
+
+        // Verify the exact 58 v1 JSON keys in wire order.
+        struct KeysInOrder(Vec<String>);
+        impl<'de> serde::Deserialize<'de> for KeysInOrder {
+            fn deserialize<D: serde::Deserializer<'de>>(
+                deserializer: D,
+            ) -> std::result::Result<Self, D::Error> {
+                struct Visitor;
+                impl<'de> serde::de::Visitor<'de> for Visitor {
+                    type Value = KeysInOrder;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a JSON object")
+                    }
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut map: A,
+                    ) -> std::result::Result<Self::Value, A::Error> {
+                        let mut keys = Vec::new();
+                        while let Some((k, _)) =
+                            map.next_entry::<String, serde::de::IgnoredAny>()?
+                        {
+                            keys.push(k);
+                        }
+                        Ok(KeysInOrder(keys))
+                    }
+                }
+                deserializer.deserialize_map(Visitor)
+            }
+        }
+        let keys = serde_json::from_slice::<KeysInOrder>(&bytes).unwrap().0;
+        let expected = [
+            "v",
+            "identity",
+            "install",
+            "service",
+            "newest",
+            "signed_through",
+            "signed_last",
+            "tombstones",
+            "certs",
+            "bundle_parts",
+            "clients",
+            "managed_by",
+            "records_behind",
+            "homeserver_other",
+            "republish_over",
+            "revoking",
+            "cleanup",
+            "grant_reminded",
+            "deletion_checks",
+            "backup_owed",
+            "backed_up",
+            "handing_over",
+            "taking_over",
+            "publish_after_backup",
+            "handover_outcome",
+            "handover_conflict",
+            "handed_over_to",
+            "refused_requests",
+            "listed_at",
+            "alerts",
+            "alert_numbers",
+            "next_alert_number",
+            "cert_lifetime_ms",
+            "untaken_renewals",
+            "claims",
+            "approvals",
+            "dispatch_unconfirmed",
+            "epoch_through",
+            "rotates_to",
+            "time_asked",
+            "erased",
+            "recovering",
+            "recovery_base",
+            "lost_generation",
+            "homeserver_copy_waived",
+            "key_loss",
+            "earlier_distrust",
+            "generation_seen",
+            "user_renewals",
+            "asked_renewals",
+            "ever_published",
+            "recovery_origin",
+            "recovery_services",
+            "recovery_serving",
+            "withheld_removals",
+            "due_from",
+            "owes_own_version",
+            "admission_owed",
+        ];
+        assert_eq!(keys, expected);
+    }
+
+    #[test]
+    fn test_asked_renewal_merge_preserves_order_and_resolves_contradictions() {
+        let mut base = AskedRenewal {
+            app_id: [1; 16],
+            remove: vec!["a".into(), "b".into()],
+            remove_permissions: vec!["p1".into(), "p2".into()],
+            expires_by: Some(1_000),
+            add: vec!["c".into()],
+            add_permissions: vec!["p3".into()],
+            expires_from: None,
+        };
+        let later = AskedRenewal {
+            app_id: [1; 16],
+            remove: vec!["b".into(), "c".into(), "d".into()],
+            remove_permissions: vec!["p3".into(), "p4".into()],
+            expires_by: Some(800),
+            add: vec!["a".into(), "e".into()],
+            add_permissions: vec!["p1".into(), "p5".into()],
+            expires_from: None,
+        };
+        base.merge(&later);
+        assert_eq!(base.remove, ["b", "c", "d"]);
+        assert_eq!(base.add, ["a", "e"]);
+        assert_eq!(base.remove_permissions, ["p2", "p3", "p4"]);
+        assert_eq!(base.add_permissions, ["p1", "p5"]);
+        assert_eq!(base.expires_by, Some(800));
+        assert_eq!(base.expires_from, None);
+
+        let extend = AskedRenewal {
+            app_id: [1; 16],
+            remove: Vec::new(),
+            remove_permissions: Vec::new(),
+            expires_by: None,
+            add: Vec::new(),
+            add_permissions: Vec::new(),
+            expires_from: Some(2_000),
+        };
+        base.merge(&extend);
+        assert_eq!(base.expires_by, None);
+        assert_eq!(base.expires_from, Some(2_000));
     }
 }

@@ -137,6 +137,7 @@ impl Signer {
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         if self
             .state
+            .revocation
             .revoking
             .iter()
             .any(|r| newest.listed_cert(&r.app_id).is_some())
@@ -173,7 +174,12 @@ impl Signer {
                 && s.departed_at.is_none()
                 && s.cert_expires_at.is_none_or(|at| at > now)
         });
-        let revoking = self.state.revoking.iter().any(|r| r.app_id == to_app);
+        let revoking = self
+            .state
+            .revocation
+            .revoking
+            .iter()
+            .any(|r| r.app_id == to_app);
         if !target_current || revoking || self.state.revoked().any(|kept| *kept == to_app) {
             return Err(Refusal::TargetNotCurrent.into());
         }
@@ -231,7 +237,7 @@ impl Signer {
             )?
         };
         let mut state = self.state.clone();
-        state.handing_over = Some(HandingOver {
+        state.handover.handing_over = Some(HandingOver {
             to_app,
             account,
             doc: newest.doc,
@@ -255,7 +261,7 @@ impl Signer {
     pub async fn abort_hand_over(&mut self, _confirmed: UserConfirmed) -> Result<AbortOutcome> {
         self.refresh().await?;
         self.check_named()?;
-        let Some(handing) = self.state.handing_over.clone() else {
+        let Some(handing) = self.state.handover.handing_over.clone() else {
             return Err(Refusal::NotHandingOver.into());
         };
         // Once a take-back is signed, it is what ends this hand-over: an abort at the version
@@ -287,7 +293,7 @@ impl Signer {
             // It races the new signer, so its backup is written once it has won (Dispatch wire
             // 3.13 "When it is written").
             state.backup_owed = true;
-            if let Some(handing) = state.handing_over.as_mut() {
+            if let Some(handing) = state.handover.handing_over.as_mut() {
                 handing.abort = Some(doc.hash());
             }
             let flow = Flow::Deliver {
@@ -299,14 +305,19 @@ impl Signer {
             };
             self.commit(state, Some(flow)).await?;
         }
-        let abort = self.state.handing_over.as_ref().and_then(|h| h.abort);
+        let abort = self
+            .state
+            .handover
+            .handing_over
+            .as_ref()
+            .and_then(|h| h.abort);
         let result = self.resume().await;
         if let Err(error @ SignerError::Alarm(_)) = result {
             return Err(error);
         }
         // Once the abort has won, the hand-over is over, whatever came after it: a backup or a
         // publication that failed is the next run's.
-        let newest = if self.state.handing_over.is_none() && abort.is_some() {
+        let newest = if self.state.handover.handing_over.is_none() && abort.is_some() {
             self.state.newest_doc()?
         } else {
             None
@@ -339,7 +350,7 @@ impl Signer {
     /// definite refusal is kept with [`Alert::HandOverRefused`]: an earlier send may be
     /// stored, so the hand-over stays in progress until it takes effect or is aborted.
     async fn send_hand_over(&mut self) -> Result<()> {
-        let Some(handing) = self.state.handing_over.clone() else {
+        let Some(handing) = self.state.handover.handing_over.clone() else {
             return Ok(());
         };
         if handing.sent != HandOverSent::Pending || handing.abort.is_some() {
@@ -374,7 +385,7 @@ impl Signer {
         };
         if sent != HandOverSent::Pending {
             let mut state = self.state.clone();
-            if let Some(held) = state.handing_over.as_mut() {
+            if let Some(held) = state.handover.handing_over.as_mut() {
                 held.sent = sent;
             }
             if sent == HandOverSent::Refused {
@@ -392,7 +403,7 @@ impl Signer {
     /// neither this install's abort nor its take-back, documents compared whole (Dispatch wire
     /// 3.12). Alone it proves nothing; [`Signer::succeeded`] looks for the backup too.
     pub(super) fn succeeded_by(&self, copy: &IdentityDoc) -> Result<bool> {
-        let Some(handing) = &self.state.handing_over else {
+        let Some(handing) = &self.state.handover.handing_over else {
             return Ok(false);
         };
         let handed = crate::state::stored_identity(&handing.doc, &self.state.identity)?;
@@ -416,7 +427,7 @@ impl Signer {
     /// Whether `copy`, from the Dispatch, is this install's own abort or take-back: that
     /// delivery won, its answer lost (Dispatch wire 3.12).
     pub(super) fn own_hand_over_delivery(&self, copy: &IdentityDoc) -> Result<Option<[u8; 32]>> {
-        let Some(handing) = &self.state.handing_over else {
+        let Some(handing) = &self.state.handover.handing_over else {
             return Ok(None);
         };
         if handing.abort == Some(copy.hash()) {
@@ -438,7 +449,7 @@ impl Signer {
     /// is there (Dispatch wire 3.12 "Take-back"). Both installs then hold the key, and each
     /// tells the user; this one signs nothing until the user restores here.
     pub(super) fn take_back_lost(&self, copy: &IdentityDoc, source: Source) -> Result<bool> {
-        let Some(handing) = &self.state.handing_over else {
+        let Some(handing) = &self.state.handover.handing_over else {
             return Ok(false);
         };
         let Some(take_back) = &handing.take_back else {
@@ -483,7 +494,7 @@ impl Signer {
     /// confirmed, and a delivery of the version handed over again, which it can only refuse,
     /// ends, so an alarm the user cleared never holds a take-back back (Dispatch spec 12.8).
     async fn successor_seen(&mut self, copy: &IdentityDoc) -> Result<bool> {
-        let Some(handing) = &self.state.handing_over else {
+        let Some(handing) = &self.state.handover.handing_over else {
             return Ok(false);
         };
         let handed = crate::state::stored_identity(&handing.doc, &self.state.identity)?;
@@ -540,7 +551,7 @@ impl Signer {
     pub async fn take_back(&mut self, _confirmed: UserConfirmed) -> Result<IdentityDoc> {
         self.refresh().await?;
         self.check_named()?;
-        let Some(handing) = self.state.handing_over.clone() else {
+        let Some(handing) = self.state.handover.handing_over.clone() else {
             return Err(Refusal::NothingToTakeBack.into());
         };
         if handing.take_back.is_none() || self.flow.is_none() {
@@ -605,13 +616,14 @@ impl Signer {
                 backup: None,
                 step: DeliverStep::BackupWritten,
             };
-            if let Some(held) = state.handing_over.as_mut() {
+            if let Some(held) = state.handover.handing_over.as_mut() {
                 held.take_back = Some(take_back);
             }
             self.commit(state, Some(flow)).await?;
         }
         let signed = self
             .state
+            .handover
             .handing_over
             .as_ref()
             .and_then(|h| h.take_back.as_ref())
@@ -619,7 +631,7 @@ impl Signer {
         let result = self.resume().await;
         let won = signed
             .as_ref()
-            .filter(|_| self.state.handing_over.is_none())
+            .filter(|_| self.state.handover.handing_over.is_none())
             .filter(|doc| self.state.newest.as_ref().is_some_and(|n| &n.doc == *doc));
         match (won, result) {
             (Some(doc), _) => Ok(crate::state::stored_identity(doc, &self.state.identity)?),
@@ -645,6 +657,7 @@ impl Signer {
     async fn handed_over(&mut self, copy: &IdentityDoc) -> Result<()> {
         if self
             .state
+            .handover
             .handing_over
             .as_ref()
             .is_some_and(|handing| handing.take_back.is_some())
@@ -653,9 +666,9 @@ impl Signer {
         }
         let install = copy.body().signer;
         let mut state = self.state.clone();
-        state.handed_over_to = Some(install);
+        state.handover.handed_over_to = Some(install);
         state.managed_by = Some(install);
-        state.handing_over = None;
+        state.handover.handing_over = None;
         self.commit(state, None).await?;
         self.delete_handed_over(install).await
     }

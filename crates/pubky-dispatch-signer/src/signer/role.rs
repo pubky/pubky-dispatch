@@ -77,7 +77,7 @@ impl Stored {
     async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Result<Self> {
         match state::load(store, identity).await {
             Ok(Some((_, Some(flow)))) if flow.is_undecided_take_over() => Ok(Self::Replaced),
-            Ok(Some((state, _))) if state.handed_over_to.is_none() => Ok(Self::Usable),
+            Ok(Some((state, _))) if state.handover.handed_over_to.is_none() => Ok(Self::Usable),
             Ok(_) => Ok(Self::Nothing),
             Err(error) => local_damage(error).map(|()| Self::Replaced),
         }
@@ -316,7 +316,7 @@ impl Signer {
         // its status says how to go on (Dispatch spec 12.6 step 1). One that another install
         // named, or a newer version of this install's own, holds back is no such signer: its
         // gate's refusal says so, also once an earlier call met it.
-        if self.state.recovering {
+        if self.state.recovery.recovering {
             if let Some(refused) = gate::recovery_refusal(&self.state, gate::Step::Routine)? {
                 return Err(refused);
             }

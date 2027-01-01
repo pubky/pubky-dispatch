@@ -674,8 +674,8 @@ impl Signer {
         let apps: Vec<[u8; 16]> = newest
             .iter()
             .flat_map(|doc| doc.body().apps.iter().map(|a| a.app_id))
-            .chain(self.state.cleanup.iter().copied())
-            .chain(self.state.deletion_checks.iter().copied())
+            .chain(self.state.revocation.cleanup.iter().copied())
+            .chain(self.state.revocation.deletion_checks.iter().copied())
             .collect();
         // Each deletion only after a fresh check: another install may take over between two
         // of them, and its files are never this install's to delete. The first after the
@@ -695,14 +695,14 @@ impl Signer {
         let mut state = self.state.clone();
         let mut reminded = Vec::new();
         for app_id in apps {
-            if !state.grant_reminded.contains(&app_id) {
+            if !state.revocation.grant_reminded.contains(&app_id) {
                 state.alert(Alert::GrantRevocationOwed { app_id });
-                state.grant_reminded.push(app_id);
+                state.revocation.grant_reminded.push(app_id);
                 reminded.push(app_id);
             }
         }
-        state.cleanup.clear();
-        state.deletion_checks.clear();
+        state.revocation.cleanup.clear();
+        state.revocation.deletion_checks.clear();
         if let Some(newest) = state.newest.as_mut() {
             newest.published = false;
         }
@@ -732,6 +732,7 @@ pub(super) fn withdraw_reminders(
         |alert| !matches!(alert, Alert::GrantRevocationOwed { app_id } if listed.contains(app_id)),
     );
     state
+        .revocation
         .grant_reminded
         .retain(|app_id| !listed.contains(app_id));
     Ok(())
