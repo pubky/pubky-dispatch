@@ -38,7 +38,7 @@ impl ErasureFaults {
 impl Service {
     /// Control the next erasure's durable boundary for a test, after its normal checks.
     pub fn erasure_faults(&self) -> ErasureFaults {
-        self.erasure_faults.clone()
+        self.test_hooks.erasure_faults.clone()
     }
 
     pub(super) async fn retain_erasure_outcome(

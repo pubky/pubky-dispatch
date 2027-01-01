@@ -940,7 +940,7 @@ impl Service {
         time_ms: u64,
     ) -> Result<(), Stop> {
         if control
-            && let Err(retry_after) = self.control_rate.take(
+            && let Err(retry_after) = self.rates.control_rate.take(
                 (account.to_string(), Some(*app)),
                 self.limits.control_per_min,
                 time_ms,
@@ -949,7 +949,7 @@ impl Service {
             return Err(ApiError::rate_limited("6.4: the app's control rate", retry_after).into());
         }
         if operation
-            && let Err(retry_after) = self.operation_rate.take(
+            && let Err(retry_after) = self.rates.operation_rate.take(
                 (account.to_string(), *app),
                 self.limits.ops_per_min,
                 time_ms,

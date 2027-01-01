@@ -232,12 +232,7 @@ impl Service {
         };
         if let Some(at) = at {
             #[cfg(any(test, feature = "test-util"))]
-            {
-                let pause = self.checkpoint_sign_pause.lock().take();
-                if let Some(pause) = pause {
-                    pause.wait().await;
-                }
-            }
+            super::TestHooks::wait_pause(&self.test_hooks.checkpoint_sign_pause).await;
             // The storage reads above may have outlived the last confirmed instance lock.
             // Check at the signature itself, without an intervening await (Dispatch spec 6.5).
             if !self.lock_is_fresh() {

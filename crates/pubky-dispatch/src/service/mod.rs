@@ -93,21 +93,9 @@ use pubky_dispatch_core::http::Uncompared;
 /// step 4); the rest go with the next requests.
 const DUE_CLAIMS_PER_REQUEST: u64 = 64;
 
-/// The service.
-pub struct Service {
-    origin: String,
-    store: Store,
-    /// The task keeping the database's instance lock, which this service alone owns: it
-    /// stops when [`Service::shutdown`] ends, or when the service is dropped.
-    keeper: Option<crate::store::LockKeeper>,
-    keys: Arc<dyn KeyStore>,
-    /// The per-account marks, the retirements and the store's identity (Dispatch wire 7.3).
-    marks: MarkStore,
-    /// This run of the service, which the states it stamps record (Dispatch wire 7.3,
-    /// "Trusted time").
-    run: ServiceRun,
-    time: Arc<TrustedTime>,
-    limits: Limits,
+/// The service's rate-limit maps, grouped so per-account forgetting and counting stay in
+/// one place (Dispatch wire 7.4.16, 9.4).
+struct RateLimiters {
     failed_auth: FailedAuthentications,
     /// New accounts per network source (Dispatch wire 9.4).
     new_accounts: MinuteWindows<NetworkSource>,
@@ -125,6 +113,120 @@ pub struct Service {
     notify_rate: KeyedWindows<(String, [u8; 32])>,
     /// Recovery uploads per app per hour (Dispatch wire 7.4.14).
     upload_rate: KeyedWindows<(String, [u8; 16])>,
+}
+
+impl RateLimiters {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            failed_auth: FailedAuthentications::new(limits.auth_failures_per_source_per_min),
+            new_accounts: MinuteWindows::default(),
+            reads_per_source: MinuteWindows::default(),
+            reads_per_account: MinuteWindows::default(),
+            operation_rate: KeyedWindows::default(),
+            control_rate: KeyedWindows::default(),
+            invite_rate: KeyedWindows::default(),
+            stranger_rate: KeyedWindows::default(),
+            connect_rate: KeyedWindows::default(),
+            sender_rate: KeyedWindows::default(),
+            sender_app_rate: KeyedWindows::default(),
+            notify_rate: KeyedWindows::default(),
+            upload_rate: KeyedWindows::hours(),
+        }
+    }
+
+    /// Forget every per-account rate-limit count for `account` (Dispatch wire 7.4.16, 9.4).
+    fn forget_account(&self, account: &str) {
+        self.failed_auth.forget_account(account);
+        self.reads_per_source.forget(|(at, _)| at == account);
+        self.reads_per_account.forget(|at| at == account);
+        self.operation_rate.forget(|(at, _)| at == account);
+        self.control_rate.forget(|(at, _)| at == account);
+        self.invite_rate.forget(|(at, _)| at == account);
+        self.stranger_rate.forget(|at| at == account);
+        self.connect_rate.forget(|(at, _)| at == account);
+        self.sender_rate.forget(|(at, _)| at == account);
+        self.sender_app_rate.forget(|(at, _)| at == account);
+        self.upload_rate.forget(|(at, _)| at == account);
+        self.notify_rate.forget(|(at, _)| at == account);
+    }
+
+    /// Count every per-account rate-limit entry kept for `account`, for tests of erasure
+    /// cleanup (Dispatch wire 7.4.16, 9.4).
+    #[cfg(any(test, feature = "test-util"))]
+    fn counted_at(&self, account: &str) -> usize {
+        self.failed_auth.counted_at(account)
+            + self.reads_per_source.counted(|(at, _)| at == account)
+            + self.reads_per_account.counted(|at| at == account)
+            + self.operation_rate.counted(|(at, _)| at == account)
+            + self.control_rate.counted(|(at, _)| at == account)
+            + self.invite_rate.counted(|(at, _)| at == account)
+            + self.stranger_rate.counted(|at| at == account)
+            + self.connect_rate.counted(|(at, _)| at == account)
+            + self.sender_rate.counted(|(at, _)| at == account)
+            + self.sender_app_rate.counted(|(at, _)| at == account)
+            + self.notify_rate.counted(|(at, _)| at == account)
+            + self.upload_rate.counted(|(at, _)| at == account)
+    }
+}
+
+/// Test-only request pause points and erasure fault hooks on [`Service`].
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+struct TestHooks {
+    /// A pause before the next mark move, for tests of what lands between a commit and
+    /// its move.
+    mark_move_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after a request's commit and mark move, before its answer is released.
+    release_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after a feed's mark move and before its final signing turn.
+    feed_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after a feed's final checks, with its account lock still held.
+    feed_locked_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after retention's reads and before its checkpoint signature.
+    checkpoint_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause before withdrawing an erasure whose deletion failed.
+    erase_failure_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after recording an erasure attempt, before its deletion.
+    erase_attempt_pause: parking_lot::Mutex<Option<RequestPause>>,
+    erasure_faults: ErasureFaults,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl TestHooks {
+    fn arm(slot: &parking_lot::Mutex<Option<RequestPause>>) -> RequestPause {
+        let pause = RequestPause::default();
+        *slot.lock() = Some(pause.clone());
+        pause
+    }
+
+    async fn wait_pause(slot: &parking_lot::Mutex<Option<RequestPause>>) {
+        let pause = slot.lock().take();
+        Self::wait_taken(pause).await;
+    }
+
+    async fn wait_taken(pause: Option<RequestPause>) {
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
+    }
+}
+
+/// The service.
+pub struct Service {
+    origin: String,
+    store: Store,
+    /// The task keeping the database's instance lock, which this service alone owns: it
+    /// stops when [`Service::shutdown`] ends, or when the service is dropped.
+    keeper: Option<crate::store::LockKeeper>,
+    keys: Arc<dyn KeyStore>,
+    /// The per-account marks, the retirements and the store's identity (Dispatch wire 7.3).
+    marks: MarkStore,
+    /// This run of the service, which the states it stamps record (Dispatch wire 7.3,
+    /// "Trusted time").
+    run: ServiceRun,
+    time: Arc<TrustedTime>,
+    limits: Limits,
+    rates: RateLimiters,
     /// The `(account, app)` whose recovery upload's items are being judged before the lock:
     /// one at a time for each.
     upload_judging: parking_lot::Mutex<std::collections::HashSet<(String, [u8; 16])>>,
@@ -164,30 +266,9 @@ pub struct Service {
     /// Whether test relays require an explicit route to a loopback listener.
     #[cfg(any(test, feature = "test-util"))]
     isolated_relays: bool,
-    /// A pause before the next mark move, for tests of what lands between a commit and
-    /// its move.
+    /// Test-only pauses and erasure fault hooks.
     #[cfg(any(test, feature = "test-util"))]
-    mark_move_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after a request's commit and mark move, before its answer is released.
-    #[cfg(any(test, feature = "test-util"))]
-    release_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after a feed's mark move and before its final signing turn.
-    #[cfg(any(test, feature = "test-util"))]
-    feed_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after a feed's final checks, with its account lock still held.
-    #[cfg(any(test, feature = "test-util"))]
-    feed_locked_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after retention's reads and before its checkpoint signature.
-    #[cfg(any(test, feature = "test-util"))]
-    checkpoint_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause before withdrawing an erasure whose deletion failed.
-    #[cfg(any(test, feature = "test-util"))]
-    erase_failure_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after recording an erasure attempt, before its deletion.
-    #[cfg(any(test, feature = "test-util"))]
-    erase_attempt_pause: parking_lot::Mutex<Option<RequestPause>>,
-    #[cfg(any(test, feature = "test-util"))]
-    erasure_faults: ErasureFaults,
+    test_hooks: TestHooks,
 }
 
 /// A source of entry IDs.
@@ -482,7 +563,7 @@ impl Service {
             Some(freshness) => marks.gated(freshness.clone()),
             None => marks,
         };
-        let failed_auth = FailedAuthentications::new(limits.auth_failures_per_source_per_min);
+        let rates = RateLimiters::new(&limits);
         let push_holds = tokio::sync::Semaphore::new(
             usize::try_from(store.max_connections() / 4)
                 .unwrap_or(1)
@@ -497,19 +578,7 @@ impl Service {
             run: ServiceRun::start(),
             time,
             limits,
-            failed_auth,
-            new_accounts: MinuteWindows::default(),
-            reads_per_source: MinuteWindows::default(),
-            reads_per_account: MinuteWindows::default(),
-            operation_rate: KeyedWindows::default(),
-            control_rate: KeyedWindows::default(),
-            invite_rate: KeyedWindows::default(),
-            stranger_rate: KeyedWindows::default(),
-            connect_rate: KeyedWindows::default(),
-            sender_rate: KeyedWindows::default(),
-            sender_app_rate: KeyedWindows::default(),
-            notify_rate: KeyedWindows::default(),
-            upload_rate: KeyedWindows::hours(),
+            rates,
             upload_judging: parking_lot::Mutex::default(),
             judged_before_lock: std::sync::atomic::AtomicU64::new(0),
             judged_under_lock: std::sync::atomic::AtomicU64::new(0),
@@ -530,21 +599,7 @@ impl Service {
             #[cfg(any(test, feature = "test-util"))]
             isolated_relays: false,
             #[cfg(any(test, feature = "test-util"))]
-            mark_move_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            release_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            feed_sign_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            feed_locked_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            checkpoint_sign_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            erase_failure_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            erase_attempt_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            erasure_faults: ErasureFaults::default(),
+            test_hooks: TestHooks::default(),
         }
     }
 
@@ -601,9 +656,7 @@ impl Service {
     /// tests of what lands between a commit and its move (Dispatch wire 7.3, "Moving it").
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_mark_move(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.mark_move_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.mark_move_pause)
     }
 
     /// Pause the next answer of a request under an account's lock once its commit and mark
@@ -611,54 +664,42 @@ impl Service {
     /// a crash in between (Dispatch wire 7.3, "Moving it").
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_release(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.release_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.release_pause)
     }
 
     /// Pause the next feed answer after its mark move and before its final account lock,
     /// for tests of erasure and generation changes before signing (Dispatch wire 7.3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_feed_sign(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.feed_sign_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.feed_sign_pause)
     }
 
     /// Pause the next feed after its final lifecycle checks, while it holds the account
     /// lock, for tests that transitions cannot overtake its signatures (Dispatch wire 7.3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_feed_sign_locked(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.feed_locked_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.feed_locked_pause)
     }
 
     /// Pause the next checkpoint after retention's reads, for tests of an instance lock
     /// that expires while a request waits for storage (Dispatch spec 6.5).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_checkpoint_sign(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.checkpoint_sign_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.checkpoint_sign_pause)
     }
 
     /// Pause after an erasure's deletion fails and before its record is withdrawn, for
     /// tests of requests waiting on that identity (Dispatch wire 7.3, Table 3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_erase_failure(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.erase_failure_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.erase_failure_pause)
     }
 
     /// Pause after an erasure's attempt is recorded and before its deletion, for tests of a
     /// request cut between the two (Dispatch wire 7.3, Table 3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_erase_attempt(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.erase_attempt_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.erase_attempt_pause)
     }
 
     /// How many admitted operations, the webhook worker's round under way included, haven't
@@ -721,18 +762,7 @@ impl Service {
     /// for `account`, for tests of what an erasure forgets (Dispatch wire 7.4.16, 9.4).
     #[cfg(any(test, feature = "test-util"))]
     pub fn counted_at(&self, account: &str) -> usize {
-        self.failed_auth.counted_at(account)
-            + self.reads_per_source.counted(|(at, _)| at == account)
-            + self.reads_per_account.counted(|at| at == account)
-            + self.operation_rate.counted(|(at, _)| at == account)
-            + self.control_rate.counted(|(at, _)| at == account)
-            + self.invite_rate.counted(|(at, _)| at == account)
-            + self.stranger_rate.counted(|at| at == account)
-            + self.connect_rate.counted(|(at, _)| at == account)
-            + self.sender_rate.counted(|(at, _)| at == account)
-            + self.sender_app_rate.counted(|(at, _)| at == account)
-            + self.notify_rate.counted(|(at, _)| at == account)
-            + self.upload_rate.counted(|(at, _)| at == account)
+        self.rates.counted_at(account)
     }
 
     /// The hub that wakes waiting feed reads. Run a [`crate::changes::ChangeListener`]
@@ -743,7 +773,7 @@ impl Service {
 
     /// The failed-authentication counts, for monitoring.
     pub fn failed_authentications(&self) -> &FailedAuthentications {
-        &self.failed_auth
+        &self.rates.failed_auth
     }
 
     /// How many locked erasure-settlement runs started in this service process, for tests
@@ -1068,6 +1098,7 @@ impl Service {
         if request.route.call == Call::GetIdentity {
             let source = request.source?;
             return self
+                .rates
                 .reads_per_source
                 .check(
                     &(account.to_string(), source),
@@ -1106,7 +1137,8 @@ impl Service {
         source: Option<NetworkSource>,
         base_ms: u64,
     ) -> Result<(), ApiError> {
-        self.failed_auth
+        self.rates
+            .failed_auth
             .check(source, base_ms)
             .map_err(|retry_after| {
                 ApiError::rate_limited(
@@ -1266,7 +1298,7 @@ impl Service {
         base_ms: u64,
     ) -> Result<(), ApiError> {
         if let Some(source) = source
-            && let Err(retry_after) = self.reads_per_source.take(
+            && let Err(retry_after) = self.rates.reads_per_source.take(
                 (account.to_string(), source),
                 self.limits.identity_reads_per_source_per_min,
                 base_ms,
@@ -1277,7 +1309,7 @@ impl Service {
                 retry_after,
             ));
         }
-        if let Err(retry_after) = self.reads_per_account.take(
+        if let Err(retry_after) = self.rates.reads_per_account.take(
             account.to_string(),
             self.limits.identity_reads_per_min,
             base_ms,
@@ -1671,12 +1703,7 @@ impl Service {
             let _ = erase::to_the_end(&self.store, erase::delete_owed(store, keys, owed)).await;
         }
         #[cfg(any(test, feature = "test-util"))]
-        {
-            let pause = self.release_pause.lock().take();
-            if let Some(pause) = pause {
-                pause.wait().await;
-            }
-        }
+        TestHooks::wait_pause(&self.test_hooks.release_pause).await;
         let answer = match reply {
             AfterCommit::Ready(answer) => answer,
             AfterCommit::Page { read, head } => {
@@ -2123,7 +2150,7 @@ impl Service {
             .to_string();
         let claimed_app = headers.text(header::APP).map(str::to_string);
         let base_ms = self.time.peek().base_ms;
-        self.failed_auth.record(
+        self.rates.failed_auth.record(
             request.source,
             (account, claimed_identity, claimed_app),
             base_ms,
