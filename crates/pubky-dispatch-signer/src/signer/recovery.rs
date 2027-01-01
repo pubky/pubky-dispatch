@@ -852,7 +852,7 @@ impl Signer {
             .map(|r| r.app_id)
             .filter(|app| newest.listed_cert(app).is_some())
             .collect();
-        self.conflict_judged = false;
+        let _conflict_judged = self.scope_conflict_judged();
         match self.complete_removals().await {
             Ok(_) => return Ok(()),
             Err(error) if self.ends_the_call(&error) => return Err(error),

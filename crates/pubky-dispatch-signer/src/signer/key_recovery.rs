@@ -975,7 +975,7 @@ impl Signer {
         let identity = self.state.identity;
         let origin = plan.survey.origin;
         let signed = {
-            let key = gate::key_recovery_key(&self.keyring, &self.store)?;
+            let key = gate::key_recovery_key(&self.keyring, &self.state, &self.store)?;
             Enrollment::sign(
                 &key,
                 EnrollmentBody {

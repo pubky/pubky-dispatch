@@ -280,9 +280,10 @@ impl Signer {
     /// up elsewhere, what a pending recovery was confirmed on changed, or the service holds
     /// another account than the records name or a provider loss was declared on.
     async fn go_on_or_restore(&mut self, kept_id: Option<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
-        self.restores_next = true;
-        let gone_on = Box::pin(self.go_on()).await;
-        self.restores_next = false;
+        let gone_on = {
+            let _restores_next = self.with_restores_next();
+            Box::pin(self.go_on()).await
+        };
         match gone_on {
             Err(
                 SignerError::NotNamed { .. }

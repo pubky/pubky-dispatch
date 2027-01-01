@@ -44,7 +44,11 @@ impl Signer {
             return Err(Refusal::NoPendingKeyRecovery.into());
         };
         // Even a wholly local stop requires the original store and its identity key.
-        drop(gate::key_recovery_key(&self.keyring, &self.store)?);
+        drop(gate::key_recovery_key(
+            &self.keyring,
+            &self.state,
+            &self.store,
+        )?);
         let (observed, signed) = enrollment.existing(&self.state.identity, &origin)?;
         let held = if fresh { Held::Fresh } else { Held::InPlace };
         if matches!(step, KeyEnrollmentStep::Sending) {

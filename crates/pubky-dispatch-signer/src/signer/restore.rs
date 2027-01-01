@@ -1138,8 +1138,8 @@ impl Signer {
             state,
             flow: None,
             unsure: false,
-            restores_next: false,
-            conflict_judged: false,
+            restores_next: std::sync::Arc::default(),
+            conflict_judged: std::sync::Arc::default(),
             left: super::RunDue::default(),
             run: std::sync::Arc::default(),
         })

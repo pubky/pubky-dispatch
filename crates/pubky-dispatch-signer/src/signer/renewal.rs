@@ -960,7 +960,7 @@ impl Signer {
     /// The steps of [`Signer::run_due`], within its budget.
     async fn run_due_steps(&mut self) -> Result<RunDue> {
         let began = self.env.clock.now_ms();
-        self.conflict_judged = false;
+        let _conflict_judged = self.scope_conflict_judged();
         // While a hand-over or a take-over is in progress, only its own step runs: nothing
         // routine is signed, and what is owed stays owed (Dispatch wire 3.12).
         self.refresh().await?;

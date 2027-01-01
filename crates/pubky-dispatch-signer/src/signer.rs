@@ -25,6 +25,7 @@
 //!    it is older or another body at the high-water version;
 //! 7. publish it on the Homeserver.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use pubky_dispatch_client::client::answers::AppsAnswer;
@@ -262,11 +263,13 @@ pub struct Signer {
     /// the records and flow to be read again before the next step.
     unsure: bool,
     /// Set while a restore or a take-over goes on with these records: what it restores from
-    /// judges the copies of an account they don't name ([`Signer::judged`]).
-    restores_next: bool,
+    /// judges the copies of an account they don't name ([`Signer::judged`]). Scoped by
+    /// [`Signer::with_restores_next`].
+    restores_next: Arc<AtomicBool>,
     /// Set where what a copy shows became the error in place of a creation conflict
     /// ([`Signer::judged`]), which that error no longer tells ([`Signer::ends_the_call`]).
-    conflict_judged: bool,
+    /// Scoped by [`Signer::scope_conflict_judged`].
+    conflict_judged: Arc<AtomicBool>,
     /// What the [`Signer::run_due`] in progress left because a bound cut it short.
     left: RunDue,
     /// What the public call in progress may still do: one budget for the whole call, however
@@ -447,8 +450,8 @@ impl Signer {
             state,
             flow,
             unsure: false,
-            restores_next: false,
-            conflict_judged: false,
+            restores_next: Arc::default(),
+            conflict_judged: Arc::default(),
             left: RunDue::default(),
             run: Arc::default(),
         };
@@ -2623,15 +2626,34 @@ impl Signer {
     /// own, stops this one as it does anywhere else. Where none does, or the Homeserver can't
     /// be read, the conflict is the error and nothing changes (Dispatch spec 12.8). A hand-over
     /// in progress judges its copies itself, and so does a restore that comes next.
+    pub(super) fn restores_next(&self) -> bool {
+        self.restores_next.load(Ordering::Relaxed)
+    }
+
+    /// Mark that a restore or a take-over follows so copy checks return without mutating
+    /// these records. The returned guard restores the prior flag on drop, including on
+    /// early return, error or future cancellation.
+    pub(super) fn with_restores_next(&self) -> FlagGuard {
+        FlagGuard::set(&self.restores_next, true)
+    }
+
+    /// Clear `conflict_judged` for the duration of a multi-step call and guarantee it is
+    /// cleared again on drop (early return, error or future cancellation).
+    pub(super) fn scope_conflict_judged(&self) -> FlagGuard {
+        FlagGuard::clear_for_scope(&self.conflict_judged)
+    }
+
     pub(super) async fn judged(&mut self, error: ClientError) -> SignerError {
-        if !error.is_creation_conflict() || self.state.handing_over.is_some() || self.restores_next
+        if !error.is_creation_conflict()
+            || self.state.handing_over.is_some()
+            || self.restores_next()
         {
             return error.into();
         }
         match Box::pin(self.judge_signed_copies()).await {
             Ok(()) | Err(SignerError::Homeserver(_)) => error.into(),
             Err(stopped) => {
-                self.conflict_judged = true;
+                self.conflict_judged.store(true, Ordering::Relaxed);
                 stopped
             }
         }
@@ -2641,9 +2663,9 @@ impl Signer {
     /// failure holds back no other: the step met a creation conflict, also where a copy then
     /// gave the error ([`Signer::judged`]), or found another install named. Each is about the
     /// account every step asks for, so none is asked for past it (Dispatch spec 4.3, 12.8). A
-    /// call that asks this clears `conflict_judged` as it begins.
+    /// call that asks this scopes `conflict_judged` with [`Signer::scope_conflict_judged`].
     pub(super) fn ends_the_call(&self, error: &SignerError) -> bool {
-        self.conflict_judged
+        self.conflict_judged.load(Ordering::Relaxed)
             || error.is_creation_conflict()
             || matches!(error, SignerError::NotNamed { .. })
     }
@@ -3420,7 +3442,7 @@ impl Signer {
     ) -> Result<()> {
         let version = copy.version();
         let signer = copy.body().signer;
-        if self.restores_next {
+        if self.restores_next() {
             return Err(SignerError::NotNamed { install: signer });
         }
         let mut state = self.state.clone();
@@ -3456,7 +3478,7 @@ impl Signer {
         version: u64,
         generation: u64,
     ) -> Result<()> {
-        if self.restores_next {
+        if self.restores_next() {
             return Err(Refusal::RecordsBehind { version }.into());
         }
         let mut state = self.state.clone();
@@ -3480,7 +3502,7 @@ impl Signer {
     /// restore or a take-over that comes next reads who signs again, and replaces these
     /// records or says in them who signs, so nothing is kept for it here.
     async fn managed_by(&mut self, install: [u8; 16]) -> Result<()> {
-        if self.restores_next {
+        if self.restores_next() {
             return Err(SignerError::NotNamed { install });
         }
         let mut state = self.state.clone();
@@ -3885,6 +3907,37 @@ pub(crate) struct BudgetGuard(Arc<Mutex<Option<Allowance>>>);
 impl Drop for BudgetGuard {
     fn drop(&mut self) {
         *self.0.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
+/// Restores a scoped boolean flag on [`Signer`] when dropped, including on early return,
+/// error or future cancellation.
+pub(super) struct FlagGuard {
+    flag: Arc<AtomicBool>,
+    on_drop: bool,
+}
+
+impl FlagGuard {
+    fn set(flag: &Arc<AtomicBool>, value: bool) -> Self {
+        let previous = flag.swap(value, Ordering::Relaxed);
+        Self {
+            flag: Arc::clone(flag),
+            on_drop: previous,
+        }
+    }
+
+    fn clear_for_scope(flag: &Arc<AtomicBool>) -> Self {
+        flag.store(false, Ordering::Relaxed);
+        Self {
+            flag: Arc::clone(flag),
+            on_drop: false,
+        }
+    }
+}
+
+impl Drop for FlagGuard {
+    fn drop(&mut self) {
+        self.flag.store(self.on_drop, Ordering::Relaxed);
     }
 }
 
@@ -5621,5 +5674,24 @@ mod tests {
             classify_own_version_loss(&state, v2_a.signed()).unwrap(),
             OwnVersionLoss::ManagedBy(install_b)
         );
+    }
+
+    #[test]
+    fn test_flag_guard_restores_on_drop() {
+        let restores_next = Arc::new(AtomicBool::new(false));
+        {
+            let _guard = FlagGuard::set(&restores_next, true);
+            assert!(restores_next.load(Ordering::Relaxed));
+        }
+        assert!(!restores_next.load(Ordering::Relaxed));
+
+        let conflict_judged = Arc::new(AtomicBool::new(true));
+        {
+            let _guard = FlagGuard::clear_for_scope(&conflict_judged);
+            assert!(!conflict_judged.load(Ordering::Relaxed));
+            conflict_judged.store(true, Ordering::Relaxed);
+            assert!(conflict_judged.load(Ordering::Relaxed));
+        }
+        assert!(!conflict_judged.load(Ordering::Relaxed));
     }
 }
