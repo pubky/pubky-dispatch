@@ -304,7 +304,7 @@ pub async fn run(options: &RetireOptions) -> Result<Retired, RetireError> {
 
 #[cfg(test)]
 mod tests {
-    use pubky_dispatch_core::chain::ChainTip;
+    use pubky_dispatch_core::chain::{ChainTip, ZERO_HASH};
 
     use super::*;
     use crate::{
@@ -485,5 +485,35 @@ mod tests {
             retirable(&judged(Some(staged), &behind), &behind),
             Err(Refusal::Staged)
         );
+    }
+
+    /// A lost identity whose mark records only a count (`seq` 0, count above 0) is retirable
+    /// at the mark's generation (Dispatch wire 7.3, Tables 1 and 3).
+    #[test]
+    fn test_retire_count_only_lost_identity_is_retirable() {
+        let count_only = MarkInput::Mark(AccountMark {
+            state_tag: [9; 16],
+            generation: 2,
+            seq: 0,
+            chain_hash: ZERO_HASH,
+            key: KEY,
+            creation_anchor: Default::default(),
+            state_version: 1,
+            time_floor_ms: 0,
+            created_at_ms: 10,
+        });
+        let lost = judged(None, &count_only);
+        assert!(matches!(
+            lost.judgement.decision.verdict,
+            Verdict::Lost { .. }
+        ));
+        let (generation, notice) = retirable(&lost, &count_only).expect("retirable");
+        assert_eq!(generation, 2);
+        assert_eq!(notice.generation, 2);
+        assert_eq!(
+            notice.reason,
+            pubky_dispatch_core::http::NoticeReason::Behind
+        );
+        assert!(!notice.permanent);
     }
 }

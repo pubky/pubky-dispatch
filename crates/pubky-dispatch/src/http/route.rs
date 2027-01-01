@@ -549,6 +549,7 @@ mod tests {
             ("POST", "/v1/x/connect"),
             ("DELETE", "/v1/x/connect/p"),
             ("POST", "/v1/x/ops"),
+            ("POST", "/v1/x/apps/a/keys"),
             ("POST", "/v1/x/apps/a/leave"),
             ("POST", "/v1/x/apps/a/revoke"),
             ("POST", "/v1/x/recovery/upload"),
@@ -558,6 +559,7 @@ mod tests {
             assert!(refused_when_frozen(method, path), "{method} {path}");
         }
         for (method, path) in [
+            ("GET", "/v1/x/apps/a/keys"),
             ("GET", "/v1/x/feed"),
             ("GET", "/v1/x/export"),
             ("GET", "/v1/x/export/chunks/c"),
