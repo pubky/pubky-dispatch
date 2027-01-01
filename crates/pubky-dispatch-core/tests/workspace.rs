@@ -476,9 +476,10 @@ fn test_workspace_core_stays_pure() {
     }
 }
 
-/// The client's source files that are native only: the HTTPS transport (`http`) and the
-/// approval inbox (`approval-inbox`).
-const CLIENT_NATIVE: [&str; 2] = ["transport/http", "approval"];
+/// The client's source files that are native only: the HTTPS transport (`http`), and the
+/// approval inbox's own HTTP and the signer's delivery (`approval-inbox`). The rest of the
+/// approval inbox builds for wasm32.
+const CLIENT_NATIVE: [&str; 3] = ["transport/http", "approval/http", "approval/send"];
 
 /// The clock types `code` takes from elsewhere than `web_time`. Only the full path counts,
 /// `web_time::Instant`, so that an import of the type from `std::time` can't pass for it.
