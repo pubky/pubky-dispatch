@@ -797,12 +797,19 @@ mod tests {
     }
 
     #[test]
-    fn test_message_check_refuses_each_mismatch() {
+    fn test_message_check_and_numbered_checks_4_5_6() {
         let plaintext = message().sign(&app()).unwrap();
         let ok = sender();
         assert!(plaintext.check(&ALICE, &bob(), &ok, &[]).is_ok());
-        // Check 4: another identity, or another key.
+        assert!(plaintext.check_numbered(&ALICE, &bob(), &ok, &[]).is_ok());
+
+        // Check 4: another identity or another key.
         let other = [0x0b; 32];
+        let failed = plaintext
+            .check_numbered(&other, &bob(), &ok, &[])
+            .unwrap_err();
+        assert_eq!(failed.check, 4);
+        assert!(matches!(failed.error, Error::Signature(_)));
         assert!(matches!(
             plaintext.check(&other, &bob(), &ok, &[]),
             Err(Error::Signature(_))
@@ -815,7 +822,23 @@ mod tests {
             plaintext.check(&ALICE, &bob(), &wrong_key, &[]),
             Err(Error::Signature(_))
         ));
-        // Check 6: the certificate names another app or identity, the entry another sender.
+
+        // Check 5: a signed document that isn't a message.
+        let json = b"{\"v\":1}".to_vec();
+        let signature = app().sign(labels::sig::MSG, &[&ALICE, &json]);
+        let not_message =
+            MessagePlaintext::from_parts(app().app_id_bytes(), signature, json).unwrap();
+        let failed = not_message
+            .check_numbered(&ALICE, &bob(), &ok, &[])
+            .unwrap_err();
+        assert_eq!(failed.check, 5);
+        assert!(matches!(failed.error, Error::Invalid(_)));
+        assert!(matches!(
+            not_message.check(&ALICE, &bob(), &ok, &[]),
+            Err(Error::Invalid(_))
+        ));
+
+        // Check 6: mismatched sender/app/identity/recipient fields.
         let other_app = VerifiedSender {
             app_id: [0; 16],
             ..ok
@@ -831,67 +854,24 @@ mod tests {
                 .is_err()
         );
         assert!(plaintext.check(&ALICE, &other, &ok, &[]).is_err());
-        // The plaintext names another App ID than `from`.
         let renamed =
             MessagePlaintext::from_parts([0; 16], plaintext.signature(), plaintext.json().to_vec())
                 .unwrap();
         assert!(renamed.check(&ALICE, &bob(), &ok, &[]).is_err());
-        // Check 6: `to` isn't the own identity, though the signature names it.
+
         let mut misaddressed = message();
         misaddressed.to = other;
         let json = misaddressed.to_json().unwrap();
         let signature = app().sign(labels::sig::MSG, &[&ALICE, &json]);
         let forged = MessagePlaintext::from_parts(app().app_id_bytes(), signature, json).unwrap();
+        let failed = forged.check_numbered(&ALICE, &bob(), &ok, &[]).unwrap_err();
+        assert_eq!(failed.check, 6);
         let refused = forged.check(&ALICE, &bob(), &ok, &[]).unwrap_err();
         assert!(
             refused.to_string().contains("another identity"),
             "{refused}"
         );
-        // Check 5: a signed document that isn't a message.
-        let json = b"{\"v\":1}".to_vec();
-        let signature = app().sign(labels::sig::MSG, &[&ALICE, &json]);
-        let not_message =
-            MessagePlaintext::from_parts(app().app_id_bytes(), signature, json).unwrap();
-        assert!(matches!(
-            not_message.check(&ALICE, &bob(), &ok, &[]),
-            Err(Error::Invalid(_))
-        ));
-    }
-
-    #[test]
-    fn test_message_check_numbered_tells_each_check() {
-        let plaintext = message().sign(&app()).unwrap();
-        let ok = sender();
-        let number = |plaintext: &MessagePlaintext, own: &[u8; 32]| {
-            plaintext
-                .check_numbered(own, &bob(), &ok, &[])
-                .map(|_| ())
-                .map_err(|failed| failed.check)
-        };
-        assert_eq!(number(&plaintext, &ALICE), Ok(()));
-        // Check 4: signed for another identity.
-        assert_eq!(number(&plaintext, &[0x0b; 32]), Err(4));
-        // Check 5: a signed document that isn't a message.
-        let json = b"{\"v\":1}".to_vec();
-        let signature = app().sign(labels::sig::MSG, &[&ALICE, &json]);
-        let not_message =
-            MessagePlaintext::from_parts(app().app_id_bytes(), signature, json).unwrap();
-        assert_eq!(number(&not_message, &ALICE), Err(5));
-        // Check 6: `to` isn't the own identity, though the signature names it.
-        let mut misaddressed = message();
-        misaddressed.to = [0x0b; 32];
-        let json = misaddressed.to_json().unwrap();
-        let signature = app().sign(labels::sig::MSG, &[&ALICE, &json]);
-        let forged = MessagePlaintext::from_parts(app().app_id_bytes(), signature, json).unwrap();
-        assert_eq!(number(&forged, &ALICE), Err(6));
-        let failed = forged.check_numbered(&ALICE, &bob(), &ok, &[]).unwrap_err();
-        assert_eq!(
-            failed.error.to_string(),
-            forged
-                .check(&ALICE, &bob(), &ok, &[])
-                .unwrap_err()
-                .to_string()
-        );
+        assert_eq!(failed.error.to_string(), refused.to_string());
     }
 
     #[test]

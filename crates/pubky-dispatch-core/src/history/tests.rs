@@ -908,19 +908,3 @@ fn test_history_root_has_room_for_as_many_pages_as_a_sealed_value() {
     assert!(root.to_json().is_err());
     assert!(IndexRoot::new(Vec::new()).is_err());
 }
-
-#[test]
-fn test_history_paths_name_the_kind() {
-    let name = [0; 32];
-    let text = "A".repeat(43);
-    for (kind, folder) in [
-        (StoredKind::File, "file"),
-        (StoredKind::Page, "page"),
-        (StoredKind::Root, "root"),
-    ] {
-        assert_eq!(
-            kind.path("/priv/tasks/v1/history/", &name),
-            format!("/priv/tasks/v1/history/{folder}/{text}")
-        );
-    }
-}

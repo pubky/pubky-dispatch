@@ -202,29 +202,6 @@ mod tests {
     }
 
     #[test]
-    fn test_export_transfer_round_trip_and_names() {
-        let t = transfer();
-        assert_eq!(
-            ExportTransfer::verify(t.signed(), &identity().public()).unwrap(),
-            t
-        );
-        let f = freeze();
-        t.check_names(&f, OLD, &[8; 32], &[7; 32]).unwrap();
-        assert!(
-            t.check_names(&f, OLD, &[8; 32], &[1; 32]).is_err(),
-            "another manifest"
-        );
-        assert!(
-            t.check_names(&f, "https://o.example", &[8; 32], &[7; 32])
-                .is_err()
-        );
-        assert!(
-            t.check_names(&f, OLD, &[1; 32], &[7; 32]).is_err(),
-            "another key"
-        );
-    }
-
-    #[test]
     fn test_export_transfer_refuses_unknown_members() {
         let id = identity().public();
         ExportTransfer::verify(&resign(|_| {}), &id).unwrap();

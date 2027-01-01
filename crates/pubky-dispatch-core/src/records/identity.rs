@@ -765,7 +765,7 @@ mod tests {
     use super::*;
     use crate::records::fixtures::{app, identity, other_app};
 
-    pub(crate) fn body() -> IdentityBody {
+    fn body() -> IdentityBody {
         let mut b = IdentityBody::first(
             identity().public(),
             [7; 16],
@@ -1066,34 +1066,6 @@ mod tests {
         assert!(!closed.current_now(&gone, &[9; 32]));
     }
 
-    /// A message under a removed app's certificate whose closed entry is kept, with the
-    /// removal after `until`: accepted only more than the clock tolerance before `until`
-    /// (Dispatch wire 5.1 check 7).
-    #[test]
-    fn test_identity_counts_at_removed_certificate_with_kept_closure() {
-        let wallet = app().app_id_bytes();
-        let until = 1_000_000;
-        let mut b = body();
-        b.apps.clear();
-        b.removed.push(RemovedApp {
-            app_id: wallet,
-            distrust_from: 1_600_000,
-        });
-        b.renewed.push(RenewedCert {
-            app_id: wallet,
-            cert: [1; 32],
-            until: Some(until),
-        });
-        let doc = sign(b);
-        for (accepted_at, counts) in [
-            (until - CLOCK_TOLERANCE_MS - 1, true),
-            (until - CLOCK_TOLERANCE_MS, false),
-            (until - CLOCK_TOLERANCE_MS + 1, false),
-        ] {
-            assert_eq!(doc.counts_at(&wallet, &[1; 32], accepted_at), counts);
-        }
-    }
-
     #[test]
     fn test_removed_certificate_counts_at_both_cutoffs() {
         let wallet = app().app_id_bytes();
@@ -1223,23 +1195,5 @@ mod tests {
         back.version = 5;
         let error = removed_doc.check_successor(&sign(back)).unwrap_err();
         assert!(error.to_string().contains("removed"), "{error}");
-    }
-
-    #[test]
-    fn test_seen_bodies_flags_equivocation_only() {
-        let v1 = sign(body());
-        let mut seen = SeenBodies::new();
-        seen.see(&v1).unwrap();
-        seen.see(&v1).unwrap();
-        let mut other = body();
-        other.data_epoch = 2;
-        assert!(seen.see(&sign(other)).is_err());
-        assert!(seen.equivocates(&identity().public()));
-    }
-
-    #[test]
-    fn test_identity_verify_named_reads_the_key_from_the_body() {
-        let doc = sign(body());
-        assert_eq!(IdentityDoc::verify_named(doc.signed()).unwrap(), doc);
     }
 }

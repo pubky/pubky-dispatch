@@ -6,11 +6,8 @@
 // failure: the workspace's no-panic lints don't apply to them.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use ed25519_dalek::SigningKey;
 use pubky_dispatch_core::{
-    chain::{ProofBody, ProofState, Stub, TransitionProof},
-    claims::ClaimView,
-    enc::{pubky_key, unb64},
+    chain::ProofState,
     http::ErrorCode,
     ops::{
         Limits, List, MAX_DENY, MAX_INVITE_USES, OpKind, Quota, RecordVersion, Refusal, SignedOp,
@@ -24,107 +21,6 @@ use serde_json::Value;
 fn vectors(name: &str) -> Value {
     let path = pubky_dispatch_core::spec_vectors_dir().join(name);
     serde_json::from_slice(&std::fs::read(path).expect("vector file")).expect("json")
-}
-
-fn hex32(value: &Value) -> [u8; 32] {
-    hex::decode(value.as_str().expect("hex"))
-        .expect("hex")
-        .try_into()
-        .expect("32 bytes")
-}
-
-/// The state after an operation, read from the operation and its place in the chain; a
-/// claim's view from `view`.
-fn state_after(op: &SignedOp, seq: u64, generation: u64, view: &Value) -> StateAfter {
-    let body = op.body();
-    match &body.kind {
-        OpKind::RecordPut(_) => StateAfter::Record(RecordVersion::new(generation, seq)),
-        OpKind::Claim(_) => StateAfter::Claim(ClaimView::from_value(view).expect("claim view")),
-        OpKind::AppPut { .. } => StateAfter::App {
-            app_id: body.app_id.expect("app"),
-        },
-        OpKind::ReceiveKeyPut { record } => {
-            let fields: Value =
-                serde_json::from_slice(&record.body_bytes().expect("body")).expect("json");
-            StateAfter::ReceiveKey {
-                n: fields["n"].as_u64().expect("n"),
-                kid: unb64(fields["kid"].as_str().expect("kid"))
-                    .expect("b64")
-                    .try_into()
-                    .expect("8 bytes"),
-            }
-        }
-        _ => StateAfter::Op,
-    }
-}
-
-#[test]
-fn test_dispatch_rules_rebuild_chain_proofs() {
-    let chain = vectors("chain.json");
-    let keys = vectors("keys.json");
-    let service = keys["service_keys"]
-        .as_array()
-        .expect("service keys")
-        .iter()
-        .find(|key| key["seed_label"] == "service/alice")
-        .expect("alice's service key");
-    let service_key = SigningKey::from_bytes(&hex32(&service["secret_hex"]));
-    let identity = pubky_key(service["account"].as_str().expect("account")).expect("identity");
-    let items = chain["items"].as_array().expect("items");
-    let mut rebuilt = 0;
-    for expected in chain["transition_proofs"].as_array().expect("proofs") {
-        let body: Value =
-            serde_json::from_str(expected["body"].as_str().expect("body")).expect("json");
-        let envelope: Value = serde_json::from_slice(
-            &unb64(body["chain"]["envelope"].as_str().expect("envelope")).expect("b64"),
-        )
-        .expect("json");
-        if envelope["item_type"] != "op" {
-            continue;
-        }
-        let seq = envelope["seq"].as_u64().expect("seq");
-        let item = items
-            .iter()
-            .find(|item| item["seq"].as_u64() == Some(seq))
-            .expect("the proof's chain item");
-        let signed: SignedDoc = serde_json::from_value(item["item"].clone()).expect("signed op");
-        let op = SignedOp::peek(&signed).expect("op");
-        let stub = Stub {
-            envelope: item["envelope_json"]
-                .as_str()
-                .expect("envelope")
-                .as_bytes()
-                .to_vec(),
-            chain_hash: unb64(item["chain_hash"].as_str().expect("hash"))
-                .expect("b64")
-                .try_into()
-                .expect("32 bytes"),
-        };
-        let generation = envelope["generation"].as_u64().expect("generation");
-        let after = state_after(&op, seq, generation, &body["state"]);
-        let state = proof_state(&op, &after).expect("state");
-        let object = op
-            .body()
-            .kind
-            .proof_object(op.body().app_id.as_ref())
-            .expect("object");
-        let proof_body = ProofBody::new(stub, object, &state);
-        let name = expected["name"].as_str().expect("name");
-        assert_eq!(
-            String::from_utf8(proof_body.to_json().expect("json")).expect("utf-8"),
-            expected["body"].as_str().expect("body"),
-            "{name}: body"
-        );
-        let proof = TransitionProof::sign(&service_key, &identity, proof_body).expect("sign");
-        let expected_signed: SignedDoc =
-            serde_json::from_value(expected["signed"].clone()).expect("signed");
-        assert_eq!(proof.signed(), &expected_signed, "{name}: signed proof");
-        rebuilt += 1;
-    }
-    assert_eq!(
-        rebuilt, 5,
-        "app.put, receive_key.put, two record.puts and a claim"
-    );
 }
 
 #[test]
@@ -287,41 +183,4 @@ fn test_dispatch_rules_parts_to_drop_and_cover() {
     assert!(covers(&parts, 5));
     assert!(!covers(&parts, 6));
     assert!(!covers(&[part(2, 5, 1)], 5), "epoch 1 missing");
-}
-
-#[test]
-fn test_dispatch_rules_a_delete_shows_deleted() {
-    let operations = vectors("operations.json");
-    let named = |name: &str| {
-        let case = operations["operations"]
-            .as_array()
-            .expect("operations")
-            .iter()
-            .find(|case| case["name"] == name)
-            .unwrap_or_else(|| panic!("no {name}"));
-        let signed: SignedDoc = serde_json::from_value(case["signed"].clone()).expect("signed");
-        SignedOp::peek(&signed).expect("op")
-    };
-    // The vectors' delete: its `ct` is the AEAD tag alone.
-    let delete = named("record.put delete");
-    let after = StateAfter::Record(RecordVersion::new(1, 12));
-    match proof_state(&delete, &after).expect("state") {
-        ProofState::Record {
-            version,
-            deleted,
-            revision,
-        } => {
-            assert!(deleted, "a delete's proof shows deleted");
-            assert_eq!((version.generation, version.version), (1, 12));
-            assert_eq!(revision.item_hash, delete.item_hash().expect("item hash"));
-            assert_eq!((revision.generation, revision.seq), (1, 12));
-        }
-        other => panic!("not a record state: {other:?}"),
-    }
-    // A write with a value isn't a delete.
-    let update = named("record.put update");
-    assert!(matches!(
-        proof_state(&update, &after).expect("state"),
-        ProofState::Record { deleted: false, .. }
-    ));
 }

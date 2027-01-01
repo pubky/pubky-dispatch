@@ -63,26 +63,19 @@ fn written_on(base: Option<(RecordVersion, [u8; 32])>, divergent: &[[u8; 32]]) -
 const KEPT: RecordMerge = RecordMerge::Divergent { kept: true };
 
 #[test]
-fn test_recovery_record_bound_past_the_integer_range_is_none() {
-    // A bound past 2^53 - 1 no record view carries (Dispatch wire 1.1): the operation counts
-    // as unverified, never as a record no reader can read.
-    let last = crate::json::MAX_INT;
-    assert_eq!(UploadVersion::bound(3, v(3, last)), None);
-    assert_eq!(
-        UploadVersion::bound(3, v(3, last - 1)).map(|b| b.version),
-        Some(v(3, last))
-    );
-}
-
-#[test]
-fn test_recovery_record_bound_is_the_least_version_above_its_base() {
+fn test_upload_version_bound_contract() {
     assert_eq!(bound(3, v(3, 9)).version, v(3, 10));
     // Built on an earlier generation's version, or on none.
     assert_eq!(bound(3, v(2, 40)).version, v(3, 1));
     assert_eq!(bound(3, v(0, 0)).version, v(3, 1));
     assert!(!bound(3, v(3, 9)).exact);
-    // No service applies a write that built on a later generation than its own, nor one
-    // past the last seq.
+    // Bounds beyond MAX_INT, u64::MAX, or a later generation return None (Dispatch wire 1.1).
+    let last = crate::json::MAX_INT;
+    assert_eq!(
+        UploadVersion::bound(3, v(3, last - 1)).map(|b| b.version),
+        Some(v(3, last))
+    );
+    assert_eq!(UploadVersion::bound(3, v(3, last)), None);
     assert_eq!(UploadVersion::bound(3, v(4, 1)), None);
     assert_eq!(UploadVersion::bound(3, v(3, u64::MAX)), None);
 }
@@ -451,7 +444,7 @@ fn test_recovery_claim_attempt_beside_an_open_one_is_divergent() {
 }
 
 #[test]
-fn test_recovery_claim_attempt_on_a_settled_claim_isnt_divergent() {
+fn test_recovery_claim_attempt_on_settled_claim() {
     let mut held = claim_with(vec![
         attempt_of(1, WALLET, Outcome::Done),
         attempt_of(2, WALLET, Outcome::Unknown),
@@ -462,6 +455,19 @@ fn test_recovery_claim_attempt_on_a_settled_claim_isnt_divergent() {
     let claim = merge.claim.unwrap();
     assert!(!claim.divergent && claim.settled && claim.current.is_none());
     assert_eq!(claim.attempts.len(), 3);
+
+    // SETTLED with an open attempt stays non-divergent on an uploaded attempt (Dispatch wire 7.4.14).
+    let with_open = claim_with(vec![
+        attempt_of(1, WALLET, Outcome::Done),
+        attempt_of(2, PHONE, Outcome::Open),
+    ]);
+    let merge = merge_unproved(
+        Some(&with_open),
+        entry(9, 2, attempt_kind(Some(NOW + 1))),
+        PHONE,
+    );
+    assert!(!merge.divergent);
+    assert!(!merge.claim.unwrap().divergent);
 }
 
 #[test]
@@ -661,7 +667,7 @@ fn test_recovery_tombstone_from_a_settled_proof() {
     ]);
     let view = shown.view(&KEY, NOW - 50, &|_| true);
     let tomb = tombstone_from_proof(&view, NOW - 50).unwrap();
-    assert!(tomb.tombstone && tomb.settled);
+    assert!(tomb.tombstone && tomb.settled && !tomb.rebuilt);
     assert!(tomb.attempts.iter().all(|a| a.from_upload));
     assert_eq!(tomb.creator, Some(WALLET));
     assert_eq!(tomb.last_entry, Some(NOW - 50));
@@ -709,19 +715,6 @@ fn test_recovery_settled_proof_without_a_done_attempt_rebuilds_no_tombstone() {
 }
 
 #[test]
-fn test_recovery_claim_attempt_on_a_settled_claim_with_an_open_attempt_isnt_divergent() {
-    // SETTLED by A1's evidence with A2 still open: an uploaded attempt can't move it away
-    // from SETTLED, so it isn't divergent (Dispatch wire 7.4.14).
-    let held = claim_with(vec![
-        attempt_of(1, WALLET, Outcome::Done),
-        attempt_of(2, PHONE, Outcome::Open),
-    ]);
-    let merge = merge_unproved(Some(&held), entry(9, 2, attempt_kind(Some(NOW + 1))), PHONE);
-    assert!(!merge.divergent);
-    assert!(!merge.claim.unwrap().divergent);
-}
-
-#[test]
 fn test_recovery_claim_outcome_adding_an_attempt_beside_an_open_one_lists_it_divergent() {
     // An outcome for an attempt N lacks adds it from its proof's view, beside A1 still open:
     // the claim becomes divergent, and its key is listed so.
@@ -735,9 +728,9 @@ fn test_recovery_claim_outcome_adding_an_attempt_beside_an_open_one_lists_it_div
 }
 
 #[test]
-fn test_recovery_claim_a_proof_of_another_claim_counts_as_none() {
-    // A proof whose view is of another claim key binds nothing here: the entry is judged as
-    // one without a proof, so an outcome for an attempt N lacks is refused.
+fn test_recovery_claim_foreign_proof_ignored() {
+    // A proof whose view is of another claim key binds nothing here: an outcome for an unseen
+    // attempt is refused, an attempt opens at NOW, and writer rules still apply to held attempts.
     let shown = claim_with(vec![attempt_of(9, PHONE, Outcome::Done)]);
     let mut uploaded = up(entry(9, 1, done(Basis::Evidence)), PHONE);
     uploaded.proof = Some(EntryProof {
@@ -747,7 +740,7 @@ fn test_recovery_claim_a_proof_of_another_claim_counts_as_none() {
     let merge = merge_claim(None, &[uploaded], NOW, 64);
     assert_eq!(merge.refused, 1);
     assert!(merge.claim.is_none());
-    // And an attempt it came with opens at the upload's time, not the proof's.
+
     let mut attempt = up(entry(9, 0, attempt_kind(Some(NOW + 1))), PHONE);
     attempt.proof = Some(EntryProof {
         at: NOW - 500,
@@ -755,6 +748,18 @@ fn test_recovery_claim_a_proof_of_another_claim_counts_as_none() {
     });
     let claim = merge_claim(None, &[attempt], NOW, 64).claim.unwrap();
     assert_eq!(claim.attempts[0].opened_at, NOW);
+
+    let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Open)]);
+    let mut failed = up(entry(1, 1, EntryKind::Failed), PHONE);
+    failed.proof = Some(EntryProof {
+        at: NOW - 50,
+        view: held.view(&[8; 32], NOW - 50, &|_| true),
+    });
+    let merge = merge_claim(Some(&held), &[failed.clone()], NOW, 64);
+    assert_eq!((merge.refused, merge.changed), (1, false));
+    failed.proof = Some(proof_of(&held, NOW - 50));
+    let merge = merge_claim(Some(&held), &[failed], NOW, 64);
+    assert_eq!(merge.claim.unwrap().attempts[0].outcome, Outcome::Failed);
 }
 
 #[test]
@@ -823,14 +828,6 @@ fn test_recovery_claims_merge_by_the_order_uploads_come_in() {
     let ba = merge_claim(b.as_ref(), &u1, NOW + 1, 64).claim.unwrap();
     assert!(ab.settled && ba.settled);
     assert_eq!((ab.creator, ba.creator), (Some(WALLET), Some(PHONE)));
-}
-
-#[test]
-fn test_recovery_tombstone_from_a_proof_keeps_its_step_and_isnt_rebuilt() {
-    let shown = claim_with(vec![attempt_of(1, WALLET, Outcome::Done)]);
-    let tomb = tombstone_from_proof(&shown.view(&KEY, NOW, &|_| true), NOW).unwrap();
-    assert!(!tomb.rebuilt);
-    assert_eq!(tomb.step, shown.step);
 }
 
 // Changes
@@ -974,24 +971,6 @@ fn test_recovery_record_unordered_uploads_keep_the_proved_write_in_both_orders()
         merge_record(&held, &first, 8),
         RecordMerge::ReplaceDivergent { position: Some(0) }
     );
-}
-
-#[test]
-fn test_recovery_claim_a_foreign_proof_leaves_the_writer_rules() {
-    // A proof of another claim key on a held attempt: the writer rules apply as without
-    // one, so a `failed` from an app other than the owner is refused; with its own claim's
-    // proof it applies.
-    let held = claim_with(vec![attempt_of(1, WALLET, Outcome::Open)]);
-    let mut failed = up(entry(1, 1, EntryKind::Failed), PHONE);
-    failed.proof = Some(EntryProof {
-        at: NOW - 50,
-        view: held.view(&[8; 32], NOW - 50, &|_| true),
-    });
-    let merge = merge_claim(Some(&held), &[failed.clone()], NOW, 64);
-    assert_eq!((merge.refused, merge.changed), (1, false));
-    failed.proof = Some(proof_of(&held, NOW - 50));
-    let merge = merge_claim(Some(&held), &[failed], NOW, 64);
-    assert_eq!(merge.claim.unwrap().attempts[0].outcome, Outcome::Failed);
 }
 
 #[test]

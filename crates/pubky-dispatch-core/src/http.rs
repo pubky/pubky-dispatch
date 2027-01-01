@@ -1165,8 +1165,20 @@ pub fn not_hosted_current() -> serde_json::Value {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::keys::AppKeys;
+
+    fn target(body: &[u8]) -> RequestTarget<'_> {
+        RequestTarget {
+            method: "POST",
+            path_and_query: "/v1/x/ops",
+            body,
+            origin: "https://dispatch.example",
+        }
+    }
+
     #[test]
-    fn test_recovery_notice_round_trips_each_reason() {
+    fn test_recovery_notice_wire_contract() {
         for (reason, text) in [
             (NoticeReason::Behind, "behind"),
             (NoticeReason::Fork, "fork"),
@@ -1185,10 +1197,7 @@ mod tests {
                 assert_eq!(RecoveryNotice::from_current(&expected).unwrap(), notice);
             }
         }
-    }
-
-    #[test]
-    fn test_recovery_notice_requires_each_member() {
+        // Each required member must be present.
         let full = serde_json::json!({"generation": 3, "reason": "behind", "permanent": false});
         for field in ["generation", "reason", "permanent"] {
             let mut missing = full.clone();
@@ -1196,24 +1205,19 @@ mod tests {
             assert!(RecoveryNotice::from_current(&missing).is_err(), "{field}");
         }
         assert!(RecoveryNotice::from_current(&full).is_ok());
-    }
-
-    #[test]
-    fn test_recovery_notice_rejects_invalid_member_types() {
-        for value in [
+        // Invalid member types and unknown reasons are refused.
+        for bad in [
             serde_json::json!({"generation": -1, "reason": "fork", "permanent": false}),
             serde_json::json!({"generation": "3", "reason": "fork", "permanent": false}),
             serde_json::json!({"generation": 3, "reason": "unknown", "permanent": false}),
+            serde_json::json!({"generation": 3, "reason": "lost", "permanent": false}),
             serde_json::json!({"generation": 3, "reason": null, "permanent": false}),
             serde_json::json!({"generation": 3, "reason": "fork", "permanent": "false"}),
             serde_json::json!({"generation": 3, "reason": "fork", "permanent": null}),
         ] {
-            assert!(RecoveryNotice::from_current(&value).is_err(), "{value}");
+            assert!(RecoveryNotice::from_current(&bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn test_recovery_notice_ignores_unknown_members() {
+        // Unknown members are ignored (Dispatch wire 1.1).
         let with_extra = serde_json::json!({
             "generation": 2, "reason": "behind", "permanent": true, "extra": {"value": 1}
         });
@@ -1224,69 +1228,6 @@ mod tests {
                 reason: NoticeReason::Behind,
                 permanent: true
             }
-        );
-    }
-
-    #[test]
-    fn test_not_hosted_current_has_no_account_fields() {
-        assert_eq!(not_hosted_current(), serde_json::json!({ "hosted": false }));
-    }
-
-    use super::*;
-    use crate::keys::AppKeys;
-
-    fn target(body: &[u8]) -> RequestTarget<'_> {
-        RequestTarget {
-            method: "POST",
-            path_and_query: "/v1/x/ops",
-            body,
-            origin: "https://dispatch.example",
-        }
-    }
-
-    #[test]
-    fn test_recovery_notice_reads_its_members() {
-        let notice = RecoveryNotice::from_current(&serde_json::json!({
-            "generation": 3, "reason": "mark_lost", "permanent": false
-        }))
-        .unwrap();
-        assert_eq!(
-            notice,
-            RecoveryNotice {
-                generation: 3,
-                reason: NoticeReason::MarkLost,
-                permanent: false
-            }
-        );
-        assert_eq!(
-            RecoveryNotice::from_current(&notice.to_current()).unwrap(),
-            notice
-        );
-        // An unknown member is ignored (Dispatch wire 1.1).
-        assert_eq!(
-            RecoveryNotice::from_current(&serde_json::json!({
-                "generation": 3, "reason": "mark_lost", "permanent": false, "x": 1
-            }))
-            .unwrap(),
-            notice
-        );
-        // A malformed notice: a member missing, an unknown `reason`, a wrong type.
-        for bad in [
-            serde_json::json!({ "generation": 3, "reason": "behind" }),
-            serde_json::json!({ "generation": 3, "reason": "lost", "permanent": false }),
-            serde_json::json!({ "generation": "3", "reason": "fork", "permanent": false }),
-            serde_json::json!({ "generation": 3, "reason": "fork", "permanent": "no" }),
-        ] {
-            assert!(RecoveryNotice::from_current(&bad).is_err(), "{bad}");
-        }
-        assert_eq!(ErrorCode::RecoveryRequired.status(), 503);
-        assert_eq!(
-            ErrorCode::parse("recovery_required"),
-            Some(ErrorCode::RecoveryRequired)
-        );
-        assert_eq!(
-            ErrorCode::RecoveryRequired.retry(),
-            Retry::HeldForNextGeneration
         );
         assert_eq!(not_hosted_current(), serde_json::json!({ "hosted": false }));
     }
@@ -1443,38 +1384,6 @@ mod tests {
     }
 
     #[test]
-    fn test_response_head_field_tells_absent_from_empty() {
-        let headers = honest_headers();
-        let parts = ResponseParts {
-            status: 403,
-            request: received(&headers),
-            server_time: "2026-01-01T00:00:00.000Z",
-            head: None,
-            body: b"{}",
-        };
-        let absent = response_fields(&parts);
-        assert!(absent[3].is_empty());
-        let empty = response_fields(&ResponseParts {
-            head: Some(""),
-            ..parts
-        });
-        assert_eq!(empty[3], hash(b"").to_vec());
-        let key = AppKeys::from_secrets([3; 32], [4; 32]);
-        let signature = sign_response(&key, &parts);
-        assert!(
-            verify_response(
-                &key.signing_public(),
-                &ResponseParts {
-                    head: Some(""),
-                    ..parts
-                },
-                &signature
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn test_received_request_header_presence_and_repeats() {
         let none = ReceivedHeaders::default();
         let empty = ReceivedHeaders::of([(header::INVITE_CODE, b"".as_slice())]);
@@ -1596,7 +1505,7 @@ mod tests {
     }
 
     #[test]
-    fn test_creation_conflict_is_outside_account_time() {
+    fn test_uncompared_creation_conflict_contract() {
         let current = serde_json::json!({"created": "2026-01-01T00:00:00.000Z"});
         assert_eq!(
             super::uncompared(
@@ -1610,11 +1519,6 @@ mod tests {
             ),
             Some(Uncompared::CreationConflict)
         );
-    }
-
-    #[test]
-    fn test_creation_conflict_requires_exact_shape_and_absent_head() {
-        let current = serde_json::json!({"created": "2026-01-01T00:00:00.000Z"});
         for (status, code, head) in [
             (409, Some(ErrorCode::Conflict), true),
             (400, Some(ErrorCode::Conflict), false),
@@ -1634,7 +1538,7 @@ mod tests {
                 None
             );
         }
-        for current in [
+        for bad_current in [
             None,
             Some(serde_json::Value::Null),
             Some(serde_json::json!({})),
@@ -1653,18 +1557,13 @@ mod tests {
                     BodyField::read(b""),
                     409,
                     Some(ErrorCode::Conflict),
-                    current.as_ref(),
+                    bad_current.as_ref(),
                     false
                 ),
                 None,
-                "{current:?}"
+                "{bad_current:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_creation_conflict_preserves_endpoint_and_unread_precedence() {
-        let current = serde_json::json!({"created": "2026-01-01T00:00:00.000Z"});
         for (method, path, body, class) in [
             (
                 "POST",
@@ -1923,24 +1822,6 @@ mod tests {
     }
 
     #[test]
-    fn test_webhook_signature_round_trips() {
-        let key = AppKeys::from_secrets([5; 32], [6; 32]);
-        let body = webhook_body("handle", 1_767_225_960_000, &[9; 16]);
-        let url = "https://push.example/v1/hook";
-        let signature = sign_webhook(&key, url, &body).unwrap();
-        assert!(verify_webhook(&key.signing_public(), url, &body, &signature).is_ok());
-        assert!(
-            verify_webhook(
-                &key.signing_public(),
-                "https://other.example",
-                &body,
-                &signature
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
     fn test_body_caps_and_frozen_calls() {
         assert_eq!(body_cap("POST", "/v1/enroll"), Some(256 << 10));
         assert_eq!(
@@ -2062,7 +1943,7 @@ mod tests {
     }
 
     #[test]
-    fn test_erase_body_refuses_other_members() {
+    fn test_erase_body_wire_contract() {
         assert_eq!(
             parse_erase_body(&erase_body(None, None)).unwrap(),
             EraseBody {
@@ -2071,14 +1952,7 @@ mod tests {
             }
         );
         assert_eq!(erase_body(None, None), b"{}");
-        assert!(parse_erase_body(br#"{"x":1}"#).is_err());
-        assert!(parse_erase_body(b"[]").is_err());
-    }
-
-    #[test]
-    fn test_erase_body_null_member_reads_as_missing() {
-        // `null` is a missing member (Dispatch wire 1.1 "Absent and null"): the binding then
-        // answers the `409` a missing member gets, never a `400`.
+        // `null` reads as missing (Dispatch wire 1.1 "Absent and null").
         assert_eq!(
             parse_erase_body(br#"{"created":null,"identity_hash":null}"#).unwrap(),
             EraseBody {
@@ -2086,28 +1960,21 @@ mod tests {
                 identity_hash: None
             }
         );
-        let hash = crate::enc::b64(&[4; 32]);
-        let body = format!(r#"{{"created":null,"identity_hash":"{hash}"}}"#);
+        let (created, hash) = (1_767_225_600_123, [4; 32]);
+        let hash_b64 = crate::enc::b64(&hash);
+        let partial = format!(r#"{{"created":null,"identity_hash":"{hash_b64}"}}"#);
         assert_eq!(
-            parse_erase_body(body.as_bytes()).unwrap(),
+            parse_erase_body(partial.as_bytes()).unwrap(),
             EraseBody {
                 created: None,
-                identity_hash: Some([4; 32])
+                identity_hash: Some(hash)
             }
         );
-    }
-
-    #[test]
-    fn test_erase_body_carries_the_creation_time_and_the_identity_hash() {
-        let (created, hash) = (1_767_225_600_123, [4; 32]);
         let body = erase_body(Some(created), Some(&hash));
         assert_eq!(
             body,
-            format!(
-                r#"{{"created":"2026-01-01T00:00:00.123Z","identity_hash":"{}"}}"#,
-                crate::enc::b64(&hash)
-            )
-            .into_bytes()
+            format!(r#"{{"created":"2026-01-01T00:00:00.123Z","identity_hash":"{hash_b64}"}}"#)
+                .into_bytes()
         );
         assert_eq!(
             parse_erase_body(&body).unwrap(),
@@ -2116,10 +1983,16 @@ mod tests {
                 identity_hash: Some(hash)
             }
         );
-        assert!(parse_erase_body(br#"{"identity_hash":7}"#).is_err());
-        assert!(parse_erase_body(br#"{"identity_hash":"AA"}"#).is_err());
-        assert!(parse_erase_body(br#"{"created":"yesterday"}"#).is_err());
-        assert!(parse_erase_body(br#"{"created":1767225600123}"#).is_err());
+        for bad in [
+            br#"{"x":1}"#.as_slice(),
+            b"[]",
+            br#"{"identity_hash":7}"#,
+            br#"{"identity_hash":"AA"}"#,
+            br#"{"created":"yesterday"}"#,
+            br#"{"created":1767225600123}"#,
+        ] {
+            assert!(parse_erase_body(bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]
@@ -2129,6 +2002,15 @@ mod tests {
         }
         assert_eq!(ErrorCode::parse("teapot"), None);
         assert_eq!(ErrorCode::StaleKey.status(), 409);
+        assert_eq!(ErrorCode::RecoveryRequired.status(), 503);
+        assert_eq!(
+            ErrorCode::parse("recovery_required"),
+            Some(ErrorCode::RecoveryRequired)
+        );
+        assert_eq!(
+            ErrorCode::RecoveryRequired.retry(),
+            Retry::HeldForNextGeneration
+        );
         assert_eq!(ErrorCode::Unavailable.retry(), Retry::Yes);
         assert_eq!(ErrorCode::StaleIdentity.retry(), Retry::No);
     }

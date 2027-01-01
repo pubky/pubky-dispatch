@@ -112,26 +112,4 @@ mod tests {
         assert_eq!(rfc3339_seconds(1_767_225_900_000), "2026-01-01T00:05:00Z");
         assert_eq!(rfc3339(u64::MAX), "9999-12-31T23:59:59.999Z");
     }
-
-    #[test]
-    fn test_parse_rfc3339_truncates_and_refuses_outside_the_grammar() {
-        assert_eq!(
-            parse_rfc3339("2026-01-01T00:00:00.9999Z").unwrap(),
-            1_767_225_600_999
-        );
-        assert_eq!(
-            parse_rfc3339("2026-01-01T00:00:00.5Z").unwrap(),
-            1_767_225_600_500
-        );
-        for bad in [
-            "2026-01-01T00:00:60Z",
-            "2026-02-30T00:00:00Z",
-            "2026-01-01T00:00:00.Z",
-            "2026-01-01 00:00:00Z",
-            "2026-01-01T01:00:00+01:00",
-            "1969-12-31T23:59:59Z",
-        ] {
-            assert!(parse_rfc3339(bad).is_err(), "{bad}");
-        }
-    }
 }

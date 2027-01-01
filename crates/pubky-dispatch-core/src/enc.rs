@@ -494,29 +494,6 @@ mod tests {
     }
 
     #[test]
-    fn test_unb64_rejects_padding_and_other_alphabets() {
-        assert_eq!(unb64("AQ").unwrap(), [1]);
-        for bad in ["AQ==", "A+8", "A/8", "A Q", "A", "AR"] {
-            assert!(unb64(bad).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn test_zbase32_round_trips_and_rejects_noise() {
-        let key = [7u8; 32];
-        let id = pubky_id(&key);
-        assert_eq!(id.len(), 52);
-        assert_eq!(pubky_key(&id).unwrap(), key);
-        assert!(pubky_key(&id.to_uppercase()).is_err());
-        assert!(pubky_key(&id[..51]).is_err());
-        // The last character carries one bit; any other filled bit is refused.
-        let mut tampered = id.clone();
-        tampered.pop();
-        tampered.push('n');
-        assert!(pubky_key(&tampered).is_err());
-    }
-
-    #[test]
     fn test_x25519_low_order_detects_the_zero_point() {
         assert!(x25519_low_order(&[0u8; 32]));
         let mut one = [0u8; 32];

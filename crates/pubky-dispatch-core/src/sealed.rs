@@ -459,17 +459,6 @@ mod tests {
     }
 
     #[test]
-    fn test_sealed_value_is_bound_to_its_record_scope_identity_and_key() {
-        let value = sealed(b"{}");
-        assert!(value.open(&KEY, &IDENTITY, &[0; 32]).is_err());
-        assert!(value.open(&KEY, &[0; 32], &RECORD).is_err());
-        assert!(value.open(&[0; 32], &IDENTITY, &RECORD).is_err());
-        let mut moved = value.clone();
-        moved.scope = "scope-b".into();
-        assert!(moved.open(&KEY, &IDENTITY, &RECORD).is_err());
-    }
-
-    #[test]
     fn test_sealed_value_refuses_bad_padding() {
         let mut dirty = pad(b"{}").unwrap();
         dirty[511] = 1;

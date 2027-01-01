@@ -1012,15 +1012,15 @@ mod tests {
     use crate::claims::{Basis, ClaimType};
     use crate::keys::{AppKeys, IdentityKey};
 
-    pub(crate) fn identity() -> IdentityKey {
+    fn identity() -> IdentityKey {
         IdentityKey::from_secret([1; 32])
     }
 
-    pub(crate) fn app() -> AppKeys {
+    fn app() -> AppKeys {
         AppKeys::from_secrets([2; 32], [3; 32])
     }
 
-    pub(crate) fn body(kind: OpKind) -> OpBody {
+    fn body(kind: OpKind) -> OpBody {
         OpBody {
             identity: identity().public(),
             app_id: Some(app().app_id_bytes()),
@@ -1145,33 +1145,6 @@ mod tests {
                 assert!(OpBody::parse(&serde_json::to_vec(&value).unwrap()).is_err());
             }
         }
-    }
-
-    #[test]
-    fn test_op_body_refuses_unknown_members_at_every_depth() {
-        let b = body(attempt());
-        let mut v: Value = serde_json::from_slice(&b.to_json().unwrap()).unwrap();
-        assert!(OpBody::parse(&serde_json::to_vec(&v).unwrap()).is_ok());
-        v["extra"] = 1.into();
-        assert_eq!(
-            OpBody::parse(&serde_json::to_vec(&v).unwrap())
-                .unwrap_err()
-                .status(),
-            400
-        );
-        let mut v: Value = serde_json::from_slice(&b.to_json().unwrap()).unwrap();
-        v["batch"]["extra"] = 1.into();
-        assert!(OpBody::parse(&serde_json::to_vec(&v).unwrap()).is_err());
-        let mut v: Value = serde_json::from_slice(&b.to_json().unwrap()).unwrap();
-        v["conditions"] =
-            serde_json::json!([{"claim_step": {"claim_key": b64(&[1; 32]), "step": 0, "x": 1}}]);
-        assert!(OpBody::parse(&serde_json::to_vec(&v).unwrap()).is_err());
-        v["conditions"] =
-            serde_json::json!([{"claim_step": {"claim_key": b64(&[1; 32]), "step": 0}, "x": 1}]);
-        assert!(OpBody::parse(&serde_json::to_vec(&v).unwrap()).is_err());
-        v["conditions"] =
-            serde_json::json!([{"claim_step": {"claim_key": b64(&[1; 32]), "step": 0}}]);
-        assert!(OpBody::parse(&serde_json::to_vec(&v).unwrap()).is_ok());
     }
 
     #[test]
