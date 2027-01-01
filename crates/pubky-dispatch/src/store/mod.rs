@@ -837,13 +837,14 @@ impl Store {
     ///
     /// One such read of an account runs at a time in this process; the next ones wait for
     /// their turn in order, before they take a reader and holding no connection, at most
-    /// `lock_timeout_ms` ([`StoreError::LockTimeout`] after it, and at once past 8
-    /// waiting). So the readers every account shares can't all be held by one account's
+    /// `lock_timeout_ms` ([`StoreError::LockTimeout`] after it, and at once past the bounds
+    /// of the queue). So the readers every account shares can't all be held by one account's
     /// reads. The read is `app`'s, an own app whose request signature verified with the key
     /// the account holds for it; whether it may make the read is judged under the lock.
-    /// Each app holds at most one place in its account's queue: a second read of the same
-    /// app while its first holds or waits for one is refused at once, so no one app, however
-    /// many requests it sends, can keep the other apps' reads waiting past one place.
+    /// At most [`LIST_READS_AT_ONCE`](pubky_dispatch_core::http::LIST_READS_AT_ONCE) reads of
+    /// one app hold a place in its account's queue, and one more is refused at once: so no one
+    /// app, however many requests it sends, can keep the other apps' reads waiting for more
+    /// than those.
     pub async fn begin_reading(
         &self,
         id: &str,

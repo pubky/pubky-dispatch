@@ -4,14 +4,16 @@
 //! an account's state takes its lock, so that snapshot is the state at the request's
 //! stamped service time; a long read no longer holds the lock other requests wait for.
 
+use pubky_dispatch_core::http::LIST_READS_AT_ONCE;
 use sqlx::{Executor, Postgres, Transaction};
 
 use super::{AccountTxn, StoreError};
 
-/// Most reads of one account that wait for their turn behind the one in flight; a read past
-/// them is refused at once ([`StoreError::LockTimeout`], `503`). Each app holds at most one
-/// of these places, so no one app can take them all.
-pub(super) const MAX_WAITING_READS: usize = 8;
+/// Most other apps of an account whose reads wait while one app's are in flight; a read of one
+/// more app is refused at once ([`StoreError::LockTimeout`], `503`). An app holds one of these
+/// places however many of its reads wait, at most [`LIST_READS_AT_ONCE`], so no one app can take
+/// them all.
+pub(super) const MAX_WAITING_APPS: usize = 8;
 
 /// The turns of each account with a read after the lock in flight or waiting in this
 /// process: one read of an account runs at a time and the others wait in order, so a few
@@ -20,12 +22,12 @@ pub(super) const MAX_WAITING_READS: usize = 8;
 pub(super) type Reading =
     std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Turns>>>;
 
-/// An account's turns: one permit, and the apps whose read holds it or waits for it, one
-/// place each.
+/// An account's turns: one permit, and the apps whose reads hold it or wait for it, each with
+/// how many.
 #[derive(Debug)]
 pub(super) struct Turns {
     permit: std::sync::Arc<tokio::sync::Semaphore>,
-    queued: std::collections::HashSet<[u8; 16]>,
+    queued: std::collections::HashMap<[u8; 16], usize>,
 }
 
 /// The accounts' turns. A panic while the lock was held leaves the map as it was, every
@@ -38,7 +40,7 @@ fn accounts(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// An app's place in its account's queue: held from when its read starts waiting until its
+/// A read's place in its account's queue: held from when the read starts waiting until its
 /// request ends, however it ends.
 #[derive(Debug)]
 struct Queued {
@@ -51,7 +53,12 @@ impl Drop for Queued {
     fn drop(&mut self) {
         let mut map = accounts(&self.reading);
         if let Some(turns) = map.get_mut(&self.account) {
-            turns.queued.remove(&self.app);
+            if let Some(reads) = turns.queued.get_mut(&self.app) {
+                *reads = reads.saturating_sub(1);
+                if *reads == 0 {
+                    turns.queued.remove(&self.app);
+                }
+            }
             if turns.queued.is_empty() {
                 map.remove(&self.account);
             }
@@ -69,9 +76,9 @@ pub(super) struct ReadTurn {
 
 impl ReadTurn {
     /// Wait for `account`'s turn for the read of `app`, in order, at most `timeout`. Refused
-    /// at once ([`StoreError::LockTimeout`]) while another read of the same app holds or
-    /// waits for a place, or when [`MAX_WAITING_READS`] reads wait already; and after
-    /// `timeout` as a busy account's lock is. Waiting holds no connection.
+    /// at once ([`StoreError::LockTimeout`]) while [`LIST_READS_AT_ONCE`] reads of the same app
+    /// hold or wait for the turn, or when the app has none there and [`MAX_WAITING_APPS`] others
+    /// wait already; and after `timeout` as a busy account's lock is. Waiting holds no connection.
     pub(super) async fn wait(
         reading: &Reading,
         account: &str,
@@ -82,14 +89,17 @@ impl ReadTurn {
             let mut map = accounts(reading);
             let turns = map.entry(account.to_string()).or_insert_with(|| Turns {
                 permit: std::sync::Arc::new(tokio::sync::Semaphore::new(1)),
-                queued: std::collections::HashSet::new(),
+                queued: std::collections::HashMap::new(),
             });
-            if turns.queued.len() > MAX_WAITING_READS || !turns.queued.insert(app) {
-                // An account's entry stays only while a read holds a place in it.
-                if turns.queued.is_empty() {
-                    map.remove(account);
+            // An account's entry stays only while a read holds a place in it: each refusal here
+            // leaves the places of others.
+            let others = turns.queued.len();
+            match turns.queued.get_mut(&app) {
+                Some(reads) if *reads < LIST_READS_AT_ONCE => *reads += 1,
+                None if others <= MAX_WAITING_APPS => {
+                    turns.queued.insert(app, 1);
                 }
-                return Err(StoreError::LockTimeout);
+                _ => return Err(StoreError::LockTimeout),
             }
             turns.permit.clone()
         };
@@ -114,7 +124,7 @@ impl ReadTurn {
 pub(super) fn queued(reading: &Reading, account: &str) -> usize {
     accounts(reading)
         .get(account)
-        .map_or(0, |turns| turns.queued.len())
+        .map_or(0, |turns| turns.queued.values().sum())
 }
 
 /// A read-only transaction on the reader pool, begun before the account's lock is taken,
@@ -281,7 +291,7 @@ mod tests {
         .await
         .expect("first");
         let long = std::time::Duration::from_secs(10);
-        let waiting: Vec<_> = (1..=MAX_WAITING_READS)
+        let waiting: Vec<_> = (1..=MAX_WAITING_APPS)
             .map(|n| {
                 let app = [u8::try_from(n).unwrap_or(u8::MAX); 16];
                 Box::pin(ReadTurn::wait(&reading, "alice", app, long))
@@ -292,8 +302,8 @@ mod tests {
         for wait in &mut waiting {
             assert!(futures_poll_once(wait.as_mut()).await.is_none());
         }
-        assert_eq!(queued(&reading, "alice"), MAX_WAITING_READS + 1);
-        // One more is refused at once, not after its wait.
+        assert_eq!(queued(&reading, "alice"), MAX_WAITING_APPS + 1);
+        // One more app is refused at once, not after its wait.
         let refused = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             ReadTurn::wait(&reading, "alice", [0xEE; 16], long),
@@ -301,45 +311,64 @@ mod tests {
         .await
         .expect("refused at once");
         assert!(matches!(refused, Err(StoreError::LockTimeout)));
+        // An app already there isn't: it has its place, whoever else waits.
+        let mut second = Box::pin(ReadTurn::wait(&reading, "alice", [1; 16], long));
+        assert!(futures_poll_once(second.as_mut()).await.is_none());
+        drop(second);
         drop(waiting);
         drop(first);
         assert_eq!(queued(&reading, "alice"), 0);
     }
 
     #[tokio::test]
-    async fn test_snapshot_one_place_per_app() {
+    async fn test_snapshot_bounds_the_reads_of_one_app() {
         let reading = Reading::default();
         let long = std::time::Duration::from_secs(10);
-        let wallet = [1; 16];
-        let first = ReadTurn::wait(&reading, "alice", [9; 16], long)
+        let (wallet, phone) = ([1; 16], [2; 16]);
+        let refused_at_once = async || {
+            let wait = ReadTurn::wait(&reading, "alice", wallet, long);
+            tokio::time::timeout(std::time::Duration::from_secs(1), wait)
+                .await
+                .expect("refused at once")
+        };
+        let other = ReadTurn::wait(&reading, "alice", [9; 16], long)
             .await
             .expect("another app's read");
-        // The wallet's read waits for its turn; while it waits, a second read of the wallet
-        // is refused at once and takes no place.
-        let mut waiting = Box::pin(ReadTurn::wait(&reading, "alice", wallet, long));
-        assert!(futures_poll_once(waiting.as_mut()).await.is_none());
-        let refused = tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            ReadTurn::wait(&reading, "alice", wallet, long),
-        )
-        .await
-        .expect("refused at once");
-        assert!(matches!(refused, Err(StoreError::LockTimeout)));
-        assert_eq!(queued(&reading, "alice"), 2);
-        // Once it holds the turn, still one place.
-        drop(first);
-        let held = waiting.await.expect("the wallet's turn");
-        let refused = ReadTurn::wait(&reading, "alice", wallet, long).await;
-        assert!(matches!(refused, Err(StoreError::LockTimeout)));
-        // The wallet's place is free once its read ends, and its account's at another
-        // account isn't taken by it.
+        // The wallet's reads wait for their turns; one past its bound is refused at once and
+        // takes no place, and another app's still takes one.
+        let mut waiting: Vec<_> = (0..LIST_READS_AT_ONCE)
+            .map(|_| Box::pin(ReadTurn::wait(&reading, "alice", wallet, long)))
+            .collect();
+        for wait in &mut waiting {
+            assert!(futures_poll_once(wait.as_mut()).await.is_none());
+        }
+        assert!(matches!(
+            refused_at_once().await,
+            Err(StoreError::LockTimeout)
+        ));
+        let mut behind = Box::pin(ReadTurn::wait(&reading, "alice", phone, long));
+        assert!(futures_poll_once(behind.as_mut()).await.is_none());
+        assert_eq!(queued(&reading, "alice"), LIST_READS_AT_ONCE + 2);
+        // One of its reads holding the turn counts as well, and the others still wait for it.
+        drop(other);
+        let mut waiting = waiting.into_iter();
+        let held = waiting.next().expect("one").await.expect("the first turn");
+        let mut second = waiting.next().expect("another");
+        assert!(futures_poll_once(second.as_mut()).await.is_none());
+        assert!(matches!(
+            refused_at_once().await,
+            Err(StoreError::LockTimeout)
+        ));
+        // Its reads at one account take no place at another.
         let at_bob = ReadTurn::wait(&reading, "bob", wallet, long).await;
-        assert!(at_bob.is_ok(), "one place per app per account");
+        assert!(at_bob.is_ok());
+        // A read that ends, or whose caller goes, frees its place and no other.
         drop(held);
-        let again = ReadTurn::wait(&reading, "alice", wallet, long).await;
-        assert!(again.is_ok());
-        drop(again);
-        drop(at_bob);
+        drop(waiting);
+        assert_eq!(queued(&reading, "alice"), 2);
+        drop(second);
+        let behind = behind.await.expect("the phone's turn");
+        drop((behind, at_bob));
         assert!(accounts(&reading).is_empty());
     }
 

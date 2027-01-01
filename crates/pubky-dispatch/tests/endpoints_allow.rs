@@ -18,6 +18,7 @@ use pubky_dispatch_core::{
     admission::PeerReason,
     enc::unb64,
     envelope::{Recipient, seal},
+    http::LIST_READS_AT_ONCE,
     ops::{InviteCodePut, OpKind},
 };
 use serde_json::{Value, json};
@@ -622,9 +623,6 @@ async fn test_allow_reads_of_an_account_wait_their_turn() {
             async {
                 // The first holds the account's turn, the second waits for it.
                 until_queued(&replay, 2).await;
-                // The wallet holds its one place: its second read is refused at once.
-                let again = read_as(&replay, "wallet", &now).await;
-                assert_eq!(code_of(&again), (503, json!("unavailable")));
                 // Neither an app of another identity, nor the signer, nor the directory
                 // waits behind it or takes a place in the queue.
                 let foreign = from_shop(&replay, "GET", &allow_path(), Vec::new(), None).await;
@@ -787,7 +785,7 @@ async fn test_allow_and_directory_reads_go_on_while_strangers_loop() {
 /// a connection of its own. Meanwhile every further read of the executor is refused at
 /// once, and the wallet's read takes a place of its own and waits its turn; once the lock
 /// is free, the executor's read is refused, the wallet's answered, and the queue is empty.
-async fn refused_reads_hold_one_place(revoke: bool) {
+async fn refused_reads_are_bounded(revoke: bool) {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     register_executor(&replay).await;
@@ -825,25 +823,27 @@ async fn refused_reads_hold_one_place(revoke: bool) {
         .expect("the account's lock");
     let exchange = async {
         tokio::join!(
-            read_as(&replay, "executor", &now),
+            futures_util::future::join_all(
+                (0..LIST_READS_AT_ONCE).map(|_| read_as(&replay, "executor", &now))
+            ),
             async {
-                until_queued(&replay, 1).await;
+                until_queued(&replay, LIST_READS_AT_ONCE).await;
                 // Every further read of the executor is refused at once.
                 for _ in 0..12 {
                     let again = read_as(&replay, "executor", &now).await;
                     assert_eq!(code_of(&again), (503, json!("unavailable")));
                 }
-                assert_eq!(replay.db.queued_reads(&alice_id()), 1);
+                assert_eq!(replay.db.queued_reads(&alice_id()), LIST_READS_AT_ONCE);
                 read_as(&replay, "wallet", &now).await
             },
             async {
                 // The wallet's read takes a place of its own, then the lock goes.
-                until_queued(&replay, 2).await;
+                until_queued(&replay, LIST_READS_AT_ONCE + 1).await;
                 lock.rollback().await.expect("release the lock");
             }
         )
     };
-    let (first, wallet, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), exchange)
+    let (reads, wallet, ()) = tokio::time::timeout(std::time::Duration::from_secs(60), exchange)
         .await
         .expect("the reads ended");
     let refused = if revoke {
@@ -851,7 +851,9 @@ async fn refused_reads_hold_one_place(revoke: bool) {
     } else {
         "permission_missing"
     };
-    assert_eq!(code_of(&first), (403, json!(refused)));
+    for read in &reads {
+        assert_eq!(code_of(read), (403, json!(refused)));
+    }
     assert_eq!(
         wallet.status,
         200,
@@ -867,11 +869,11 @@ async fn refused_reads_hold_one_place(revoke: bool) {
 }
 
 #[tokio::test]
-async fn test_allow_a_revoked_app_holds_one_place_at_most() {
-    refused_reads_hold_one_place(true).await;
+async fn test_allow_bounds_the_reads_of_a_revoked_app() {
+    refused_reads_are_bounded(true).await;
 }
 
 #[tokio::test]
-async fn test_allow_an_app_without_lists_read_holds_one_place_at_most() {
-    refused_reads_hold_one_place(false).await;
+async fn test_allow_bounds_the_reads_of_an_app_without_lists_read() {
+    refused_reads_are_bounded(false).await;
 }

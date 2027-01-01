@@ -49,6 +49,11 @@ pub const TIMESTAMP_TOLERANCE_MS: u64 = 5 * 60 * 1000;
 /// Maximum cache age of a public identity response (Dispatch wire 7.4.15).
 pub const PUBLIC_READ_CACHE_MS: u64 = 60_000;
 
+/// How many list reads (`GET /allow`, `GET /claims` and `GET /records`) of one app a service
+/// takes at the same time; it may refuse one past them with `503 unavailable` (Dispatch wire
+/// 7.4.9).
+pub const LIST_READS_AT_ONCE: usize = 4;
+
 /// Cache-Control for a successful public identity read (Dispatch wire 7.4.15).
 pub fn public_read_cache_control() -> String {
     format!(
