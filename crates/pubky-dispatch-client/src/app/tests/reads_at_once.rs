@@ -1051,6 +1051,31 @@ async fn test_reads_at_once_list_one_by_one_after_a_slow_answer() {
     assert_eq!(s.first_held(&targets).await, 4);
 }
 
+/// A page refused beside others isn't asked for again once the call's time is spent: the next call
+/// does.
+#[tokio::test]
+async fn test_reads_at_once_leave_a_refused_page_once_the_time_is_spent() {
+    let (mut s, targets, paths) = with_collections(4).await;
+    s.w.dispatch.fail_next(Fault::Error {
+        path: paths[0].clone(),
+        code: ErrorCode::Unavailable,
+        current: json!(null),
+    });
+    let all: Vec<_> = paths.iter().map(String::as_str).collect();
+    s.arrivals.arm(&all);
+    let (clock, budget) = (Arc::clone(&s.w.clock), s.app.config.call_budget_ms);
+    s.before(3, move || {
+        clock.advance_ms(budget);
+    });
+    assert!(s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3]);
+    assert_eq!(s.first_held(&targets).await, 0);
+    s.arrivals.arm(&[]);
+    assert!(!s.app.list_collections().await.unwrap());
+    assert_eq!(s.pages_asked(&paths), [0, 1, 2, 3]);
+    assert_eq!(s.first_held(&targets).await, 4);
+}
+
 /// A call that comes while the pages are under way waits for the first of them only: the read takes
 /// that one and ends. The next read asks for the others again, still together.
 #[tokio::test]
