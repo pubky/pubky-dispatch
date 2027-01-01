@@ -1,13 +1,20 @@
-//! In-memory messages only. The host verifies the claim before committing a receipt.
+//! Messages in memory, then the public calls over a loopback relay. The host verifies the
+//! claim before committing a receipt.
+
+mod relay;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::future::ready;
 use std::sync::Arc;
+use std::time::Instant;
 
+use inbox_http::Client;
 use pubky_dispatch_core::records::{
     AppRequest, AppRequestBody, Approval, AuthRequest, ListedApp, app_record_path,
 };
+
+use relay::{Answer, Relay};
 
 use super::*;
 use crate::clock::TestClock;
@@ -258,4 +265,190 @@ async fn test_approval_cleanup_persists_progress_on_throttle() {
         .unwrap();
     assert_eq!(deleted.into_inner(), [last, inbox.channel().unwrap()]);
     assert_eq!(delete_budget(98), Duration::from_secs(39));
+}
+
+/// Long enough that only a relay that never answers reaches it.
+const WAIT: Duration = Duration::from_secs(30);
+
+fn client() -> Client {
+    // A workspace build gives this client TLS, which needs a provider even for plain HTTP.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let none = inbox_http::redirect::Policy::none();
+    Client::builder().redirect(none).build().unwrap()
+}
+
+/// Posts `claim` as the signer does.
+async fn deliver(relay: &Relay, secret: [u8; 32], claim: &[u8]) {
+    let inbox = relay.inbox(secret);
+    let sealed = inbox.seal(claim).unwrap();
+    inbox
+        .post_sealed(&client(), &sealed, 100, || WAIT)
+        .await
+        .unwrap();
+}
+
+/// Reads the delivered claim and returns its receipt.
+async fn receipt(relay: &Relay, secret: [u8; 32]) -> Receipt {
+    let read = relay.inbox(secret).read(&client(), WAIT).await;
+    read.unwrap().unwrap().receipt
+}
+
+fn refused(status: u16) -> Error {
+    Error::Server {
+        status,
+        retry_after: None,
+    }
+}
+
+#[tokio::test]
+async fn test_approval_relay_round_trip_with_restored_receipt() {
+    let (auth, identity, signed) = signed();
+    for (claim, split) in [(signed, true), (vec![7; PART - 40], false)] {
+        let relay = Relay::start();
+        deliver(&relay, auth.secret, &claim).await;
+        let mut posted = relay.paths("POST");
+        assert_eq!(posted.len() > 1, split);
+
+        let inbox = relay.inbox(auth.secret);
+        let delivery = inbox.read(&client(), WAIT).await.unwrap().unwrap();
+        assert_eq!(delivery.claim, claim);
+        if split {
+            ApprovalClaim::from_plaintext(&delivery.claim)
+                .unwrap()
+                .verify(&identity, &auth)
+                .unwrap();
+        }
+        assert_eq!(relay.kept(), posted.len());
+        let saved = serde_json::to_vec(&delivery.receipt).unwrap();
+        drop((inbox, delivery));
+
+        let mut restored: Receipt = serde_json::from_slice(&saved).unwrap();
+        let inbox = relay.inbox(auth.secret);
+        inbox.acknowledge(&client(), &mut restored).await.unwrap();
+        assert_eq!(relay.kept(), 0);
+        // The signer posts the root last. Pieces travel in parallel, in any order.
+        let mut deleted = relay.paths("DELETE");
+        assert_eq!(deleted.pop(), posted.pop());
+        posted.sort();
+        deleted.sort();
+        assert_eq!(deleted, posted);
+    }
+}
+
+#[tokio::test]
+async fn test_approval_relay_delete_of_a_missing_message_is_done() {
+    let (auth, _, claim) = signed();
+    let relay = Relay::start();
+    deliver(&relay, auth.secret, &claim).await;
+    let mut receipt = receipt(&relay, auth.secret).await;
+    let inbox = relay.inbox(auth.secret);
+
+    relay.answer(Answer::Status(404, String::new()));
+    let done = inbox.acknowledge(&client(), &mut receipt).await;
+    assert_eq!(done, Ok(()));
+    assert_eq!(relay.paths("DELETE").len(), relay.paths("POST").len());
+
+    relay.answer(Answer::Status(500, String::new()));
+    let failed = inbox.acknowledge(&client(), &mut receipt).await;
+    assert_eq!(failed, Err(refused(500)));
+}
+
+#[tokio::test]
+async fn test_approval_relay_read_pending_and_missing() {
+    let relay = Relay::start();
+    let inbox = relay.inbox([1; 32]);
+    relay.answer(Answer::Status(408, String::new()));
+    assert!(inbox.read(&client(), WAIT).await.unwrap().is_none());
+    relay.answer(Answer::Status(404, String::new()));
+    let missing = inbox.read(&client(), WAIT).await;
+    assert_eq!(missing.err(), Some(refused(404)));
+    assert_eq!(relay.paths("GET").len(), 2);
+}
+
+#[tokio::test]
+async fn test_approval_relay_redirect_is_never_followed() {
+    let secret = [2; 32];
+    let claim = vec![7; 110];
+    for status in [302, 307] {
+        // The target keeps the same message, so it would answer a followed redirect.
+        let (relay, target) = (Relay::start(), Relay::start());
+        deliver(&relay, secret, &claim).await;
+        deliver(&target, secret, &claim).await;
+        let mut receipt = receipt(&relay, secret).await;
+        let path = relay.paths("POST").remove(0);
+        assert_eq!(target.paths("POST"), [path.as_str()]);
+        relay.answer(Answer::Status(
+            status,
+            format!("location: {}{path}\r\n", target.origin),
+        ));
+
+        let inbox = relay.inbox(secret);
+        let read = inbox.read(&client(), WAIT).await;
+        assert_eq!(read.err(), Some(refused(status)));
+        let deleted = inbox.acknowledge(&client(), &mut receipt).await;
+        assert_eq!(deleted, Err(refused(status)));
+        assert!(target.paths("GET").is_empty());
+        assert!(target.paths("DELETE").is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_approval_relay_chunked_body_limit() {
+    let relay = Relay::start();
+    let inbox = relay.inbox([3; 32]);
+    let claim = vec![7; PART - 40];
+    let mut body = inbox.seal(&claim).unwrap();
+    assert_eq!(body.len(), PART);
+    relay.answer(Answer::Chunked {
+        body: body.clone(),
+        ended: true,
+    });
+    let delivery = inbox.read(&client(), WAIT).await.unwrap().unwrap();
+    assert_eq!(delivery.claim, claim);
+
+    // The read stops at the limit without waiting for the end of the body.
+    body.push(0);
+    relay.answer(Answer::Chunked { body, ended: false });
+    let read = inbox.read(&client(), WAIT).await;
+    assert_eq!(read.err(), Some(Error::Oversized { limit: PART }));
+}
+
+#[tokio::test]
+async fn test_approval_relay_throttle_backoff() {
+    let secret = [4; 32];
+    let relay = Relay::start();
+    deliver(&relay, secret, &[7; 110]).await;
+    let mut receipt = receipt(&relay, secret).await;
+    let inbox = relay.inbox(secret);
+    for (header, seconds) in [("retry-after: 7\r\n", 7), ("", 1)] {
+        relay.answer(Answer::Status(429, header.into()));
+        let backoff = Some(Duration::from_secs(seconds));
+        let read = inbox.read(&client(), WAIT).await.err().unwrap();
+        assert_eq!(read.backoff(), backoff);
+        let deleted = inbox.acknowledge(&client(), &mut receipt).await;
+        assert_eq!(deleted.unwrap_err().backoff(), backoff);
+    }
+    relay.answer(Answer::Retained);
+    inbox.acknowledge(&client(), &mut receipt).await.unwrap();
+    assert_eq!(relay.kept(), 0);
+}
+
+#[tokio::test]
+async fn test_approval_relay_silence_is_pending_at_the_deadline() {
+    let (auth, _, claim) = signed();
+    let relay = Relay::start();
+    deliver(&relay, auth.secret, &claim).await;
+    let inbox = relay.inbox(auth.secret);
+    relay.answer(Answer::Silent);
+    let wait = Duration::from_secs(1);
+    let start = Instant::now();
+    assert!(inbox.read(&client(), wait).await.unwrap().is_none());
+    assert!(start.elapsed() >= wait);
+    assert_eq!(relay.paths("GET").len(), 1);
+
+    relay.answer(Answer::Retained);
+    let delivery = inbox.read(&client(), WAIT).await.unwrap().unwrap();
+    assert_eq!(delivery.claim, claim);
+    assert!(relay.paths("DELETE").is_empty());
+    assert_eq!(relay.kept(), relay.paths("POST").len());
 }
