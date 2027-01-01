@@ -433,11 +433,14 @@ impl App {
     /// Ask for the next page of each of several collections' records at the same time, each given
     /// by its ID and the key to go on after (Dispatch wire 7.4.9). Returns the answers in the order
     /// asked, once every request has ended: the caller judges each in its turn
-    /// ([`App::next_answer_of`]), or leaves it, which takes nothing of it but its service time.
+    /// ([`App::next_answer_of`]), or leaves it, which takes nothing of it but its service time and
+    /// its head. The heads are held against the chain here, so that one that contradicts it or
+    /// another of them isn't lost with a page that is left (Dispatch wire 6.7).
     ///
     /// # Errors
     ///
-    /// The alarm of a service time that went back (Dispatch spec 10.1), which ends the others.
+    /// The alarm of a service time that went back, which ends the others, or of a head that
+    /// contradicts the chain (Dispatch spec 10.1).
     pub(super) async fn ask_pages_at_once(
         &mut self,
         collections: &[([u8; 32], Option<[u8; 32]>)],
@@ -481,6 +484,9 @@ impl App {
             .zip(answers)
             .map(|(client, answer)| PageAsked { client, answer })
             .collect();
+        for page in asked.iter().filter_map(|page| page.answer.as_ref().ok()) {
+            self.current_at(page.head, None).await?;
+        }
         self.lists_one_by_one |= took_too_long
             || asked.iter().any(|page| {
                 page.was_one_too_many()

@@ -1167,21 +1167,30 @@ async fn test_reads_at_once_list_pages_of_two_heads() {
     }
 }
 
-/// Each page asked for beside others has its head held against the app's chain: one of another
-/// chain stops the app, with nothing of it or of those after it taken.
+/// Each page asked for beside others has its head held against the app's chain before any is
+/// taken: one of another chain stops the app, also where the call's time is spent and the page
+/// would be left to the next call.
 #[tokio::test]
 async fn test_reads_at_once_listed_page_of_another_chain_stops_the_app() {
-    let (mut s, targets, paths) = with_collections(4).await;
-    let seq = s.app.cursor().seq;
-    s.w.dispatch.fail_next(Fault::Head {
-        path: paths[2].clone(),
-        at: Some(seq),
-        forked: true,
-    });
-    let all: Vec<_> = paths.iter().map(String::as_str).collect();
-    s.arrivals.arm(&all);
-    let error = s.app.list_collections().await.unwrap_err();
-    assert!(matches!(error, AppError::Alarm(_)), "{error:?}");
-    assert!(s.app.alarm().is_some());
-    assert_eq!(s.first_held(&targets).await, 2);
+    for slow in [true, false] {
+        let (mut s, targets, paths) = with_collections(4).await;
+        let seq = s.app.cursor().seq;
+        s.w.dispatch.fail_next(Fault::Head {
+            path: paths[2].clone(),
+            at: Some(seq),
+            forked: true,
+        });
+        let all: Vec<_> = paths.iter().map(String::as_str).collect();
+        s.arrivals.arm(&all);
+        if slow {
+            let (clock, budget) = (Arc::clone(&s.w.clock), s.app.config.call_budget_ms);
+            s.before(3, move || {
+                clock.advance_ms(budget);
+            });
+        }
+        let error = s.app.list_collections().await.unwrap_err();
+        assert!(matches!(error, AppError::Alarm(_)), "{slow}: {error:?}");
+        assert!(s.app.alarm().is_some(), "{slow}");
+        assert_eq!(s.first_held(&targets).await, 0, "{slow}");
+    }
 }

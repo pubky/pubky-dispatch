@@ -3192,7 +3192,7 @@ impl App {
     /// first checked against the verified chain, as every head of an own answer is (Dispatch
     /// spec 10.1): one that contradicts it is the Dispatch's rollback, raised here. A head of
     /// another generation than the one the app follows isn't compared with its chain.
-    async fn current_at(
+    pub(super) async fn current_at(
         &mut self,
         head: SignedHead,
         seq: Option<u64>,
@@ -3502,13 +3502,17 @@ impl App {
         let histories = self.protocols.history_collections();
         let is_history = |collection: &Collection| histories.contains(&collection.name);
         let mut left = left.as_slice();
-        while let Some((first, (_, after))) = left.first() {
+        while let Some((first, _)) = left.first() {
             let mut count = 1;
-            if after.is_none() && !self.lists_one_by_one {
+            if !self.lists_one_by_one {
                 let room = usize::try_from(*pages).unwrap_or(usize::MAX);
-                let alike = |next: &&(&Collection, _)| is_history(next.0) == is_history(first);
                 let group = left.iter().take(COLLECTIONS_LISTED_AT_ONCE.min(room));
-                count = group.take_while(alike).count().max(1);
+                count = group
+                    .take_while(|(next, (_, after))| {
+                        after.is_none() && is_history(next) == is_history(first)
+                    })
+                    .count()
+                    .max(1);
             }
             if count > 1 && budget.is_some_and(|budget| self.spent(budget)) {
                 count = 1;
