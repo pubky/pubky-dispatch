@@ -96,9 +96,8 @@ impl Allowed {
         }
         match self.values {
             ValueMatch::Pattern { service, scripted } => {
-                let shown = |value: &Option<String>| value.as_deref().unwrap_or(NOTHING);
-                matches(service, shown(&difference.service))
-                    && matches(scripted, shown(&difference.scripted))
+                matches(service, difference.service.as_deref().unwrap_or(NOTHING))
+                    && matches(scripted, difference.scripted.as_deref().unwrap_or(NOTHING))
             }
             ValueMatch::TimeOffset { offset_ms } => {
                 let (Some(service_ms), Some(scripted_ms)) = (
