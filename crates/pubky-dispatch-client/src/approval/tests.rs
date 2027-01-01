@@ -392,6 +392,63 @@ async fn test_approval_relay_redirect_is_never_followed() {
     }
 }
 
+/// Sends every request to `origin`, as a host that resolves the relay itself does.
+struct Resolving {
+    client: Client,
+    origin: Url,
+}
+
+impl InboxHttp for Resolving {
+    async fn request(
+        &self,
+        method: inbox_http::Method,
+        mut url: Url,
+    ) -> Result<inbox_http::RequestBuilder, Error> {
+        url.set_host(self.origin.host_str()).unwrap();
+        url.set_port(self.origin.port()).unwrap();
+        Ok(self.client.request(method, url))
+    }
+}
+
+#[tokio::test]
+async fn test_approval_relay_answer_must_come_from_the_prepared_destination() {
+    let secret = [6; 32];
+    let claim = vec![7; 110];
+    let (relay, target) = (Relay::start(), Relay::start());
+    deliver(&relay, secret, &claim).await;
+    deliver(&target, secret, &claim).await;
+    let path = relay.paths("POST").remove(0);
+    // The sign-in names another host and port than the ones that answer.
+    let inbox = Inbox::new(Url::parse("http://relay.example/inbox").unwrap(), secret).unwrap();
+    let origin = Url::parse(&relay.origin).unwrap();
+    let host = Resolving {
+        client: client(),
+        origin: origin.clone(),
+    };
+    let mut delivery = inbox.read(&host, WAIT).await.unwrap().unwrap();
+    assert_eq!(delivery.claim, claim);
+
+    // This client breaks the rule and follows redirects. The target's answer is refused.
+    let following = Resolving {
+        client: Client::new(),
+        origin,
+    };
+    relay.answer(Answer::Status(
+        307,
+        format!("location: {}{path}\r\n", target.origin),
+    ));
+    let read = inbox.read(&following, WAIT).await;
+    assert_eq!(read.err(), Some(Error::Unavailable));
+    assert_eq!(target.paths("GET"), [path.as_str()]);
+    let receipt = &mut delivery.receipt;
+    let deleted = inbox.acknowledge(&following, receipt).await;
+    assert_eq!(deleted, Err(Error::Unavailable));
+
+    relay.answer(Answer::Retained);
+    inbox.acknowledge(&host, receipt).await.unwrap();
+    assert_eq!(relay.kept(), 0);
+}
+
 #[tokio::test]
 async fn test_approval_relay_chunked_body_limit() {
     let relay = Relay::start();
