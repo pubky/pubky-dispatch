@@ -16,8 +16,8 @@ use serde_json::json;
 use super::enrollment::{enroll, status};
 use super::join::app_status;
 use super::messaging::joined;
-use super::recovery::{ended, follow_recovery, recovered};
-use super::{ORIGIN, STEP_MS};
+use super::recovery::{follow_recovery, recovered};
+use super::{ORIGIN, STEP_MS, ended_with_status as ended};
 use crate::{FlowResult, World};
 
 /// The notice a flow expects: Dispatch wire 7.6's `current`.
@@ -357,7 +357,7 @@ mod tests {
     use pubky_dispatch_client::app::{AppEvent, ProviderHealth, ProviderStatus};
     use pubky_dispatch_core::http::{ErrorCode, NoticeReason};
 
-    use super::super::recovery::{ended, shown_without_messages};
+    use super::super::{ended_with_status as ended, shown_without_messages};
     use super::ORIGIN;
     use crate::{Backend, FlowResult, World};
 

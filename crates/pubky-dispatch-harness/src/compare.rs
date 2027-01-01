@@ -241,6 +241,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
+    use crate::allowed::ValueMatch;
     use crate::trace::Line;
 
     fn line(label: &str, facts: &[(&str, &str)]) -> Line {
@@ -263,8 +264,10 @@ mod tests {
             flow: "example",
             label: "{alice} GET /v1/{alice}/apps",
             fact: "body.recovery*",
-            service: "null",
-            scripted: "*",
+            values: ValueMatch::Pattern {
+                service: "null",
+                scripted: "*",
+            },
             reason: "an example",
             reference: "nowhere",
         },
@@ -272,8 +275,10 @@ mod tests {
             flow: "other flow",
             label: "*",
             fact: "*",
-            service: "*",
-            scripted: "*",
+            values: ValueMatch::Pattern {
+                service: "*",
+                scripted: "*",
+            },
             reason: "everything, in another flow",
             reference: "nowhere",
         },

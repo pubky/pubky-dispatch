@@ -1,40 +1,19 @@
 //! Two collections under different scopes (Dispatch spec 10.3, Dispatch wire 6.2, 7.4.9, 7.5):
 //! one app writes both, and each reader gets the one its scope covers.
 
-use pubky_dispatch_client::app::{App, AppError, Collection, RecordTarget};
+use pubky_dispatch_client::app::{App, Collection, RecordTarget};
 use serde_json::{Value, json};
 
 use super::enrollment::enroll;
 use super::join::{app_status, events};
 use super::messaging::joined_as;
 use super::records::{look, shown};
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended_app};
 use crate::parties::{
     Asking, NOTES, NOTES_JOURNAL, journal_collection, notes_collection,
     notes_protocol_with_both_collections,
 };
 use crate::{FlowResult, World};
-
-/// How a call ended, for the trace: the error's kind and its code at the Dispatch, never its
-/// text.
-fn ended<T>(result: &Result<T, AppError>) -> Value {
-    match result {
-        Ok(_) => json!({ "ok": true }),
-        Err(error) => {
-            let shown = format!("{error:?}");
-            let kinds: Vec<&str> = shown
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .take(3)
-                .collect();
-            json!({
-                "ok": false,
-                "error": kinds.join(" "),
-                "code": error.code().map(|code| code.as_str().to_owned()),
-            })
-        }
-    }
-}
 
 /// What `app` holds of each collection, and what the Dispatch gives it when it asks for the
 /// record its scope covers and for the one outside it, for the trace.
@@ -62,7 +41,7 @@ async fn holdings(
         world.outcome(
             &format!("what {name} reads of {record}, {standing}"),
             &json!({
-                "ended": ended(&read),
+                "ended": ended_app(&read, 3),
                 "record": shown(read.as_ref().ok().and_then(Option::as_ref)),
                 "events": events(&app.take_events()),
             }),
