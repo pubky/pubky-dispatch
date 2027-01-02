@@ -3457,13 +3457,26 @@ mod tests {
         state.handover.handed_over_to = Some([9; 16]);
         state.revocation.tombstones.push([5; 16]);
         state.revocation.cleanup.push([6; 16]);
+        state.revocation.cleanup.push([11; 16]);
         state.revocation.grant_reminded.push([6; 16]);
         state.revocation.deletion_checks.push([7; 16]);
         state.revocation.withheld_removals.push([10; 16]);
 
         let bytes = encode(&state).unwrap();
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            raw["cleanup"],
+            serde_json::to_value([[6u8; 16], [11u8; 16]]).unwrap()
+        );
+        assert_eq!(
+            raw["grant_reminded"],
+            serde_json::to_value([[6u8; 16]]).unwrap()
+        );
         let round_trip = decode_state(&bytes, &[1; 32]).unwrap();
         assert_eq!(round_trip, state);
+        assert_eq!(round_trip.revocation.cleanup, vec![[6; 16], [11; 16]]);
+        assert_eq!(round_trip.revocation.grant_reminded, vec![[6; 16]]);
+        assert_eq!(encode(&round_trip).unwrap(), bytes);
 
         // Verify the exact 58 v1 JSON keys in wire order.
         struct KeysInOrder(Vec<String>);
