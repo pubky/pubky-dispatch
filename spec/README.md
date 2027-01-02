@@ -14,7 +14,3 @@ A protocol uses the Dispatch through its scopes, the Dispatch permissions they n
 | [`wire-format.md`](wire-format.md) | The wire format. It decides bytes: encodings, signatures, documents, envelopes, operations, the chain, the HTTP API, push, limits, and export and import, so that a second team can build a compatible Dispatch, signer or app. |
 | [`account-binding.md`](account-binding.md) | Normative account-creation request binding, authenticated discovery, enrollment intent and exact retry association. |
 | [`vectors/`](vectors/) | Test vectors for the wire format, as JSON files. Its `README.md` lists the files and how they were made. |
-
-## Shared separately
-
-The reference prototype, its results and an independent implementation aren't in this folder. They are shared separately. The documents name them but give no paths.
