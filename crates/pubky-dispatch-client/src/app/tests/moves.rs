@@ -6332,7 +6332,7 @@ async fn test_erased_account_back_drops_its_unacknowledged_account_gone() {
 }
 
 #[tokio::test]
-async fn test_revive_erased_with_listed_renewal_keeps_gone_until_adoption_succeeds() {
+async fn test_revive_erased_with_listed_renewal_keeps_gone_across_reload_after_adoption_error() {
     use pubky_dispatch_core::records::{ListedApp, RenewedCert};
 
     let w = World::new();

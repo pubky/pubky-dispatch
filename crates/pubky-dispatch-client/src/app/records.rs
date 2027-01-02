@@ -2151,9 +2151,16 @@ impl App {
         let mut tx = self.tx()?;
         let together = async {
             for copy in copies {
+                let held = self.records().held_for(&copy.key, None).await?;
                 let filed = self.filed_record(&copy.collection, &copy.key).await?;
-                writer::stage_let_copy_go(&self.record_callback_view(), copy, &filed, &mut tx)
-                    .await?;
+                writer::stage_let_copy_go(
+                    &self.record_callback_view(),
+                    copy,
+                    held,
+                    &filed,
+                    &mut tx,
+                )
+                .await?;
             }
             self.commit(tx).await
         }
@@ -2167,8 +2174,10 @@ impl App {
         self.reload_if_needed().await?;
         for copy in copies {
             let mut tx = self.tx()?;
+            let held = self.records().held_for(&copy.key, None).await?;
             let filed = self.filed_record(&copy.collection, &copy.key).await?;
-            writer::stage_let_copy_go(&self.record_callback_view(), copy, &filed, &mut tx).await?;
+            writer::stage_let_copy_go(&self.record_callback_view(), copy, held, &filed, &mut tx)
+                .await?;
             self.commit(tx).await?;
         }
         Ok(())
@@ -2672,7 +2681,7 @@ impl App {
             )
             .await?;
         }
-        if !tx.is_empty() {
+        if self.has_commit_work(&tx) {
             self.commit_with_scopes(tx).await?;
         }
         Ok(if current {
@@ -2741,7 +2750,7 @@ impl App {
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
-        if tx.has_effects() {
+        if self.has_commit_work(&tx) {
             self.commit_with_scopes(tx).await?;
         }
         Ok(())
@@ -2981,7 +2990,7 @@ impl App {
                 .unconfirmed_page_reader(Some(page.head), progress, None)
                 .await?
             {
-                if tx.has_effects() {
+                if self.has_commit_work(&tx) {
                     self.commit_with_scopes(tx).await?;
                 }
                 let record_unread = Box::pin(self.follow_page_reader(directory, budget)).await?;
@@ -3026,7 +3035,7 @@ impl App {
             progress.reached(&scope, next.as_ref(), read_at);
             checkpoint.put(progress_key, progress)?;
             self.append_listing_writes(&mut tx, checkpoint).await?;
-            if tx.has_effects() {
+            if self.has_commit_work(&tx) {
                 self.commit_with_scopes(tx).await?;
             }
             let state = &self.state;
@@ -3543,7 +3552,7 @@ impl App {
         if !left && self.reader().exists(REOPEN_DUE).await? {
             tx.delete(REOPEN_DUE)?;
         }
-        if tx.has_effects() {
+        if self.has_commit_work(&tx) {
             self.commit_with_scopes(tx).await?;
         }
         Ok(())
@@ -4786,7 +4795,7 @@ impl App {
         &mut self,
         budget: Option<&super::CallBudget>,
     ) -> Result<bool, AppError> {
-        let (due, mut left) = {
+        let (due, left) = {
             let records = self.records();
             super::uploaded::due_rereads(&records, |protocol| self.may_tell_of(protocol)).await?
         };
@@ -4795,17 +4804,19 @@ impl App {
                 && index > 0
                 && self.spent(budget)
             {
-                left = true;
-                break;
+                return Ok(true);
             }
             let answer = Box::pin(self.record_answer(&key, [Some(upload), None])).await;
             match super::uploaded::classify_reread_answer(&key, answer)? {
                 super::uploaded::RereadOutcome::View(record) => {
+                    // A held record supplies its registered collection. For a new key the
+                    // signed collection and policy must match a registered member (Dispatch wire 6.2).
+                    let collection = self.records().held_collection(&key).await?;
                     let mut tx = self.tx()?;
                     let read = Box::pin(self.take_view(
                         &record.view,
                         record.at,
-                        None,
+                        collection.as_ref().map(|c| ExpectedRecord::at(&key, c)),
                         record.covers_uploads,
                         &mut tx,
                     ))
@@ -4821,11 +4832,11 @@ impl App {
                     if !waits {
                         tx.delete(&super::uploaded::record_reread_key(&key))?;
                     }
-                    if tx.has_effects() {
+                    if self.has_commit_work(&tx) {
                         self.commit_with_scopes(tx).await?;
                     }
                     if waits {
-                        left = true;
+                        return Ok(false);
                     }
                 }
                 super::uploaded::RereadOutcome::Clear => {
@@ -4834,8 +4845,7 @@ impl App {
                     self.commit(tx).await?;
                 }
                 super::uploaded::RereadOutcome::Stop => {
-                    left = true;
-                    break;
+                    return Ok(false);
                 }
             }
         }
@@ -4914,36 +4924,52 @@ impl App {
                 break;
             }
             self.check_deletion_grants(id..=id).await?;
-            let candidate = {
-                let hold = self
-                    .state
-                    .holds
-                    .put_back(&id)
-                    .filter(|h| h.observing)
-                    .cloned();
-                let observed = hold
-                    .as_ref()
-                    .map(|h| h.observation.clone())
-                    .or_else(|| self.state.holds.deletion_map().get(&id).cloned());
-                observed.map(|obs| (hold, obs))
-            };
-            let Some((hold, observed)) = candidate else {
+            let Some(owner) = self
+                .state
+                .holds
+                .put_back(&id)
+                .filter(|h| h.observing)
+                .map(|h| h.observation.owner.as_str())
+                .or_else(|| {
+                    self.state
+                        .holds
+                        .deletion_map()
+                        .get(&id)
+                        .map(|obs| obs.owner.as_str())
+                })
+            else {
                 continue;
             };
             if self.order.ready_at(
                 self.state.feed_epoch(),
                 self.state.cursor,
                 &self.state.holds,
-                &observed.owner,
+                owner,
                 order,
                 Handover::Call,
             ) {
-                let hold = hold.unwrap_or_else(|| {
-                    super::put_back::RecordHold::from_observation(
-                        observed,
-                        self.state.cursor.at_service,
-                    )
-                });
+                let hold = self
+                    .state
+                    .holds
+                    .put_back(&id)
+                    .filter(|h| h.observing)
+                    .cloned()
+                    .or_else(|| {
+                        self.state
+                            .holds
+                            .deletion_map()
+                            .get(&id)
+                            .cloned()
+                            .map(|obs| {
+                                super::put_back::RecordHold::from_observation(
+                                    obs,
+                                    self.state.cursor.at_service,
+                                )
+                            })
+                    });
+                let Some(hold) = hold else {
+                    continue;
+                };
                 let mut tx = self.tx()?;
                 let duty = self.duty_cursor();
                 let (view, holds) = self.record_callback_and_holds();
@@ -4951,7 +4977,7 @@ impl App {
                 if holds.receipt_map().contains_key(&id) {
                     writer::retire_completed_deletion(&view.records, holds, id.0, &mut tx).await?;
                 }
-                if !tx.is_empty() {
+                if self.has_commit_work(&tx) {
                     self.commit(tx).await?;
                 }
             }

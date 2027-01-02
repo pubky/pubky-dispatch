@@ -170,9 +170,9 @@ impl PeerAnswer {
     /// # Errors
     ///
     /// [`Refusal::Usage`] for the answer to another ask.
-    pub(super) fn directory(&self) -> Result<&AskedDirectory, AppError> {
-        match &self.read {
-            PeerRead::Directory(asked) => Ok(asked),
+    pub(super) fn into_directory(self) -> Result<AskedDirectory, AppError> {
+        match self.read {
+            PeerRead::Directory(asked) => Ok(*asked),
             _ => Err(another_ask()),
         }
     }

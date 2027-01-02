@@ -257,20 +257,15 @@ fn judge_held_cursor(
     }
 }
 
-fn finish_held_cursor_evaluation(
-    preliminary: PreliminaryComparison,
+fn record_held_ahead_notice(
+    preliminary: &PreliminaryComparison,
     sequence: u64,
-    last_gap_handed: Option<(u64, u64)>,
     feed: &mut FeedRuntime,
     events: &mut EventDelivery,
-) -> Compared {
+) -> Option<(u64, u64)> {
     let HeldCursor::Ahead { held, position } = preliminary.verdict else {
         feed.clear_held_ahead_told();
-        return Compared {
-            verdict: preliminary.verdict,
-            gap: None,
-            restore: preliminary.restore,
-        };
+        return None;
     };
     let told = feed.held_ahead_already_told(sequence, held);
     if !told {
@@ -281,9 +276,24 @@ fn finish_held_cursor_evaluation(
             events.push(AppEvent::HeldCursorAhead { held, position });
         }
     }
-    let gap = last_gap_handed
-        .is_none_or(|(s, last)| s != sequence || held > last)
-        .then_some((held, position));
+    Some((held, position))
+}
+
+#[cfg(test)]
+fn finish_held_cursor_evaluation(
+    preliminary: PreliminaryComparison,
+    sequence: u64,
+    last_gap_handed: Option<(u64, u64)>,
+    feed: &mut FeedRuntime,
+    events: &mut EventDelivery,
+) -> Compared {
+    let gap = record_held_ahead_notice(&preliminary, sequence, feed, events).and_then(
+        |(held, position)| {
+            last_gap_handed
+                .is_none_or(|(s, last)| s != sequence || held > last)
+                .then_some((held, position))
+        },
+    );
     Compared {
         verdict: preliminary.verdict,
         gap,
@@ -312,7 +322,8 @@ pub(crate) fn evaluate_held_cursor(
 }
 
 /// Compare a page's reported `cursor` against durable state using only narrow borrows
-/// (`Reader`, `FeedRuntime`, `EventDelivery`), reading `GAP_HANDED` lazily only when ahead.
+/// (`Reader`, `FeedRuntime`, `EventDelivery`), recording any `HeldCursorAhead` alert before
+/// reading `GAP_HANDED` so a failed gap read preserves the alert without duplicating on retry.
 pub(crate) async fn compare_held_cursor_in(
     input: CompareHeldCursorInput<'_>,
     put_back_holds: impl IntoIterator<Item = (Option<u64>, u64)>,
@@ -323,18 +334,21 @@ pub(crate) async fn compare_held_cursor_in(
     let furthest_sent =
         furthest_sent_in(input.cursor, input.own_doc, put_back_holds, reader).await?;
     let preliminary = judge_held_cursor(&input, furthest_sent);
-    let handed = if matches!(preliminary.verdict, HeldCursor::Ahead { .. }) {
-        reader.get::<(u64, u64)>(GAP_HANDED).await?
-    } else {
-        None
+    let sequence = sequence_of(input.own_doc);
+    let gap = match record_held_ahead_notice(&preliminary, sequence, feed, events) {
+        Some((held, position)) => {
+            let handed = reader.get::<(u64, u64)>(GAP_HANDED).await?;
+            handed
+                .is_none_or(|(s, last)| s != sequence || held > last)
+                .then_some((held, position))
+        }
+        None => None,
     };
-    Ok(finish_held_cursor_evaluation(
-        preliminary,
-        sequence_of(input.own_doc),
-        handed,
-        feed,
-        events,
-    ))
+    Ok(Compared {
+        verdict: preliminary.verdict,
+        gap,
+        restore: preliminary.restore,
+    })
 }
 
 /// Stage recording that a held-cursor gap at `held` in `own_doc`'s current sequence was handed.
@@ -684,7 +698,48 @@ mod tests {
         let mut feed = FeedRuntime::default();
         let mut events = EventDelivery::default();
 
-        // A current-sequence put-back hold at seq 11 raises furthest_sent to 11 (clamped at seq+1).
+        // A failed GAP_HANDED lookup still queues HeldCursorAhead once before propagating
+        // the store error; retrying after recovery emits no duplicate and still reports the gap.
+        let fault = Arc::new(crate::store::FaultStore::new(
+            Arc::clone(&memory) as Arc<dyn StateStore>,
+            crate::store::Fault::None,
+        ));
+        fault.fail_get(GAP_HANDED.as_bytes(), 0);
+        let failing_reader = Reader::new(
+            ns,
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+        );
+        let err = compare_held_cursor_in(
+            CompareHeldCursorInput {
+                reported: 12,
+                cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: None,
+                identity_confirmed_at: None,
+                restore_key_current: false,
+            },
+            [(Some(4), 15)],
+            &failing_reader,
+            &mut feed,
+            &mut events,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            AppError::Store(crate::error::StoreError::Unavailable)
+        ));
+        assert_eq!(
+            events.take_report(),
+            vec![AppEvent::HeldCursorAhead {
+                held: 12,
+                position: 11,
+            }]
+        );
+
+        // Retrying at the same position once GAP_HANDED is readable succeeds with the gap
+        // handoff and does not emit a duplicate HeldCursorAhead alert.
         let compared = compare_held_cursor_in(
             CompareHeldCursorInput {
                 reported: 12,
@@ -710,6 +765,7 @@ mod tests {
             }
         );
         assert_eq!(compared.gap, Some((12, 11)));
+        assert!(events.take_report().is_empty());
 
         // Staging GAP_HANDED suppresses subsequent gap reports at or below 12 in sequence 2.
         let mut tx = Tx::new(ns);

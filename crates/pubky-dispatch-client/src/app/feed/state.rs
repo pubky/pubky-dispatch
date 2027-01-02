@@ -2741,8 +2741,11 @@ mod tests {
         rt.note_reopen_failure();
         assert!(!rt.reopen_exhausted());
 
-        // A provider retry pass resets read_short and bumps reads_begun, keeping reopen_failures.
+        // A provider retry pass resets read_short and next_wait, bumps reads_begun, and keeps
+        // reopen_failures.
+        rt.set_next_wait(NextWait::Later);
         rt.begin_pass();
+        assert_eq!(rt.next_wait(), NextWait::Cursor);
         assert_eq!(rt.reads_begun(), 2);
         assert!(!rt.is_read_short());
         assert!(!rt.reopen_exhausted());

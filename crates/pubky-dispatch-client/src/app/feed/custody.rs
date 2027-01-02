@@ -61,10 +61,7 @@ impl<'a> DutyTarget<'a> {
     /// Resolve recipient protocols for a message kind: the kind's registered owner, or every
     /// registered protocol when no protocol owns the kind.
     pub(crate) fn owners_of_kind(&self, kind: &str) -> Vec<String> {
-        match self.protocols.of_kind(kind) {
-            Some(owner) => vec![owner.name.clone()],
-            None => self.protocols.names(),
-        }
+        self.protocols.owners_of_kind(kind)
     }
 
     /// Resolve recipient protocols for a duty naming `stored_id` in `feed.parked()`.
@@ -136,11 +133,11 @@ impl<'a> DutyTarget<'a> {
         &self,
         owner: String,
         writes: Vec<LocalWrite>,
-        call: KeptRefusal,
+        call: impl FnOnce() -> KeptRefusal,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         if local_writes_bytes(&writes) > MAX_STEP_LOCAL_BYTES {
-            self.stage(tx, vec![owner], Duty::LocalWritesRefused { call })
+            self.stage(tx, vec![owner], Duty::LocalWritesRefused { call: call() })
         } else {
             tx.local(&super::super::protocols::qualify(&owner, writes))
         }

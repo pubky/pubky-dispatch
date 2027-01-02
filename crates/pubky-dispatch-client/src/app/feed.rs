@@ -1178,7 +1178,7 @@ impl App {
             let cutoff = self.now().saturating_sub(PROCESSED_RETENTION_MS);
             let mut tx = self.tx()?;
             custody::stage_prune_processed(&self.reader(), cutoff, &mut tx).await?;
-            if !tx.is_empty() {
+            if self.has_commit_work(&tx) {
                 self.commit(tx).await?;
             }
         }
@@ -1532,7 +1532,7 @@ impl App {
                                 Err(error) => return Err(error),
                             }
                         }
-                        if !tx.is_empty() {
+                        if self.has_commit_work(&tx) {
                             self.commit(tx).await?;
                         }
                     }
@@ -1785,7 +1785,7 @@ impl App {
             let compared = self.compare_page_held_cursor(page.cursor).await?;
             attempt.note_cursor(compared.verdict);
             read.held_cursor = Some(page.cursor);
-            self.stage_passed_put_backs(page.cursor, &mut read).await?;
+            self.commit_passed_put_backs(page.cursor).await?;
             let mut initial_end = PageEnd::Read { more: page.more };
             if let Some(check) = compared.restore {
                 self.settle_restore_cursor(check, &mut read).await?;
@@ -1855,13 +1855,9 @@ impl App {
         })
     }
 
-    /// Stage clearing put-back holds whose cursor wait or protection the service's reported
-    /// cursor has passed (Dispatch spec 8.2, 12.4).
-    async fn stage_passed_put_backs(
-        &mut self,
-        reported_cursor: u64,
-        read: &mut Read,
-    ) -> Result<(), AppError> {
+    /// Commit clearing put-back holds whose cursor wait or protection the service's reported
+    /// cursor has passed before processing page items (Dispatch spec 8.2, 12.4).
+    async fn commit_passed_put_backs(&mut self, reported_cursor: u64) -> Result<(), AppError> {
         if self.state.restore_cursor.is_none() && !self.state.device.multi_device {
             return Ok(());
         }
@@ -1871,7 +1867,6 @@ impl App {
             reported_cursor,
         ) {
             let Some(prepared) = super::put_back::prepare_passed_hold(
-                self.session.ns(),
                 &self.records(),
                 &self.state.holds,
                 &key,
@@ -1880,10 +1875,9 @@ impl App {
             else {
                 continue;
             };
-            if !self.make_room(read, prepared.size()).await? && !read.tx.is_empty() {
-                self.commit_read(read).await?;
-            }
-            prepared.stage(&mut self.state.holds, &mut read.tx)?;
+            let mut tx = self.tx()?;
+            prepared.stage(&mut self.state.holds, &mut tx)?;
+            self.commit(tx).await?;
         }
         Ok(())
     }
@@ -3170,14 +3164,15 @@ impl App {
 
     /// Commit the read's completed work before starting a separately retained notice.
     async fn commit_read(&mut self, read: &mut Read) -> Result<(), AppError> {
-        let Some(tx) = read.checkpoint(
+        let tx = match read.checkpoint(
             self.session.ns(),
             self.session.step_reload_flag(),
             &self.state.cursor,
             &mut self.order,
-        )?
-        else {
-            return Ok(());
+        )? {
+            Some(tx) => tx,
+            None if self.session.has_dirty_observations() => self.tx()?,
+            None => return Ok(()),
         };
         self.commit_with_scopes(tx).await
     }
@@ -3563,8 +3558,9 @@ impl App {
         let mut failed_any = false;
         for name in owed.to.iter().cloned() {
             // The original gap stays owed to all until a complete pass takes one answer.
-            // Commit the preceding callback before adding another valid response.
-            if !tx.is_empty() {
+            // Commit the preceding callback (or pending dirty service-time observation) before
+            // invoking another protocol callback.
+            if self.has_commit_work(&tx) {
                 self.commit(tx).await?;
                 tx = self.tx()?;
             }
@@ -3578,7 +3574,7 @@ impl App {
             self.duty_target().stage_protocol_writes_or_refuse(
                 name,
                 writes,
-                KeptRefusal::DenyGap { generation, seq },
+                || KeptRefusal::DenyGap { generation, seq },
                 &mut tx,
             )?;
         }

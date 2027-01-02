@@ -2347,7 +2347,7 @@ pub(super) async fn commit_prepare_resend(
             WontDeliver::GivenUp,
         )));
     }
-    if !tx.is_empty() {
+    if writer.has_commit_work(&tx) {
         writer.commit(tx).await?;
     }
     Ok(())
@@ -3647,7 +3647,7 @@ impl App {
         for msg_id in &again {
             let mut tx = self.tx()?;
             if stage_prepare_resend(&reader, msg_id, self.env.clock.as_ref(), &mut tx).await? {
-                if !tx.is_empty() {
+                if self.has_commit_work(&tx) {
                     self.commit(tx).await?;
                 }
                 queued = queued.saturating_add(1);
@@ -3882,12 +3882,12 @@ impl App {
         self.lanes.end_waits(now);
         let mut tx = self.tx()?;
         stage_prune_sent(&reader, self.env.clock.as_ref(), &mut tx).await?;
-        if !tx.is_empty() {
+        if self.has_commit_work(&tx) {
             self.commit(tx).await?;
         }
         let mut tx = self.tx()?;
         super::kept::stage_prune_kept_ends(&reader, self.now(), &mut tx).await?;
-        if !tx.is_empty() {
+        if self.has_commit_work(&tx) {
             self.commit(tx).await?;
         }
         Ok(msg_ids)
@@ -4174,8 +4174,11 @@ impl App {
         // Boxed where it is made, as `App::try_item` says.
         Box::pin(async move {
             let mut tx = self.tx()?;
-            tx.put(&out_key(&item.msg_id), item)?;
-            match self.commit(tx).await {
+            let saved = match tx.put(&out_key(&item.msg_id), item) {
+                Ok(()) => self.commit(tx).await,
+                Err(error) => Err(error),
+            };
+            match saved {
                 Err(AppError::Store(StoreError::TooLarge { .. })) if item.last_error.is_some() => {
                     // The refused commit may have left memory ahead of the store.
                     self.reload_now().await?;

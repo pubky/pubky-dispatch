@@ -3666,7 +3666,14 @@ async fn test_take_own_copy_mid_page_defers_renewal_and_epoch_without_writing_cu
     assert!(matches!(app.enter_page(), Err(AppError::InvalidData(_))));
     assert!(app.session.page_open());
     assert_eq!(app.feed.take_page_follow_up(), (true, true));
+    // Dropping an aborted page with both follow-up flags still pending must clear both when a
+    // fresh page is entered through `App::enter_page()`.
+    app.feed.note_page_epoch_rose();
+    app.feed.note_page_renewal_due();
     drop(page_tx);
+    drop(_page_open);
+    let _fresh = app.enter_page().unwrap();
+    assert_eq!(app.feed.take_page_follow_up(), (false, false));
 }
 
 #[tokio::test]

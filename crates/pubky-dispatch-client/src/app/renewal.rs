@@ -957,9 +957,11 @@ impl App {
         let Ok(record) = AppRecord::verify(later, &identity) else {
             return Ok(false);
         };
+        if self.state.pending_record.is_some() {
+            return Ok(false);
+        }
         let edits = read_record_members(&self.reader(), &self.protocols).await?;
-        if self.state.pending_record.is_some()
-            || !edits.is_empty()
+        if !edits.is_empty()
             || record.cert().hash() != self.state.cert.hash()
             || record.is_ahead(self.now())
             || record.updated_at() <= held.updated_at()

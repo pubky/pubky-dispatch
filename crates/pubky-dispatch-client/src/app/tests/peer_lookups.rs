@@ -1013,3 +1013,133 @@ async fn test_take_dispatch_answer_commits_unavailable_before_ident_doc_cancel()
         MayAct::No
     );
 }
+
+#[tokio::test]
+async fn test_take_directory_read_commits_receive_key_floor_before_cache_read_failure() {
+    use crate::error::StoreError;
+    use crate::store::{Fault as StoreFault, FaultStore, StoreHandle};
+    use pubky_dispatch_core::enc::pubky_id;
+    use pubky_dispatch_core::keys::ReceiveKey;
+    use pubky_dispatch_core::records::{ReceiveKeyBody, ReceiveKeyRecord};
+
+    // Start a peer directory ask, then supersede its mark with another cached directory
+    // holding receive key n = 1. Rotate Bob's receive key to n = 2 before completing the
+    // superseded ask, and fail only the subsequent `dir/<bob>` cache lookup.
+    // The higher floor n = 2 must still be durable across reload and reject the cached key 1.
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let initial = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.take_peer_directory(initial).await.unwrap();
+    let bob_certs = app.peer_certificates(&l.bob).await.unwrap();
+    assert_eq!(bob_certs.len(), 1);
+    let shop_cert = bob_certs[0].clone();
+    let shop_keys = l.pair().bob.identity().app_keys("shop");
+
+    // Rotate Bob's shop receive key from initial 0 to n = 1, start an ask, then supersede it
+    // with another cached directory holding receive key n = 1 (floor = 1).
+    let key_1 = ReceiveKeyRecord::sign(
+        &shop_keys,
+        &shop_cert,
+        ReceiveKeyBody::new(&shop_cert, &ReceiveKey::from_secret(1, [76; 32])),
+    )
+    .unwrap();
+    l.pair()
+        .bob
+        .dispatch()
+        .app_op(
+            &shop_keys,
+            OpKind::ReceiveKeyPut {
+                record: key_1.signed().clone(),
+            },
+        )
+        .unwrap();
+    let earlier = app.ask_peer_directory(&l.bob).await.unwrap();
+
+    // Supersede `earlier` and cache Bob's directory with receive key n = 1.
+    app.forget_directory(&l.bob).await.unwrap();
+    let current = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.take_peer_directory(current).await.unwrap();
+    assert_eq!(
+        app.reader()
+            .scan::<u64>("rkn/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect::<Vec<_>>(),
+        vec![1]
+    );
+
+    // Rotate Bob's shop receive key to n = 2 before polling `earlier`, so the superseded
+    // answer brings a valid higher key number n = 2.
+    let next_key = ReceiveKey::from_secret(2, [77; 32]);
+    let key_record = ReceiveKeyRecord::sign(
+        &shop_keys,
+        &shop_cert,
+        ReceiveKeyBody::new(&shop_cert, &next_key),
+    )
+    .unwrap();
+    l.pair()
+        .bob
+        .dispatch()
+        .app_op(
+            &shop_keys,
+            OpKind::ReceiveKeyPut {
+                record: key_record.signed().clone(),
+            },
+        )
+        .unwrap();
+    let superseded = earlier.ask().await;
+
+    // Fail the `dir/<bob>` cache read in `see_directory_version` after `stage_receive_keys`.
+    let dir_key = format!("dir/{}", pubky_id(&l.bob));
+    let fault = Arc::new(FaultStore::new(
+        Arc::clone(&l.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    fault.fail_get(dir_key.as_bytes(), 0);
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+
+    let err = app.take_peer_directory(superseded).await.unwrap_err();
+    assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+    drop(app);
+
+    // After reload on the clean store, the durable floor is 2 while the cached directory
+    // still holds key 1 (stale was not written due to the failed cache read). Sending while
+    // Bob's `/directory` is unreachable forces evaluation of the cached directory, which must
+    // reject key 1 rather than encrypting to it.
+    let mut reloaded = l.load().await;
+    assert_eq!(
+        reloaded
+            .reader()
+            .scan::<u64>("rkn/")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(_, n)| n)
+            .collect::<Vec<_>>(),
+        vec![2]
+    );
+    l.pair().bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/directory".into(),
+        after: 0,
+    });
+    let (_, delivery) = reloaded
+        .send(Pair::note(&l.pair().bob, "must-not-use-key-1"))
+        .await
+        .unwrap();
+    assert!(
+        !matches!(delivery, crate::app::Delivery::Accepted { .. }),
+        "cached receive key 1 must be rejected once floor 2 is durable: {delivery:?}"
+    );
+    assert!(
+        reloaded.take_events().iter().any(|e| matches!(
+            e,
+            crate::app::AppEvent::UnreachableApp { identity, app_id }
+                if *identity == l.bob && *app_id == shop_keys.app_id_bytes()
+        )),
+        "expected UnreachableApp for receive key below durable floor"
+    );
+}

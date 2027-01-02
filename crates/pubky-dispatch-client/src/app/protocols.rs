@@ -208,6 +208,15 @@ impl ProtocolSet {
         self.protocols.iter().find(|r| owns_root(&r.name, root))
     }
 
+    /// The protocols a duty event about an item of `kind` is for: the kind's owner, or
+    /// every registered protocol when none owns it.
+    pub(crate) fn owners_of_kind(&self, kind: &str) -> Vec<String> {
+        match self.of_kind(kind) {
+            Some(owner) => vec![owner.name.clone()],
+            None => self.names(),
+        }
+    }
+
     /// The protocol owning `scope`'s root.
     pub(crate) fn of_scope(&self, scope: &str) -> Option<&Registered> {
         let root = scope_root(scope);

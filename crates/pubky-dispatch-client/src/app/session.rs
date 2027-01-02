@@ -327,6 +327,12 @@ impl StoreSession {
         self.service_time_dirty || self.alarm_dirty
     }
 
+    /// Whether committing `tx` has durable writes, staged reports, or pending dirty
+    /// observations (`SERVICE_TIME` / `ALARM`) to persist.
+    pub(super) fn has_commit_work(&self, tx: &Tx) -> bool {
+        tx.has_effects() || self.has_dirty_observations()
+    }
+
     /// Replace the backing store handle in tests that inject mid-run store faults.
     #[cfg(test)]
     pub(super) fn set_store(&mut self, store: StoreHandle) {
@@ -396,6 +402,12 @@ impl CommitWriter<'_> {
         Tx::new_with_reload(self.ns(), Arc::clone(&self.session.step_needs_reload))
     }
 
+    /// Whether committing `tx` has durable writes, staged reports, or pending dirty
+    /// observations (`SERVICE_TIME` / `ALARM`) to persist.
+    pub(super) fn has_commit_work(&self, tx: &Tx) -> bool {
+        self.session.has_commit_work(tx)
+    }
+
     /// Current durable duty counter for staging duties inside a transaction.
     pub(super) fn next_duty(&self) -> u64 {
         *self.meta.next_duty
@@ -429,6 +441,12 @@ impl CommitWriter<'_> {
             return Err(AppError::Store(StoreError::Unavailable));
         }
         let sub_scopes = std::mem::take(&mut tx.sub_scopes);
+        // Note staged history sub-scopes before awaiting the store commit so an uncertain
+        // outcome (`StoreError::Unknown` or cancellation after apply) cannot leave the
+        // cached scope set stale across reload.
+        if let Some(history_index) = &mut self.sub_scopes {
+            history_index.note_scopes(sub_scopes);
+        }
         // Box the list checks and store write so a nested receive step can save on a small stack.
         let result = Box::pin(async {
             if !(tx.is_empty()
@@ -478,9 +496,6 @@ impl CommitWriter<'_> {
                 self.session.save_needs_reload = save_needs_reload;
                 self.session.service_time_dirty = false;
                 self.session.alarm_dirty = false;
-                if let Some(history_index) = &mut self.sub_scopes {
-                    history_index.note_scopes(sub_scopes);
-                }
                 duties.apply(self.meta.next_duty, self.meta.duty_epoch, self.events);
                 Ok(())
             }
@@ -908,7 +923,8 @@ mod tests {
             None
         );
 
-        // Failing commit through a scoped writer does NOT mutate `HistoryIndex` before commit.
+        // Failing/uncertain commit through a scoped writer conservatively records staged
+        // `tx.sub_scopes` before the commit await so reload cannot leave cached scopes stale.
         let mut history_index = HistoryIndex::default();
         history_index.seed_scanned_collection_for_test("sample");
         let mut tx_fail = session.tx();
@@ -932,9 +948,9 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
-        assert!(!history_index.has_sub_scope_for_test("sample", "sample/child"));
+        assert!(history_index.has_sub_scope_for_test("sample", "sample/child"));
 
-        // Retry succeeds and forwards `tx.sub_scopes` into `HistoryIndex` post-commit.
+        // Retry succeeds and leaves `HistoryIndex` recording the scope cleanly.
         session.clear_reloaded();
         let mut tx2 = session.tx();
         tx2.put("custom/record", &2u64).unwrap();
@@ -1636,5 +1652,71 @@ mod tests {
             session.reader_ref().get_raw(b"k").await.unwrap(),
             Some(b"from-2".to_vec())
         );
+    }
+
+    #[tokio::test]
+    async fn test_commit_notes_sub_scopes_before_uncertain_failure_and_tracks_dirty_time() {
+        use crate::app::events::EPOCH_LEN;
+
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::None,
+        ));
+        fault.apply_put_once_as_unknown(b"rec/");
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            NS.to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [7; EPOCH_LEN],
+        };
+        let mut history = HistoryIndex::default();
+        history.seed_scanned_collection_for_test("sample.items");
+
+        let mut tx = session.tx();
+        tx.put_raw("rec/k", b"v".to_vec()).unwrap();
+        tx.sub_scopes
+            .push(("sample.items".into(), "sample-a/sub".into()));
+        let err = session
+            .writer(
+                CommitMeta {
+                    epoch: epoch(),
+                    service_time: None,
+                    alarm: None,
+                    next_duty: &mut next_duty,
+                    duty_epoch,
+                },
+                &mut events,
+                Some(&mut history),
+            )
+            .commit(tx)
+            .await
+            .unwrap_err();
+        assert_eq!(err, AppError::Store(StoreError::Unknown));
+        assert!(
+            history.has_sub_scope_for_test("sample.items", "sample-a/sub"),
+            "uncertain commit must not leave cached history sub-scopes stale"
+        );
+
+        // Dirty verified service time marks even an empty transaction as having commit work.
+        session.clear_reloaded();
+        let empty = session.tx();
+        assert!(!session.has_dirty_observations());
+        session.mark_service_time_dirty();
+        let writer = session.writer(
+            CommitMeta {
+                epoch: epoch(),
+                service_time: None,
+                alarm: None,
+                next_duty: &mut next_duty,
+                duty_epoch,
+            },
+            &mut events,
+            None,
+        );
+        assert!(writer.has_commit_work(&empty));
     }
 }

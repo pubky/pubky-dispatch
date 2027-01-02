@@ -293,10 +293,12 @@ pub(crate) async fn commit_take_lists(
     writer: &mut CommitWriter<'_>,
 ) -> Result<(), AppError> {
     let reader = writer.reader();
-    let owed_denies = super::recovery::lists::read_owed_contributed_denies(&reader).await?;
-    let mut tx = writer.tx();
     let replaced = async {
-        stage_replace_lists(list, app_id, &owed_denies, &mut tx)?;
+        let mut tx = writer.tx();
+        stage_lists(list, app_id, &mut tx)?;
+        tx.delete_prefix(super::recovery::lists::HELD)?;
+        let owed_denies = super::recovery::lists::read_owed_contributed_denies(&reader).await?;
+        stage_preserved_owed_denies(list, &owed_denies, &mut tx)?;
         super::recovery::lists::list_read_after_upload(&reader, &mut tx).await?;
         writer.commit(tx).await
     }
@@ -847,16 +849,13 @@ async fn lists_refresh_owed(
     Ok(true)
 }
 
-/// Stage replacing the local list copy from `observed` while preserving any contributed deny
-/// entries still owed to a provider-loss list upload (Dispatch spec 12.6 step 2).
-fn stage_replace_lists(
+/// Stage preserving contributed deny entries still owed to a provider-loss list upload
+/// alongside the replaced list copy (Dispatch spec 12.6 step 2).
+fn stage_preserved_owed_denies(
     observed: &ObservedAllowList,
-    me: [u8; 16],
     owed_denies: &BTreeSet<[u8; 32]>,
     tx: &mut Tx,
 ) -> Result<(), AppError> {
-    stage_lists(observed, me, tx)?;
-    tx.delete_prefix(super::recovery::lists::HELD)?;
     let read: BTreeSet<_> = observed.list.deny.iter().collect();
     for pubky in owed_denies {
         if !read.contains(pubky) {
@@ -1192,7 +1191,10 @@ mod tests {
         };
         let mut tx = Tx::new("client/adm2");
         let owed = BTreeSet::from([observed_peer, owed_only]);
-        stage_replace_lists(&observed, [9; 16], &owed, &mut tx).unwrap();
+        stage_lists(&observed, [9; 16], &mut tx).unwrap();
+        tx.delete_prefix(super::super::recovery::lists::HELD)
+            .unwrap();
+        stage_preserved_owed_denies(&observed, &owed, &mut tx).unwrap();
         tx.commit(&store).await.unwrap();
 
         assert!(reader.exists(&deny_key(&observed_peer)).await.unwrap());
@@ -1574,5 +1576,77 @@ mod tests {
             })
         );
         assert!(!session.reader().exists(LISTS_AT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_commit_take_lists_catches_too_large_before_owed_denies_read() {
+        use std::sync::Arc;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::DutyEpoch;
+        use crate::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+        use pubky_dispatch_core::ops::Position;
+
+        // If staging `list` exceeds batch size limits, `commit_take_lists` must catch
+        // `TooLarge` inside the fallback and record `LISTS_TOO_LARGE` without first failing
+        // on the owed-denies lookup (`loss`).
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::None,
+        ));
+        fault.fail_get(super::super::recovery::keys::LOSS.as_bytes(), 0);
+        let ns = format!("client/{}", "a".repeat(65_536));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns,
+        );
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [13; crate::app::events::EPOCH_LEN],
+        };
+        let mut events = EventDelivery::default();
+        // 600 entries under a 64 KiB namespace exceed MAX_BATCH_BYTES inside `stage_lists`.
+        let deny: Vec<[u8; 32]> = (0..600u32)
+            .map(|i| {
+                let mut k = [0u8; 32];
+                k[..4].copy_from_slice(&i.to_le_bytes());
+                k
+            })
+            .collect();
+        let observed = ObservedAllowList {
+            list: AllowList {
+                peers: Vec::new(),
+                deny,
+                flagged: Vec::new(),
+                invite_codes: Vec::new(),
+            },
+            position: Some(Position {
+                generation: 2,
+                seq: 10,
+            }),
+            at_ms: 9_000,
+        };
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_take_lists([9; 16], &observed, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(
+            matches!(err, AppError::Store(StoreError::TooLarge { .. })),
+            "expected TooLarge from stage_lists before owed-denies lookup, got {err:?}"
+        );
+        assert_eq!(
+            session.reader().get::<u64>(LISTS_TOO_LARGE).await.unwrap(),
+            Some(9_000)
+        );
     }
 }

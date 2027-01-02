@@ -634,7 +634,7 @@ pub(in crate::app) fn disallowed_put_back_ids(
     Ok(ids)
 }
 
-/// Active hold IDs in `generation` whose cursor wait or protection is cleared by `cursor`.
+/// Active hold IDs up through `generation` whose cursor wait or protection is cleared by `cursor`.
 pub(in crate::app) fn passed_put_back_ids(
     holds: &DeletionHolds,
     generation: u64,
@@ -644,28 +644,21 @@ pub(in crate::app) fn passed_put_back_ids(
         .put_back_map()
         .iter()
         .filter(|(_, h)| {
-            h.observation.generation == generation
+            h.observation.generation <= generation
                 && (h.needs_cursor || (h.protects && h.observation.seq <= cursor))
         })
         .map(|(id, _)| *id)
         .collect()
 }
 
-/// Pre-validated, pre-encoded passed put-back hold ready to size and stage once into a [`Tx`].
+/// Pre-validated, pre-encoded passed put-back hold ready to stage into a [`Tx`].
 pub(in crate::app) struct PreparedPassedHold {
     hold: RecordHold,
     key: String,
     encoded: Vec<u8>,
-    size: u64,
 }
 
 impl PreparedPassedHold {
-    /// Exact batch byte contribution of staging this hold (including any shadowed deletion
-    /// delete in `holds`).
-    pub(in crate::app) fn size(&self) -> u64 {
-        self.size
-    }
-
     /// Stage the pre-encoded hold into `holds` and `tx`, arming reload.
     pub(in crate::app) fn stage(
         self,
@@ -676,10 +669,8 @@ impl PreparedPassedHold {
     }
 }
 
-/// Validate and pre-encode an updated passed hold once so callers know its exact write size
-/// before making batch room and staging it into `tx`.
+/// Validate and pre-encode an updated passed hold so callers can stage and commit it directly.
 pub(in crate::app) fn prepare_passed_hold(
-    ns: &str,
     records: &RecordStore<'_>,
     holds: &DeletionHolds,
     id: &Id,
@@ -691,21 +682,7 @@ pub(in crate::app) fn prepare_passed_hold(
     hold.needs_cursor = false;
     hold.protects &= hold.observation.seq > cursor;
     let (key, encoded) = DeletionHolds::encode_validated_put_back(&hold, records)?;
-    let mut size = ns
-        .len()
-        .saturating_add(key.len())
-        .saturating_add(encoded.len());
-    if let Some(observed) = holds.deletion_map().get(id) {
-        size = size
-            .saturating_add(ns.len())
-            .saturating_add(observed.store_key().len());
-    }
-    Ok(Some(PreparedPassedHold {
-        hold,
-        key,
-        encoded,
-        size: u64::try_from(size).unwrap_or(u64::MAX),
-    }))
+    Ok(Some(PreparedPassedHold { hold, key, encoded }))
 }
 
 /// Narrow context required to settle displaced put-back replacement batches without [`App`].
@@ -1562,7 +1539,7 @@ impl App {
         } else {
             selected = self.take_publication_candidate(write, &id, &mut tx).await?;
         }
-        if tx.has_effects() {
+        if self.has_commit_work(&tx) {
             self.commit_with_scopes(tx).await?;
         }
         if !selected {
@@ -1931,14 +1908,17 @@ mod tests {
         // 1. Earlier-generation selection picks only generation-1 hold.
         assert_eq!(earlier_hold_ids(&holds, 2), vec![id_earlier]);
 
-        // 2. Passed cursor selects generation-2 hold, pre-encodes exact updated size on an
-        // already-dirty page tx backed by the same seeded FaultStore, arms reload on failure,
+        // 2. Passed cursor selects holds up through generation 2, pre-encodes exact updated size
+        // on an already-dirty page tx backed by the same seeded FaultStore, arms reload on failure,
         // reloads the unpassed hold from disk, and converges cleanly on retry.
-        assert_eq!(passed_put_back_ids(&holds, 2, 12), vec![id_current]);
-        let prepared = prepare_passed_hold(ns, &records, &holds, &id_current, 12)
+        let mut passed = passed_put_back_ids(&holds, 2, 12);
+        passed.sort();
+        let mut expected_passed = vec![id_earlier, id_current];
+        expected_passed.sort();
+        assert_eq!(passed, expected_passed);
+        let prepared = prepare_passed_hold(&records, &holds, &id_current, 12)
             .unwrap()
             .expect("current hold is passed");
-        let expected_size = prepared.size();
 
         let fault = Arc::new(FaultStore::new(
             Arc::clone(&backing) as Arc<dyn StateStore>,
@@ -1965,10 +1945,8 @@ mod tests {
             )
             .unwrap();
         assert!(session.has_dirty_page_tx());
-        let prior_size = fail_tx.size();
         let mut failing_holds = holds.clone();
         prepared.stage(&mut failing_holds, &mut fail_tx).unwrap();
-        assert_eq!(fail_tx.size(), prior_size + expected_size);
         let err = session
             .test_writer(
                 FeedEpoch::new(2, None),
@@ -1997,12 +1975,11 @@ mod tests {
         );
 
         session.clear_reloaded();
-        let prepared = prepare_passed_hold(ns, &records, &reloaded, &id_current, 12)
+        let prepared = prepare_passed_hold(&records, &reloaded, &id_current, 12)
             .unwrap()
             .expect("reloaded hold replays cleanly");
-        let mut tx = session.page_tx();
+        let mut tx = session.tx();
         prepared.stage(&mut reloaded, &mut tx).unwrap();
-        assert_eq!(tx.size(), expected_size);
         session
             .test_writer(
                 FeedEpoch::new(2, None),

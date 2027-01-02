@@ -1519,23 +1519,29 @@ impl App {
             .ok_or_else(missing)?;
         let chain = ChainView::load(reader).await?;
         let history = history::HistoryCache::at_start(chain.as_ref());
-        let receive = rotation::ReceiveKeyState::load(reader).await?;
-        let feed = feed::FeedState::load(reader).await?;
         let health = health::DurableHealth::load(reader, &meta).await?;
         let base_unread: Option<RecordBaseCause> = reader.get(key::RECORD_BASE).await?;
+        let record = reader.get(key::RECORD).await?.ok_or_else(missing)?;
+        let naming = reader.get(key::NAMING).await?.ok_or_else(missing)?;
+        let naming_part = reader.get(key::NAMING_PART).await?.ok_or_else(corrupt)?;
+        let bundle = reader.get(key::BUNDLE).await?.ok_or_else(missing)?;
+        let receive = rotation::ReceiveKeyState::load(reader).await?;
+        let device = reader.get(key::DEVICE).await?.ok_or_else(missing)?;
+        let cursor = reader.get(key::CURSOR).await?.ok_or_else(missing)?;
+        let feed = feed::FeedState::load(reader).await?;
         Ok(Box::new(AppState {
             keys,
             cert,
             renewal,
-            record: reader.get(key::RECORD).await?.ok_or_else(missing)?,
-            naming: reader.get(key::NAMING).await?.ok_or_else(missing)?,
-            naming_part: reader.get(key::NAMING_PART).await?.ok_or_else(corrupt)?,
+            record,
+            naming,
+            naming_part,
             scope_keys,
-            bundle: reader.get(key::BUNDLE).await?.ok_or_else(missing)?,
+            bundle,
             own_doc,
             receive,
-            device: reader.get(key::DEVICE).await?.ok_or_else(missing)?,
-            cursor: reader.get(key::CURSOR).await?.ok_or_else(missing)?,
+            device,
+            cursor,
             chain,
             holds: records::DeletionHolds::load(reader).await?,
             checked: checked::CheckedWrites::default(),
@@ -2676,10 +2682,7 @@ impl App {
     /// The protocols a duty event about an item of `kind` is for: the kind's owner, or
     /// every protocol when none owns it.
     pub(crate) fn owners_of_kind(&self, kind: &str) -> Vec<String> {
-        match self.protocols.of_kind(kind) {
-            Some(owner) => vec![owner.name.clone()],
-            None => self.protocols.names(),
-        }
+        self.protocols.owners_of_kind(kind)
     }
 
     /// The protocols a duty event is for: the protocol of the kind it names, or of the
@@ -2694,11 +2697,8 @@ impl App {
                 .and_then(|id| self.state.feed.parked().get(&id))
                 .and_then(|stored| protocols::kind_of_plaintext(&stored.plaintext)),
         };
-        match kind
-            .as_deref()
-            .and_then(|kind| self.protocols.of_kind(kind))
-        {
-            Some(owner) => vec![owner.name.clone()],
+        match kind.as_deref() {
+            Some(kind) => self.protocols.owners_of_kind(kind),
             None => self.protocols.names(),
         }
     }
@@ -3209,6 +3209,12 @@ impl App {
         Ok(self.session.tx())
     }
 
+    /// Whether committing `tx` has durable writes, staged reports, or pending dirty
+    /// observations (`SERVICE_TIME` / `ALARM`) to persist.
+    pub(super) fn has_commit_work(&self, tx: &Tx) -> bool {
+        self.session.has_commit_work(tx)
+    }
+
     /// A feed page transaction (`Read::tx`) tracked against
     /// [`session::StoreSession::has_dirty_page_tx`].
     pub(crate) fn page_tx(&mut self) -> Result<Tx, AppError> {
@@ -3376,10 +3382,20 @@ impl App {
             // Keep verified time and a pending alarm before replacing memory with the
             // stored state. A failed retry leaves both held and stops this call.
             self.keep_observations().await?;
-            self.state = Self::read_state(&self.reader()).await?;
+            let prev_identity = self.state.meta.identity;
+            let prev_cert_hash = self.state.cert.hash();
+            let prev_publication = self.state.publication.clone();
+            let mut next_state = Self::read_state(&self.reader()).await?;
+            next_state
+                .publication
+                .preserve_published_check(&prev_publication);
+            self.state = next_state;
             self.own_lists = None;
             self.peer_requests.forget_rest();
-            self.record_directory.reset_on_reload();
+            if self.state.meta.identity != prev_identity || self.state.cert.hash() != prev_cert_hash
+            {
+                self.record_directory.reset_on_reload();
+            }
             unverified::validate_waiting_state(&self.state.feed, &self.state.meta.identity)?;
             self.check_saved_records()?;
             let mut client = self.own_read_client()?;

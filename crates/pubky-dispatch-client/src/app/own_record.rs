@@ -401,6 +401,14 @@ impl RecordPublication {
         self.published_check = None;
     }
 
+    /// Preserve an in-memory publication check across an ordinary store reload when the
+    /// reloaded accepted record matches the previously held accepted record.
+    pub(super) fn preserve_published_check(&mut self, previous: &Self) {
+        if self.accepted == previous.accepted {
+            self.published_check = previous.published_check.clone();
+        }
+    }
+
     /// Taking another device's record changes the next publication's bytes without
     /// settling or creating a pending write (Dispatch spec 4.2).
     pub(super) fn adopt(&self, record: SignedDoc, tx: &mut Tx) -> Result<Self, AppError> {

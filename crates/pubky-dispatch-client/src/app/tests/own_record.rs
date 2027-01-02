@@ -3884,3 +3884,38 @@ async fn test_own_record_lifetime_reassertion_delivers_after_unanswered_backup()
         assert_eq!(record.expires_at(), Some(record.updated_at() + day));
     }
 }
+
+#[tokio::test]
+async fn test_take_own_later_short_circuits_when_pending_record_is_set() {
+    use crate::store::StoreHandle;
+
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    w.clock.advance_ms(1_000);
+
+    // Leave a pending local record change staged in memory and storage.
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
+    assert!(app.state.pending_record.is_some());
+
+    // Build a distinct, valid, newer own record under the same certificate.
+    let held = record_of(&app);
+    let mut body = held.body().clone();
+    body.updated_at = held.updated_at() + 10_000;
+    let newer = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+
+    // Fail any `rmem` read so `take_own_later` errors if it reads edits before short-circuiting.
+    let fault = Arc::new(FaultStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    fault.fail_get(crate::app::state::key::RECORD_MEMBERS.as_bytes(), 0);
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+
+    let mut tx = app.tx().unwrap();
+    let waits = app.take_own_later(newer.signed(), &mut tx).await.unwrap();
+    assert!(!waits);
+    assert!(tx.is_empty());
+    assert_eq!(fault.gets(), 0);
+}

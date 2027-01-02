@@ -1812,6 +1812,112 @@ async fn test_outbox_record_that_fits_only_without_its_failure_text_is_kept() {
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "delivered");
 }
 
+/// An outbox record whose encoded size crosses `MAX_VALUE_BYTES` only once `last_error` is
+/// attached must catch `StoreError::TooLarge` from `tx.put` (not just `commit`), drop the
+/// error text, and stay queued rather than being given up.
+#[tokio::test]
+async fn test_outbox_record_crossing_value_limit_only_with_failure_text_stays_queued() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let (store, mut app) = p.wallet_with_store(&protocol).await;
+    let app_id = app.app_id();
+    let mut peer = p.join(&p.bob, "shop", &protocol).await;
+    let alice = p.alice.identity().public();
+    peer.invite(&alice).await.unwrap();
+
+    let mut probe = Pair::note(&p.bob, "hello");
+    probe.invite_code = Some("A".repeat(24));
+    let probe_id = app
+        .queue_signed(app.sign_message(probe).unwrap())
+        .await
+        .unwrap();
+    let probe_len = app
+        .reader()
+        .scan_raw("out/")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k == &probe_id)
+        .unwrap()
+        .1
+        .len();
+    app.withdraw_message(&probe_id).await.unwrap();
+    app.take_events();
+
+    let cap = usize::try_from(crate::store::MAX_VALUE_BYTES).unwrap();
+    let pad = ((cap - probe_len - 8) / 4) * 4;
+    let mut msg = Pair::note(&p.bob, "hello");
+    msg.invite_code = Some("A".repeat(24 + pad));
+    let msg_id = app
+        .queue_signed(app.sign_message(msg).unwrap())
+        .await
+        .unwrap();
+    let queued_len = app
+        .reader()
+        .scan_raw("out/")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k == &msg_id)
+        .unwrap()
+        .1
+        .len();
+    assert!(
+        queued_len <= cap && cap - queued_len <= 16,
+        "queued row should sit within 16 bytes of MAX_VALUE_BYTES ({queued_len} / {cap})"
+    );
+
+    // Reload so the own-directory check runs fresh, then fail own directory so `try_item`
+    // attaches `last_error` before the first send and `tx.put` hits `MAX_VALUE_BYTES`.
+    drop(app);
+    let mut app = App::load(
+        p.env(&p.alice, store.clone()),
+        protocol.clone(),
+        config(),
+        app_id,
+    )
+    .await
+    .unwrap();
+    p.alice.dispatch().fail_next(Fault::Error {
+        path: "directory".into(),
+        code: ErrorCode::Unavailable,
+        current: Value::Null,
+    });
+    let report = app.flush_outbox().await.unwrap();
+    assert!(
+        report.undelivered.is_empty() && report.unknown.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        matches!(
+            app.delivery(&msg_id).await.unwrap(),
+            Some(Delivery::Queued {
+                tries: 0,
+                last_error: None,
+                ..
+            })
+        ),
+        "message crossing MAX_VALUE_BYTES only with last_error must stay queued without text"
+    );
+    assert!(!tells_a_give_up(&app.take_events()));
+
+    // A bare row that already exceeds `MAX_VALUE_BYTES` on its own must still propagate
+    // `StoreError::TooLarge` rather than being silently accepted.
+    let mut oversize = Pair::note(&p.bob, "hello");
+    oversize.invite_code = Some("A".repeat(24 + pad + 64));
+    let err = app
+        .queue_signed(app.sign_message(oversize).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppError::Store(crate::error::StoreError::TooLarge { .. })
+        ),
+        "expected StoreError::TooLarge for bare row over cap, got {err:?}"
+    );
+}
+
 #[tokio::test]
 async fn test_outbox_message_too_large_for_the_store_holds_up_no_later_one() {
     let p = Pair::new();

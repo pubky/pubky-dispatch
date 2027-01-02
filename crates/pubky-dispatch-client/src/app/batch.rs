@@ -1695,28 +1695,23 @@ impl App {
     ) -> crate::transport::BoxFuture<'a, Result<(), AppError>> {
         // Boxed, as `App::receive_inner` says.
         Box::pin(async move {
-            let (pending, batch) =
+            let resigned =
                 if super::batch_generation(batch).is_some_and(|g| g < self.state.meta.generation) {
-                    self.sign_kept_again(id, pending, batch).await?
+                    Some(self.sign_kept_again(id, pending, batch).await?)
                 } else {
-                    (pending.clone(), batch.clone())
+                    None
                 };
-            match self.run_pending(id, &pending, &batch, true).await {
-                Ok(submitted) => self.check_attempts_of(&batch, &submitted).await,
+            let (pending, batch) = resigned
+                .as_ref()
+                .map_or((pending, batch), |(pending, batch)| (pending, batch));
+            match self.run_pending(id, pending, batch, true).await {
+                Ok(submitted) => self.check_attempts_of(batch, &submitted).await,
                 Err(error) if refused_at(&error) == Some(RefusalPlace::Caller) => Err(error),
                 Err(error) => match refused_for_good(&error) {
                     Some(code) => {
                         let (ctx, cursor, mut writer) = self.kept_drop_parts();
-                        commit_kept_batch_refused(
-                            ctx,
-                            cursor,
-                            id,
-                            &pending,
-                            code,
-                            true,
-                            &mut writer,
-                        )
-                        .await
+                        commit_kept_batch_refused(ctx, cursor, id, pending, code, true, &mut writer)
+                            .await
                     }
                     None => Err(error),
                 },
@@ -3184,6 +3179,26 @@ mod tests {
             kept_id_markers(&reader, &protocols, &dup, None).await,
             Err(AppError::Refused(Refusal::Usage(_)))
         ));
+
+        // Occupied marker slot rejects None or mismatched prior ID, and allows matching prior ID.
+        let occupied_id = [42u8; 16];
+        let qualified = crate::app::protocols::qualified_key("notes", b"slot-1");
+        let full = [PROTOCOL_PREFIX, qualified.as_slice()].concat();
+        let mut tx = Tx::new("client/batch-test");
+        tx.put_raw_bytes(full, occupied_id.to_vec()).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(matches!(
+            kept_id_markers(&reader, &protocols, &batch, None).await,
+            Err(AppError::Refused(Refusal::NotNow(_)))
+        ));
+        assert!(matches!(
+            kept_id_markers(&reader, &protocols, &batch, Some([99u8; 16])).await,
+            Err(AppError::Refused(Refusal::NotNow(_)))
+        ));
+        let replaced = kept_id_markers(&reader, &protocols, &batch, Some(occupied_id))
+            .await
+            .unwrap();
+        assert_eq!(replaced.len(), 1);
 
         // Corrupt non-base64 key under opq/ fails read_kept_batches as StoreError::Corrupt.
         let mut tx = Tx::new("client/batch-test");

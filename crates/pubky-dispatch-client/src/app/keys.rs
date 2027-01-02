@@ -357,6 +357,7 @@ impl App {
         self.check_own_key().await?;
         let result = self.client.request_full_bundle().await;
         let requested = self.take(result).await?;
+        self.bundle_asked_ms = Some(self.now());
         let mut bundle = self.state.bundle.clone();
         bundle.full_requested_ms = Some(requested);
         let mut tx = self.tx()?;
@@ -364,7 +365,6 @@ impl App {
         tx.report(AppEvent::FullBundleRequested);
         self.commit(tx).await?;
         self.state.bundle = bundle;
-        self.bundle_asked_ms = Some(self.now());
         Ok(())
     }
 

@@ -999,13 +999,6 @@ struct OutboxRestore<'a> {
     store_restore_held: &'a BTreeSet<String>,
 }
 
-fn owners_of_kind(protocols: &ProtocolSet, kind: &str) -> Vec<String> {
-    match protocols.of_kind(kind) {
-        Some(owner) => vec![owner.name.clone()],
-        None => protocols.names(),
-    }
-}
-
 fn stage_restore_duty(
     tx: &mut Tx,
     next_duty: u64,
@@ -1097,7 +1090,7 @@ fn reinstall_outbox(input: &OutboxRestore<'_>, tx: &mut Tx) -> Result<(), AppErr
                 || input.restore_held_messages.iter().any(|h| h == msg_id);
             if decision.holds() && !already_held {
                 note_restore_held(
-                    owners_of_kind(input.protocols, record.kind()),
+                    input.protocols.owners_of_kind(record.kind()),
                     record.msg_id(),
                     &mut restore_held,
                 );
@@ -1115,7 +1108,7 @@ fn reinstall_outbox(input: &OutboxRestore<'_>, tx: &mut Tx) -> Result<(), AppErr
     // message, whose record then says what becomes of it.
     for item in input.live.refused() {
         if !carried.contains_key(item.msg_id()) {
-            let to = owners_of_kind(input.protocols, item.kind());
+            let to = input.protocols.owners_of_kind(item.kind());
             if let Some(duty) = item.drop_duty() {
                 stage_restore_duty(
                     tx,

@@ -647,7 +647,7 @@ pub(super) async fn stage_owed_owner(
     delivery.duty.stage_protocol_writes_or_refuse(
         owner_name.to_owned(),
         writes,
-        KeptRefusal::Owed {
+        || KeptRefusal::Owed {
             seq,
             call: original.into_owned(),
         },

@@ -1298,6 +1298,7 @@ async fn read_claim_doubt(
         return Ok(None);
     };
     let view = kept.view()?;
+    let now = effective_service_time(service_time, clock.now_ms());
     let current = |owner: &[u8; 16]| doc.listed_cert(owner).is_some() && !doc.lists_removed(owner);
     let mut doubt = ClaimDoubt {
         next_possibly_duplicate: view.next_possibly_duplicate,
@@ -1320,7 +1321,6 @@ async fn read_claim_doubt(
             }
         }
     }
-    let now = effective_service_time(service_time, clock.now_ms());
     for attempt in &view.attempts {
         match attempt.outcome {
             Outcome::Unknown => doubt.unknown.push(attempt.attempt_id),
@@ -1378,8 +1378,11 @@ enum MissingClaimOutcome {
     Rollback,
     /// Service honestly deleted the claim past its bound; `tx` now marks it deleted.
     MarkDeleted { pin_differs: bool },
-    /// No local evidence, already marked deleted, or missing only due to a provider loss.
+    /// Claim is held locally and already marked deleted (or missing only due to provider loss).
     Unchanged,
+    /// No readable local claim evidence exists for this key (either no row or unreadable view,
+    /// matching pre-refactor `check_missing_claim` behavior without a second lookup).
+    None,
 }
 
 /// Judge a `404` on `claim_key` at verified service time `at` and stage marking the claim
@@ -1391,13 +1394,13 @@ async fn stage_missing_claim(
     tx: &mut Tx,
 ) -> Result<MissingClaimOutcome, AppError> {
     let Some(mut kept) = read_kept_claim(reader, claim_key).await? else {
-        return Ok(MissingClaimOutcome::Unchanged);
+        return Ok(MissingClaimOutcome::None);
     };
     let mut loss = read_since_loss(reader, claim_key, None).await?;
     let lost = loss.as_ref().is_some_and(SinceLoss::claim_lost);
     let shown = kept.current(loss.as_mut());
     let Ok(view) = shown.view() else {
-        return Ok(MissingClaimOutcome::Unchanged);
+        return Ok(MissingClaimOutcome::None);
     };
     let honest = shown.may_have_deleted(&view, at);
     if !honest && !lost {
@@ -1693,10 +1696,23 @@ pub(super) async fn keep_claim_proof(
     let Ok(entry) = fields.check() else {
         return Ok(None);
     };
+    keep_checked_claim_proof(records, renewal, &entry, op.signed(), proof, deadline, tx).await
+}
+
+/// Stage an already-checked claim entry's proof, view, and writer certificate note into `tx`.
+async fn keep_checked_claim_proof(
+    records: &RecordStore<'_>,
+    renewal: Option<&AppCert>,
+    entry: &ClaimEntry,
+    signed_op: &SignedDoc,
+    proof: &TransitionProof,
+    deadline: Option<ObligationDeadline>,
+    tx: &mut Tx,
+) -> Result<Option<[u8; 32]>, AppError> {
     if let Some(changed) =
-        stage_claim_entry(records.reader, &entry, op.signed(), proof, deadline, tx).await?
+        stage_claim_entry(records.reader, entry, signed_op, proof, deadline, tx).await?
     {
-        super::writer_certs::note_entry_writer(records, renewal, op.signed(), tx).await?;
+        super::writer_certs::note_entry_writer(records, renewal, signed_op, tx).await?;
         return Ok(changed.then_some(entry.claim_key));
     }
     Ok(None)
@@ -1919,7 +1935,7 @@ impl App {
             {
                 let reader = self.reader();
                 let mut tx = self.tx()?;
-                match stage_missing_claim(&reader, claim_key, at, &mut tx).await? {
+                let absent = match stage_missing_claim(&reader, claim_key, at, &mut tx).await? {
                     MissingClaimOutcome::Rollback => {
                         return Err(self
                             .raise(Alarm::Rollback {
@@ -1937,10 +1953,16 @@ impl App {
                                 claim_key: *claim_key,
                             });
                         }
+                        false
                     }
-                    MissingClaimOutcome::Unchanged => {}
-                }
-                let deleted = read_claim_evidence(&reader, claim_key).await?;
+                    MissingClaimOutcome::Unchanged => false,
+                    MissingClaimOutcome::None => true,
+                };
+                let deleted = if absent {
+                    None
+                } else {
+                    read_claim_evidence(&reader, claim_key).await?
+                };
                 // Nothing more to read of it: a mark to read it again goes.
                 if reader.exists(&reread_key(claim_key)).await? {
                     let mut tx = self.tx()?;
@@ -2389,9 +2411,9 @@ impl App {
         let OpKind::Claim(fields) = &op.body().kind else {
             return Ok(());
         };
-        if fields.check().is_err() {
+        let Ok(entry) = fields.check() else {
             return Ok(());
-        }
+        };
         let Some(signed) = proof else {
             return Ok(());
         };
@@ -2412,8 +2434,16 @@ impl App {
                     .await);
             }
         };
-        if let Some(claim_key) =
-            keep_claim_proof(&self.records(), self.kept_renewal(), op, &proof, None, tx).await?
+        if let Some(claim_key) = keep_checked_claim_proof(
+            &self.records(),
+            self.kept_renewal(),
+            &entry,
+            op.signed(),
+            &proof,
+            None,
+            tx,
+        )
+        .await?
         {
             self.events.push(AppEvent::ClaimChanged { claim_key });
         }

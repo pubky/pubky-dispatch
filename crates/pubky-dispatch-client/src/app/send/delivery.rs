@@ -426,7 +426,7 @@ pub(super) fn evaluate_replay_deadline(
     }
 }
 
-/// Result of resolving a pending recipient `identity.json` reread in [`super::App::deliver_inner`].
+/// Result of resolving a pending recipient `identity.json` reread in [`super::App::deliver`].
 pub(super) enum RereadOutcome {
     /// Proceed with delivery using the newly fetched document.
     Continue,
@@ -470,7 +470,7 @@ pub(super) fn resolve_reread(
     }
 }
 
-/// Outcome of applying a [`Tried`] result to `item` at the end of [`super::App::try_item_inner`].
+/// Outcome of applying a [`Tried`] result to `item` at the end of [`super::App::try_item`].
 pub(super) enum TryOutcome {
     /// Return this lane step immediately without persisting `item`.
     Step(Step),
@@ -488,7 +488,7 @@ pub(super) enum TryOutcome {
     },
 }
 
-/// Apply `tried` to `item` and determine the persistence action for [`super::App::try_item_inner`].
+/// Apply `tried` to `item` and determine the persistence action for [`super::App::try_item`].
 /// Reads `now` lazily only on variants that record timestamps (`Undeliverable` and `Failed`),
 /// preserving the separate clock observations for counting and exhaustion checks.
 pub(super) fn apply_tried(

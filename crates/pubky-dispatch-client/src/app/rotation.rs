@@ -389,7 +389,7 @@ pub(super) fn plan_device_keys(
             kids.push((kid, *n));
         }
     }
-    let mut held_keys: BTreeMap<u64, HeldKey> = BTreeMap::new();
+    let mut held_keys: Vec<(u64, HeldKey)> = Vec::new();
     let mut acked_local: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
     let mut answered = Vec::new();
     let mut retirement = None;
@@ -410,7 +410,11 @@ pub(super) fn plan_device_keys(
                     answered.push(n);
                 }
                 held.registered = true;
-                held_keys.insert(n, held);
+                if let Some(existing) = held_keys.iter_mut().find(|(m, _)| *m == n) {
+                    existing.1 = held;
+                } else {
+                    held_keys.push((n, held));
+                }
             }
             continue;
         }
@@ -422,7 +426,7 @@ pub(super) fn plan_device_keys(
         // another device (Dispatch spec 3.6).
         let blocked_by_local = receive.keys.contains_key(&n)
             && !(registered && receive.keys.get(&n).is_some_and(|held| !held.registered));
-        let blocked_by_staged = acked_local.contains(&n) || held_keys.contains_key(&n);
+        let blocked_by_staged = acked_local.contains(&n) || held_keys.iter().any(|(m, _)| *m == n);
         if blocked_by_local || blocked_by_staged {
             continue;
         }
@@ -447,9 +451,8 @@ pub(super) fn plan_device_keys(
             registered,
             pending: Vec::new(),
         };
-        held_keys.insert(n, held);
+        held_keys.push((n, held));
     }
-    let held_keys: Vec<(u64, HeldKey)> = held_keys.into_iter().collect();
     let known =
         |kid: &[u8; 8]| receive.known_kids.contains_key(kid) || kids.iter().any(|(k, _)| k == kid);
     let taken = |n: &u64, r: &Registration| {

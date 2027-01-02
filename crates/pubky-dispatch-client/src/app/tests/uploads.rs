@@ -269,21 +269,26 @@ async fn test_upload_record_reread_before_its_transition_survives_reload() {
 
 #[tokio::test]
 async fn test_upload_record_reread_the_dispatch_may_answer_later_keeps_its_mark() {
-    // A read again that fails for now keeps the mark, and the feed's read still succeeds;
-    // the next read reads it.
+    // A read again that fails for now keeps the mark, does not advertise `more` work
+    // (avoiding an immediate spin loop on a persistent endpoint failure), and succeeds once
+    // the endpoint recovers.
     let store = Arc::new(MemoryStore::new());
     let (lost, mut app) = followed(&store, false).await;
     let key = upload_unheld_record(&lost, &mut app).await;
-    lost.next.fail_next(Fault::Error {
-        path: "/records/".into(),
-        code: ErrorCode::Unavailable,
-        current: Value::Null,
-    });
-    let report = app.receive(None).await.unwrap();
-    assert!(!changed(&report.events, key), "{:?}", report.events);
-    assert_eq!(marks(&store, "rcread/"), 1);
+    for _ in 0..2 {
+        lost.next.fail_next(Fault::Error {
+            path: "/records/".into(),
+            code: ErrorCode::Unavailable,
+            current: Value::Null,
+        });
+        let report = app.receive(None).await.unwrap();
+        assert!(!changed(&report.events, key), "{:?}", report.events);
+        assert!(!report.more, "stalled reread must not advertise more");
+        assert_eq!(marks(&store, "rcread/"), 1);
+    }
     let report = app.receive(None).await.unwrap();
     assert!(changed(&report.events, key), "{:?}", report.events);
+    assert!(!report.more);
     assert_eq!(marks(&store, "rcread/"), 0);
 }
 
@@ -472,14 +477,16 @@ async fn test_upload_covering_reread_of_another_application_keeps_its_mark() {
             at: Some(upload),
             forked: false,
         });
-        app.receive(None).await.unwrap();
+        let report = app.receive(None).await.unwrap();
+        assert!(!report.more, "waiting reread must not advertise more");
         let held = app.shared_record(&key).await.unwrap().unwrap();
         assert_eq!(ids(held.content.value()), ["later"]);
         assert!(!held.divergent);
         assert_eq!(marks(&store, "rcread/"), 1);
         lost.next.lock().shared.records.insert(key, later);
         lost.next.lock().shared.divergent.remove(&key);
-        app.receive(None).await.unwrap();
+        let report = app.receive(None).await.unwrap();
+        assert!(!report.more);
         assert_eq!(marks(&store, "rcread/"), 0);
     })
     .await;
@@ -2115,4 +2122,188 @@ async fn test_upload_records_left_by_the_read_budget_say_more() {
     let report = app.receive(None).await.unwrap();
     assert_eq!(marks(&store, "rcread/"), 0);
     assert!(!report.more, "{:?}", report.events);
+}
+
+#[tokio::test]
+async fn test_upload_waiting_reread_stops_without_more_before_second_marked_key() {
+    Box::pin(async {
+        let store = Arc::new(MemoryStore::new());
+        let (lost, mut app) = followed(&store, true).await;
+        let first_key = upload_fork(&lost, [94; 16]);
+        let upload = lost.next.seq();
+        lost.next.fail_next(Fault::Unreachable {
+            path: "/records/".into(),
+            after: 0,
+        });
+        app.receive(None).await.unwrap();
+        assert_eq!(marks(&store, "rcread/"), 1);
+
+        let previous = lost.next.lock().shared.records[&first_key].clone();
+        let divergence = lost.next.lock().shared.divergent[&first_key].clone();
+        let target = RecordTarget::new(items(), b"key");
+        app.put_record(&target, &value(&["later"]), vec![])
+            .await
+            .unwrap();
+        let later = lost
+            .next
+            .lock()
+            .shared
+            .records
+            .insert(first_key, previous)
+            .unwrap();
+        lost.next
+            .lock()
+            .shared
+            .divergent
+            .insert(first_key, divergence);
+
+        // Queue a second marked key after a clock tick so timestamp ordering deterministically
+        // places `first_key` ahead of `second_key` (avoiding key-hash tie-breaking).
+        lost.w.clock.advance_ms(1_000);
+        let second_key = upload_named_record(&lost, &mut app, b"second", [93; 16]).await;
+        lost.next.fail_next(Fault::Head {
+            path: "/records/".into(),
+            at: Some(upload),
+            forked: false,
+        });
+        let report = app.receive(None).await.unwrap();
+        assert!(
+            !report.more,
+            "waiting view must stop without advertising more"
+        );
+        assert_eq!(
+            marks(&store, "rcread/"),
+            2,
+            "waiting on the first mark must stop before consuming the second mark"
+        );
+        assert!(!changed(&report.events, second_key));
+
+        // Once the first key's current record is served, both marks clear cleanly.
+        lost.next.lock().shared.records.insert(first_key, later);
+        lost.next.lock().shared.divergent.remove(&first_key);
+        let report = app.receive(None).await.unwrap();
+        assert!(!report.more);
+        assert_eq!(marks(&store, "rcread/"), 0);
+        assert!(changed(&report.events, second_key));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_upload_held_record_reread_with_mismatched_outer_collection_preserves_held_target() {
+    use pubky_dispatch_core::ops::SignedOp;
+
+    Box::pin(async {
+        let other = crate::app::Collection::new(
+            "sample.other",
+            pubky_dispatch_core::ident::Policy::new("sample-a", &["sample-a"]),
+        );
+
+        // Subcase 1: held record in `items()`, valid covering upload, but service tampers the
+        // outer `collection` field in the `/records/` answer to another registered collection
+        // `other`. Inventory uncertainty must be recorded in `items()`, and `other` stays empty.
+        let store = Arc::new(MemoryStore::new());
+        let lost = lost_world_with(
+            Arc::clone(&store) as Arc<dyn StateStore>,
+            &Permission::ALL,
+            true,
+            false,
+        )
+        .await;
+        *lost.protocol.collections.lock().unwrap() = vec![items(), other.clone()];
+        let (mut app, _) = follow_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>)
+            .await
+            .unwrap();
+        if app.reconcile_mode() {
+            app.end_reconcile_for("sample").await.unwrap();
+        }
+        let (key, kind, version) = {
+            let next = lost.next.lock();
+            let (key, taken) = next.shared.records.iter().next().expect("the record");
+            let op = SignedOp::peek(&taken.op).unwrap();
+            (*key, op.body().kind.clone(), taken.state.version)
+        };
+        let OpKind::RecordPut(mut put) = kind else {
+            unreachable!("a record op");
+        };
+        put.expected_version = version;
+        let op = sign_batch(
+            &app_keys("wallet"),
+            &lost.w.alice.public(),
+            Some(app_keys("wallet").app_id_bytes()),
+            1,
+            [92; 16],
+            vec![(Vec::new(), OpKind::RecordPut(put))],
+        )
+        .unwrap();
+        let body = json!({ "records": [{ "op": op[0].signed(), "cert": app.cert().signed() }] });
+        let (status, answer) = upload_at_next(&lost, &body.to_string());
+        assert_eq!(status, 200, "{answer}");
+        lost.next.fail_next(Fault::Replace {
+            path: "/records/".into(),
+            member: "collection".into(),
+            value: json!(b64(&app.collection_id(&other.name))),
+        });
+        let report = app.receive(None).await.unwrap();
+        let items_view = app
+            .current_collection(&items(), &report)
+            .await
+            .unwrap()
+            .expect("items collection");
+        assert!(
+            items_view.uncertain_keys.contains(&key),
+            "held collection must record uncertainty on outer collection mismatch: {items_view:?}"
+        );
+        let other_view = app
+            .current_collection(&other, &report)
+            .await
+            .unwrap()
+            .expect("other collection");
+        assert!(
+            other_view.live.is_empty() && other_view.uncertain_keys.is_empty(),
+            "unrelated outer collection must receive no entry: {other_view:?}"
+        );
+
+        // Subcase 2: held record in `items()`, peer-signed write in the marked upload reread
+        // names an unregistered collection `[7; 32]`. With `ExpectedRecord::at(&key, items)`,
+        // validation verifies the peer signature and flags the write instead of silently ignoring.
+        let store2 = Arc::new(MemoryStore::new());
+        let (lost2, mut app2) = followed(&store2, true).await;
+        let key2 = *lost2
+            .next
+            .lock()
+            .shared
+            .records
+            .keys()
+            .next()
+            .expect("the record");
+        let genuine = lost2.next.lock().shared.records[&key2].op.clone();
+        let mut body2 = SignedOp::peek(&genuine).unwrap().body().clone();
+        if let OpKind::RecordPut(ref mut put) = body2.kind {
+            put.collection = [7; 32];
+        }
+        let resigned = SignedOp::sign(&app_keys("wallet"), body2).unwrap();
+        {
+            let mut next = lost2.next.lock();
+            let held = next.shared.records.get_mut(&key2).unwrap();
+            held.op = resigned.signed().clone();
+            held.revision.item_hash = resigned.item_hash().unwrap();
+            held.proof = None;
+        }
+        let changes = UploadChanges {
+            records: [key2].into(),
+            ..UploadChanges::default()
+        };
+        lost2.next.chain_upload(PHONE, changes.to_value()).unwrap();
+        let report2 = app2.receive(None).await.unwrap();
+        assert!(
+            report2
+                .events
+                .iter()
+                .any(|e| matches!(e, AppEvent::WriteFlagged { .. })),
+            "mismatched collection on held upload reread must flag the write: {:?}",
+            report2.events
+        );
+    })
+    .await;
 }

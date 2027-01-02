@@ -1457,9 +1457,9 @@ impl App {
             return self.begin_inner(&pubky, false).await;
         }
         refuse_own_identity(&self.state.meta.identity, &pubky)?;
-        if let Some(dispatch) = answer.dispatch() {
+        if let PeerRead::Dispatch(dispatch) = answer.read {
             let identity = self
-                .take_dispatch_answer(dispatch.clone(), answer.homeserver)
+                .take_dispatch_answer(dispatch, answer.homeserver)
                 .await?;
             return Ok(IdentityLookup {
                 identity: Some(identity),
@@ -1526,12 +1526,12 @@ impl App {
 
     async fn take_dispatch_answer(
         &mut self,
-        answer: DispatchAnswer,
+        mut answer: DispatchAnswer,
         homeserver: HomeserverCopy,
     ) -> Result<PeerIdentity, AppError> {
         let pubky = answer.pubky;
-        for (copy, read_ms) in &answer.copies {
-            self.observe_peer_copy(&pubky, copy.clone(), CopySource::Dispatch(*read_ms))
+        for (copy, read_ms) in std::mem::take(&mut answer.copies) {
+            self.observe_peer_copy(&pubky, copy, CopySource::Dispatch(read_ms))
                 .await?;
         }
         let reader = self.reader();
@@ -1539,7 +1539,7 @@ impl App {
         let outcome =
             stage_dispatch_read_outcome(&reader, &answer, || self.env.clock.now_ms(), &mut tx)
                 .await?;
-        if !tx.is_empty() {
+        if self.has_commit_work(&tx) {
             self.commit(tx).await?;
         }
         materialize_dispatch_read_identity(&reader, &pubky, homeserver, outcome).await
@@ -1827,9 +1827,13 @@ impl App {
             &mut tx,
         )
         .await?;
-        stage_see_directory_version(&reader, &mut self.peer_requests, pubky, version, &mut tx)
-            .await?;
-        if !tx.is_empty() {
+        if self.has_commit_work(&tx) {
+            self.commit(tx).await?;
+        }
+        let mut tx = self.tx()?;
+        if stage_see_directory_version(&reader, &mut self.peer_requests, pubky, version, &mut tx)
+            .await?
+        {
             self.commit(tx).await?;
         }
         read_usable_directory(&reader, pubky, &newest).await
@@ -1950,15 +1954,15 @@ impl App {
                 read,
                 authority,
                 load,
-            } = answer.directory()?;
+            } = answer.into_directory()?;
             let (pubky, at) = (read.doc.identity(), Address::of(&read.doc));
-            let counts = self.peer_requests.asked_here(load)
-                && still_stands(&self.reader(), self.authority(), &pubky, &at, authority).await?;
+            let counts = self.peer_requests.asked_here(&load)
+                && still_stands(&self.reader(), self.authority(), &pubky, &at, &authority).await?;
             let taken = if counts {
-                let directory = self.take_directory_read(&pubky, read.clone()).await;
+                let directory = self.take_directory_read(&pubky, read).await;
                 directory.map(|_| ())
             } else {
-                self.see_identity_alone(&pubky, read).await
+                self.see_identity_alone(&pubky, &read).await
             };
             match taken {
                 // As good as not read.

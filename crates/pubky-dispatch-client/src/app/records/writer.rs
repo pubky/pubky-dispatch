@@ -244,12 +244,12 @@ async fn stage_let_copy_go_cleanup(
 pub(super) async fn stage_let_copy_go(
     view: &RecordCallbackView<'_>,
     copy: &SharedRecord,
+    held: Option<HeldRecord>,
     filed: &[FiledCopy],
     tx: &mut Tx,
 ) -> Result<(), AppError> {
     let key = copy.key;
     let collection = Collection::new(&copy.collection, copy.policy.clone());
-    let held = view.records.held_for(&key, None).await?;
     // The protocol hears of the end of a lifetime as at any other delete: of a collection that
     // has them, by the delete that ended it, if the service proved one.
     let deleted = held.as_ref().and_then(HeldRecord::proved_delete);
