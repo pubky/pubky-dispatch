@@ -216,31 +216,8 @@ pub fn check_url(url: &str, use_: &UrlUse) -> Result<CheckedUrl> {
     {
         return invalid("Dispatch wire 7.1: the URL has invalid path, query or fragment bytes");
     }
-    let (host, port) = if let Some(bracketed) = authority.strip_prefix('[') {
-        let Some((host, after)) = bracketed.split_once(']') else {
-            return invalid("Dispatch wire 7.1: an unclosed IPv6 literal");
-        };
-        let port = match after {
-            "" => None,
-            other => match other.strip_prefix(':') {
-                Some(port) => Some(port),
-                None => return invalid("Dispatch wire 7.1: the URL's port"),
-            },
-        };
-        (host, port)
-    } else {
-        match authority.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (authority, None),
-        }
-    };
-    let port = match port {
-        None => 443,
-        Some(text) => match text.parse::<u16>() {
-            Ok(port) if port != 0 && !text.starts_with('0') => port,
-            _ => return invalid("Dispatch wire 7.1: the URL's port"),
-        },
-    };
+    let (parsed_host, port) =
+        parse_https_authority(authority).map_err(|msg| Error::Invalid(msg.into()))?;
     let allowed = match use_ {
         UrlUse::Relay => port == 443,
         UrlUse::DispatchOrigin { extra_ports } => port == 443 || extra_ports.contains(&port),
@@ -248,24 +225,81 @@ pub fn check_url(url: &str, use_: &UrlUse) -> Result<CheckedUrl> {
     if !allowed {
         return invalid(format!("Dispatch wire 7.1: port {port} isn't allowed here"));
     }
-    let host = if authority.starts_with('[') {
-        let Ok(ip) = host.parse::<Ipv6Addr>() else {
-            return invalid("Dispatch wire 7.1: a bracketed host that isn't an IPv6 address");
+    let host = match parsed_host {
+        ParsedHost::Ipv6(ip) => {
+            check_addresses(&[IpAddr::V6(ip)])?;
+            ip.to_string()
+        }
+        ParsedHost::Ipv4(ip) => {
+            check_addresses(&[IpAddr::V4(ip)])?;
+            ip.to_string()
+        }
+        ParsedHost::Domain(host) => host.to_ascii_lowercase(),
+    };
+    Ok(CheckedUrl { host, port })
+}
+
+/// A syntactically valid HTTPS authority host: a canonical dotted-quad IPv4 address, a
+/// bracketed IPv6 address without a zone, or a domain name (Dispatch wire 3.3, 7.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ParsedHost<'a> {
+    Ipv4(Ipv4Addr),
+    Ipv6(Ipv6Addr),
+    Domain(&'a str),
+}
+
+/// Parse an HTTPS authority (`host[:port]`) syntactically without applying address reachability
+/// or port policy checks (Dispatch wire 3.3, 7.1).
+pub(crate) fn parse_https_authority(
+    authority: &str,
+) -> std::result::Result<(ParsedHost<'_>, u16), &'static str> {
+    if authority.is_empty() || authority.contains('@') {
+        return Err("Dispatch wire 7.1: the URL's authority has no host or carries user info");
+    }
+    let (bracketed, host, port) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else {
+            return Err("Dispatch wire 7.1: an unclosed IPv6 literal");
         };
-        check_addresses(&[IpAddr::V6(ip)])?;
-        ip.to_string()
-    } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
-        check_addresses(&[IpAddr::V4(ip)])?;
-        ip.to_string()
-    } else if is_domain_name(host) {
-        host.to_ascii_lowercase()
+        let port = match after {
+            "" => None,
+            other => match other.strip_prefix(':') {
+                Some(port) => Some(port),
+                None => return Err("Dispatch wire 7.1: the URL's port"),
+            },
+        };
+        (true, host, port)
     } else {
-        return invalid(
+        match authority.split_once(':') {
+            Some((host, port)) => (false, host, Some(port)),
+            None => (false, authority, None),
+        }
+    };
+    let port = match port {
+        None => 443,
+        Some(text) if text.bytes().all(|b| b.is_ascii_digit()) && !text.starts_with('0') => {
+            match text.parse::<u16>() {
+                Ok(port) if port != 0 => port,
+                _ => return Err("Dispatch wire 7.1: the URL's port"),
+            }
+        }
+        Some(_) => return Err("Dispatch wire 7.1: the URL's port"),
+    };
+    let host = if bracketed {
+        let Ok(ip) = host.parse::<Ipv6Addr>() else {
+            return Err("Dispatch wire 7.1: a bracketed host that isn't an IPv6 address");
+        };
+        ParsedHost::Ipv6(ip)
+    } else if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        ParsedHost::Ipv4(ip)
+    } else if is_domain_name(host) {
+        ParsedHost::Domain(host)
+    } else {
+        return Err(
             "Dispatch wire 7.1: the host isn't a dotted-quad IPv4 address, a bracketed IPv6 \
              address or a domain name",
         );
     };
-    Ok(CheckedUrl { host, port })
+    Ok((host, port))
 }
 
 /// The most bytes a domain name may have in a URL the Dispatch takes (Dispatch wire 7.1).
@@ -278,9 +312,19 @@ pub const MAX_DOMAIN_LABEL_LEN: usize = 63;
 /// bytes, longer than any IP literal, and a port of five digits (Dispatch wire 7.1).
 pub const MAX_ORIGIN_LEN: usize = "https://".len() + MAX_DOMAIN_LEN + ":65535".len();
 
-/// Label syntax shared by signed origins and connection destinations
-/// (Dispatch wire 3.3, 7.1). A numeric last label is allowed here.
-pub(crate) fn valid_host_labels(host: &str) -> bool {
+/// Whether `host` is a domain name in the one spelling every URL parser reads alike: labels
+/// of ASCII letters, digits and hyphens, 1 to 63 bytes each, not starting or ending with a
+/// hyphen, at most 253 bytes in all, no empty label (so no trailing dot), and a last label
+/// that starts with a letter.
+///
+/// A URL parser reads a host whose last label is a number, such as `127.1`, `2130706433`,
+/// `0x7f000001` or `127.0.0.1.`, as an IPv4 address, which the client would then connect to
+/// without resolving it, so without the address check (Dispatch wire 7.1, 8.2). Requiring the
+/// final label to start with an ASCII letter (matching ICANN TLD rules: real TLDs are either
+/// alphabetic or `xn--` punycode) rejects every decimal, octal, hex, or digit-leading final
+/// label uniformly. Escapes, other characters and non-ASCII names, which a URL parser maps to
+/// other hosts, are refused for the same reason.
+fn is_domain_name(host: &str) -> bool {
     host.len() <= MAX_DOMAIN_LEN
         && host.split('.').all(|label| {
             (1..=MAX_DOMAIN_LABEL_LEN).contains(&label.len())
@@ -290,20 +334,6 @@ pub(crate) fn valid_host_labels(host: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
-}
-
-/// Whether `host` is a domain name in the one spelling every URL parser reads alike: labels
-/// of ASCII letters, digits and hyphens, 1 to 63 bytes each, not starting or ending with a
-/// hyphen, at most 253 bytes in all, no empty label (so no trailing dot), and a last label
-/// that starts with a letter.
-///
-/// A URL parser reads a host whose last label is a number, such as `127.1`, `2130706433`,
-/// `0x7f000001` or `127.0.0.1.`, as an IPv4 address, which the client would then connect to
-/// without resolving it, so without the address check (Dispatch wire 7.1, 8.2). Escapes,
-/// other characters and non-ASCII names, which a URL parser maps to other hosts, are
-/// refused for the same reason.
-fn is_domain_name(host: &str) -> bool {
-    valid_host_labels(host)
         && host
             .rsplit('.')
             .next()
@@ -502,6 +532,60 @@ mod tests {
             ("https://xn--nxasmq6b.example", "xn--nxasmq6b.example"),
         ] {
             assert_eq!(check_url(url, &origin).unwrap().host, host, "{url}");
+        }
+    }
+
+    #[test]
+    fn test_parse_https_authority_syntax() {
+        assert_eq!(
+            parse_https_authority("127.0.0.1"),
+            Ok((ParsedHost::Ipv4(Ipv4Addr::LOCALHOST), 443))
+        );
+        assert_eq!(
+            parse_https_authority("1.1.1.1:8443"),
+            Ok((ParsedHost::Ipv4(Ipv4Addr::new(1, 1, 1, 1)), 8443))
+        );
+        assert_eq!(
+            parse_https_authority("[2606:4700::1111]"),
+            Ok((ParsedHost::Ipv6("2606:4700::1111".parse().unwrap()), 443))
+        );
+        assert_eq!(
+            parse_https_authority("[2001:db8::1]:8443"),
+            Ok((ParsedHost::Ipv6("2001:db8::1".parse().unwrap()), 8443))
+        );
+        assert_eq!(
+            parse_https_authority("Inbox.EXAMPLE:443"),
+            Ok((ParsedHost::Domain("Inbox.EXAMPLE"), 443))
+        );
+        for bad in [
+            "",
+            "user@inbox.example",
+            "user@[2606:4700::1111]",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "999.999.999.999",
+            "0177.0.0.1",
+            "127.000.0.1",
+            "[::1",
+            "::1]",
+            "[2606:4700::1111]extra",
+            "[1.1.1.1]",
+            "[fe80::1%eth0]",
+            "inbox.example:",
+            "inbox.example:0",
+            "inbox.example:0443",
+            "inbox.example:+443",
+            "inbox.example:65536",
+            "[2606:4700::1111]:",
+            "[2606:4700::1111]:0",
+            "[2606:4700::1111]:08443",
+            "[2606:4700::1111]:+443",
+            "inbox.123",
+            "inbox.1a",
+            "inbox.0x7f",
+        ] {
+            assert!(parse_https_authority(bad).is_err(), "{bad}");
         }
     }
 

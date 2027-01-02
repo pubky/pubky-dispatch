@@ -350,13 +350,34 @@ pub struct ScopeKeys {
     pub keys: Vec<ScopeKey>,
 }
 
+/// Upper bound on eager buffer preallocation in [`ScopeKeys::derive_range`].
+///
+/// Normal epoch spans allocate exact capacity without reallocation, while huge caller-supplied
+/// ranges cannot trigger an unbounded up-front byte allocation before the loop runs.
+const MAX_PREALLOC_KEYS: usize = 4096;
+
+fn derive_range_prealloc(first: u64, to: u64, scope_count: usize) -> usize {
+    if scope_count == 0 || first > to {
+        return 0;
+    }
+    to.checked_sub(first)
+        .and_then(|span| span.checked_add(1))
+        .and_then(|n| usize::try_from(n).ok())
+        .and_then(|n| n.checked_mul(scope_count))
+        .map_or(MAX_PREALLOC_KEYS, |n| n.min(MAX_PREALLOC_KEYS))
+}
+
 impl ScopeKeys {
     /// The keys of `scopes` for the data epochs `from..=to`, as the signer derives them for
     /// a key bundle (Dispatch spec 3.5).
     pub fn derive_range(identity: &IdentityKey, scopes: &[String], from: u64, to: u64) -> Self {
+        let first = from.max(1);
+        if scopes.is_empty() || first > to {
+            return Self { keys: Vec::new() };
+        }
         let root = Zeroizing::new(identity.dispatch_root());
-        let mut keys = Vec::new();
-        for epoch in from.max(1)..=to {
+        let mut keys = Vec::with_capacity(derive_range_prealloc(first, to, scopes.len()));
+        for epoch in first..=to {
             for scope in scopes {
                 keys.push(ScopeKey {
                     data_epoch: epoch,
@@ -435,6 +456,29 @@ mod tests {
         assert_eq!(sub.get(1, "name"), None);
         assert_eq!(sub.get(2, "name:sub"), None);
         assert_eq!(parent.max_epoch("name"), Some(2));
+    }
+
+    #[test]
+    fn test_scope_keys_derive_range_preallocates_exact_capacity() {
+        let identity = IdentityKey::from_secret([6; 32]);
+        let scopes = vec!["alpha".to_owned(), "beta".to_owned()];
+        let derived = ScopeKeys::derive_range(&identity, &scopes, 0, 3);
+        assert_eq!(derived.keys.len(), 6);
+        assert_eq!(derived.keys.capacity(), 6);
+
+        let empty_range = ScopeKeys::derive_range(&identity, &scopes, 5, 3);
+        assert!(empty_range.keys.is_empty());
+        assert_eq!(empty_range.keys.capacity(), 0);
+
+        let empty_scopes = ScopeKeys::derive_range(&identity, &[], 1, 3);
+        assert!(empty_scopes.keys.is_empty());
+        assert_eq!(empty_scopes.keys.capacity(), 0);
+
+        // Huge caller ranges stay capped at MAX_PREALLOC_KEYS rather than reserving unbounded bytes.
+        assert_eq!(derive_range_prealloc(1, 100_000, 1), MAX_PREALLOC_KEYS);
+        assert_eq!(derive_range_prealloc(1, u64::MAX, 2), MAX_PREALLOC_KEYS);
+        assert_eq!(derive_range_prealloc(5, 3, 2), 0);
+        assert_eq!(derive_range_prealloc(1, 10, 0), 0);
     }
 
     #[test]
