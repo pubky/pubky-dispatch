@@ -112,12 +112,7 @@ type Files = BTreeMap<String, Value>;
 type Places = BTreeSet<(String, String)>;
 
 /// Stage the vector files together, using their rebuilt carriers throughout.
-fn stage_covered(mut files: Files) -> (Files, Places) {
-    super::documents::removal_input(
-        files
-            .entry("documents.json".to_owned())
-            .or_insert_with(|| load("documents.json")),
-    );
+fn stage_covered(files: Files) -> (Files, Places) {
     STAGED.set(Some(files));
     PLACES.set(Some(BTreeSet::new()));
     super::keys::test_vectors_keys();

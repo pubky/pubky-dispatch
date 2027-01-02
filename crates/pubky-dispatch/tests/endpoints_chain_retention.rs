@@ -697,7 +697,7 @@ async fn test_retention_a_restarted_service_goes_on_from_the_newest_dropped() {
             ms(AT),
         ))
         .await;
-    assert_eq!(answer.status, 404);
+    assert_eq!(code_of(&answer), (404, serde_json::json!("not_found")));
     assert_eq!(kept(&replay).await, before[16..]);
     replay.db.drop_database().await.expect("drop");
 }
@@ -1175,7 +1175,7 @@ impl pubky_dispatch_core::signing::Signs for ObservedSigner {
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
             while self.freshness.is_fresh() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
         signed
@@ -1235,6 +1235,14 @@ async fn expires_during_retention(revoke: bool) {
     chain(&replay, 10, 6, AT).await;
     cursors(&replay, ALL, head_seq(&replay).await).await;
     let before = (retained(&replay).await, kept(&replay).await);
+    let (method, path) = if revoke {
+        let keys = vectors("keys.json");
+        let wallet = app(&keys, "wallet")["app_id"].as_str().expect("app");
+        ("POST", format!("/v1/{}/apps/{wallet}/revoke", alice_id()))
+    } else {
+        ("GET", format!("/v1/{}/apps", alice_id()))
+    };
+    let request = signer_request(method, &path, Vec::new(), ms(AT));
     let freshness = LockFreshness::confirmed_ago(
         Duration::ZERO,
         LockTiming::checking_every(Duration::from_millis(250)),
@@ -1256,32 +1264,22 @@ async fn expires_during_retention(revoke: bool) {
     )
     .with_lock_freshness(freshness.clone());
     let pause = service.pause_next_checkpoint_sign();
-    let (method, path) = if revoke {
-        let keys = vectors("keys.json");
-        let wallet = app(&keys, "wallet")["app_id"].as_str().expect("app");
-        ("POST", format!("/v1/{}/apps/{wallet}/revoke", alice_id()))
-    } else {
-        ("GET", format!("/v1/{}/apps", alice_id()))
-    };
-    let (answer, ()) = tokio::join!(
-        service.handle(signer_request(method, &path, Vec::new(), ms(AT))),
-        async {
-            tokio::time::timeout(Duration::from_secs(10), pause.reached())
-                .await
-                .expect("checkpoint turn");
-            tokio::time::timeout(Duration::from_secs(5), async {
-                while freshness.is_fresh() {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            })
+    let (answer, ()) = tokio::join!(service.handle(request), async {
+        tokio::time::timeout(Duration::from_secs(10), pause.reached())
             .await
-            .expect("lock expired");
-            pause.release();
-        }
-    );
+            .expect("checkpoint turn");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while freshness.is_fresh() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("lock expired");
+        pause.release();
+    });
     let after = (retained(&replay).await, kept(&replay).await);
     replay.db.drop_database().await.expect("drop");
-    assert_eq!(answer.status, 503);
+    assert_eq!(code_of(&answer), (503, serde_json::json!("unavailable")));
     assert_eq!(before, after);
     assert_eq!(
         stale_signatures.load(Ordering::SeqCst),
@@ -1291,13 +1289,10 @@ async fn expires_during_retention(revoke: bool) {
 }
 
 #[tokio::test]
-async fn test_retention_checks_lock_freshness_after_its_storage_reads() {
-    expires_during_retention(false).await;
-}
-
-#[tokio::test]
-async fn test_transition_checks_lock_freshness_after_retention() {
-    expires_during_retention(true).await;
+async fn test_retention_and_transition_check_lock_freshness() {
+    for after_retention in [false, true] {
+        expires_during_retention(after_retention).await;
+    }
 }
 
 #[tokio::test]
@@ -1317,6 +1312,10 @@ async fn test_transition_proofs_check_lock_freshness_between_operations() {
         return;
     };
     let before = (head_seq(&replay).await, kept(&replay).await);
+    let path = format!("/v1/{}/ops", alice_id());
+    let vector_keys = vectors("keys.json");
+    let body = OpsRequest::new(&batch(91, &[91, 92]), None).to_json();
+    let request = app_request(app(&vector_keys, "wallet"), "POST", &path, body, ms(AT));
     let freshness = LockFreshness::confirmed_ago(
         Duration::ZERO,
         LockTiming::checking_every(Duration::from_millis(250)),
@@ -1338,21 +1337,10 @@ async fn test_transition_proofs_check_lock_freshness_between_operations() {
         small(),
     )
     .with_lock_freshness(freshness);
-    let path = format!("/v1/{}/ops", alice_id());
-    let keys = vectors("keys.json");
-    let body = OpsRequest::new(&batch(91, &[91, 92]), None).to_json();
-    let answer = service
-        .handle(app_request(
-            app(&keys, "wallet"),
-            "POST",
-            &path,
-            body,
-            ms(AT),
-        ))
-        .await;
+    let answer = service.handle(request).await;
     let after = (head_seq(&replay).await, kept(&replay).await);
     replay.db.drop_database().await.expect("drop");
-    assert_eq!(answer.status, 503);
+    assert_eq!(code_of(&answer), (503, serde_json::json!("unavailable")));
     assert!(
         !wait_after_proof.load(Ordering::SeqCst),
         "the first proof was signed"

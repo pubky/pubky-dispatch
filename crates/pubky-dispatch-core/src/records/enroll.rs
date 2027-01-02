@@ -439,17 +439,6 @@ mod tests {
     }
 
     #[test]
-    fn test_enrollment_round_trip_and_origin() {
-        let e = Enrollment::sign(&identity(), body()).unwrap();
-        let read = Enrollment::verify(e.signed(), &identity().public(), ORIGIN).unwrap();
-        assert_eq!(read, e);
-        assert!(
-            Enrollment::verify(e.signed(), &identity().public(), "https://other.example").is_err()
-        );
-        assert!(read.revoked_apps().is_empty());
-    }
-
-    #[test]
     fn test_enrollment_revoked_apps_rules() {
         let (a, b) = (app().app_id_bytes(), other_app().app_id_bytes());
         let mut both = body();

@@ -88,6 +88,16 @@ fn status(answer: &DispatchResponse, expected: u16) {
     );
 }
 
+fn status_code(answer: &DispatchResponse, expected: u16, code: &str) {
+    status(answer, expected);
+    assert_eq!(
+        value(answer)["code"],
+        code,
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+}
+
 async fn discover(replay: &Replay, at: u64) -> CarriedAccountObservation {
     replay.clock.set_wall_ms(at);
     let request = signed("GET", &path("account"), vec![], None, at);
@@ -171,7 +181,8 @@ async fn trusted_replay() -> Option<Replay> {
 }
 
 #[tokio::test]
-async fn test_account_binding_expiry_uses_authenticated_elapsed_time() {
+async fn test_account_binding_observation_time_and_expiry_boundary() {
+    // 1. Expiry uses authenticated elapsed time (monotonic +300s expires even if wall < 300s).
     let Some(replay) = trusted_replay().await else {
         return;
     };
@@ -186,17 +197,16 @@ async fn test_account_binding_expiry_uses_authenticated_elapsed_time() {
         .service
         .handle(enrollment_request(&enrollment, NOW + 299_999))
         .await;
-    status(&answer, 409);
+    status_code(&answer, 409, "conflict");
     assert_eq!(value(&answer)["current"]["binding"], "expired");
     assert!(alice_account(&replay).await.is_none());
     assert_eq!(
         replay.marks.read(&key().id()).await.unwrap(),
         MarkRead::Missing
     );
-}
+    replay.db.drop_database().await.unwrap();
 
-#[tokio::test]
-async fn test_account_binding_valid_observation_ignores_small_wall_advance() {
+    // 2. Valid observation ignores small wall-clock advance past 300s when authenticated time < 300s.
     let Some(replay) = trusted_replay().await else {
         return;
     };
@@ -215,10 +225,9 @@ async fn test_account_binding_valid_observation_ignores_small_wall_advance() {
         alice_account(&replay).await.unwrap().created_at_ms,
         NOW + 299_999
     );
-}
+    replay.db.drop_database().await.unwrap();
 
-#[tokio::test]
-async fn test_account_binding_observation_uses_authenticated_sample_time() {
+    // 3. Observation uses authenticated sample time, not wall clock.
     let Some(replay) = trusted_replay().await else {
         return;
     };
@@ -236,6 +245,33 @@ async fn test_account_binding_observation_uses_authenticated_sample_time() {
         .await;
     status(&answer, 200);
     assert_eq!(value(&answer)["created"], rfc3339(NOW));
+    replay.db.drop_database().await.unwrap();
+
+    // 4. Exact millisecond boundary on fresh creation expiry: 299_999 ok, 300_000/300_001 expired.
+    for (age, expected) in [(299_999, 200), (300_000, 409), (300_001, 409)] {
+        let Some(replay) = support::replay().await else {
+            return;
+        };
+        let observation = discover(&replay, NOW).await;
+        let enrollment = make_enrollment(EnrollmentIntent::Create { observation }, 7);
+        replay.clock.set_wall_ms(NOW + age);
+        let answer = replay
+            .service
+            .handle(enrollment_request(&enrollment, NOW + age))
+            .await;
+        if expected == 409 {
+            status_code(&answer, 409, "conflict");
+            assert_eq!(value(&answer)["current"]["binding"], "expired");
+            assert!(alice_account(&replay).await.is_none());
+            assert_eq!(
+                replay.marks.read(&key().id()).await.unwrap(),
+                MarkRead::Missing
+            );
+        } else {
+            status(&answer, expected);
+        }
+        replay.db.drop_database().await.unwrap();
+    }
 }
 
 async fn erase(replay: &Replay, created: u64, identity_hash: Option<&[u8; 32]>, at: u64) {
@@ -280,6 +316,7 @@ async fn test_account_binding_discovery_and_expired_receipt_are_read_only() {
     assert_eq!(after.stamped_time_ms, before.stamped_time_ms);
     assert_eq!(after.chain, before.chain);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -341,7 +378,7 @@ async fn test_fresh_enrollment_receipt_verifies_the_initial_exclusions_after_res
     let request = retry();
     let sent = support::Sent::of(&request);
     let refused = reopened.handle(request).await;
-    status(&refused, 503);
+    status_code(&refused, 503, "unavailable");
     assert!(support::signed_with(
         &refused,
         &support::service_public(&replay),
@@ -354,14 +391,14 @@ async fn test_fresh_enrollment_receipt_verifies_the_initial_exclusions_after_res
     )
     .await;
     sql(&replay, "CREATE TABLE saved_anchor AS SELECT id, creation_anchor FROM accounts; UPDATE accounts SET creation_anchor = NULL").await;
-    status(&reopened.handle(retry()).await, 503);
+    status_code(&reopened.handle(retry()).await, 503, "unavailable");
     sql(&replay, "UPDATE accounts SET creation_anchor = saved_anchor.creation_anchor FROM saved_anchor WHERE accounts.id = saved_anchor.id").await;
     assert_eq!(reopened.handle(retry()).await.body, original.body);
 
     let unproven = pubky_dispatch::marks::AccountMark::zero(mark.key, mark.created_at_ms);
     let without_anchor =
         service_with_restored_mark(&replay, &serde_json::to_vec(&unproven).unwrap());
-    status(&without_anchor.handle(retry()).await, 503);
+    status_code(&without_anchor.handle(retry()).await, 503, "unavailable");
     let complete = service_with_restored_mark(&replay, &bytes);
     assert_eq!(complete.handle(retry()).await.body, original.body);
     replay.db.drop_database().await.unwrap();
@@ -401,7 +438,7 @@ async fn test_first_counted_change_checks_the_actual_opening_contents() {
     let request = enrollment_request(&opening, NOW);
     let sent = support::Sent::of(&request);
     let refused = replay.service.handle(request).await;
-    status(&refused, 503);
+    status_code(&refused, 503, "unavailable");
     assert!(support::signed_with(
         &refused,
         &support::service_public(&replay),
@@ -412,13 +449,10 @@ async fn test_first_counted_change_checks_the_actual_opening_contents() {
 }
 
 #[tokio::test]
-async fn test_opening_receipt_confirms_a_committed_creation_after_restart() {
-    check_opening_confirmation(false).await;
-}
-
-#[tokio::test]
-async fn test_opening_receipt_confirms_a_sql_required_mark_after_restart() {
-    check_opening_confirmation(true).await;
+async fn test_opening_receipt_confirms_committed_creation_after_restart() {
+    for overflow in [false, true] {
+        check_opening_confirmation(overflow).await;
+    }
 }
 
 async fn check_opening_confirmation(overflow: bool) {
@@ -953,7 +987,7 @@ async fn test_opening_receipt_descends_from_its_creation_after_recovery() {
     let request = retry();
     let sent = support::Sent::of(&request);
     let unavailable = restored.handle(request).await;
-    status(&unavailable, 503);
+    status_code(&unavailable, 503, "unavailable");
     assert!(support::signed_with(
         &unavailable,
         &support::service_public(&replay),
@@ -973,7 +1007,7 @@ async fn test_opening_receipt_descends_from_its_creation_after_recovery() {
     let request = retry();
     let sent = support::Sent::of(&request);
     let unavailable = restored.handle(request).await;
-    status(&unavailable, 503);
+    status_code(&unavailable, 503, "unavailable");
     assert!(support::signed_with(
         &unavailable,
         &support::service_public(&replay),
@@ -1020,7 +1054,7 @@ async fn test_account_binding_saved_delivery_cannot_activate_recreated_account()
     assert_eq!(replayed.signed_headers(), saved_headers);
     assert_eq!(replayed.body.as_ref(), body.as_slice());
     let answer = replay.service.handle(replayed).await;
-    status(&answer, 409);
+    status_code(&answer, 409, "conflict");
     assert_eq!(value(&answer)["current"]["created"], rfc3339(second));
     assert!(support::header_text(&answer, header::HEAD).is_none());
     let held = alice_account(&replay).await.unwrap();
@@ -1040,6 +1074,7 @@ async fn test_account_binding_saved_delivery_cannot_activate_recreated_account()
             .await,
         200,
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1058,7 +1093,7 @@ async fn test_account_binding_saved_existing_enrollment_cannot_recreate() {
     assert_eq!(request.signed_headers(), headers);
     assert_eq!(request.body, body);
     let answer = replay.service.handle(request).await;
-    status(&answer, 404);
+    status_code(&answer, 404, "not_found");
     assert_eq!(value(&answer)["current"]["hosted"], false);
     assert!(support::header_text(&answer, header::HEAD).is_none());
     assert!(alice_account(&replay).await.is_none());
@@ -1068,31 +1103,7 @@ async fn test_account_binding_saved_existing_enrollment_cannot_recreate() {
     );
     let (_, later) = create(&replay, NOW + 2000, 6).await;
     assert!(later > created);
-}
-
-#[tokio::test]
-async fn test_account_binding_fresh_creation_expiry_is_exact() {
-    for (age, expected) in [(299_999, 200), (300_000, 409), (300_001, 409)] {
-        let Some(replay) = support::replay().await else {
-            return;
-        };
-        let observation = discover(&replay, NOW).await;
-        let enrollment = make_enrollment(EnrollmentIntent::Create { observation }, 7);
-        replay.clock.set_wall_ms(NOW + age);
-        let answer = replay
-            .service
-            .handle(enrollment_request(&enrollment, NOW + age))
-            .await;
-        status(&answer, expected);
-        if expected == 409 {
-            assert_eq!(value(&answer)["current"]["binding"], "expired");
-            assert!(alice_account(&replay).await.is_none());
-            assert_eq!(
-                replay.marks.read(&key().id()).await.unwrap(),
-                MarkRead::Missing
-            );
-        }
-    }
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1103,24 +1114,27 @@ async fn test_account_binding_future_or_unusable_time_never_creates() {
     let observation = discover(&replay, NOW).await;
     let enrollment = make_enrollment(EnrollmentIntent::Create { observation }, 8);
     replay.clock.set_wall_ms(NOW - 1);
-    status(
+    status_code(
         &replay
             .service
             .handle(enrollment_request(&enrollment, NOW))
             .await,
         503,
+        "unavailable",
     );
     assert!(alice_account(&replay).await.is_none());
     let service = replay.without_trusted_time();
-    status(
+    status_code(
         &service
             .handle(signed("GET", &path("account"), vec![], None, NOW))
             .await,
         503,
+        "unavailable",
     );
-    status(
+    status_code(
         &service.handle(enrollment_request(&enrollment, NOW)).await,
         503,
+        "unavailable",
     );
     assert_eq!(
         replay.marks.read(&key().id()).await.unwrap(),
@@ -1134,6 +1148,7 @@ async fn test_account_binding_future_or_unusable_time_never_creates() {
             .await,
         200,
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1152,12 +1167,13 @@ async fn test_account_binding_replaced_store_rejects_old_authority() {
     .unwrap();
     let replacement = MarkStore::open(replay.key_dir()).unwrap();
     assert_ne!(replacement.identity().await.unwrap(), old.store_id);
-    status(
+    status_code(
         &replay
             .service
             .handle(signed("GET", &path("account"), vec![], None, NOW))
             .await,
         503,
+        "unavailable",
     );
     let current = discover(&replay, NOW).await;
     assert_ne!(
@@ -1170,7 +1186,7 @@ async fn test_account_binding_replaced_store_rejects_old_authority() {
         .service
         .handle(enrollment_request(&enrollment, NOW))
         .await;
-    status(&refused, 409);
+    status_code(&refused, 409, "conflict");
     assert_eq!(value(&refused)["current"]["binding"], "changed");
     assert_eq!(enrollment.signed(), &intent_bytes);
     assert!(alice_account(&replay).await.is_none());
@@ -1187,6 +1203,7 @@ async fn test_account_binding_replaced_store_rejects_old_authority() {
             .await,
         200,
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1455,6 +1472,7 @@ async fn test_account_binding_corrupt_mark_observation_requires_a_readable_accou
     assert!(support::header_text(&answer, header::HEAD).is_none());
     assert!(alice_account(&replay).await.is_none());
     assert_eq!(std::fs::read(&mark).unwrap(), b"not a mark");
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1465,12 +1483,13 @@ async fn test_account_binding_zero_mark_requires_distinct_takeover() {
     let observation = discover(&replay, NOW).await;
     let original = make_enrollment(EnrollmentIntent::Create { observation }, 11);
     sql(&replay, "CREATE FUNCTION refuse_creation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$; CREATE CONSTRAINT TRIGGER refuse_creation AFTER INSERT ON accounts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_creation()").await;
-    status(
+    status_code(
         &replay
             .service
             .handle(enrollment_request(&original, NOW))
             .await,
         503,
+        "unavailable",
     );
     assert!(alice_account(&replay).await.is_none());
     let MarkRead::Mark(before) = replay.marks.read(&key().id()).await.unwrap() else {
@@ -1482,7 +1501,7 @@ async fn test_account_binding_zero_mark_requires_distinct_takeover() {
         .service
         .handle(enrollment_request(&original, NOW))
         .await;
-    status(&repeated, 409);
+    status_code(&repeated, 409, "conflict");
     assert_eq!(value(&repeated)["current"]["binding"], "changed");
     assert!(alice_account(&replay).await.is_none());
     let observation = discover(&replay, NOW).await;
@@ -1525,6 +1544,7 @@ async fn test_account_binding_zero_mark_requires_distinct_takeover() {
         replay.marks.read(&key().id()).await.unwrap(),
         MarkRead::Mark(after)
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1540,12 +1560,13 @@ async fn test_account_binding_surviving_account_keeps_lost_mark_and_rejects_old_
     )
     .unwrap();
     let replacement = MarkStore::open(replay.key_dir()).unwrap();
-    status(
+    status_code(
         &replay
             .service
             .handle(signed("GET", &path("account"), vec![], None, NOW))
             .await,
         503,
+        "unavailable",
     );
     let carried = discover(&replay, NOW).await;
     let observed = AccountObservationBody::from_json(&carried.body).unwrap();
@@ -1555,19 +1576,19 @@ async fn test_account_binding_surviving_account_keeps_lost_mark_and_rejects_old_
         .service
         .handle(enrollment_request(&original, NOW))
         .await;
-    status(&refused, 409);
+    status_code(&refused, 409, "conflict");
     assert_eq!(value(&refused)["current"]["binding"], "changed");
     let notice = replay
         .service
         .handle(signed("GET", &path("apps"), vec![], Some(created), NOW))
         .await;
-    status(&notice, 503);
+    status_code(&notice, 503, "recovery_required");
     assert_eq!(value(&notice)["current"]["reason"], "mark_lost");
     let wrong = replay
         .service
         .handle(signed("GET", &path("apps"), vec![], Some(created - 1), NOW))
         .await;
-    status(&wrong, 409);
+    status_code(&wrong, 409, "conflict");
     assert_eq!(value(&wrong)["current"]["created"], rfc3339(created));
     let restarted = replay.restarted_with(pubky_dispatch::limits::Limits::default());
     let answer = restarted
@@ -1589,6 +1610,7 @@ async fn test_account_binding_surviving_account_keeps_lost_mark_and_rejects_old_
         replay.marks.read(&key().id()).await.unwrap(),
         MarkRead::Missing
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1612,7 +1634,7 @@ async fn test_account_binding_discovery_does_not_resolve_erasure() {
             Some(created),
             NOW,
         );
-        status(&replay.service.handle(erasure).await, 503);
+        status_code(&replay.service.handle(erasure).await, 503, "unavailable");
         let attempt = pending_bytes(&replay).unwrap();
         let mark = replay.marks.read(&key().id()).await.unwrap();
         let present = alice_account(&replay).await.is_some();
@@ -1620,12 +1642,13 @@ async fn test_account_binding_discovery_does_not_resolve_erasure() {
             .service
             .handle(signed("GET", &path("account"), vec![], None, NOW))
             .await;
-        status(&response, 503);
+        status_code(&response, 503, "unavailable");
         assert!(support::header_text(&response, header::HEAD).is_none());
         assert_eq!(pending_bytes(&replay), Some(attempt));
         assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
         assert_eq!(alice_account(&replay).await.is_some(), present);
         assert_eq!(replay.marks.erasure(&key().id()).await.unwrap(), None);
+        replay.db.drop_database().await.unwrap();
     }
 }
 
@@ -1641,7 +1664,7 @@ async fn test_account_binding_header_and_erasure_body_refuse_before_state_change
         .service
         .handle(signed("GET", &path("apps"), vec![], None, NOW + 1000))
         .await;
-    status(&missing, 400);
+    status_code(&missing, 400, "bad_request");
     let disagreement = replay
         .service
         .handle(signed(
@@ -1652,7 +1675,7 @@ async fn test_account_binding_header_and_erasure_body_refuse_before_state_change
             NOW + 1000,
         ))
         .await;
-    status(&disagreement, 400);
+    status_code(&disagreement, 400, "bad_request");
     let discovery = replay
         .service
         .handle(signed(
@@ -1663,11 +1686,12 @@ async fn test_account_binding_header_and_erasure_body_refuse_before_state_change
             NOW + 1000,
         ))
         .await;
-    status(&discovery, 400);
+    status_code(&discovery, 400, "bad_request");
     assert!(pending_bytes(&replay).is_none());
     let after = alice_account(&replay).await.unwrap();
     assert_eq!(after.stamped_time_ms, before.stamped_time_ms);
     erase(&replay, created, None, NOW + 1000).await;
+    replay.db.drop_database().await.unwrap();
 }
 
 fn pending_bytes(replay: &Replay) -> Option<Vec<u8>> {
@@ -1723,7 +1747,7 @@ async fn mark_only_conflict(activate: bool) {
             NOW + 1000,
         ))
         .await;
-    status(&answer, 409);
+    status_code(&answer, 409, "conflict");
     assert_eq!(
         value(&answer)["current"],
         json!({"created": rfc3339(created)})
@@ -1755,16 +1779,14 @@ async fn mark_only_conflict(activate: bool) {
         }
     );
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
-async fn test_account_binding_zero_mark_creation_conflict_precedes_not_hosted() {
-    mark_only_conflict(false).await;
-}
-
-#[tokio::test]
-async fn test_account_binding_lost_mark_creation_conflict_precedes_notice() {
-    mark_only_conflict(true).await;
+async fn test_account_binding_mark_only_creation_conflict_precedence() {
+    for activate in [false, true] {
+        mark_only_conflict(activate).await;
+    }
 }
 
 #[tokio::test]
@@ -1791,7 +1813,7 @@ async fn test_account_binding_creation_conflict_uses_current_time_without_stampi
             NOW + 1000,
         ))
         .await;
-    status(&answer, 409);
+    status_code(&answer, 409, "conflict");
     assert_eq!(
         support::header_text(&answer, header::SERVER_TIME),
         Some(rfc3339(NOW + 1000).as_str())
@@ -1801,6 +1823,7 @@ async fn test_account_binding_creation_conflict_uses_current_time_without_stampi
     assert_eq!(after.stamped_time_ms, before.stamped_time_ms);
     assert_eq!(after.chain, before.chain);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
+    replay.db.drop_database().await.unwrap();
 }
 
 async fn observe_directional_account(sql_created: u64, expected: AccountAssociation) {
@@ -1831,16 +1854,17 @@ async fn observe_directional_account(sql_created: u64, expected: AccountAssociat
             EnrollmentIntent::Existing { .. }
         ) | (AccountAssociation::Mark, EnrollmentIntent::Takeover { .. })
     ));
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
-async fn test_account_discovery_older_sql_selects_mark_without_effects() {
-    observe_directional_account(NOW - 1000, AccountAssociation::Mark).await;
-}
-
-#[tokio::test]
-async fn test_account_discovery_newer_sql_selects_account_without_effects() {
-    observe_directional_account(NOW + 1000, AccountAssociation::Account).await;
+async fn test_account_discovery_directional_sql_selects_without_effects() {
+    for (sql_created, expected) in [
+        (NOW - 1000, AccountAssociation::Mark),
+        (NOW + 1000, AccountAssociation::Account),
+    ] {
+        observe_directional_account(sql_created, expected).await;
+    }
 }
 
 #[tokio::test]
@@ -1870,6 +1894,7 @@ async fn test_account_discovery_covered_older_sql_refuses_without_cleanup() {
     assert_eq!(alice_account(&replay).await, before);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
     assert_eq!(replay.marks.erasure(&key().id()).await.unwrap(), erased);
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -1911,6 +1936,7 @@ async fn test_account_discovery_covered_older_mark_refuses_without_cleanup() {
     assert_eq!(alice_account(&replay).await, before);
     assert_eq!(std::fs::read(&mark_path).unwrap(), old_mark);
     assert_eq!(replay.marks.erasure(&key().id()).await.unwrap(), erased);
+    replay.db.drop_database().await.unwrap();
 }
 
 async fn staged_lifetimes() -> Option<(Replay, Enrollment, u64, u64, Vec<u8>)> {
@@ -1988,11 +2014,12 @@ async fn test_account_association_existing_does_not_apply_to_superseded_sql() {
         .service
         .handle(enrollment_request(&enrollment, NOW + 2000))
         .await;
-    status(&answer, 404);
+    status_code(&answer, 404, "not_found");
     assert_eq!(value(&answer)["current"]["hosted"], false);
     assert!(support::header_text(&answer, header::HEAD).is_none());
     assert_eq!(alice_account(&replay).await, Some(before));
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), mark);
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2017,7 +2044,7 @@ async fn test_account_association_newer_sql_binds_ordinary_requests() {
             NOW + 2000,
         ))
         .await;
-    status(&answer, 503);
+    status_code(&answer, 503, "recovery_required");
     assert_eq!(value(&answer)["current"]["reason"], "mark_lost");
     assert!(support::header_text(&answer, header::HEAD).is_none());
     assert_eq!(alice_account(&replay).await, Some(before));
@@ -2032,6 +2059,7 @@ async fn test_account_association_newer_sql_binds_ordinary_requests() {
         .unwrap(),
         first_mark
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2065,6 +2093,7 @@ async fn test_account_association_newer_sql_keeps_its_exact_receipt() {
         .unwrap(),
         first_mark
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 async fn retained_lifetimes()
@@ -2255,8 +2284,9 @@ async fn test_account_takeover_replaces_older_sql_with_recovery_requirement() {
             NOW + 4000,
         ))
         .await;
-    status(&answer, 503);
+    status_code(&answer, 503, "recovery_required");
     assert!(support::header_text(&answer, header::HEAD).is_none());
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2306,8 +2336,9 @@ async fn test_account_association_create_refuses_superseded_sql_with_binding_con
         .service
         .handle(enrollment_request(&distinct_create, NOW + 2000))
         .await;
-    status(&answer, 409);
+    status_code(&answer, 409, "conflict");
     assert_eq!(value(&answer)["current"], json!({"binding": "changed"}));
+    replay.db.drop_database().await.unwrap();
 }
 
 async fn replacement_account() -> Option<(Replay, pubky_dispatch_core::records::IdentityDoc, u64)> {
@@ -2382,6 +2413,7 @@ async fn test_account_activation_requirement_survives_restart_and_receipt_evicti
         assert!(support::header_text(&answer, header::HEAD).is_none());
     }
     assert_eq!(alice_account(&replay).await, Some(before));
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2444,6 +2476,7 @@ async fn test_account_activation_requires_higher_version_and_generation() {
             .await,
         200,
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2499,6 +2532,7 @@ async fn test_account_association_newer_sql_recovery_replaces_exact_older_mark()
             .await,
         200,
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 async fn marked_lifetime_with_older_sql() -> Option<(Replay, u64, u64)> {
@@ -2535,6 +2569,7 @@ async fn test_account_association_erasure_deletes_physical_older_sql() {
         MarkRead::Missing
     );
     assert!(replay.marks.erasure(&key().id()).await.unwrap().is_some());
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2555,7 +2590,7 @@ async fn test_account_association_erasure_preserves_older_sql_on_delete_failure(
         )
     };
     let answer = replay.service.handle(request()).await;
-    status(&answer, 503);
+    status_code(&answer, 503, "unavailable");
     assert!(support::header_text(&answer, header::HEAD).is_none());
     assert_eq!(alice_account(&replay).await, before);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), marked);
@@ -2563,6 +2598,7 @@ async fn test_account_association_erasure_preserves_older_sql_on_delete_failure(
     sql(&replay, "DROP TRIGGER reject_delete ON accounts").await;
     status(&replay.service.handle(request()).await, 200);
     assert!(alice_account(&replay).await.is_none());
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2680,6 +2716,7 @@ async fn test_account_enrollment_removed_app_stays_excluded_after_recovery() {
     assert_eq!(app["current"], false);
     assert!(app["revoked_at"].is_null());
     assert!(app["departed_at"].is_null());
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2701,7 +2738,7 @@ async fn test_account_takeover_failed_commit_keeps_older_sql() {
         .service
         .handle(enrollment_request(&enrollment, NOW + 4000))
         .await;
-    status(&answer, 503);
+    status_code(&answer, 503, "unavailable");
     assert!(support::header_text(&answer, header::HEAD).is_none());
     assert_eq!(alice_account(&replay).await, before);
     let MarkRead::Mark(mark) = replay.marks.read(&key().id()).await.unwrap() else {
@@ -2714,7 +2751,7 @@ async fn test_account_takeover_failed_commit_keeps_older_sql() {
         .service
         .handle(enrollment_request(&enrollment, NOW + 4000))
         .await;
-    status(&retry, 409);
+    status_code(&retry, 409, "conflict");
     assert_eq!(value(&retry)["current"], json!({"binding":"changed"}));
     assert_eq!(alice_account(&replay).await, before);
     let observation = discover(&replay, NOW + 5000).await;
@@ -2736,6 +2773,7 @@ async fn test_account_takeover_failed_commit_keeps_older_sql() {
         alice_account(&replay).await.unwrap().activation,
         pubky_dispatch_core::records::AccountActivation::Recovery
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2756,7 +2794,7 @@ async fn test_account_activation_failed_recovery_commit_keeps_requirement() {
         .service
         .handle(delivered(&recovered, created, NOW + 4000))
         .await;
-    status(&answer, 503);
+    status_code(&answer, 503, "unavailable");
     assert!(support::header_text(&answer, header::HEAD).is_none());
     assert_eq!(alice_account(&replay).await, before);
     assert_eq!(replay.marks.read(&key().id()).await.unwrap(), marked);
@@ -2772,6 +2810,7 @@ async fn test_account_activation_failed_recovery_commit_keeps_requirement() {
         alice_account(&replay).await.unwrap().activation,
         AccountActivation::Ordinary
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2823,8 +2862,11 @@ async fn test_account_takeover_committed_without_answer_retries_after_restart() 
         .await
         .unwrap();
     assert_eq!(after, receipts);
+    connection.close().await.unwrap();
+    replay.db.drop_database().await.unwrap();
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_account_recovery_committed_before_older_mark_write_failure() {
     use pubky_dispatch_core::records::{IdentityBody, IdentityDoc, Inbox};
@@ -2904,6 +2946,7 @@ async fn test_account_recovery_committed_before_older_mark_write_failure() {
     assert!(
         matches!(MarkStore::open(replay.key_dir()).unwrap().read(&key().id()).await.unwrap(), MarkRead::Mark(mark) if mark.created_at_ms == current && mark.generation == 3)
     );
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -2949,6 +2992,7 @@ async fn test_account_takeover_retried_after_a_key_change_moves_the_mark_to_the_
     };
     assert_eq!(mark.created_at_ms, committed.created_at_ms);
     assert_eq!(mark.key, incoming);
+    replay.db.drop_database().await.unwrap();
 }
 
 /// An account requiring recovery activation, created by a takeover, beside an older
@@ -3034,6 +3078,7 @@ async fn test_account_recovery_enrollment_after_a_key_change_leaves_an_older_mar
     assert_eq!(value(&answer)["created"], rfc3339(current));
     assert!(support::header_text(&answer, header::HEAD).is_none());
     older_mark_unchanged(&replay, &older_mark, older).await;
+    replay.db.drop_database().await.unwrap();
 }
 
 #[tokio::test]
@@ -3054,4 +3099,5 @@ async fn test_account_recovery_takeover_retry_after_a_key_change_leaves_an_older
     assert_eq!(value(&answer)["created"], rfc3339(current));
     assert!(support::header_text(&answer, header::HEAD).is_none());
     older_mark_unchanged(&replay, &older_mark, older).await;
+    replay.db.drop_database().await.unwrap();
 }

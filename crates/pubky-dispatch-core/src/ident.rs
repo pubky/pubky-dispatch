@@ -364,7 +364,8 @@ mod tests {
     }
 
     #[test]
-    fn test_policy_hash_requires_sorted_unique_write_scopes() {
+    fn test_policy_hash_canonical_encoding_and_domain_separation() {
+        // Sorted, unique, non-empty write scopes required; Policy::new canonicalizes.
         let sorted = Policy {
             read_scope: "a".into(),
             write_scopes: vec!["a".into(), "b".into()],
@@ -373,47 +374,19 @@ mod tests {
             permanent: None,
         };
         assert!(sorted.hash().is_ok());
-        let unsorted = Policy {
-            read_scope: "a".into(),
-            write_scopes: vec!["b".into(), "a".into()],
-            create_scope: None,
-            delete_scope: None,
-            permanent: None,
-        };
-        assert!(unsorted.hash().is_err());
-        let empty = Policy {
-            read_scope: "a".into(),
-            write_scopes: Vec::new(),
-            create_scope: None,
-            delete_scope: None,
-            permanent: None,
-        };
-        assert!(empty.hash().is_err());
+        for bad_writes in [vec!["b".into(), "a".into()], Vec::new()] {
+            let bad = Policy {
+                read_scope: "a".into(),
+                write_scopes: bad_writes,
+                create_scope: None,
+                delete_scope: None,
+                permanent: None,
+            };
+            assert!(bad.hash().is_err());
+        }
         assert_eq!(Policy::new("a", &["b", "a", "b"]).hash(), sorted.hash());
-    }
 
-    #[test]
-    fn test_create_scope_is_bound_to_the_role_and_permanence() {
-        let uniform = Policy::new("tasks", &["tasks_edit"]);
-        let split = uniform.clone().with_create_scope("tasks_edit");
-        assert_ne!(uniform.hash().unwrap(), split.hash().unwrap());
-        assert_ne!(
-            split.hash().unwrap(),
-            split.clone().permanent(None).hash().unwrap()
-        );
-        assert_ne!(
-            split.hash().unwrap(),
-            split
-                .clone()
-                .with_create_scope("tasks_open")
-                .hash()
-                .unwrap()
-        );
-        assert!(uniform.with_create_scope("invalid scope").hash().is_err());
-    }
-
-    #[test]
-    fn test_policy_hash_optional_pairs_are_distinct() {
+        // Exact encoding and full domain separation across optional create/delete/permanent pairs.
         let base = Policy::new("read", &["edit"]);
         assert_eq!(
             base.hash().unwrap(),
@@ -439,20 +412,31 @@ mod tests {
                 assert!(hashes.insert(p.hash().unwrap()));
             }
         }
-    }
 
-    #[test]
-    fn test_policy_hash_permanent_tag_and_generation() {
+        // create_scope role binding, scope validation, and permanent tag/generation encoding.
+        let uniform = Policy::new("tasks", &["tasks_edit"]);
+        let split = uniform.clone().with_create_scope("tasks_edit");
+        assert_ne!(uniform.hash().unwrap(), split.hash().unwrap());
+        assert_ne!(
+            split.hash().unwrap(),
+            split.clone().permanent(None).hash().unwrap()
+        );
+        assert_ne!(
+            split.hash().unwrap(),
+            split.with_create_scope("tasks_open").hash().unwrap()
+        );
+        assert!(uniform.with_create_scope("invalid scope").hash().is_err());
+
         let ordinary = Policy::new("a", &["a"]);
         let none = ordinary.clone().permanent(None);
         let named = ordinary.clone().permanent(Some(3));
-        let hashes = [
+        let perm_hashes = [
             ordinary.hash().unwrap(),
             none.hash().unwrap(),
             named.hash().unwrap(),
         ];
-        assert_ne!(hashes[0], hashes[1]);
-        assert_ne!(hashes[1], hashes[2]);
+        assert_ne!(perm_hashes[0], perm_hashes[1]);
+        assert_ne!(perm_hashes[1], perm_hashes[2]);
         let count = u64be(1);
         let zero = u64be(0);
         let parts: [&[u8]; 6] = [
@@ -463,7 +447,7 @@ mod tests {
             b"permanent",
             &zero,
         ];
-        assert_eq!(hashes[1], hash(&lp(&parts)));
+        assert_eq!(perm_hashes[1], hash(&lp(&parts)));
         assert!(ordinary.permanent(Some(0)).hash().is_err());
     }
 

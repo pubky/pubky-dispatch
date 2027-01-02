@@ -143,35 +143,14 @@ async fn test_leave_records_the_departure_and_answers_its_proof() {
 }
 
 #[tokio::test]
-async fn test_leave_again_is_refused_as_not_current() {
-    // A departed app is never current again: a second leave is refused when it
-    // authenticates, and nothing more is chained (Dispatch wire 7.2, 7.4.12).
+async fn test_leave_refusals() {
+    // Unauthorized callers (`403 permission_missing`, with head to own callers only),
+    // non-empty body (`400 bad_request`), and a second leave after departure (`403
+    // not_current`, chaining nothing more) (Dispatch wire 7.2, 7.4.12).
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
-    let first = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
-    assert_ok(&first);
-    let again = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
-    assert_eq!(code(&again), (403, json!("not_current")));
-    // The signer's next answer carries the head: still the leave's, at `seq` 10.
-    let path = format!("/v1/{}/apps", alice_id());
-    let apps = replay
-        .service
-        .handle(signer_request("GET", &path, Vec::new(), ms(&at)))
-        .await;
-    let head = SignedHead::from_header(header_text(&apps, header::HEAD).expect("Dispatch-Head"))
-        .expect("head");
-    assert_eq!(head.seq, 10);
-    replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_leave_only_the_app_itself() {
-    // Another own app's path, the signer and an app of another identity: `403
-    // permission_missing`, with the head to the account's own callers only; nothing departs.
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let at = revoke_time();
     let answer = leave(&replay, "wallet", "executor", Vec::new(), &at).await;
     assert_eq!(code(&answer), (403, json!("permission_missing")));
     assert!(header_text(&answer, header::HEAD).is_some());
@@ -193,24 +172,27 @@ async fn test_leave_only_the_app_itself() {
         .await;
     assert_eq!(code(&answer), (403, json!("permission_missing")));
     assert!(header_text(&answer, header::HEAD).is_none());
-    assert_eq!(
-        wallet_status(&replay, &at).await["departed_at"],
-        Value::Null
-    );
-    replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_leave_has_an_empty_body() {
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let at = revoke_time();
-    let answer = leave(&replay, "wallet", "wallet", b"{}".to_vec(), &at).await;
-    assert_eq!(code(&answer), (400, json!("bad_request")));
+    let non_empty = leave(&replay, "wallet", "wallet", b"{}".to_vec(), &at).await;
+    assert_eq!(code(&non_empty), (400, json!("bad_request")));
     assert_eq!(
         wallet_status(&replay, &at).await["departed_at"],
         Value::Null
     );
+
+    let first = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
+    assert_ok(&first);
+    let again = leave(&replay, "wallet", "wallet", Vec::new(), &at).await;
+    assert_eq!(code(&again), (403, json!("not_current")));
+    // The signer's next answer carries the head: still the leave's, at `seq` 10.
+    let apps_path = format!("/v1/{}/apps", alice_id());
+    let apps = replay
+        .service
+        .handle(signer_request("GET", &apps_path, Vec::new(), ms(&at)))
+        .await;
+    let head = SignedHead::from_header(header_text(&apps, header::HEAD).expect("Dispatch-Head"))
+        .expect("head");
+    assert_eq!(head.seq, 10);
     replay.db.drop_database().await.expect("drop");
 }
 

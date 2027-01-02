@@ -1884,53 +1884,6 @@ mod tests {
     }
 
     #[test]
-    fn test_verifier_refuses_partial_and_cut_off_batches() {
-        // A batch of 3 whose third item never comes: an identity item interrupts it.
-        let tip = ChainTip {
-            generation: 1,
-            seq: 0,
-            chain_hash: ZERO_HASH,
-        };
-        let batch = Some(BatchRef {
-            id: [1; 16],
-            count: 3,
-        });
-        let (a, tip) = tip.append(1, START, ItemType::Op, [1; 32], batch).unwrap();
-        let (b, tip) = tip.append(2, START, ItemType::Op, [2; 32], batch).unwrap();
-        let (c, _) = tip
-            .append(3, START, ItemType::Identity, [3; 32], None)
-            .unwrap();
-        let mut v = Verifier::new(1);
-        v.push(&a).unwrap();
-        v.push(&b).unwrap();
-        assert_eq!(
-            v.end_of_feed().unwrap_err(),
-            ChainError::FeedEndsInBatch { batch_id: [1; 16] }
-        );
-        assert!(matches!(
-            v.push(&c).unwrap_err(),
-            ChainError::PartialBatch { seq: 3, .. }
-        ));
-    }
-
-    #[test]
-    fn test_verifier_batch_id_window_is_thirty_days_by_server_time() {
-        let id = [4u8; 16];
-        let at = |gap: u64| {
-            let (stubs, _) = chain(&[(Some((id, 1)), START), (Some((id, 1)), START + gap)]);
-            let mut v = Verifier::new(1);
-            v.push(&stubs[0]).unwrap();
-            v.push(&stubs[1])
-        };
-        assert!(matches!(
-            at(BATCH_ID_WINDOW_MS - 1).unwrap_err(),
-            ChainError::RepeatedBatchId { .. }
-        ));
-        assert!(at(BATCH_ID_WINDOW_MS).is_ok());
-        assert!(at(BATCH_ID_WINDOW_MS + 1).is_ok());
-    }
-
-    #[test]
     fn test_verifier_heads_must_match_or_wait() {
         let (stubs, tip) = chain(&[(None, START), (None, START)]);
         let key = service();

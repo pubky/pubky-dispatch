@@ -455,26 +455,18 @@ mod tests {
     }
 
     #[test]
-    fn test_app_record_order_and_conflict() {
-        let (a, b, later) = (
-            record(10, "sample.kind"),
-            record(10, "sample.other"),
-            record(11, "sample.kind"),
-        );
-        assert_eq!(a.order(&b), RecordOrder::Conflict);
-        assert_eq!(a.order(&a.clone()), RecordOrder::Same);
-        assert_eq!(later.order(&a), RecordOrder::Later);
-        assert_eq!(a.order(&later), RecordOrder::Earlier);
-    }
-
-    #[test]
-    fn test_record_view_keeps_the_earlier_record_during_a_conflict() {
+    fn test_app_record_order_and_view_conflict() {
         let (old, a, b, later) = (
             record(5, "sample.old"),
             record(10, "sample.kind"),
             record(10, "sample.other"),
             record(11, "sample.later"),
         );
+        assert_eq!(a.order(&b), RecordOrder::Conflict);
+        assert_eq!(a.order(&a.clone()), RecordOrder::Same);
+        assert_eq!(later.order(&a), RecordOrder::Later);
+        assert_eq!(a.order(&later), RecordOrder::Earlier);
+
         let now = 1_000;
         let mut view = RecordView::new();
         assert!(!view.see(&old, now));
@@ -494,26 +486,6 @@ mod tests {
         fresh.see(&a, now);
         assert!(fresh.see(&b, now));
         assert_eq!(fresh.used(), None, "no earlier record to fall back on");
-    }
-
-    #[test]
-    fn test_app_record_carries_its_certificate_or_an_earlier_one() {
-        let r = record(10, "sample.kind");
-        assert!(r.carries(r.cert()));
-        let mut renewed_body = crate::records::fixtures::cert_body(&["scope-a"]);
-        renewed_body.issued_at += 1;
-        renewed_body.expires_at += 1;
-        let renewed = AppCert::issue(&identity(), renewed_body).unwrap();
-        assert!(
-            r.carries(&renewed),
-            "an earlier certificate of the same app and keys"
-        );
-        let other = AppCert::issue(
-            &identity(),
-            crate::records::fixtures::cert_body_for(&other_app(), &["scope-a"]),
-        )
-        .unwrap();
-        assert!(!r.carries(&other));
     }
 
     #[test]

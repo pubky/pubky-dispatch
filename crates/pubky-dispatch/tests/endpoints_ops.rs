@@ -317,7 +317,10 @@ async fn test_ops_callers_and_authentication() {
             .parse()
             .expect("header"),
     );
-    assert_eq!(replay.service.handle(request).await.status, 400);
+    assert_eq!(
+        code_of(&replay.service.handle(request).await),
+        (400, serde_json::json!("bad_request"))
+    );
     let request = other_request("shop", ORIGIN, "POST", &ops_path(), ops, None, ms(AT));
     let answer = replay.service.handle(request).await;
     let body: Value = serde_json::from_slice(&answer.body).expect("json");
@@ -341,7 +344,7 @@ async fn test_ops_callers_and_authentication() {
         ms(AT),
     );
     let answer = replay.service.handle(request).await;
-    assert_eq!(answer.status, 400);
+    assert_eq!(code_of(&answer), (400, serde_json::json!("bad_request")));
     replay.db.drop_database().await.expect("drop");
 }
 

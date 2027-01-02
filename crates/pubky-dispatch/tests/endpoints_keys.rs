@@ -175,27 +175,22 @@ async fn test_keys_get_answers_the_parts_in_order() {
 }
 
 #[tokio::test]
-async fn test_keys_get_without_parts_is_not_found() {
+async fn test_keys_refusals() {
+    // Missing parts (`404`), unauthorized callers (`403 permission_missing`, with head to own
+    // callers only), revoked/unregistered apps (`403 not_current`), non-empty POST body
+    // (`400 bad_request`), and expired certificates (`403 cert_expired`) (Dispatch wire
+    // 7.4.11, 7.2).
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
-    let answer = keys_call(&replay, "wallet", "GET", "wallet", Vec::new(), &at).await;
-    assert_eq!(code(&answer), (404, json!("not_found")));
+
+    let missing = keys_call(&replay, "wallet", "GET", "wallet", Vec::new(), &at).await;
+    assert_eq!(code(&missing), (404, json!("not_found")));
     assert!(
-        header_text(&answer, header::HEAD).is_some(),
+        header_text(&missing, header::HEAD).is_some(),
         "Dispatch-Head"
     );
-    replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_keys_only_the_app_itself() {
-    // Another own app's path, the signer and an app of another identity: `403
-    // permission_missing`, with the head to the account's own callers only. The revoked phone
-    // isn't current (Dispatch wire 7.4.11, 7.2).
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let at = revoke_time();
     for method in ["GET", "POST"] {
         let answer = keys_call(&replay, "wallet", method, "phone", Vec::new(), &at).await;
         assert_eq!(
@@ -232,6 +227,23 @@ async fn test_keys_only_the_app_itself() {
         assert!(header_text(&answer, header::HEAD).is_none(), "{method}");
         let answer = keys_call(&replay, "phone", method, "phone", Vec::new(), &at).await;
         assert_eq!(code(&answer), (403, json!("not_current")), "{method}");
+        let answer = keys_call(&replay, "executor", method, "executor", Vec::new(), &at).await;
+        assert_eq!(code(&answer), (403, json!("not_current")), "{method}");
+    }
+
+    let non_empty = keys_call(&replay, "wallet", "POST", "wallet", b"{}".to_vec(), &at).await;
+    assert_eq!(code(&non_empty), (400, json!("bad_request")));
+    assert!(
+        header_text(&non_empty, header::HEAD).is_some(),
+        "Dispatch-Head"
+    );
+    assert_eq!(full_bundle_requested(&replay, &at).await, Value::Null);
+
+    let expired = "2026-12-01T00:00:01.000Z";
+    set_time(&replay.clock, expired);
+    for method in ["GET", "POST"] {
+        let answer = keys_call(&replay, "wallet", method, "wallet", Vec::new(), expired).await;
+        assert_eq!(code(&answer), (403, json!("cert_expired")), "{method}");
     }
     replay.db.drop_database().await.expect("drop");
 }
@@ -267,21 +279,6 @@ async fn test_keys_request_keeps_the_first_time_until_covered() {
     assert_eq!(full_bundle_requested(&replay, later).await, json!(at));
     store_parts(&replay, &[(1, 1)], 42, later).await;
     assert_eq!(full_bundle_requested(&replay, later).await, Value::Null);
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_keys_request_has_an_empty_body() {
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let at = revoke_time();
-    let answer = keys_call(&replay, "wallet", "POST", "wallet", b"{}".to_vec(), &at).await;
-    assert_eq!(code(&answer), (400, json!("bad_request")));
-    assert!(
-        header_text(&answer, header::HEAD).is_some(),
-        "Dispatch-Head"
-    );
-    assert_eq!(full_bundle_requested(&replay, &at).await, Value::Null);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -326,26 +323,6 @@ async fn test_keys_request_takes_the_service_time() {
     let signed_at = "2026-01-01T00:18:00.000Z";
     let answer = keys_call(&replay, "wallet", "POST", "wallet", Vec::new(), signed_at).await;
     assert_eq!(body(&answer), json!({ "requested": now }));
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_keys_refused_to_an_expired_or_unregistered_app() {
-    // Check 3 and the app's standing come first (Dispatch wire 7.2): an app that hasn't
-    // delivered its record isn't current, and an expired certificate is refused.
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let at = revoke_time();
-    for method in ["GET", "POST"] {
-        let answer = keys_call(&replay, "executor", method, "executor", Vec::new(), &at).await;
-        assert_eq!(code(&answer), (403, json!("not_current")), "{method}");
-    }
-    let expired = "2026-12-01T00:00:01.000Z";
-    set_time(&replay.clock, expired);
-    for method in ["GET", "POST"] {
-        let answer = keys_call(&replay, "wallet", method, "wallet", Vec::new(), expired).await;
-        assert_eq!(code(&answer), (403, json!("cert_expired")), "{method}");
-    }
     replay.db.drop_database().await.expect("drop");
 }
 

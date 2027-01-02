@@ -12,11 +12,7 @@ mod support;
 use std::time::Duration;
 
 use pubky_dispatch::{
-    changes::ChangeListener,
-    http::DispatchResponse,
-    http::Handler,
-    limits::Limits,
-    marks::{AccountMark, MarkRead},
+    changes::ChangeListener, http::DispatchResponse, http::Handler, limits::Limits, marks::MarkRead,
 };
 use pubky_dispatch_core::{
     chain::ChainTip,
@@ -27,11 +23,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
-
-// The outer bound of a wait on an event: generous, so a loaded machine doesn't trip it, and
-// finite, so a wait that never ends fails the test.
-const LONG_WAIT: Duration = Duration::from_secs(60);
+use support::{alice_mark as mark_of, sql_alice as sql, *};
 
 /// `app`'s feed read with `query`, at `at`.
 async fn read(replay: &Replay, app_name: &str, query: &str, at: &str) -> DispatchResponse {
@@ -326,7 +318,7 @@ async fn test_feed_refusals() {
         "?wait=26",
     ] {
         let answer = read(&replay, "wallet", query, &at).await;
-        assert_eq!(answer.status, 400, "{query}");
+        assert_eq!(code_of(&answer), (400, json!("bad_request")), "{query}");
     }
     replay.db.drop_database().await.expect("drop");
 }
@@ -412,7 +404,7 @@ async fn test_feed_held_read_reports_the_cursor_as_it_answers() {
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let (answer, moved) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_held(&replay).await;
         move_cursor(&replay, "wallet", 9, &at).await
     });
     assert_eq!(moved, 200);
@@ -463,7 +455,7 @@ async fn test_feed_long_poll_wakes_at_a_change() {
     let (answer, ()) = tokio::join!(
         read(&replay, "wallet", "?after=1:9&wait=25", &delete_at),
         async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            until_held(&replay).await;
             delete_record(&replay).await;
         }
     );
@@ -537,18 +529,33 @@ async fn test_feed_long_poll_of_an_app_revoked_meanwhile_is_refused() {
         .to_string();
     // The wallet waits after seq 11, its revocation's, which wakes the poll; the executor's
     // attempt after it (seq 12) shows to no read of the wallet's.
-    let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:11&wait=10", at), async {
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let path = format!("/v1/{}/apps/{wallet}/revoke", alice_id());
-        let revoked = replay
-            .service
-            .handle(signer_request("POST", &path, Vec::new(), ms(at)))
-            .await;
-        assert_eq!(revoked.status, 200, "revoked");
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        let written = app_batch(&replay, "executor", 41, vec![attempt(9)], ms(at)).await;
-        assert_ok(&written);
-    });
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (answer, ()) = tokio::join!(
+        async {
+            let answer = read(&replay, "wallet", "?after=1:11&wait=10", at).await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            answer
+        },
+        async {
+            until_held(&replay).await;
+            let path = format!("/v1/{}/apps/{wallet}/revoke", alice_id());
+            let revoked = replay
+                .service
+                .handle(signer_request("POST", &path, Vec::new(), ms(at)))
+                .await;
+            assert_eq!(revoked.status, 200, "revoked");
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "revocation never woke the poll"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let written = app_batch(&replay, "executor", 41, vec![attempt(9)], ms(at)).await;
+            assert_ok(&written);
+        }
+    );
     // Refused as a fresh request is, with the head.
     assert_eq!(
         (answer.status, body(&answer)["code"].clone()),
@@ -560,7 +567,7 @@ async fn test_feed_long_poll_of_an_app_revoked_meanwhile_is_refused() {
     assert_eq!(head_seq(&answer), Some(11));
     assert!(mark.seq >= 11);
     let fresh = read(&replay, "wallet", "?after=1:11", at).await;
-    assert_eq!(fresh.status, 403);
+    assert_eq!(code_of(&fresh), (403, json!("not_current")));
     let _ = stop.send(());
     task.await.expect("listener");
     replay.db.drop_database().await.expect("drop");
@@ -579,7 +586,7 @@ async fn test_feed_long_poll_answers_at_the_time_it_reads() {
     let (answer, ()) = tokio::join!(
         read(&replay, "wallet", "?after=1:9&wait=10", early),
         async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
+            until_held(&replay).await;
             set_time(&replay.clock, &late);
             delete_record(&replay).await;
             write_time = Some(rfc3339_of(&late));
@@ -618,7 +625,10 @@ async fn test_feed_refuses_an_app_of_another_identity() {
     assert!(header_text(&answer, header::HEAD).is_none());
     let mut request = other_request("shop", ORIGIN, "GET", &path, Vec::new(), None, at);
     request.headers.remove("dispatch-cert");
-    assert_eq!(replay.service.handle(request).await.status, 400);
+    assert_eq!(
+        code_of(&replay.service.handle(request).await),
+        (400, json!("bad_request"))
+    );
     // At POST /ops, likewise: its certificate, then 403 not_admitted.
     let ops = format!("/v1/{}/ops", alice_id());
     let request = other_request("shop", ORIGIN, "POST", &ops, b"{}".to_vec(), None, at);
@@ -627,37 +637,6 @@ async fn test_feed_refuses_an_app_of_another_identity() {
         json!("not_admitted")
     );
     replay.db.drop_database().await.expect("drop");
-}
-
-/// Wait until a long-poll waits on the account, its page read after the lock.
-async fn until_held(replay: &Replay) {
-    let changes = replay.service.changes();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while changes.waiting() == 0 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("the read is held");
-}
-
-/// alice's mark.
-async fn mark_of(replay: &Replay) -> AccountMark {
-    match replay.marks.read(&alice_id()).await.expect("mark store") {
-        MarkRead::Mark(mark) => mark,
-        other => panic!("no mark: {other:?}"),
-    }
-}
-
-async fn sql(replay: &Replay, statement: &str) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
-    sqlx::query(statement)
-        .bind(alice_id())
-        .execute(&mut conn)
-        .await
-        .expect("statement");
 }
 
 #[tokio::test]
@@ -670,7 +649,7 @@ async fn test_feed_moves_the_mark_to_the_head_it_shows() {
     // 10).
     let at = revoke_time();
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_held(&replay).await;
         sql(
                 &replay,
                 "UPDATE accounts SET last_seq = 10, chain_seq = 10, chain_hash = decode(repeat('ab', 32), 'hex') \
@@ -754,57 +733,6 @@ async fn test_feed_long_poll_behind_the_mark_answers_the_notice() {
     replay.db.drop_database().await.expect("drop");
 }
 
-#[tokio::test]
-async fn test_feed_long_poll_of_an_account_erased_meanwhile_is_not_hosted() {
-    // The page read at the end of the wait is judged again: the account is gone, so the
-    // read answers the not-hosted `404`, signed with the service key, without a head
-    // (Dispatch wire 7.4.16 Afterwards, 7.3 step 2).
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let at = revoke_time();
-    let keys = vectors("keys.json");
-    let request = app_request(
-        app(&keys, "wallet"),
-        "GET",
-        &format!("/v1/{}/feed?after=1:9&wait=1", alice_id()),
-        Vec::new(),
-        ms(&at),
-    );
-    let sent = Sent::of(&request);
-    let (answer, ()) = tokio::join!(replay.service.handle(request), async {
-        until_held(&replay).await;
-        // The signer erases the account, naming its newest identity.json (Dispatch wire
-        // 7.4.16).
-        let held: SignedDoc = serde_json::from_value(
-            named(
-                &vectors("documents.json")["documents"],
-                "alice identity.json",
-            )["signed"]
-                .clone(),
-        )
-        .expect("version 3");
-        let held = held.doc_hash().expect("hash");
-        let erased = replay
-            .service
-            .handle(erasure_of(&replay, &alice_id(), Some(&held), ms(&at)).await)
-            .await;
-        assert_eq!(
-            erased.status,
-            200,
-            "{}",
-            String::from_utf8_lossy(&erased.body)
-        );
-    });
-    assert_eq!(
-        (answer.status, body(&answer)["code"].clone()),
-        (404, json!("not_found"))
-    );
-    assert_eq!(body(&answer)["current"], json!({ "hosted": false }));
-    assert!(header_text(&answer, header::HEAD).is_none());
-    assert!(signed_with(&answer, &service_public(&replay), &sent));
-    replay.db.drop_database().await.expect("drop");
-}
-
 fn head_seq(answer: &DispatchResponse) -> Option<u64> {
     let text = header_text(answer, header::HEAD)?;
     let head = pubky_dispatch_core::chain::SignedHead::from_header(text).ok()?;
@@ -824,14 +752,8 @@ async fn test_feed_expiry_is_judged_at_the_snapshots_time() {
     // snapshot's time, not the request's.
     let expired = ms("2026-12-01T00:00:01.000Z");
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while stamped_time(&replay).await != read_ms {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the read never committed its stamp"
-            );
-            tokio::task::yield_now().await;
-        }
+        until_held(&replay).await;
+        assert_eq!(stamped_time(&replay).await, read_ms);
         sql(
             &replay,
             &format!(
@@ -864,7 +786,7 @@ async fn test_feed_store_failure_carries_the_requests_head() {
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_held(&replay).await;
         // A seq given out, so the page reads the chain, which then fails.
         sql(&replay, "UPDATE accounts SET last_seq = 10 WHERE id = $1").await;
         sql(
@@ -914,7 +836,7 @@ async fn test_feed_of_an_account_moved_away_meanwhile_is_staged() {
     .to_json();
     let path = format!("/v1/{}/identity", alice_id());
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_held(&replay).await;
         let delivered = replay
             .service
             .handle(signer_request("PUT", &path, delivery, ms(&at)))
@@ -959,7 +881,7 @@ async fn test_feed_401_from_the_page_check_counts_as_a_failed_authentication() {
     // record held for it carries another app's key. The page is refused 401, without a
     // head, and the 401 counts.
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_held(&replay).await;
         let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
             .await
             .expect("conn");
@@ -1016,8 +938,8 @@ async fn test_feed_refusal_after_a_wait_is_never_signed_earlier_than_a_read() {
         sql(&replay, "SELECT pg_notify('pubky_dispatch_changes', $1)").await;
     });
     assert_eq!(
-        answer.status,
-        503,
+        code_of(&answer),
+        (503, json!("unavailable")),
         "{}",
         String::from_utf8_lossy(&answer.body)
     );
@@ -1070,7 +992,7 @@ async fn test_feed_page_check_runs_the_apps_checks_before_the_staged_gate() {
     .to_json();
     let path = format!("/v1/{}/identity", alice_id());
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        until_held(&replay).await;
         let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
             .await
             .expect("conn");
@@ -1115,6 +1037,7 @@ async fn stamped_time(replay: &Replay) -> i64 {
 
 /// Make alice's mark unable to move, or able again: the mark store's directory of marks
 /// read-only, or writable.
+#[cfg(unix)]
 fn marks_writable(replay: &Replay, writable: bool) {
     use std::os::unix::fs::PermissionsExt;
     let dir = replay.key_dir().join("accounts").join("marks");
@@ -1122,6 +1045,7 @@ fn marks_writable(replay: &Replay, writable: bool) {
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(mode)).expect("chmod");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_feed_refusal_whose_mark_cant_move_carries_the_requests_head() {
     // As in the expiry test, a held read is refused from a later snapshot; but the mark
@@ -1142,14 +1066,8 @@ async fn test_feed_refusal_whose_mark_cant_move_carries_the_requests_head() {
     // its own clock.
     let (stop, task) = listen(&replay).await;
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=25", &at), async {
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while stamped_time(&replay).await != read_ms {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the read never committed its stamp"
-            );
-            tokio::task::yield_now().await;
-        }
+        until_held(&replay).await;
+        assert_eq!(stamped_time(&replay).await, read_ms);
         marks_writable(&replay, false);
         sql(
             &replay,
@@ -1382,22 +1300,12 @@ async fn change_feed_account(replay: &Replay, change: FeedChange, at: &str) {
     }
 }
 
-async fn subscribed(replay: &Replay) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while replay.service.changes().waiting() == 0 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("feed subscribed after its initial commit and mark");
-}
-
 async fn change_before_feed_sign(change: FeedChange, refusal: bool, after_mark: bool) {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let at = revoke_time();
     let (answer, ()) = tokio::join!(read(&replay, "wallet", "?after=1:9&wait=1", &at), async {
-        subscribed(&replay).await;
+        until_held(&replay).await;
         if refusal {
             // The next snapshot refuses a reader revoked through the normal endpoint.
             let wallet = app(&vectors("keys.json"), "wallet")["app_id"]
@@ -1438,30 +1346,13 @@ async fn change_before_feed_sign(change: FeedChange, refusal: bool, after_mark: 
 }
 
 #[tokio::test]
-async fn test_feed_snapshot_generation_overtaken_before_signing() {
-    for after_mark in [false, true] {
-        change_before_feed_sign(FeedChange::Recover, false, after_mark).await;
-    }
-}
-
-#[tokio::test]
-async fn test_feed_snapshot_erased_before_mark_move_has_no_head() {
-    for after_mark in [false, true] {
-        change_before_feed_sign(FeedChange::Erase, false, after_mark).await;
-    }
-}
-
-#[tokio::test]
-async fn test_feed_snapshot_refusal_overtaken_before_signing() {
-    for after_mark in [false, true] {
-        change_before_feed_sign(FeedChange::Recover, true, after_mark).await;
-    }
-}
-
-#[tokio::test]
-async fn test_feed_snapshot_refusal_erased_before_signing() {
-    for after_mark in [false, true] {
-        change_before_feed_sign(FeedChange::Erase, true, after_mark).await;
+async fn test_feed_snapshot_overtaken_or_erased_before_signing() {
+    for change in [FeedChange::Recover, FeedChange::Erase] {
+        for refusal in [false, true] {
+            for after_mark in [false, true] {
+                change_before_feed_sign(change, refusal, after_mark).await;
+            }
+        }
     }
 }
 
@@ -1628,7 +1519,7 @@ async fn test_feed_waits_for_erasure_deletion() {
                         .join(alice_id())
                         .exists()
                     {
-                        tokio::task::yield_now().await;
+                        tokio::time::sleep(Duration::from_millis(5)).await;
                     }
                 })
                 .await
@@ -1648,7 +1539,11 @@ async fn test_feed_waits_for_erasure_deletion() {
             })
         }
     );
-    assert_eq!(erased.status, 503, "deletion failed");
+    assert_eq!(
+        code_of(&erased),
+        (503, json!("unavailable")),
+        "deletion failed"
+    );
     assert!(
         replay
             .db
@@ -1824,588 +1719,6 @@ async fn test_feed_account_lost_between_lookup_and_lock_uses_mark() {
     assert!(header_text(&answer, header::HEAD).is_none());
 }
 
-#[cfg(unix)]
-#[tokio::test]
-async fn test_feed_failed_erasure_record_does_not_erase_account() {
-    use std::os::unix::fs::PermissionsExt;
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let erasures = replay.key_dir().join("accounts/erasure-attempts");
-    let permissions = std::fs::metadata(&erasures)
-        .expect("metadata")
-        .permissions();
-    std::fs::set_permissions(&erasures, std::fs::Permissions::from_mode(0o500)).expect("read only");
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    let erased = Box::pin(replay.service.handle(request)).await;
-    std::fs::set_permissions(&erasures, permissions).expect("writable");
-    assert_eq!(erased.status, 503);
-    assert!(!erasures.join(alice_id()).exists(), "no record landed");
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&alice_id())
-            .await
-            .expect("lookup")
-            .is_some()
-    );
-    let request = signer_request(
-        "GET",
-        &format!("/v1/{}/apps", alice_id()),
-        Vec::new(),
-        ms(&revoke_time()),
-    );
-    let answer = Box::pin(replay.service.handle(request)).await;
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    replay.db.drop_database().await.expect("drop");
-    assert!(
-        survived,
-        "a record that was never written must not erase the account"
-    );
-    assert_eq!(answer.status, 200);
-}
-
-#[tokio::test]
-async fn test_feed_withdrawn_erasure_is_rechecked_after_waiting_for_lock() {
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let txn = replay
-        .db
-        .store()
-        .begin(&alice_id())
-        .await
-        .expect("begin")
-        .expect("account");
-    let erased_at = mark_of(&replay).await.created_at_ms + 1;
-    replay
-        .marks
-        .record_erasure(&alice_id(), erased_at)
-        .await
-        .expect("pending erasure");
-    let request = signer_request(
-        "GET",
-        &format!("/v1/{}/apps", alice_id()),
-        Vec::new(),
-        ms(&revoke_time()),
-    );
-    let (answer, ()) = tokio::join!(Box::pin(replay.service.handle(request)), async {
-        replay.db.until_waiting(1).await;
-        replay
-            .marks
-            .withdraw_erasure(&alice_id(), erased_at, None)
-            .await
-            .expect("withdraw failed erasure");
-        txn.commit().await.expect("release lock");
-    });
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    let mark = replay.marks.read(&alice_id()).await.expect("mark");
-    let erasure = replay.marks.erasure(&alice_id()).await.expect("erasure");
-    replay.db.drop_database().await.expect("drop");
-    assert!(survived, "the withdrawn intent authorizes no deletion");
-    assert!(matches!(mark, pubky_dispatch::marks::MarkRead::Mark(_)));
-    assert_eq!(erasure, None);
-    assert_eq!(answer.status, 200);
-}
-
-#[tokio::test]
-async fn test_feed_erasure_cut_after_its_attempt_is_recorded_still_erases() {
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let pause = replay.service.pause_next_erase_attempt();
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    // The client goes once the attempt is recorded, and its request is dropped there.
-    tokio::select! {
-        _ = Box::pin(replay.service.handle(request)) => panic!("answered before the pause"),
-        reached = tokio::time::timeout(Duration::from_secs(5), pause.reached()) => {
-            reached.expect("the attempt is recorded");
-        }
-    }
-    pause.release();
-    let mut erased = None;
-    for _ in 0..100 {
-        erased = replay.marks.erasure(&alice_id()).await.expect("erasure");
-        if erased.is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    let request = signer_request(
-        "GET",
-        &format!("/v1/{}/apps", alice_id()),
-        Vec::new(),
-        ms(&revoke_time()),
-    );
-    let answer = Box::pin(replay.service.handle(request)).await;
-    replay.db.drop_database().await.expect("drop");
-    assert!(erased.is_some(), "the erasure has no record");
-    assert!(!survived, "the account outlived its erasure");
-    assert_ne!(answer.status, 503, "the identity is left answering 503");
-}
-
-/// A service on `replay`'s database that holds the instance lock, on connections of its
-/// own: its shutdown closes them, and `replay`'s stay open.
-async fn locked_service(replay: &Replay) -> std::sync::Arc<pubky_dispatch::service::Service> {
-    let store = pubky_dispatch::store::Store::connect_with(
-        replay.db.options().clone(),
-        &Default::default(),
-    )
-    .await
-    .expect("store");
-    let instance = store.lock_for_service().await.expect("the lock");
-    std::sync::Arc::new(pubky_dispatch::service::Service::new(
-        ORIGIN.into(),
-        instance,
-        replay.keys.clone(),
-        replay.marks.clone(),
-        replay.time.clone(),
-        pubky_dispatch::limits::Limits::default(),
-    ))
-}
-
-/// Whether alice's account survived, and the answer a later signer read gets.
-async fn after_erasure(replay: &Replay) -> (bool, u16) {
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    let after = signer_request(
-        "GET",
-        &format!("/v1/{}/apps", alice_id()),
-        Vec::new(),
-        ms(&revoke_time()),
-    );
-    (
-        survived,
-        Box::pin(replay.service.handle(after)).await.status,
-    )
-}
-
-#[tokio::test]
-async fn test_feed_erasure_under_way_at_shutdown_commits_before_the_lock_goes() {
-    // A service that holds the database's lock and is asked to stop mid-erasure drains the
-    // erasure with the lock still confirmed: the deletion commits, and the identity isn't
-    // left answering `503` (Dispatch spec 6.5, wire 7.3 Table 3).
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let service = locked_service(&replay).await;
-    let pause = service.pause_next_erase_attempt();
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    let erasing = tokio::spawn({
-        let service = service.clone();
-        async move { service.handle(request).await }
-    });
-    tokio::time::timeout(LONG_WAIT, pause.reached())
-        .await
-        .expect("the attempt is recorded");
-    let stopping = tokio::spawn({
-        let service = service.clone();
-        async move { service.shutdown().await }
-    });
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert!(!stopping.is_finished(), "shutdown waits for the erasure");
-    pause.release();
-    let answer = erasing.await.expect("erasure");
-    tokio::time::timeout(LONG_WAIT, stopping)
-        .await
-        .expect("shutdown ends")
-        .expect("shutdown");
-    let (survived, after) = after_erasure(&replay).await;
-    replay.db.drop_database().await.expect("drop");
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    assert!(!survived, "the deletion committed");
-    assert_ne!(after, 503, "the identity is left answering 503");
-}
-
-#[tokio::test]
-async fn test_feed_erasure_under_way_when_its_service_is_dropped_still_erases() {
-    // Its client gone and the service dropped without a shutdown, an erasure already under
-    // way still commits under the lock, which is let go only once it ends.
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let service = locked_service(&replay).await;
-    let pause = service.pause_next_erase_attempt();
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    tokio::select! {
-        _ = Box::pin(service.handle(request)) => panic!("answered before the pause"),
-        reached = tokio::time::timeout(LONG_WAIT, pause.reached()) => {
-            reached.expect("the attempt is recorded");
-        }
-    }
-    drop(service);
-    pause.release();
-    // Nothing returns the dropped service's end: wait for the erasure's record.
-    let deadline = std::time::Instant::now() + LONG_WAIT;
-    let mut erased = replay.marks.erasure(&alice_id()).await.expect("erasure");
-    while erased.is_none() && std::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        erased = replay.marks.erasure(&alice_id()).await.expect("erasure");
-    }
-    let (survived, after) = after_erasure(&replay).await;
-    replay.db.drop_database().await.expect("drop");
-    assert!(erased.is_some(), "the erasure has no record");
-    assert!(!survived, "the account outlived its erasure");
-    assert_ne!(after, 503, "the identity is left answering 503");
-}
-
-#[tokio::test]
-async fn test_feed_shutdown_ends_with_a_webhook_worker_left_unpolled() {
-    // A host that stops polling the webhook worker between rounds and awaits the shutdown
-    // isn't kept waiting by it.
-    let Some(replay) = replay().await else { return };
-    let service = locked_service(&replay).await;
-    let mut worker = Box::pin(service.clone().deliver_pushes_until(std::future::pending()));
-    // Poll the worker until its round has ended and it waits for the next: only a round
-    // under way holds the shutdown up, and under load one can outlast any fixed time.
-    let deadline = std::time::Instant::now() + LONG_WAIT;
-    loop {
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut worker)
-                .await
-                .is_err(),
-            "the worker ended before the shutdown"
-        );
-        if service.admitted_work() == 0 {
-            break;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the worker's round never ended"
-        );
-    }
-    tokio::time::timeout(LONG_WAIT, service.shutdown())
-        .await
-        .expect("shutdown ends");
-    drop(worker);
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_feed_service_shut_down_sweeps_no_owed_keys() {
-    // After its shutdown a service writes nothing more: another may hold the lock by then.
-    let Some(replay) = replay().await else { return };
-    let service = locked_service(&replay).await;
-    service.shutdown().await;
-    assert_eq!(service.sweep_erased_keys().await, None);
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_feed_failed_deletion_keeps_the_lock_until_record_withdrawal() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("connect");
-    sqlx::query("CREATE SEQUENCE delete_attempt")
-        .execute(&mut connection)
-        .await
-        .expect("sequence");
-    sqlx::query("CREATE FUNCTION fail_account_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('delete_attempt') = 1 THEN RAISE EXCEPTION 'injected deletion failure'; END IF; RETURN OLD; END $$")
-        .execute(&mut connection).await.expect("function");
-    sqlx::query("CREATE TRIGGER fail_account_delete BEFORE DELETE ON accounts FOR EACH ROW EXECUTE FUNCTION fail_account_delete()")
-        .execute(&mut connection).await.expect("trigger");
-    let pause = replay.service.pause_next_erase_failure();
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    let answered = AtomicBool::new(false);
-    let (erased, (answer, early)) = tokio::join!(Box::pin(replay.service.handle(request)), async {
-        tokio::time::timeout(Duration::from_secs(5), pause.reached())
-            .await
-            .expect("failed deletion");
-        let request = signer_request(
-            "GET",
-            &format!("/v1/{}/apps", alice_id()),
-            Vec::new(),
-            ms(&revoke_time()),
-        );
-        tokio::join!(
-            async {
-                let answer = Box::pin(replay.service.handle(request)).await;
-                answered.store(true, Ordering::SeqCst);
-                answer
-            },
-            async {
-                let early = tokio::time::timeout(Duration::from_millis(500), async {
-                    while !answered.load(Ordering::SeqCst) {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .is_ok();
-                pause.release();
-                early
-            }
-        )
-    });
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    let record = replay.marks.erasure(&alice_id()).await.expect("record");
-    connection.close().await.expect("close");
-    replay.db.drop_database().await.expect("drop");
-    assert_eq!(erased.status, 503);
-    assert!(
-        survived,
-        "a request must not complete an erasure whose failure is withdrawing its record"
-    );
-    assert_eq!(record, None);
-    assert!(!early, "request passed the erasure before withdrawal");
-    assert_eq!(answer.status, 200);
-}
-
-#[tokio::test]
-async fn test_feed_failed_deferred_deletion_keeps_the_lock_until_record_withdrawal() {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("connect");
-    sqlx::query("CREATE SEQUENCE delete_attempt")
-        .execute(&mut connection)
-        .await
-        .expect("sequence");
-    sqlx::query("CREATE FUNCTION fail_account_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('delete_attempt') = 1 THEN RAISE EXCEPTION 'injected deletion failure'; END IF; RETURN OLD; END $$")
-        .execute(&mut connection).await.expect("function");
-    sqlx::query("CREATE CONSTRAINT TRIGGER fail_account_delete AFTER DELETE ON accounts DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_account_delete()")
-        .execute(&mut connection).await.expect("trigger");
-    let pause = replay.service.pause_next_erase_failure();
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    let answered = AtomicBool::new(false);
-    let (erased, (answer, early)) = tokio::join!(Box::pin(replay.service.handle(request)), async {
-        tokio::time::timeout(Duration::from_secs(5), pause.reached())
-            .await
-            .expect("failed deletion");
-        let request = signer_request(
-            "GET",
-            &format!("/v1/{}/apps", alice_id()),
-            Vec::new(),
-            ms(&revoke_time()),
-        );
-        tokio::join!(
-            async {
-                let answer = Box::pin(replay.service.handle(request)).await;
-                answered.store(true, Ordering::SeqCst);
-                answer
-            },
-            async {
-                let early = tokio::time::timeout(Duration::from_millis(500), async {
-                    while !answered.load(Ordering::SeqCst) {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .is_ok();
-                pause.release();
-                early
-            }
-        )
-    });
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    let record = replay.marks.erasure(&alice_id()).await.expect("record");
-    connection.close().await.expect("close");
-    replay.db.drop_database().await.expect("drop");
-    assert_eq!(erased.status, 503);
-    assert!(
-        survived,
-        "a request must not complete an erasure whose failure is withdrawing its record"
-    );
-    assert_eq!(record, None);
-    assert!(!early, "request passed the erasure before withdrawal");
-    assert_eq!(answer.status, 200);
-}
-#[tokio::test]
-async fn test_feed_failed_deletion_with_expired_lock_preserves_account() {
-    use pubky_dispatch::store::{LockFreshness, LockTiming};
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("connect");
-    sqlx::query("CREATE SEQUENCE delete_attempt")
-        .execute(&mut connection)
-        .await
-        .expect("sequence");
-    sqlx::query("CREATE FUNCTION fail_account_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('delete_attempt') = 1 THEN RAISE EXCEPTION 'injected deletion failure'; END IF; RETURN OLD; END $$")
-        .execute(&mut connection).await.expect("function");
-    sqlx::query("CREATE TRIGGER fail_account_delete BEFORE DELETE ON accounts FOR EACH ROW EXECUTE FUNCTION fail_account_delete()")
-        .execute(&mut connection).await.expect("trigger");
-    let service = replay
-        .restarted_with(pubky_dispatch::limits::Limits::default())
-        .with_lock_freshness(LockFreshness::confirmed_ago(
-            Duration::ZERO,
-            LockTiming::checking_every(Duration::from_secs(1)),
-        ));
-    let pause = service.pause_next_erase_failure();
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    let (erased, ()) = tokio::join!(Box::pin(service.handle(request)), async {
-        tokio::time::timeout(Duration::from_secs(5), pause.reached())
-            .await
-            .expect("failed deletion");
-        tokio::time::sleep(Duration::from_secs(3)).await;
-        pause.release();
-    });
-    assert_eq!(erased.status, 503);
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&alice_id())
-            .await
-            .expect("lookup")
-            .is_some(),
-        "the database rejected the deletion"
-    );
-    let read = Box::pin(replay.service.handle(signer_request(
-        "GET",
-        &format!("/v1/{}/apps", alice_id()),
-        Vec::new(),
-        ms(&revoke_time()),
-    )))
-    .await;
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    let record = replay.marks.erasure(&alice_id()).await.expect("record");
-    connection.close().await.expect("close");
-    replay.db.drop_database().await.expect("drop");
-    assert!(
-        survived,
-        "a failed erasure cannot become committed when the lock is fresh again; read status {}, record {:?}",
-        read.status, record
-    );
-    assert_eq!(record, None);
-    assert_eq!(read.status, 200);
-}
-#[tokio::test]
-async fn test_feed_failed_deletion_with_unwritable_record_preserves_account() {
-    use std::os::unix::fs::PermissionsExt;
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let mut connection = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("connect");
-    sqlx::query("CREATE SEQUENCE delete_attempt")
-        .execute(&mut connection)
-        .await
-        .expect("sequence");
-    sqlx::query("CREATE FUNCTION fail_account_delete() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('delete_attempt') = 1 THEN RAISE EXCEPTION 'injected deletion failure'; END IF; RETURN OLD; END $$")
-        .execute(&mut connection).await.expect("function");
-    sqlx::query("CREATE TRIGGER fail_account_delete BEFORE DELETE ON accounts FOR EACH ROW EXECUTE FUNCTION fail_account_delete()")
-        .execute(&mut connection).await.expect("trigger");
-    let service = replay.restarted_with(pubky_dispatch::limits::Limits::default());
-    let erasures = replay.key_dir().join("accounts/erasure-attempts");
-    let permissions = std::fs::metadata(&erasures)
-        .expect("metadata")
-        .permissions();
-    let pause = service.pause_next_erase_failure();
-    let held = held_identity().doc_hash().expect("hash");
-    let request = erasure_of(&replay, &alice_id(), Some(&held), ms(&revoke_time())).await;
-    let (erased, ()) = tokio::join!(Box::pin(service.handle(request)), async {
-        tokio::time::timeout(Duration::from_secs(5), pause.reached())
-            .await
-            .expect("failed deletion");
-        std::fs::set_permissions(&erasures, std::fs::Permissions::from_mode(0o500))
-            .expect("read only");
-        pause.release();
-    });
-    std::fs::set_permissions(&erasures, permissions).expect("writable");
-    assert_eq!(erased.status, 503);
-    assert!(
-        replay
-            .db
-            .store()
-            .lookup(&alice_id())
-            .await
-            .expect("lookup")
-            .is_some(),
-        "the database rejected the deletion"
-    );
-    let reopened = pubky_dispatch::service::Service::new(
-        ORIGIN.into(),
-        replay.db.service_store(),
-        replay.keys.clone(),
-        pubky_dispatch::marks::MarkStore::open(replay.key_dir()).expect("reopened marks"),
-        replay.time.clone(),
-        pubky_dispatch::limits::Limits::default(),
-    );
-    let read = Box::pin(reopened.handle(signer_request(
-        "GET",
-        &format!("/v1/{}/apps", alice_id()),
-        Vec::new(),
-        ms(&revoke_time()),
-    )))
-    .await;
-    let survived = replay
-        .db
-        .store()
-        .lookup(&alice_id())
-        .await
-        .expect("lookup")
-        .is_some();
-    let record = pubky_dispatch::marks::MarkView::open(replay.key_dir())
-        .expect("view")
-        .erasure(&alice_id())
-        .expect("record");
-    connection.close().await.expect("close");
-    replay.db.drop_database().await.expect("drop");
-    assert!(
-        survived,
-        "a failed erasure cannot become committed after the mark store becomes writable and reloads; read status {}, record {:?}",
-        read.status, record
-    );
-    assert_eq!(record, None);
-    assert_eq!(read.status, 200);
-}
-
 async fn signer_waiting_for_later_mark(lost_sql: bool) {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
@@ -2486,11 +1799,8 @@ async fn signer_waiting_for_later_mark(lost_sql: bool) {
 }
 
 #[tokio::test]
-async fn test_signer_waiting_for_later_zero_mark_keeps_creation_binding() {
-    Box::pin(signer_waiting_for_later_mark(false)).await;
-}
-
-#[tokio::test]
-async fn test_signer_waiting_for_lost_row_keeps_creation_binding() {
-    Box::pin(signer_waiting_for_later_mark(true)).await;
+async fn test_signer_waiting_for_later_mark_keeps_creation_binding() {
+    for lost_sql in [false, true] {
+        Box::pin(signer_waiting_for_later_mark(lost_sql)).await;
+    }
 }

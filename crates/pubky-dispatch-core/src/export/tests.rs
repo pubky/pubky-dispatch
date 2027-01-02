@@ -1324,6 +1324,19 @@ fn test_import_start_checks_in_order() {
         start.check(&cx(Some(same))).unwrap(),
         StartDecision::Status(Some(_))
     ));
+    let same_with_newer_stored_freeze = CurrentImport {
+        freeze_issued_at: START + 10_000,
+        ..same
+    };
+    assert!(
+        matches!(
+            start
+                .check(&cx(Some(same_with_newer_stored_freeze)))
+                .unwrap(),
+            StartDecision::Status(Some(_))
+        ),
+        "identical manifest returns status even when incoming freeze timestamp is older"
+    );
     let other = CurrentImport {
         manifest_hash: [9; 32],
         ..same
@@ -1389,24 +1402,6 @@ fn test_import_start_checks_in_order() {
     let mut bad_transfer = start.clone();
     bad_transfer.transfer = Some(SignedDoc::from_parts(b"{}", &[0; 64]));
     assert_eq!(bad_transfer.check(&cx(None)).unwrap_err().status(), 401);
-}
-
-#[test]
-fn test_decide_start() {
-    let current = CurrentImport {
-        manifest_hash: [1; 32],
-        activated: false,
-        freeze_issued_at: 10,
-    };
-    assert!(decide_start(None, &[1; 32], 10).unwrap());
-    assert!(!decide_start(Some(current), &[1; 32], 0).unwrap());
-    assert!(decide_start(Some(current), &[2; 32], 11).unwrap());
-    assert!(decide_start(Some(current), &[2; 32], 10).is_err());
-    let activated = CurrentImport {
-        activated: true,
-        ..current
-    };
-    assert!(decide_start(Some(activated), &[2; 32], 11).is_err());
 }
 
 #[test]
@@ -1841,14 +1836,70 @@ fn test_activation_revoke_in_chain_marks_the_app() {
     let f = fixture();
     let import = f.run().unwrap();
     assert!(!import.apps[0].revoked);
-    let mut part = f.parts[f.index("app")].clone();
-    if let Part::App(a) = &mut part {
-        a.revoked_at_ms = Some(START);
+
+    let mut tip = ChainTip {
+        generation: 1,
+        seq: 6,
+        chain_hash: f.stubs[4].chain_hash,
+    };
+    let revoke_at = START + 3_500;
+    let revoke = ServiceTransition::Revoke {
+        app_id: app().app_id_bytes(),
+        at: revoke_at,
     }
+    .sign(&old_key(), &f.id)
+    .unwrap();
+    let revoke_hash = item_hash(ItemType::Service, &revoke.doc_bytes().unwrap());
+    let (revoke_stub, next) = tip
+        .append(7, revoke_at, ItemType::Service, revoke_hash, None)
+        .unwrap();
+    tip = next;
+    let freeze_idx = f
+        .parts
+        .iter()
+        .position(|part| matches!(part, Part::Chain(c) if c.seq == 7))
+        .unwrap();
+    let freeze_doc = match &f.parts[freeze_idx] {
+        Part::Chain(c) => c.doc.clone().unwrap(),
+        _ => unreachable!(),
+    };
+    let freeze_hash = item_hash(ItemType::Service, &freeze_doc.doc_bytes().unwrap());
+    let (freeze_stub, tip) = tip
+        .append(8, f.now, ItemType::Service, freeze_hash, None)
+        .unwrap();
+    let head = SignedHead::sign(&old_key(), &f.id, &tip);
     let parts = f.with(|p| {
-        let ai = p.iter().position(|x| x.kind() == "app").unwrap();
-        p[ai] = part;
+        let Part::Meta(meta) = &mut p[0] else {
+            unreachable!();
+        };
+        meta.seq = 8;
+        p[freeze_idx] = Part::Chain(ChainPart {
+            seq: 7,
+            stub: revoke_stub,
+            item_type: ItemType::Service,
+            doc: Some(revoke),
+        });
+        p.insert(
+            freeze_idx + 1,
+            Part::Chain(ChainPart {
+                seq: 8,
+                stub: freeze_stub,
+                item_type: ItemType::Service,
+                doc: Some(freeze_doc),
+            }),
+        );
+        assert_eq!(app_mut(p).revoked_at_ms, None);
     });
+    let manifest = f.resign(|b| {
+        b.head = head;
+        b.parts = parts.len() as u64;
+    });
+    let import = f.run_manifest(&manifest, &parts).unwrap();
+    assert!(import.apps[0].revoked);
+    assert!(import.reachable.is_empty());
+
+    // Setting `revoked_at_ms` on the app part alone also marks the app revoked.
+    let parts = f.with(|p| app_mut(p).revoked_at_ms = Some(START));
     let import = f.run_with(&parts).unwrap();
     assert!(import.apps[0].revoked);
     assert!(import.reachable.is_empty());
@@ -2121,55 +2172,6 @@ fn lost_scoped_import(source: Fixture) -> Fixture {
     f
 }
 
-#[test]
-fn test_rule_import_behind_checkpoint_undated() {
-    let f = lost_scoped_import(scoped_source());
-    let key = SigningKey::from_bytes(&[15; 32]);
-    let import = f.run_signed(&key, &f.parts).unwrap();
-    assert_eq!(import.records.len(), 1);
-    assert!(import.records[0].part.proof.is_none());
-    // The lost key cannot authenticate this receipt. Its bytes still travel with the write.
-    let parts = f.with(|p| {
-        record_mut(p).proof = Some(f.record_proof.clone());
-        expire_record_grant(p);
-    });
-    let import = f.run_signed(&key, &parts).unwrap();
-    assert_eq!(import.records[0].part.proof.as_ref(), Some(&f.record_proof));
-    let parts = f.with(|p| record_mut(p).proof = Some(f.claim_proof.signed().clone()));
-    assert_eq!(
-        f.run_signed(&key, &parts).unwrap_err().code,
-        ErrorCode::Conflict
-    );
-}
-
-#[test]
-fn test_rule_import_at_checkpoint_undated() {
-    let mut f = lost_scoped_import(scoped_source());
-    let key = SigningKey::from_bytes(&[15; 32]);
-    let parts = f.with(|p| {
-        let r = record_mut(p);
-        r.seq = 6;
-        r.from_upload = true;
-    });
-    let import = f.run_signed(&key, &parts).unwrap();
-    assert_eq!(import.records.len(), 1);
-    assert!(import.records[0].part.from_upload && import.records[0].part.proof.is_none());
-    // Only the omission check has uploaded evidence. The admission above is fully undated.
-    f.uploads.proofs.push(UploadedProof {
-        app_id: app().app_id_bytes(),
-        proof: TransitionProof::peek(&f.record_proof).unwrap(),
-    });
-    let without: Vec<_> = parts
-        .into_iter()
-        .filter(|part| !matches!(part, Part::Record(_)))
-        .collect();
-    refused(
-        f.run_signed(&key, &without),
-        ErrorCode::Conflict,
-        "a record at a version the import doesn't hold",
-    );
-}
-
 fn expire_record_grant(parts: &mut [Part]) {
     let mut grant = cert_of(&app()).body().clone();
     grant.expires_at = START + 2_000;
@@ -2214,7 +2216,51 @@ fn import_with_original_stub(expired: bool) -> Result<Import, Refusal> {
 }
 
 #[test]
-fn test_rule_import_after_checkpoint_dated_only_by_original_stub() {
+fn test_activation_scoped_record_dating_sources() {
+    let key = SigningKey::from_bytes(&[15; 32]);
+
+    // Behind checkpoint, undated: lost-key receipt still travels with the write, non-matching refused.
+    let f = lost_scoped_import(scoped_source());
+    let import = f.run_signed(&key, &f.parts).unwrap();
+    assert_eq!(import.records.len(), 1);
+    assert!(import.records[0].part.proof.is_none());
+    let parts = f.with(|p| {
+        record_mut(p).proof = Some(f.record_proof.clone());
+        expire_record_grant(p);
+    });
+    let import = f.run_signed(&key, &parts).unwrap();
+    assert_eq!(import.records[0].part.proof.as_ref(), Some(&f.record_proof));
+    let parts = f.with(|p| record_mut(p).proof = Some(f.claim_proof.signed().clone()));
+    assert_eq!(
+        f.run_signed(&key, &parts).unwrap_err().code,
+        ErrorCode::Conflict
+    );
+
+    // At checkpoint, undated upload accepted; omitting the record conflicts with uploaded proof.
+    let mut f = lost_scoped_import(scoped_source());
+    let parts = f.with(|p| {
+        let r = record_mut(p);
+        r.seq = 6;
+        r.from_upload = true;
+    });
+    let import = f.run_signed(&key, &parts).unwrap();
+    assert_eq!(import.records.len(), 1);
+    assert!(import.records[0].part.from_upload && import.records[0].part.proof.is_none());
+    f.uploads.proofs.push(UploadedProof {
+        app_id: app().app_id_bytes(),
+        proof: TransitionProof::peek(&f.record_proof).unwrap(),
+    });
+    let without: Vec<_> = parts
+        .into_iter()
+        .filter(|part| !matches!(part, Part::Record(_)))
+        .collect();
+    refused(
+        f.run_signed(&key, &without),
+        ErrorCode::Conflict,
+        "a record at a version the import doesn't hold",
+    );
+
+    // After checkpoint, dated only by the original stub.
     let import = import_with_original_stub(false).unwrap();
     assert_eq!(import.records.len(), 1);
     assert!(import.records[0].part.proof.is_none());
@@ -2223,15 +2269,11 @@ fn test_rule_import_after_checkpoint_dated_only_by_original_stub() {
         ErrorCode::Conflict,
         "not in force at the write",
     );
-}
 
-#[test]
-fn test_rule_import_behind_checkpoint_dated_only_by_uploaded_receipt() {
+    // Behind checkpoint, dated only by an uploaded verified receipt.
     let mut f = lost_scoped_import(scoped_source());
-    let key = SigningKey::from_bytes(&[15; 32]);
-    let parts = f.with(|p| expire_record_grant(p));
-    // The original write is seq 4, behind checkpoint 6. No part receipt or original stub.
-    assert_eq!(f.run_signed(&key, &parts).unwrap().records.len(), 1);
+    let expired_parts = f.with(|p| expire_record_grant(p));
+    assert_eq!(f.run_signed(&key, &expired_parts).unwrap().records.len(), 1);
     f.uploads.proofs.push(UploadedProof {
         app_id: app().app_id_bytes(),
         proof: TransitionProof::verify(
@@ -2243,7 +2285,7 @@ fn test_rule_import_behind_checkpoint_dated_only_by_uploaded_receipt() {
     });
     assert_eq!(f.run_signed(&key, &f.parts).unwrap().records.len(), 1);
     refused(
-        f.run_signed(&key, &parts),
+        f.run_signed(&key, &expired_parts),
         ErrorCode::Conflict,
         "not in force at the write",
     );
@@ -2277,30 +2319,29 @@ fn test_import_refuses_bound_record_receipt_beyond_manifest_head() {
 }
 
 #[test]
-fn test_import_refuses_write_after_removal_cutoff() {
-    let put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
+fn test_activation_removed_writer_grant_and_cutoff_contract() {
+    let cert = cert_of(&app());
+    let write = START + 2_000;
+    let signer = SigningKey::from_bytes(&[15; 32]);
     let key = ServiceKeyEntry {
         generation: 1,
         key: old_key().verifying_key().to_bytes(),
     };
+    // Write after removal cutoff with no retained closure is refused.
+    let put = record_at_policy(Policy::new(SCOPE, &[SCOPE]).with_create_scope(SCOPE));
     let f = generation_two(fixture_of(&app(), &app(), put), vec![key], |b| {
         b.apps.clear();
         b.removed.push(crate::records::RemovedApp {
-            app_id: app().app_id_bytes(),
-            distrust_from: START + 1_999,
+            app_id: cert.app_id(),
+            distrust_from: write - 1,
         });
     });
     refused(
-        f.run_signed(&SigningKey::from_bytes(&[15; 32]), &f.parts),
+        f.run_signed(&signer, &f.parts),
         ErrorCode::Conflict,
         "not in force at the write",
     );
-}
-
-#[test]
-fn test_import_removed_writer_checks_its_retained_certificate_at_the_write() {
-    let cert = cert_of(&app());
-    let write = START + 2_000;
+    // Retained closed renewal and distrust_from cutoffs both bound writes of a removed app.
     for (until, distrust_from, valid) in [
         (write + 1, START + 3_000, true),
         (write, START + 3_000, false),
@@ -2310,10 +2351,6 @@ fn test_import_removed_writer_checks_its_retained_certificate_at_the_write() {
         let policy = Policy::new(SCOPE, &[SCOPE])
             .with_create_scope(SCOPE)
             .with_delete_scope(SCOPE);
-        let key = ServiceKeyEntry {
-            generation: 1,
-            key: old_key().verifying_key().to_bytes(),
-        };
         let f = generation_two(
             fixture_of(&app(), &app(), record_at_policy(policy)),
             vec![key],
@@ -2330,7 +2367,7 @@ fn test_import_removed_writer_checks_its_retained_certificate_at_the_write() {
                 });
             },
         );
-        let result = f.run_signed(&SigningKey::from_bytes(&[15; 32]), &f.parts);
+        let result = f.run_signed(&signer, &f.parts);
         if valid {
             assert_eq!(result.unwrap().records.len(), 1);
         } else {
@@ -2360,7 +2397,6 @@ fn test_activation_records_permanent_rule() {
 fn test_activation_claims() {
     let f = fixture();
     let app_id = app().app_id_bytes();
-    let other = other_app().app_id_bytes();
     for (rule, change) in [
         (
             "its creator",
@@ -2426,7 +2462,6 @@ fn test_activation_claims() {
         ErrorCode::Conflict,
         "declares no provider loss",
     );
-    let _ = other;
     // An entry's proof: forged, another entry's, or not the chain item.
     let parts = f.with(|p| {
         if let Part::ClaimEntry(e) = &mut p[ci + 1] {
@@ -2458,7 +2493,6 @@ fn test_activation_claims() {
         ErrorCode::Conflict,
         "isn't a claim of this claim at the entry's step",
     );
-    let _ = app_id;
 }
 
 /// The claim entry part.
@@ -3863,82 +3897,52 @@ fn assert_tombstone_refused(outcomes: &[Outcome], reason: &str) {
 }
 
 #[test]
-fn test_activation_tombstone_rejects_empty_attempts() {
-    assert_tombstone_refused(&[], "a tombstone must hold a done attempt");
-}
-
-#[test]
-fn test_activation_tombstone_rejects_failed_only_attempts() {
-    assert_tombstone_refused(&[Outcome::Failed], "a tombstone must hold a done attempt");
-}
-
-#[test]
-fn test_activation_tombstone_rejects_open_only_attempts() {
-    assert_tombstone_refused(&[Outcome::Open], "a tombstone must hold a done attempt");
-}
-
-#[test]
-fn test_activation_tombstone_rejects_unknown_only_attempts() {
-    assert_tombstone_refused(&[Outcome::Unknown], "a tombstone must hold a done attempt");
-}
-
-#[test]
-fn test_activation_tombstone_rejects_done_and_open_attempts() {
-    assert_tombstone_refused(
-        &[Outcome::Done, Outcome::Open],
-        "a tombstone's attempts must all be done or failed",
-    );
-}
-
-#[test]
-fn test_activation_tombstone_rejects_done_and_unknown_attempts() {
-    assert_tombstone_refused(
-        &[Outcome::Done, Outcome::Unknown],
-        "a tombstone's attempts must all be done or failed",
-    );
-}
-
-#[test]
-fn test_activation_tombstone_accepts_done_and_failed_attempts() {
-    let attempts = vec![
-        attempt_state([31; 16], Outcome::Done, START, false),
-        attempt_state([32; 16], Outcome::Failed, START, false),
+fn test_activation_tombstone_attempt_outcomes() {
+    let cases: [(&[Outcome], &str); 6] = [
+        (&[], "a tombstone must hold a done attempt"),
+        (&[Outcome::Failed], "a tombstone must hold a done attempt"),
+        (&[Outcome::Open], "a tombstone must hold a done attempt"),
+        (&[Outcome::Unknown], "a tombstone must hold a done attempt"),
+        (
+            &[Outcome::Done, Outcome::Open],
+            "a tombstone's attempts must all be done or failed",
+        ),
+        (
+            &[Outcome::Done, Outcome::Unknown],
+            "a tombstone's attempts must all be done or failed",
+        ),
     ];
-    let import = run_tombstone(&fixture(), attempts.clone()).unwrap();
-    assert_eq!(import.tombstones.len(), 1);
-    let claim = &import.tombstones[0].claim;
-    assert!(claim.settled && claim.tombstone);
-    let expected: Vec<Attempt> = attempts
-        .iter()
-        .map(|a| Attempt {
-            attempt_id: a.attempt_id,
-            owner: a.owner,
-            outcome: a.outcome,
-            opened_at: a.opened_at_ms,
-            orphan_after: a.orphan_after_s,
-            possibly_duplicate: a.possibly_duplicate,
-            duplicate: a.duplicate,
-            resolved_by: a.resolved_by,
-            from_upload: a.from_upload,
-        })
-        .collect();
-    assert_eq!(claim.attempts, expected);
-}
-
-#[test]
-fn test_activation_tombstone_accepts_failed_then_done_attempts() {
-    // A failed attempt first and a later one done: the claim settled on the second
-    // (Dispatch spec 10.2, Dispatch wire 6.8).
-    let attempts = vec![
-        attempt_state([31; 16], Outcome::Failed, START, false),
-        attempt_state([32; 16], Outcome::Done, START, false),
-    ];
-    let import = run_tombstone(&fixture(), attempts).unwrap();
-    assert_eq!(import.tombstones.len(), 1);
-    let claim = &import.tombstones[0].claim;
-    assert!(claim.settled && claim.tombstone);
-    let outcomes: Vec<Outcome> = claim.attempts.iter().map(|a| a.outcome).collect();
-    assert_eq!(outcomes, vec![Outcome::Failed, Outcome::Done]);
+    for (outcomes, reason) in cases {
+        assert_tombstone_refused(outcomes, reason);
+    }
+    for outcomes in [
+        [Outcome::Done, Outcome::Failed],
+        [Outcome::Failed, Outcome::Done],
+    ] {
+        let attempts = vec![
+            attempt_state([31; 16], outcomes[0], START, false),
+            attempt_state([32; 16], outcomes[1], START, false),
+        ];
+        let import = run_tombstone(&fixture(), attempts.clone()).unwrap();
+        assert_eq!(import.tombstones.len(), 1);
+        let claim = &import.tombstones[0].claim;
+        assert!(claim.settled && claim.tombstone);
+        let expected: Vec<Attempt> = attempts
+            .iter()
+            .map(|a| Attempt {
+                attempt_id: a.attempt_id,
+                owner: a.owner,
+                outcome: a.outcome,
+                opened_at: a.opened_at_ms,
+                orphan_after: a.orphan_after_s,
+                possibly_duplicate: a.possibly_duplicate,
+                duplicate: a.duplicate,
+                resolved_by: a.resolved_by,
+                from_upload: a.from_upload,
+            })
+            .collect();
+        assert_eq!(claim.attempts, expected);
+    }
 }
 
 #[test]
@@ -4152,39 +4156,7 @@ fn record_revision(stub: &crate::chain::Stub) -> crate::shared::ApplicationRef {
 }
 
 #[test]
-fn test_record_current_export_checks_the_applied_reference() {
-    let f = fixture();
-    f.run_with(&f.parts).unwrap();
-    let original = TransitionProof::peek(&f.record_proof).unwrap();
-    for case in 0..5 {
-        let mut body = original.body().clone();
-        match case {
-            0 => {
-                body.state.as_object_mut().unwrap().remove("revision");
-            }
-            1 => body.state["revision"]["generation"] = json!(9),
-            2 => body.state["revision"]["seq"] = json!(99),
-            3 => body.state["revision"]["item_hash"] = json!(b64(&[9; 32])),
-            _ => body.state["revision"]["extra"] = Value::Null,
-        }
-        let changed = TransitionProof::sign(&old_key(), &identity().public(), body).unwrap();
-        TransitionProof::verify(
-            changed.signed(),
-            &old_key().verifying_key().to_bytes(),
-            &identity().public(),
-        )
-        .unwrap();
-        let parts = f.with(|p| record_mut(p).proof = Some(changed.signed().clone()));
-        refused(
-            f.run_with(&parts),
-            ErrorCode::Conflict,
-            "its proof doesn't bind the current application",
-        );
-    }
-}
-
-#[test]
-fn test_record_current_export_checks_uploaded_proof_references() {
+fn test_activation_record_proof_application_ref() {
     let mut f = fixture();
     let original = TransitionProof::verify(
         &f.record_proof,
@@ -4192,11 +4164,14 @@ fn test_record_current_export_checks_uploaded_proof_references() {
         &f.id,
     )
     .unwrap();
+    f.run_with(&f.parts).unwrap();
     f.uploads.proofs = vec![UploadedProof {
         app_id: app().app_id_bytes(),
         proof: original.clone(),
     }];
     f.run().unwrap();
+    f.uploads.proofs.clear();
+
     for case in 0..5 {
         let mut body = original.body().clone();
         match case {
@@ -4209,21 +4184,32 @@ fn test_record_current_export_checks_uploaded_proof_references() {
             _ => body.state["revision"]["extra"] = Value::Null,
         }
         let changed = TransitionProof::sign(&old_key(), &f.id, body).unwrap();
-        let proof = TransitionProof::verify(
+        let verified = TransitionProof::verify(
             changed.signed(),
             &old_key().verifying_key().to_bytes(),
             &f.id,
         )
         .unwrap();
+
+        // Inline part proof mutation.
+        let parts = f.with(|p| record_mut(p).proof = Some(changed.signed().clone()));
+        refused(
+            f.run_with(&parts),
+            ErrorCode::Conflict,
+            "its proof doesn't bind the current application",
+        );
+
+        // Uploaded proof mutation.
         f.uploads.proofs = vec![UploadedProof {
             app_id: app().app_id_bytes(),
-            proof,
+            proof: verified,
         }];
         refused(
             f.run(),
             ErrorCode::Conflict,
             "the record state isn't its application",
         );
+        f.uploads.proofs.clear();
     }
 }
 

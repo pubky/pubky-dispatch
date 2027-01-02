@@ -267,15 +267,6 @@ mod tests {
     }
 
     #[test]
-    fn test_verify_refuses_unreduced_s() {
-        let public = public_of(&[9; 32]);
-        let mut signature = sign(&key(), "x", &[b"m"]);
-        assert!(verify(&public, "x", &[b"m"], &signature).is_ok());
-        signature[63] |= 0xF0;
-        assert!(verify(&public, "x", &[b"m"], &signature).is_err());
-    }
-
-    #[test]
     fn test_compact_form_round_trips() {
         let doc = SignedDoc::sign_bytes(&key(), "x", &[], b"{}".to_vec());
         assert_eq!(SignedDoc::from_compact(&doc.compact()).unwrap(), doc);

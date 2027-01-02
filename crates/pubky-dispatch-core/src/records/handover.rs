@@ -1311,6 +1311,13 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::keys::{AppKeys, ReceiveKey};
+    use crate::records::fixtures::{
+        app, cert, cert_body_for, handover_key, handover_request, identity, other_app,
+    };
+    use crate::records::{
+        IdentityPolicy, Inbox, ListedApp, MAX_CLIENT_ID_LEN, RemovedApp, RenewedCert,
+    };
 
     #[test]
     fn test_handover_count_takes_one_to_128_envelopes() {
@@ -1320,13 +1327,6 @@ mod tests {
         assert!(check_count(0).is_err());
         assert!(check_count(MAX_HANDOVER_ENVELOPES + 1).is_err());
     }
-    use crate::keys::{AppKeys, ReceiveKey};
-    use crate::records::fixtures::{
-        app, cert, cert_body_for, handover_key, handover_request, identity, other_app,
-    };
-    use crate::records::{
-        IdentityPolicy, Inbox, ListedApp, MAX_CLIENT_ID_LEN, RemovedApp, RenewedCert,
-    };
 
     fn certs() -> (AppCert, AppCert) {
         let mine = cert(&["scope-a"]);
@@ -1390,7 +1390,8 @@ mod tests {
     }
 
     #[test]
-    fn test_signer_records_creation_keeps_original_document_binding() {
+    fn test_signer_records_account_created_wire_contract() {
+        // Preserves original document binding across handover, backup, and sealed backup.
         let r = records(Some([4; 32]));
         assert_eq!(r.account_created(), 1_767_225_600_123);
         for backup in [false, true] {
@@ -1409,11 +1410,56 @@ mod tests {
             assert_eq!(read.account_created(), r.account_created());
             assert_eq!(read.identity_doc().hash(), r.identity_doc().hash());
             assert_eq!(read.identity_doc().inbox(), r.identity_doc().inbox());
+
+            // Missing or null `account_created` is refused in both handover and backup.
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove("account_created");
+            let mut nulled = value;
+            nulled["account_created"] = serde_json::Value::Null;
+            for bad in [missing, nulled] {
+                let raw = serde_json::to_vec(&bad).unwrap();
+                let parsed = if backup {
+                    SignerRecords::parse_backup(&raw, &identity())
+                } else {
+                    SignerRecords::parse(&raw, &identity().public())
+                };
+                assert!(parsed.is_err());
+            }
         }
         let sealed = SignerBackup::seal(&identity(), &r).unwrap();
         let opened = sealed.open(&identity()).unwrap();
         assert_eq!(opened.account_created(), r.account_created());
         assert_eq!(opened.identity_doc().hash(), r.identity_doc().hash());
+
+        // Non-canonical timestamps and out-of-range times are refused.
+        let plain = records(None);
+        for created in [
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00.123+00:00",
+            "2026-01-01T00:00:00.12Z",
+            "2026-13-01T00:00:00.123Z",
+        ] {
+            let mut value: serde_json::Value =
+                serde_json::from_slice(&plain.to_backup_json().unwrap()).unwrap();
+            value["account_created"] = created.into();
+            assert!(
+                SignerRecords::parse_backup(&serde_json::to_vec(&value).unwrap(), &identity())
+                    .is_err()
+            );
+        }
+        assert!(
+            SignerRecords::new(
+                identity(),
+                plain.identity_doc().clone(),
+                crate::time::MAX_TIME_MS + 1,
+                &[],
+                plain.certs(),
+                Limits::default(),
+                &[],
+                None
+            )
+            .is_err()
+        );
     }
 
     /// The plaintext of a backup or a hand-over of [`records`], edited, as each reads.
@@ -1525,84 +1571,9 @@ mod tests {
     }
 
     #[test]
-    fn test_signer_records_creation_is_required() {
-        for backup in [false, true] {
-            let r = records(None);
-            let bytes = if backup {
-                r.to_backup_json().unwrap()
-            } else {
-                r.to_json().unwrap()
-            };
-            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            value.as_object_mut().unwrap().remove("account_created");
-            let bytes = serde_json::to_vec(&value).unwrap();
-            let read = if backup {
-                SignerRecords::parse_backup(&bytes, &identity())
-            } else {
-                SignerRecords::parse(&bytes, &identity().public())
-            };
-            assert!(read.is_err());
-        }
-    }
-
-    #[test]
-    fn test_signer_records_creation_cannot_be_null() {
-        for backup in [false, true] {
-            let r = records(None);
-            let bytes = if backup {
-                r.to_backup_json().unwrap()
-            } else {
-                r.to_json().unwrap()
-            };
-            let mut value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            value["account_created"] = serde_json::Value::Null;
-            let bytes = serde_json::to_vec(&value).unwrap();
-            let read = if backup {
-                SignerRecords::parse_backup(&bytes, &identity())
-            } else {
-                SignerRecords::parse(&bytes, &identity().public())
-            };
-            assert!(read.is_err());
-        }
-    }
-
-    #[test]
-    fn test_signer_records_creation_requires_canonical_milliseconds() {
-        let r = records(None);
-        for created in [
-            "2026-01-01T00:00:00Z",
-            "2026-01-01T00:00:00.123+00:00",
-            "2026-01-01T00:00:00.12Z",
-            "2026-13-01T00:00:00.123Z",
-        ] {
-            let mut value: serde_json::Value =
-                serde_json::from_slice(&r.to_backup_json().unwrap()).unwrap();
-            value["account_created"] = created.into();
-            assert!(
-                SignerRecords::parse_backup(&serde_json::to_vec(&value).unwrap(), &identity())
-                    .is_err()
-            );
-        }
-        assert!(
-            SignerRecords::new(
-                identity(),
-                r.identity_doc().clone(),
-                crate::time::MAX_TIME_MS + 1,
-                &[],
-                r.certs(),
-                Limits::default(),
-                &[],
-                None
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    fn test_handover_records_carry_an_earlier_time_for_a_removed_app() {
-        // For an app the document removes, an entry is kept only when its time is earlier
-        // than the `removed` entry's, and only for a revoked App ID (Dispatch wire 3.12).
-        let (mine, _) = certs();
+    fn test_handover_records_pending_distrust_contract() {
+        // For removed apps, kept only when earlier than `removed` and for a revoked App ID.
+        let (mine, other) = certs();
         let entry = |byte: u8, distrust_from: u64| RemovedApp {
             app_id: [byte; 16],
             distrust_from,
@@ -1626,13 +1597,8 @@ mod tests {
         let json = r.to_json().unwrap();
         let back = SignerRecords::parse(&json, &identity().public()).unwrap();
         assert_eq!(back.pending_distrust(), &[entry(1, 6)]);
-    }
 
-    #[test]
-    fn test_handover_records_carry_the_pending_distrust_of_listed_revocations() {
-        // Kept for a revoked App ID the document still lists, written only when there is one,
-        // and records without the member read as before (Dispatch wire 3.12).
-        let (mine, other) = certs();
+        // For listed revocations, deduplicated and omitted when empty (Dispatch wire 3.12).
         let d = doc(3, &[&mine, &other]);
         let picked = |app_id: [u8; 16]| RemovedApp {
             app_id,
@@ -1656,7 +1622,6 @@ mod tests {
             picked(other.app_id()),
         ]);
         assert_eq!(r.pending_distrust(), &[picked(other.app_id())]);
-        // The entry's size the bound counts (Dispatch wire 3.12).
         assert_eq!(
             serde_json::to_vec(&picked(other.app_id())).unwrap().len(),
             82
@@ -2039,10 +2004,13 @@ mod tests {
                 .open(&id, &target, &one_time)
                 .is_err()
         );
-        assert!(
-            SignerHandover::from_parts(vec![envs[0].clone(); 65], h.sig())
+        let err =
+            SignerHandover::from_parts(vec![envs[0].clone(); MAX_HANDOVER_ENVELOPES + 1], h.sig())
                 .verify(&id, &target)
-                .is_err()
+                .unwrap_err();
+        assert!(
+            matches!(err, Error::Invalid(ref msg) if msg.contains("1 to 128 envelopes")),
+            "{err}"
         );
         // Parts that don't parse once joined, under a valid signature.
         let half =
@@ -2405,40 +2373,36 @@ mod tests {
     }
 
     #[test]
-    fn test_backup_and_handover_plaintexts_are_not_taken_for_each_other() {
+    fn test_backup_and_handover_domain_separation() {
+        // Plaintext kind, signature label, and recipient keep backups and hand-overs apart
+        // (Dispatch wire 3.12, 3.13).
+        let (mine, _) = certs();
         let r = records(Some([4; 32]));
-        let backup = r.to_backup_json().unwrap();
-        let handover = r.to_json().unwrap();
-        // The kind keeps the two apart: a hand-over's plaintext isn't a backup's, and a
-        // backup's, which holds no secret, isn't a hand-over's.
-        let error = SignerRecords::parse_backup(&handover, &identity()).unwrap_err();
+        let backup_json = r.to_backup_json().unwrap();
+        let handover_json = r.to_json().unwrap();
+        let error = SignerRecords::parse_backup(&handover_json, &identity()).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("kind isn't pubky-dispatch.signer_backup")
         );
-        let error = SignerRecords::parse(&backup, &identity().public()).unwrap_err();
+        let error = SignerRecords::parse(&backup_json, &identity().public()).unwrap_err();
         assert!(
             error
                 .to_string()
                 .contains("kind isn't pubky-dispatch.signer_handover")
         );
-        // A hand-over carries the secret it hands over.
-        let mut without: serde_json::Value = serde_json::from_slice(&handover).unwrap();
+        let mut without: serde_json::Value = serde_json::from_slice(&handover_json).unwrap();
         without.as_object_mut().unwrap().remove("identity_secret");
         let error =
             SignerRecords::parse(&serde_json::to_vec(&without).unwrap(), &identity().public())
                 .unwrap_err();
         assert!(error.to_string().contains("no identity_secret"));
-        // Another identity's key doesn't read a backup.
-        assert!(SignerRecords::parse_backup(&backup, &IdentityKey::from_secret([9; 32])).is_err());
-    }
+        assert!(
+            SignerRecords::parse_backup(&backup_json, &IdentityKey::from_secret([9; 32])).is_err()
+        );
 
-    #[test]
-    fn test_backup_and_handover_never_open_as_each_other() {
-        // The two formats share their records; the kind of each plaintext, the label of each
-        // signature and each recipient keep them apart (Dispatch wire 3.12, 3.13).
-        let (mine, _) = certs();
+        // Sealed cross-format envelopes are rejected at kind or signature check.
         let r = records(None);
         let id = identity().public();
         let randomness = [envelope::FixedRandomness {
@@ -2446,8 +2410,6 @@ mod tests {
             nonce: [2; 24],
             ikm_e: [3; 32],
         }];
-        // A backup's plaintext, sealed and signed as a hand-over to a listed app, opens and
-        // verifies, and the hand-over's reader refuses it at its kind.
         let backup_json = r.to_backup_json().unwrap();
         let as_handover = SignerHandover::seal_parts_with(
             &identity(),
@@ -2466,8 +2428,6 @@ mod tests {
                 .contains("kind isn't pubky-dispatch.signer_handover"),
             "{error}"
         );
-        // A hand-over's plaintext, sealed and signed as a backup, opens and verifies, and the
-        // backup's reader refuses it at its kind.
         let handover_json = r.to_json().unwrap();
         let as_backup =
             SignerBackup::seal_parts_with(&identity(), &[handover_json.as_slice()], &randomness)
@@ -2480,7 +2440,6 @@ mod tests {
                 .contains("kind isn't pubky-dispatch.signer_backup"),
             "{error}"
         );
-        // A sealed backup's envelopes and signature aren't a hand-over's.
         let backup = SignerBackup::seal(&identity(), &r).unwrap();
         let swapped = SignerHandover::from_parts(backup.envelopes().to_vec(), backup.sig());
         assert!(matches!(

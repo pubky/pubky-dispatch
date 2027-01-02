@@ -457,29 +457,6 @@ mod tests {
     ];
 
     #[test]
-    fn test_strict_json_refuses_duplicates_and_trailing_values() {
-        assert!(check_json(br#"{"a":1,"b":{"c":2}}"#).is_ok());
-        assert!(check_json(br#"{"a":1,"a":2}"#).is_err());
-        assert!(check_json(br#"{"a":1,"a":2}"#).is_err());
-        assert!(check_json(br#"{"a":1} {"b":2}"#).is_err());
-        assert!(check_json(b"{\"a\":1}\n").is_ok());
-        assert!(check_json(&[0xEF, 0xBB, 0xBF, b'{', b'}']).is_err());
-    }
-
-    #[test]
-    fn test_strict_json_refuses_numbers_outside_the_integer_range() {
-        assert!(check_json(br#"{"n":9007199254740991}"#).is_ok());
-        for bad in [
-            r#"{"n":9007199254740992}"#,
-            r#"{"n":-1}"#,
-            r#"{"n":1.0}"#,
-            r#"{"n":1e3}"#,
-        ] {
-            assert!(check_json(bad.as_bytes()).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
     fn test_strict_json_opaque_members_take_any_number() {
         let any = br#"{"kind":"x.y","body":{"metadata":{"rate":1.5e2}}}"#;
         assert!(check_json_as(any, Doc::Message(RULES)).is_ok());

@@ -21,6 +21,21 @@ pub const CHANNEL: &str = "pubky_dispatch_changes";
 #[derive(Debug, Default)]
 pub struct ChangeHub {
     channels: Mutex<HashMap<String, watch::Sender<u64>>>,
+    #[cfg(any(test, feature = "test-util"))]
+    parked: std::sync::atomic::AtomicUsize,
+}
+
+/// Counts a long-poll that completed its initial empty read and is parked waiting for a wake-up.
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) struct ParkedGuard<'a>(&'a ChangeHub);
+
+#[cfg(any(test, feature = "test-util"))]
+impl Drop for ParkedGuard<'_> {
+    fn drop(&mut self) {
+        self.0
+            .parked
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl ChangeHub {
@@ -69,6 +84,20 @@ impl ChangeHub {
             .values()
             .filter(|sender| sender.receiver_count() > 0)
             .count()
+    }
+
+    /// Requests that have completed an empty read and are currently parked in `long_poll`.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn parked(&self) -> usize {
+        self.parked.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Mark a request as parked in `long_poll` after an empty read until dropped.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn park_guard(&self) -> ParkedGuard<'_> {
+        self.parked
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        ParkedGuard(self)
     }
 }
 

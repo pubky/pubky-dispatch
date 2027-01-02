@@ -462,46 +462,14 @@ mod tests {
     }
 
     #[test]
-    fn test_delivery_generation_change_after_a_loss() {
-        // After a loss at 2 (`recovery_from: 1`), the next generation in place is a key change
-        // when it keeps `recovery_from: 1`, and a loss of 2 when it names 2; dropping the
-        // field, or naming another generation, is no change the rules allow (Dispatch wire
-        // 3.3).
-        let mut held = body(2);
-        held.generation = 2;
-        held.recovery_from = Some(1);
-        let held = sign(held);
-        let at = account(Some(&held));
-        let mut next = body(3);
-        next.generation = 3;
-        next.inbox.service_key = [9; 32];
-        for (recovery_from, change) in [
-            (Some(1), Ok(GenerationChange::KeyRotation)),
-            (Some(2), Ok(GenerationChange::ProviderLoss)),
-            (None, Err(())),
-            (Some(0), Err(())),
-        ] {
-            next.recovery_from = recovery_from;
-            let answer = check_delivery(&at, &sign(next.clone()), Some(&held.hash()));
-            match change {
-                Ok(change) => assert_eq!(answer, Ok(Delivery::New(Some(change)))),
-                Err(()) => assert!(
-                    matches!(answer, Err(DeliveryRefusal::BadRequest(_))),
-                    "{recovery_from:?} {answer:?}"
-                ),
-            }
-        }
-    }
-
-    #[test]
-    fn test_delivery_generation_changes() {
+    fn test_delivery_generation_key_change_and_recovery_from_transitions() {
+        // Basic generation transitions: key rotation, provider loss, staged, skipped gen.
         let v1 = sign(body(1));
         let mut next = body(2);
         next.generation = 2;
         next.inbox.service_key = [9; 32];
-        let rotation = sign(next.clone());
         assert_eq!(
-            check_delivery(&account(Some(&v1)), &rotation, Some(&v1.hash())),
+            check_delivery(&account(Some(&v1)), &sign(next.clone()), Some(&v1.hash())),
             Ok(Delivery::New(Some(GenerationChange::KeyRotation)))
         );
         next.recovery_from = Some(1);
@@ -532,33 +500,53 @@ mod tests {
             check_delivery(&account(Some(&v1)), &sign(skip), Some(&v1.hash())),
             Err(DeliveryRefusal::BadRequest(_))
         ));
-    }
 
-    #[test]
-    fn test_delivery_provider_loss_in_place_at_any_higher_generation() {
-        // A provider loss in place may declare a generation lost that this service never
-        // served, whatever `prev` it names; a service key change is at the next generation
-        // exactly (Dispatch wire 3.3).
+        // After a loss at gen 2 (`recovery_from: 1`), gen 3 keeps 1 (rotation) or names 2 (loss).
+        let mut after_loss = body(2);
+        after_loss.generation = 2;
+        after_loss.recovery_from = Some(1);
+        let held_loss = sign(after_loss);
+        let at_loss = account(Some(&held_loss));
+        let mut next3 = body(3);
+        next3.generation = 3;
+        next3.inbox.service_key = [9; 32];
+        for (recovery_from, change) in [
+            (Some(1), Ok(GenerationChange::KeyRotation)),
+            (Some(2), Ok(GenerationChange::ProviderLoss)),
+            (None, Err(())),
+            (Some(0), Err(())),
+        ] {
+            next3.recovery_from = recovery_from;
+            let answer = check_delivery(&at_loss, &sign(next3.clone()), Some(&held_loss.hash()));
+            match change {
+                Ok(change) => assert_eq!(answer, Ok(Delivery::New(Some(change)))),
+                Err(()) => assert!(
+                    matches!(answer, Err(DeliveryRefusal::BadRequest(_))),
+                    "{recovery_from:?} {answer:?}"
+                ),
+            }
+        }
+
+        // Provider loss in place at any higher generation, regardless of `prev`.
         let held = sign(body(2));
         let at = account(Some(&held));
         let start = |version, generation, recovery_from| {
-            let mut start = body(version);
-            start.generation = generation;
-            start.recovery_from = recovery_from;
-            start.inbox.service_key = [9; 32];
-            start
+            let mut b = body(version);
+            b.generation = generation;
+            b.recovery_from = recovery_from;
+            b.inbox.service_key = [9; 32];
+            b
         };
         for generation in [2, 3, 7] {
-            let start = sign(start(3, generation, Some(generation - 1)));
+            let doc = sign(start(3, generation, Some(generation - 1)));
             for prev in [None, Some([1; 32]), Some(held.hash())] {
                 assert_eq!(
-                    check_delivery(&at, &start, prev.as_ref()),
+                    check_delivery(&at, &doc, prev.as_ref()),
                     Ok(Delivery::New(Some(GenerationChange::ProviderLoss))),
                     "{generation}"
                 );
             }
         }
-        // Not a higher version, or not a higher generation.
         for stale in [
             start(2, 3, Some(2)),
             start(1, 3, Some(2)),
@@ -569,10 +557,9 @@ mod tests {
                 Err(DeliveryRefusal::StaleIdentity(_))
             ));
         }
-        // `recovery_from` isn't the generation less one, or the document names another key.
-        let mut other_key = start(3, 3, Some(2));
-        other_key.inbox.service_key = [5; 32];
-        for wrong in [start(3, 3, Some(1)), start(3, 3, None), other_key] {
+        let mut wrong_key = start(3, 3, Some(2));
+        wrong_key.inbox.service_key = [5; 32];
+        for wrong in [start(3, 3, Some(1)), start(3, 3, None), wrong_key] {
             let wrong = sign(wrong);
             assert!(matches!(
                 check_delivery(&at, &wrong, Some(&held.hash())),
@@ -583,118 +570,111 @@ mod tests {
                 Err(DeliveryRefusal::StaleIdentity(_))
             ));
         }
-    }
 
-    #[test]
-    fn test_delivery_key_change_names_another_key() {
-        // The next generation in place without a loss is a service key change only where it
-        // names another key than the ending generation's (Dispatch wire 3.3).
-        let mut held = body(1);
-        held.inbox.service_key = [9; 32];
-        let v1 = sign(held);
-        let mut next = body(2);
-        next.generation = 2;
-        next.inbox.service_key = [9; 32];
+        // Key rotation requires a different key; provider loss may keep the same key.
+        let mut same_key_v1 = body(1);
+        same_key_v1.inbox.service_key = [9; 32];
+        let same_key_v1 = sign(same_key_v1);
+        let mut same_key_v2 = body(2);
+        same_key_v2.generation = 2;
+        same_key_v2.inbox.service_key = [9; 32];
         assert_eq!(
-            check_delivery(&account(Some(&v1)), &sign(next.clone()), Some(&v1.hash())),
+            check_delivery(
+                &account(Some(&same_key_v1)),
+                &sign(same_key_v2.clone()),
+                Some(&same_key_v1.hash())
+            ),
             Err(DeliveryRefusal::BadRequest(
                 "Dispatch wire 3.3: a service key change names another key than the ending \
                  generation's"
             ))
         );
-        // A loss in place may name the same key.
-        next.recovery_from = Some(1);
+        same_key_v2.recovery_from = Some(1);
         assert_eq!(
-            check_delivery(&account(Some(&v1)), &sign(next), Some(&v1.hash())),
+            check_delivery(
+                &account(Some(&same_key_v1)),
+                &sign(same_key_v2),
+                Some(&same_key_v1.hash())
+            ),
             Ok(Delivery::New(Some(GenerationChange::ProviderLoss)))
         );
-    }
 
-    #[test]
-    fn test_delivery_one_generation_names_one_service_key() {
-        // A later version of the same generation keeps the key; naming another, the
-        // service's new one or an outgoing one, is a key change only at the next generation.
-        let v1 = sign(body(1));
-        let same = sign(body(2));
+        // One generation names one service key; a first document has none to preserve.
         assert_eq!(
-            check_delivery(&account(Some(&v1)), &same, Some(&v1.hash())),
+            check_delivery(&account(Some(&v1)), &sign(body(2)), Some(&v1.hash())),
             Ok(Delivery::New(None))
         );
-        let mut other = body(2);
-        other.inbox.service_key = [9; 32];
+        let mut changed_key = body(2);
+        changed_key.inbox.service_key = [9; 32];
         let mut staged = account(Some(&v1));
         staged.staged = true;
-        for at in [account(Some(&v1)), staged] {
+        for view in [account(Some(&v1)), staged] {
             assert_eq!(
-                check_delivery(&at, &sign(other.clone()), Some(&v1.hash())),
+                check_delivery(&view, &sign(changed_key.clone()), Some(&v1.hash())),
                 Err(DeliveryRefusal::BadRequest(
                     "Dispatch wire 3.3: a later version of a generation names its service key"
                 ))
             );
         }
-        // A first document has nothing to keep.
         let mut first = body(1);
         first.inbox.service_key = [9; 32];
         assert_eq!(
             check_delivery(&account(None), &sign(first), None),
             Ok(Delivery::New(None))
         );
-    }
 
-    #[test]
-    fn test_delivery_recovery_from_changes_only_at_a_provider_loss() {
-        // Kept proofs of generation 1 need its key; a version that declared generation 1 lost
-        // without a loss would exempt them (Dispatch wire 3.3).
+        // `recovery_from` changes only at the start of a provider loss.
         let refused = Err(DeliveryRefusal::BadRequest(
             "Dispatch wire 3.3: recovery_from changes only at the start of a provider loss",
         ));
-        let mut held = body(1);
-        held.generation = 2;
-        let v1 = sign(held.clone());
-        let mut lost = held.clone();
-        lost.version = 2;
-        lost.recovery_from = Some(1);
+        let mut g2 = body(1);
+        g2.generation = 2;
+        let g2_v1 = sign(g2.clone());
+        let mut declared = g2.clone();
+        declared.version = 2;
+        declared.recovery_from = Some(1);
         assert_eq!(
-            check_delivery(&account(Some(&v1)), &sign(lost), Some(&v1.hash())),
+            check_delivery(&account(Some(&g2_v1)), &sign(declared), Some(&g2_v1.hash())),
             refused
         );
-        // Nor at a key change in place.
-        let mut rotation = held.clone();
-        rotation.version = 2;
-        rotation.generation = 3;
-        rotation.inbox.service_key = [9; 32];
-        rotation.recovery_from = Some(1);
+        let mut rot = g2.clone();
+        rot.version = 2;
+        rot.generation = 3;
+        rot.inbox.service_key = [9; 32];
+        rot.recovery_from = Some(1);
         assert_eq!(
             check_delivery(
-                &account(Some(&v1)),
-                &sign(rotation.clone()),
-                Some(&v1.hash())
+                &account(Some(&g2_v1)),
+                &sign(rot.clone()),
+                Some(&g2_v1.hash())
             ),
             refused
         );
-        // Kept, it is taken; and the start of a loss sets it.
-        rotation.recovery_from = None;
+        rot.recovery_from = None;
         assert_eq!(
             check_delivery(
-                &account(Some(&v1)),
-                &sign(rotation.clone()),
-                Some(&v1.hash())
+                &account(Some(&g2_v1)),
+                &sign(rot.clone()),
+                Some(&g2_v1.hash())
             ),
             Ok(Delivery::New(Some(GenerationChange::KeyRotation)))
         );
-        rotation.recovery_from = Some(2);
+        rot.recovery_from = Some(2);
         assert_eq!(
-            check_delivery(&account(Some(&v1)), &sign(rotation), Some(&v1.hash())),
+            check_delivery(&account(Some(&g2_v1)), &sign(rot), Some(&g2_v1.hash())),
             Ok(Delivery::New(Some(GenerationChange::ProviderLoss)))
         );
-        // A later version keeps a recovery_from already set.
-        let mut after_loss = held;
-        after_loss.recovery_from = Some(1);
-        let v1 = sign(after_loss.clone());
-        after_loss.version = 2;
-        after_loss.recovery_from = None;
+        let mut with_loss = g2;
+        with_loss.recovery_from = Some(1);
+        let with_loss_v1 = sign(with_loss.clone());
+        with_loss.version = 2;
+        with_loss.recovery_from = None;
         assert_eq!(
-            check_delivery(&account(Some(&v1)), &sign(after_loss), Some(&v1.hash())),
+            check_delivery(
+                &account(Some(&with_loss_v1)),
+                &sign(with_loss),
+                Some(&with_loss_v1.hash())
+            ),
             refused
         );
     }
@@ -731,6 +711,19 @@ mod tests {
         let wallet = [app().app_id_bytes()];
         view.kept_app_ids = &wallet;
         check_delivery(&view, &sign(body(2)), Some(&purged.hash())).unwrap();
+        // A first document refuses an enrollment-named revoked App ID, but allows unrelated ones.
+        let first = sign(body(1));
+        let mut first_view = account(None);
+        first_view.kept_app_ids = &wallet;
+        assert!(matches!(
+            check_delivery(&first_view, &first, None),
+            Err(DeliveryRefusal::BadRequest(_))
+        ));
+        first_view.kept_app_ids = &kept;
+        assert_eq!(
+            check_delivery(&first_view, &first, None),
+            Ok(Delivery::New(None))
+        );
     }
 
     /// Kept proofs of current records only.
@@ -742,23 +735,7 @@ mod tests {
     }
 
     #[test]
-    fn test_delivery_first_document_refuses_kept_app_ids() {
-        // An enrollment named the wallet in `revoked_apps`; the first version lists it.
-        let v1 = sign(body(1));
-        let kept = [app().app_id_bytes()];
-        let mut view = account(None);
-        view.kept_app_ids = &kept;
-        assert!(matches!(
-            check_delivery(&view, &v1, None),
-            Err(DeliveryRefusal::BadRequest(_))
-        ));
-        let other = [other_app().app_id_bytes()];
-        view.kept_app_ids = &other;
-        assert_eq!(check_delivery(&view, &v1, None), Ok(Delivery::New(None)));
-    }
-
-    #[test]
-    fn test_kept_service_keys() {
+    fn test_kept_service_keys_records_and_claim_entries() {
         let mut next = body(7);
         next.generation = 2;
         next.service_keys = vec![ServiceKeyEntry {
@@ -780,9 +757,9 @@ mod tests {
         next.recovery_from = Some(1);
         check_kept_service_keys(&sign(next), &records(&[(1, [8; 32])]))
             .expect("a lost generation is exempt");
-        let kept = [(1, [8; 32])];
+        let kept_records = [(1, [8; 32])];
         let view = AccountView {
-            kept_proofs: records(&kept),
+            kept_proofs: records(&kept_records),
             ..account(None)
         };
         assert_eq!(
@@ -791,43 +768,32 @@ mod tests {
                 proof_generations: vec![1]
             })
         );
-    }
 
-    #[test]
-    fn test_kept_service_keys_claim_entries() {
-        let mut next = body(7);
-        next.generation = 2;
-        next.service_keys = vec![ServiceKeyEntry {
-            generation: 1,
-            key: [8; 32],
-        }];
-        let doc = sign(next.clone());
-        // A live claim's entry proof of generation 1, with no record's: its key is kept.
+        // Live claim entry proofs require their generation's key too, and must agree with records.
         let entries = [(1, [8; 32])];
-        let kept = KeptProofs {
+        let kept_entries = KeptProofs {
             records: &[],
             claim_entries: &entries,
         };
-        assert_eq!(kept.generations(None), vec![1]);
-        check_kept_service_keys(&doc, &kept).unwrap();
-        next.service_keys.clear();
-        let without = sign(next.clone());
-        assert_eq!(check_kept_service_keys(&without, &kept), Err(vec![1]));
-        let view = AccountView {
-            kept_proofs: kept,
+        assert_eq!(kept_entries.generations(None), vec![1]);
+        check_kept_service_keys(&doc, &kept_entries).unwrap();
+        assert_eq!(
+            check_kept_service_keys(&without, &kept_entries),
+            Err(vec![1])
+        );
+        let entry_view = AccountView {
+            kept_proofs: kept_entries,
             ..account(None)
         };
         assert_eq!(
-            check_delivery(&view, &without, None),
+            check_delivery(&entry_view, &without, None),
             Err(DeliveryRefusal::Conflict {
                 proof_generations: vec![1]
             })
         );
-        // A record's proof and an entry's of one generation must both verify with its key.
-        let records = [(1, [8; 32])];
         let other = [(1, [6; 32])];
         let split = KeptProofs {
-            records: &records,
+            records: &kept_records,
             claim_entries: &other,
         };
         assert_eq!(check_kept_service_keys(&doc, &split), Err(vec![1]));

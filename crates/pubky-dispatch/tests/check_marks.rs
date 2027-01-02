@@ -17,7 +17,7 @@ use std::{
 use pubky_dispatch::{
     check_marks::{self, AccountReport, CheckOptions, DatabaseChoice, MarkState, Report},
     http::Handler,
-    marks::{AccountMark, Advance, MarkRead},
+    marks::{AccountMark, Advance},
     store::{NewAccount, heads::open_read_only_with, testing::TestDatabase},
 };
 use pubky_dispatch_core::{
@@ -135,10 +135,7 @@ async fn mark_at(replay: &Replay, id: &str, generation: u64, seq: u64, hash: u8)
 
 /// `id`'s mark.
 async fn mark_of(replay: &Replay, id: &str) -> AccountMark {
-    match replay.marks.read(id).await.expect("read") {
-        MarkRead::Mark(mark) => mark,
-        other => panic!("no mark: {other:?}"),
-    }
+    held_mark(replay, id).await
 }
 
 /// Write `id`'s mark anew at `(generation, seq)` with chain hash `[hash; 32]`: another
@@ -461,6 +458,7 @@ async fn test_check_marks_reads_the_tag_at_the_acknowledged_count() {
         .await;
     assert_eq!(answer.status, 503);
     let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("notice");
+    assert_eq!(body["code"], "recovery_required", "{body}");
     assert_eq!(body["current"]["reason"], "fork");
     assert_eq!(mark_of(&replay, &id).await, held);
     replay.db.drop_database().await.expect("drop");
@@ -569,6 +567,7 @@ async fn test_check_marks_reports_a_fork_past_the_mark() {
         .await;
     assert_eq!(answer.status, 503);
     let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("json");
+    assert_eq!(body["code"], "recovery_required", "{body}");
     assert_eq!(body["current"]["reason"], "fork", "{body}");
 
     let report = check(&replay, false).await;
@@ -607,6 +606,7 @@ async fn test_check_marks_reports_a_fork_at_a_stub_chained_before_a_key_change()
         .await;
     assert_eq!(answer.status, 503);
     let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("json");
+    assert_eq!(body["code"], "recovery_required", "{body}");
     assert_eq!(body["current"]["reason"], "fork", "{body}");
     let report = check(&replay, false).await;
     let line = find(&report.accounts, &alice);

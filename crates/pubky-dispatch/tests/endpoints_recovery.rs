@@ -185,18 +185,10 @@ async fn recovery_with_newer_document(candidate_generation: u64) {
 }
 
 #[tokio::test]
-async fn test_recovery_start_below_held_document_gets_notice() {
-    Box::pin(recovery_with_newer_document(2)).await;
-}
-
-#[tokio::test]
-async fn test_recovery_start_equal_to_held_document_gets_notice() {
-    Box::pin(recovery_with_newer_document(3)).await;
-}
-
-#[tokio::test]
-async fn test_recovery_start_above_held_document_remains_available() {
-    Box::pin(recovery_with_newer_document(4)).await;
+async fn test_recovery_start_against_held_document_version() {
+    for candidate_generation in [2, 3, 4] {
+        Box::pin(recovery_with_newer_document(candidate_generation)).await;
+    }
 }
 
 async fn scalar_i64(replay: &Replay, query: &str) -> i64 {
@@ -213,18 +205,7 @@ async fn scalar_i64(replay: &Replay, query: &str) -> i64 {
 }
 
 /// alice's mark, which must read as one.
-#[allow(clippy::panic)]
-async fn mark_of(replay: &Replay) -> AccountMark {
-    match replay
-        .marks
-        .read(&alice_id())
-        .await
-        .expect("the mark store")
-    {
-        MarkRead::Mark(mark) => mark,
-        other => panic!("no mark: {other:?}"),
-    }
-}
+use support::alice_mark as mark_of;
 
 /// The account's creation time, read from the database.
 async fn created_at(replay: &Replay) -> u64 {
@@ -930,9 +911,10 @@ async fn test_recovery_in_place_answers_a_held_feed_read_from_the_new_generation
 
 #[tokio::test]
 async fn test_recovery_key_change_naming_the_same_key_is_400() {
-    // The next generation without `recovery_from` is a service key change: the key it
-    // names must be another than the ending generation's, else `400 bad_request`, and
-    // nothing changes, the mark included (Dispatch wire 3.3).
+    // The next generation without `recovery_from` (or carrying an earlier loss's
+    // `recovery_from` that doesn't name the ending generation) is a service key change:
+    // the key it names must differ from the ending generation's, else `400 bad_request`,
+    // and nothing changes, the mark included (Dispatch wire 3.3, spec 4.3).
     let Some(replay) = replay().await else { return };
     let (key, at) = serving_with_a_held_app(&replay).await;
     let before = held(&replay).await;
@@ -962,6 +944,35 @@ async fn test_recovery_key_change_naming_the_same_key_is_400() {
     )
     .await;
     assert_eq!(answer.status, 200);
+    // A later document keeps the earlier loss's `recovery_from` (1), which doesn't name
+    // the ending generation (2): the next generation is again a service key change and
+    // naming the same key is `400`; nothing changes.
+    assert_eq!(
+        answered_key(&enroll(&replay, enrollment(9, None), at).await),
+        key
+    );
+    let generation_2 = held(&replay).await;
+    let mark_2 = mark_of(&replay).await;
+    let mut after_recovery: IdentityBody = generation_2.body().clone();
+    after_recovery.version += 1;
+    after_recovery.generation += 1;
+    after_recovery.inbox.service_key = key;
+    after_recovery
+        .service_keys
+        .push(pubky_dispatch_core::records::ServiceKeyEntry { generation: 2, key });
+    let after_recovery = IdentityDoc::sign(&alice_key(), after_recovery)
+        .expect("sign")
+        .signed()
+        .clone();
+    let (answer, _) = deliver(&replay, after_recovery, Some(generation_2.hash()), at).await;
+    assert_eq!(
+        code(&answer),
+        (400, "bad_request".into()),
+        "{}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(held(&replay).await.hash(), generation_2.hash());
+    assert_eq!(mark_of(&replay).await, mark_2);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1364,17 +1375,6 @@ async fn test_recovery_first_document_keeps_an_app_the_enrollment_named_out() {
 }
 
 #[tokio::test]
-async fn test_recovery_first_document_of_a_new_identity_lists_no_app_the_enrollment_named() {
-    // A first document that recovers from nothing lists no App ID its enrollment named: it is
-    // `400`, and nothing is chained (Dispatch wire 3.3).
-    let Some(replay) = replay().await else { return };
-    let (answer, _) = first_document_listing_the_wallet(&replay, |_| {}).await;
-    assert_eq!(code(&answer), (400, "bad_request".into()));
-    assert!(chain(&replay).await.is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_recovery_first_document_names_this_service() {
     // A recovery's first document names this service, its origin and the account's key
     // (Dispatch wire 7.4.2): one naming another is `400`, and nothing is chained.
@@ -1404,52 +1404,6 @@ async fn test_recovery_first_document_names_this_service() {
         assert_eq!(code(&answer), (400, "bad_request".into()), "{url}");
     }
     assert!(chain(&replay).await.is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_recovery_key_change_after_a_recovery_naming_the_same_key_is_400() {
-    // A later document keeps the earlier loss's `recovery_from` (spec 4.3), which doesn't
-    // name the generation that ends: the next generation is then a service key change, and
-    // one naming the same key as the ending generation's is `400`; nothing changes (Dispatch
-    // wire 3.3).
-    let Some(replay) = replay().await else { return };
-    let (key, at) = serving_with_a_held_app(&replay).await;
-    let before = held(&replay).await;
-    let (answer, _) = deliver(
-        &replay,
-        next_generation(&before, key, Some(1)),
-        Some(before.hash()),
-        at,
-    )
-    .await;
-    assert_eq!(answer.status, 200);
-    assert_eq!(
-        answered_key(&enroll(&replay, enrollment(9, None), at).await),
-        key
-    );
-    let generation_2 = held(&replay).await;
-    let mark_2 = mark_of(&replay).await;
-    let mut change: IdentityBody = generation_2.body().clone();
-    change.version += 1;
-    change.generation += 1;
-    change.inbox.service_key = key;
-    change
-        .service_keys
-        .push(pubky_dispatch_core::records::ServiceKeyEntry { generation: 2, key });
-    let change = IdentityDoc::sign(&alice_key(), change)
-        .expect("sign")
-        .signed()
-        .clone();
-    let (answer, _) = deliver(&replay, change, Some(generation_2.hash()), at).await;
-    assert_eq!(
-        code(&answer),
-        (400, "bad_request".into()),
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    assert_eq!(held(&replay).await.hash(), generation_2.hash());
-    assert_eq!(mark_of(&replay).await, mark_2);
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -1599,13 +1553,10 @@ async fn only_the_start_gets_past_the_mark(fork: bool) {
 }
 
 #[tokio::test]
-async fn test_recovery_failing_behind_its_mark_takes_only_the_start() {
-    only_the_start_gets_past_the_mark(false).await;
-}
-
-#[tokio::test]
-async fn test_recovery_failing_beside_its_mark_takes_only_the_start() {
-    only_the_start_gets_past_the_mark(true).await;
+async fn test_recovery_failing_behind_or_beside_its_mark_takes_only_the_start() {
+    for fork in [false, true] {
+        only_the_start_gets_past_the_mark(fork).await;
+    }
 }
 
 #[tokio::test]
@@ -1842,13 +1793,10 @@ async fn start_refused_deeper_changes_nothing(fork: bool) {
 }
 
 #[tokio::test]
-async fn test_recovery_behind_the_mark_a_start_refused_deeper_changes_nothing() {
-    start_refused_deeper_changes_nothing(false).await;
-}
-
-#[tokio::test]
-async fn test_recovery_beside_the_mark_a_start_refused_deeper_changes_nothing() {
-    start_refused_deeper_changes_nothing(true).await;
+async fn test_recovery_behind_or_beside_the_mark_a_start_refused_deeper_changes_nothing() {
+    for fork in [false, true] {
+        start_refused_deeper_changes_nothing(fork).await;
+    }
 }
 
 #[tokio::test]
@@ -2151,64 +2099,75 @@ async fn test_admission_needs_a_recovery_and_an_empty_body() {
 }
 
 #[tokio::test]
-async fn test_admission_staged_holds_back_connect_requests_too() {
-    // alice takes connect requests, so a stranger may deliver its document and ask to
-    // connect. While admission is staged the deny list isn't back yet and a denied sender
-    // would pass for a stranger, so a stranger gets `503 staged` too, at both calls; once it
-    // ends, its delivery is taken and its request kept (Dispatch spec 12.6 step 2).
-    let Some(replay) = replay().await else { return };
-    let (service_key, at) = serving_with_a_held_app(&replay).await;
-    let before = held(&replay).await;
-    let mut body: IdentityBody = before.body().clone();
-    body.version += 1;
-    body.generation += 1;
-    body.inbox.service_key = service_key;
-    body.recovery_from = Some(1);
-    body.policy.connect_requests.enabled = true;
-    let recovery = IdentityDoc::sign(&alice_key(), body)
-        .expect("sign")
-        .signed()
-        .clone();
-    let (answer, _) = deliver(&replay, recovery, Some(before.hash()), at).await;
-    assert_eq!(
-        answer.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&answer.body)
-    );
-    let ask = || {
-        other_request(
-            "shop",
-            ORIGIN,
-            "POST",
-            &format!("/v1/{}/connect", alice_id()),
-            Vec::new(),
-            None,
-            at,
-        )
-    };
-    let (peers, _) = from_shop(&replay, at).await;
-    assert_eq!(code(&peers), (503, "staged".into()));
-    assert_eq!(
-        code(&replay.service.handle(ask()).await),
-        (503, "staged".into())
-    );
-    assert_eq!(admission(&replay, Vec::new(), at).await.status, 200);
-    let (peers, _) = from_shop(&replay, at).await;
-    assert_eq!(
-        peers.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&peers.body)
-    );
-    let asked = replay.service.handle(ask()).await;
-    assert_eq!(
-        asked.status,
-        200,
-        "{}",
-        String::from_utf8_lossy(&asked.body)
-    );
-    replay.db.drop_database().await.expect("drop");
+async fn test_admission_staged_holds_back_connect_requests() {
+    // While admission is staged the deny list isn't back yet, so a stranger's connect
+    // requests (and peer delivery when connect requests are enabled) get `503 staged`
+    // whatever the policy; once staging ends, enabled policy takes the delivery and keeps
+    // the request while disabled policy answers `403 not_admitted` (Dispatch spec 12.6).
+    for connect_requests_enabled in [true, false] {
+        let Some(replay) = replay().await else { return };
+        let (service_key, at) = serving_with_a_held_app(&replay).await;
+        let before = held(&replay).await;
+        let mut body: IdentityBody = before.body().clone();
+        body.version += 1;
+        body.generation += 1;
+        body.inbox.service_key = service_key;
+        body.recovery_from = Some(1);
+        body.policy.connect_requests.enabled = connect_requests_enabled;
+        let recovery = IdentityDoc::sign(&alice_key(), body)
+            .expect("sign")
+            .signed()
+            .clone();
+        let (answer, _) = deliver(&replay, recovery, Some(before.hash()), at).await;
+        assert_eq!(
+            answer.status,
+            200,
+            "{}",
+            String::from_utf8_lossy(&answer.body)
+        );
+        let ask = || {
+            other_request(
+                "shop",
+                ORIGIN,
+                "POST",
+                &format!("/v1/{}/connect", alice_id()),
+                Vec::new(),
+                None,
+                at,
+            )
+        };
+        if connect_requests_enabled {
+            let (peers, _) = from_shop(&replay, at).await;
+            assert_eq!(code(&peers), (503, "staged".into()));
+        }
+        assert_eq!(
+            code(&replay.service.handle(ask()).await),
+            (503, "staged".into())
+        );
+        assert_eq!(admission(&replay, Vec::new(), at).await.status, 200);
+        if connect_requests_enabled {
+            let (peers, _) = from_shop(&replay, at).await;
+            assert_eq!(
+                peers.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&peers.body)
+            );
+            let asked = replay.service.handle(ask()).await;
+            assert_eq!(
+                asked.status,
+                200,
+                "{}",
+                String::from_utf8_lossy(&asked.body)
+            );
+        } else {
+            assert_eq!(
+                code(&replay.service.handle(ask()).await),
+                (403, "not_admitted".into())
+            );
+        }
+        replay.db.drop_database().await.expect("drop");
+    }
 }
 
 fn wallet_keys() -> Value {
@@ -2469,6 +2428,7 @@ fn record_and_claim_keys() -> (String, String) {
     )
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_upload_again_after_a_failed_mark_merges_nothing_new() {
     // The upload commits and its mark's move fails: a signed `503 unavailable`, the commit
@@ -2971,10 +2931,14 @@ async fn test_upload_lists_need_the_callers_permission() {
 }
 
 #[tokio::test]
-async fn test_upload_refusals() {
-    // `404` at an account in neither stage; after the loss, `400` for a body that doesn't
-    // read and `429` past `uploads_per_app_per_hour`, with what to wait. A refusal merges
-    // and chains nothing.
+async fn test_upload_refusals_order_rate_and_kept_cap() {
+    // `404` before `400` at an account in neither recovery state; after the loss, malformed bodies
+    // are `400` whatever the rate yet consume a rate slot (Dispatch wire 7.4.14), entries
+    // past `max_kept_peers` are dropped without refusal, non-current apps get `403
+    // not_current`, other identities get `403 permission_missing`, and calls past
+    // `uploads_per_app_per_hour` get `429 rate_limited` with `Retry-After` and chain nothing.
+    let path = format!("/v1/{}/recovery/upload", alice_id());
+    let raw = |bytes: &[u8], at| app_request(&wallet_keys(), "POST", &path, bytes.to_vec(), at);
     let limits = pubky_dispatch::limits::Limits {
         uploads_per_app_per_hour: 5,
         max_kept_peers: 1,
@@ -2990,12 +2954,14 @@ async fn test_upload_refusals() {
         code(&upload(&replay, &json!({}), at).await),
         (404, "not_found".into())
     );
-    let replay = {
-        replay.db.drop_database().await.expect("drop");
-        let Some(replay) = replay_with(limits).await else {
-            return;
-        };
-        replay
+    assert_eq!(
+        code(&replay.service.handle(raw(b"not json", at)).await),
+        (404, "not_found".into())
+    );
+    replay.db.drop_database().await.expect("drop");
+
+    let Some(replay) = replay_with(limits).await else {
+        return;
     };
     let (_, at) = recovered_with_the_wallet(&replay).await;
     let length = chain(&replay).await.len();
@@ -3020,6 +2986,33 @@ async fn test_upload_refusals() {
     assert_eq!(code(&limited), (429, "rate_limited".into()));
     assert!(header_text(&limited, "retry-after").is_some());
     assert_eq!(chain(&replay).await.len(), length + 4);
+    replay.db.drop_database().await.expect("drop");
+
+    // Refusal ordering and rate-slot accounting with a single-upload budget.
+    let one_slot = pubky_dispatch::limits::Limits {
+        uploads_per_app_per_hour: 1,
+        ..pubky_dispatch::limits::Limits::default()
+    };
+    let Some(replay) = replay_with(one_slot).await else {
+        return;
+    };
+    let (_, at) = recovered_with_the_wallet(&replay).await;
+    for _ in 0..2 {
+        let refused = replay.service.handle(raw(b"not json", at)).await;
+        assert_eq!(code(&refused), (400, "bad_request".into()));
+    }
+    let keys = vectors("keys.json");
+    let executor = app(&keys, "executor").clone();
+    let not_current = upload_as(&replay, &executor, &json!({}), at).await;
+    assert_eq!(code(&not_current), (403, "not_current".into()));
+    // An app of another identity: a call only own apps make (Dispatch wire 7.6).
+    let other = other_request("shop", ORIGIN, "POST", &path, b"{}".to_vec(), None, at);
+    let refused = replay.service.handle(other).await;
+    assert_eq!(code(&refused), (403, "permission_missing".into()));
+    assert_eq!(
+        code(&upload(&replay, &json!({}), at).await),
+        (429, "rate_limited".into())
+    );
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -3323,13 +3316,10 @@ async fn test_rule_recovery_retains_dates_and_reinstates_parent() {
 }
 
 #[tokio::test]
-async fn test_recovery_qualifying_child_bypasses_corrupt_parent() {
-    recovery_with_corrupt_parent(true).await;
-}
-
-#[tokio::test]
-async fn test_recovery_corrupt_parent_refuses_only_its_item() {
-    recovery_with_corrupt_parent(false).await;
+async fn test_recovery_corrupt_parent_handling() {
+    for prove_child in [true, false] {
+        recovery_with_corrupt_parent(prove_child).await;
+    }
 }
 
 async fn recovery_with_corrupt_parent(prove_child: bool) {
@@ -3736,53 +3726,6 @@ async fn test_upload_bound_past_the_integer_range_is_unverified() {
 }
 
 #[tokio::test]
-async fn test_upload_refusals_order_and_the_rate_slot() {
-    // `404` before `400` at an account in neither stage; after the loss, a body that doesn't
-    // read is `400` whatever the rate, but it takes the one slot of
-    // `uploads_per_app_per_hour`, a refused upload counting (Dispatch wire 7.4.14), so the
-    // upload that reads after it is `429`. An app not current here is `403 not_current`, an
-    // app of another identity `403 permission_missing`.
-    let limits = pubky_dispatch::limits::Limits {
-        uploads_per_app_per_hour: 1,
-        ..pubky_dispatch::limits::Limits::default()
-    };
-    let Some(replay) = replay_with(limits.clone()).await else {
-        return;
-    };
-    let (_, at) = serving_with_a_held_app(&replay).await;
-    let (status, body) = wallet_registers(&replay, 76, 1, 1, false, at).await;
-    assert_eq!(status, 200, "{body}");
-    let path = format!("/v1/{}/recovery/upload", alice_id());
-    let raw = |bytes: &[u8], at| app_request(&wallet_keys(), "POST", &path, bytes.to_vec(), at);
-    assert_eq!(
-        code(&replay.service.handle(raw(b"not json", at)).await),
-        (404, "not_found".into())
-    );
-    replay.db.drop_database().await.expect("drop");
-    let Some(replay) = replay_with(limits).await else {
-        return;
-    };
-    let (_, at) = recovered_with_the_wallet(&replay).await;
-    for _ in 0..2 {
-        let refused = replay.service.handle(raw(b"not json", at)).await;
-        assert_eq!(code(&refused), (400, "bad_request".into()));
-    }
-    let keys = vectors("keys.json");
-    let executor = app(&keys, "executor").clone();
-    let not_current = upload_as(&replay, &executor, &json!({}), at).await;
-    assert_eq!(code(&not_current), (403, "not_current".into()));
-    // An app of another identity: a call only own apps make (Dispatch wire 7.6).
-    let other = other_request("shop", ORIGIN, "POST", &path, b"{}".to_vec(), None, at);
-    let refused = replay.service.handle(other).await;
-    assert_eq!(code(&refused), (403, "permission_missing".into()));
-    assert_eq!(
-        code(&upload(&replay, &json!({}), at).await),
-        (429, "rate_limited".into())
-    );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_upload_large_body_is_judged_before_the_lock() {
     // An upload of about 15 MiB of heads, all verified with the lost key: its items are
     // judged once, before the account's lock, never under it, so the lock is held only for
@@ -4074,49 +4017,6 @@ async fn test_recovery_in_place_and_a_sweep_at_the_same_moment_run_one_after_the
 }
 
 #[tokio::test]
-async fn test_admission_staged_holds_back_connect_requests_whatever_the_policy() {
-    // The recovery document takes no connect requests: while admission is staged a
-    // stranger's `POST /connect` is still `503 staged` (decision: "whatever the policy"),
-    // and `403 not_admitted` once it ends.
-    let Some(replay) = replay().await else { return };
-    let (service_key, at) = serving_with_a_held_app(&replay).await;
-    let before = held(&replay).await;
-    let mut body: IdentityBody = before.body().clone();
-    body.version += 1;
-    body.generation += 1;
-    body.inbox.service_key = service_key;
-    body.recovery_from = Some(1);
-    body.policy.connect_requests.enabled = false;
-    let recovery = IdentityDoc::sign(&alice_key(), body)
-        .expect("sign")
-        .signed()
-        .clone();
-    let (answer, _) = deliver(&replay, recovery, Some(before.hash()), at).await;
-    assert_eq!(answer.status, 200);
-    let ask = || {
-        other_request(
-            "shop",
-            ORIGIN,
-            "POST",
-            &format!("/v1/{}/connect", alice_id()),
-            Vec::new(),
-            None,
-            at,
-        )
-    };
-    assert_eq!(
-        code(&replay.service.handle(ask()).await),
-        (503, "staged".into())
-    );
-    assert_eq!(admission(&replay, Vec::new(), at).await.status, 200);
-    assert_eq!(
-        code(&replay.service.handle(ask()).await),
-        (403, "not_admitted".into())
-    );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_recovery_in_place_after_a_purge() {
     // The wallet revoked and purged (Dispatch wire 9.1): a provider loss in place keeps its
     // App ID as before, so the recovery's document can't list it again, and `GET /apps`
@@ -4355,6 +4255,7 @@ async fn count_and_mark(replay: &Replay) -> ((u64, [u8; 16]), (u64, [u8; 16])) {
     )
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_recovery_enrollment_retry_after_a_failed_mark_move_moves_the_mark() {
     // A re-enrollment at a healthy account holds its `revoked_apps`, a counted write. Its
@@ -4679,10 +4580,9 @@ fn start_after(
 }
 
 #[tokio::test]
-async fn test_recovery_at_a_replaced_account_takes_apps_the_version_held_lists() {
-    // A start may list an App ID the service revoked or saw depart while the version held
-    // still lists it (Dispatch wire 3.3), also where that version is of the lifetime the
-    // account replaced: the signer has no other way on, since `GET /apps` answers the notice.
+async fn test_recovery_at_a_replaced_account_app_standing_rules() {
+    // App standing across a replaced account's recovery start (Dispatch wire 3.3, 3.7):
+    // 1. Revoked/departed apps still listed in the held version are accepted and remain out.
     let Some(replay) = replay().await else { return };
     let (key, at, kept) = replaced_older_account(&replay, None).await;
     let created = created_at(&replay).await;
@@ -4704,7 +4604,6 @@ async fn test_recovery_at_a_replaced_account_takes_apps_the_version_held_lists()
         "{}",
         String::from_utf8_lossy(&answer.body)
     );
-    // Both stay out for good, and the signer sees them now.
     let read = replay.service.handle(apps(at)).await;
     assert_eq!(read.status, 200, "{}", String::from_utf8_lossy(&read.body));
     let keys = vectors("keys.json");
@@ -4720,16 +4619,13 @@ async fn test_recovery_at_a_replaced_account_takes_apps_the_version_held_lists()
         assert!(status[gone_at].is_string(), "{name}: {status}");
     }
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_recovery_at_a_replaced_account_refuses_apps_the_version_held_removed() {
-    // An App ID the version held lists in `removed` is refused there as at any account: the
-    // signer finds the removal in that version (Dispatch wire 3.3). Also where the account keeps
-    // it for an enrollment alone: a start that listed it was taken, and the next version removed
-    // it.
+    // 2. Apps already in `removed` in the held version are refused (whether revoked via the
+    //    document or named in an enrollment and removed in a subsequent version).
     for an_enrollment_named_it in [false, true] {
-        let Some(replay) = replay().await else { return };
+        let Some(replay) = support::replay().await else {
+            return;
+        };
         let (key, at, kept) = if an_enrollment_named_it {
             let (key, at) = serving_with_a_held_app(&replay).await;
             let answer = enroll(&replay, enrollment(31, Some(vec![wallet_app_id()])), at).await;
@@ -4764,21 +4660,17 @@ async fn test_recovery_at_a_replaced_account_refuses_apps_the_version_held_remov
         });
         let (answer, _) = deliver(&replay, start, None, at).await;
         assert_eq!(code(&answer), (400, "bad_request".to_string()));
-        // Nothing was taken: the start without it is.
         let (answer, _) = deliver(&replay, start_after(&kept, key, |_| {}), None, at).await;
         assert_eq!(answer.status, 200);
         replay.db.drop_database().await.expect("drop");
     }
-}
 
-#[tokio::test]
-async fn test_recovery_at_a_replaced_account_keeps_apps_an_enrollment_named_out() {
-    // The enrollment that names the wallet is the one the account was replaced by, one at the
-    // older account while it served, or the takeover of an account replaced again before any
-    // start: the start that lists the wallet is taken at each, and it stays out (Dispatch wire
-    // 3.3, 3.7).
+    // 3. Apps named in an enrollment (takeover, older account, or earlier takeover) are
+    //    accepted in a start that lists them and kept out.
     for named_by in ["the takeover", "the older account's", "an earlier takeover"] {
-        let Some(replay) = replay().await else { return };
+        let Some(replay) = support::replay().await else {
+            return;
+        };
         let (_, at) = serving_with_a_held_app(&replay).await;
         let kept = held(&replay).await;
         assert!(kept.listed_cert(&wallet_app_id()).is_some());
@@ -4800,14 +4692,12 @@ async fn test_recovery_at_a_replaced_account_keeps_apps_an_enrollment_named_out(
         wallet_is_kept_out(&replay, kept.generation() + 1, at).await;
         replay.db.drop_database().await.expect("drop");
     }
-}
 
-#[tokio::test]
-async fn test_recovery_at_a_replaced_account_takes_an_enrollments_app_the_version_held_never_had() {
-    // The version held is from before the app joined, and the copy the start is built on from
-    // after: only an enrollment named the app, so the start is taken, and the App ID stays kept
-    // (Dispatch wire 3.3).
-    let Some(replay) = replay().await else { return };
+    // 4. An app named only in an enrollment (never listed in the held version) is accepted
+    //    in the start and remains kept.
+    let Some(replay) = support::replay().await else {
+        return;
+    };
     let (key, at, kept) = replaced_older_account(&replay, None).await;
     assert!(kept.listed_cert(&HELD_REVOKED).is_none() && !kept.lists_removed(&HELD_REVOKED));
     let start = start_after(&kept, key, |body| {

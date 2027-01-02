@@ -619,12 +619,27 @@ mod tests {
         }
     }
 
+    /// `put` with its policy `policy`, its key derived again for it.
+    fn put_at(policy: &Policy, expected: RecordVersion, epoch: u64, delete: bool) -> RecordPut {
+        let mut put = put(expected, epoch, delete);
+        put.key = record_key_from_blinded(
+            &put.collection,
+            &put.id_inputs.blinded_key,
+            &policy.hash().unwrap(),
+        );
+        put.policy = policy.clone();
+        put
+    }
+
     #[test]
-    fn test_record_put_stale_epoch_and_fixed_policy() {
+    fn test_record_put_stale_epoch_and_fixed_policy_contract() {
+        // Stale epoch is refused with the current epoch.
         let create = put(RecordVersion::NONE, 1, false);
         let refused = check_record_put(&create, &[], None, 2, None).unwrap_err();
         assert_eq!(refused.code, ErrorCode::StaleEpoch);
         assert_eq!(refused.current, Some(json!({"data_epoch": 2})));
+
+        // Collection and write-scope changes on a later write are refused.
         let held = RecordState::after(&create, 1, 6);
         let mut other = put(RecordVersion::new(1, 6), 1, false);
         other.policy = Policy::new("scope-a", &["scope-a", "scope-b"]);
@@ -642,35 +657,21 @@ mod tests {
                 .status(),
             400
         );
-    }
 
-    /// `put` with its policy `policy`, its key derived again for it.
-    fn put_at(policy: &Policy, expected: RecordVersion, epoch: u64, delete: bool) -> RecordPut {
-        let mut put = put(expected, epoch, delete);
-        put.key = record_key_from_blinded(
-            &put.collection,
-            &put.id_inputs.blinded_key,
-            &policy.hash().unwrap(),
-        );
-        put.policy = policy.clone();
-        put
-    }
-
-    #[test]
-    fn test_record_put_later_write_repeats_the_operation_scopes() {
-        let policy = Policy::new("scope-a", &["scope-a"])
+        // Operation-specific create/delete scopes must match across live and deleted states.
+        let scoped = Policy::new("scope-a", &["scope-a"])
             .with_create_scope("scope-c")
             .with_delete_scope("scope-d");
         let base = RecordVersion::new(1, 6);
         for deleted in [false, true] {
             let held =
-                RecordState::after(&put_at(&policy, RecordVersion::new(1, 2), 1, deleted), 1, 6);
-            let mut write = put_at(&policy, base, 1, false);
+                RecordState::after(&put_at(&scoped, RecordVersion::new(1, 2), 1, deleted), 1, 6);
+            let mut write = put_at(&scoped, base, 1, false);
             let current = Some((&held, applied(1, 6)));
             assert!(check_record_put(&write, &[], current, 1, None).is_ok());
             for different in [
-                policy.clone().with_create_scope("scope-other"),
-                policy.clone().with_delete_scope("scope-other"),
+                scoped.clone().with_create_scope("scope-other"),
+                scoped.clone().with_delete_scope("scope-other"),
                 Policy::new("scope-a", &["scope-a"]),
             ] {
                 write.policy = different;
@@ -682,19 +683,13 @@ mod tests {
                 );
             }
         }
-    }
 
-    #[test]
-    fn test_record_put_later_write_repeats_the_permanent_member() {
-        // A permanent record: a later write repeats its policy whole, the member included
-        // (Dispatch spec 10.3.1). One that drops it, or names another generation, could
-        // then delete the record as an ordinary one.
+        // Permanent member immutability on updates and deletes (Dispatch spec 10.3.1).
         let ordinary = Policy::new("scope-a", &["scope-a"]);
         for named in [None, Some(2)] {
             let policy = ordinary.clone().permanent(named);
             let held = RecordState::after(&put_at(&policy, RecordVersion::NONE, 1, false), 1, 6);
-            let at = RecordVersion::new(1, 6);
-            let mut same = put_at(&policy, at, 1, false);
+            let mut same = put_at(&policy, base, 1, false);
             assert!(check_record_put(&same, &[], Some((&held, applied(1, 6))), 1, None).is_ok());
             for other in [
                 ordinary.clone(),
@@ -709,8 +704,7 @@ mod tests {
                 assert_eq!(refused.status(), 400, "{policy:?} then {other:?}");
                 assert_eq!(refused.code, ErrorCode::BadRequest);
             }
-            // A delete without the member: refused here too, whatever its own shape allows.
-            let mut dropped = put_at(&policy, at, 1, true);
+            let mut dropped = put_at(&policy, base, 1, true);
             dropped.policy = ordinary.clone();
             assert_eq!(
                 check_record_put(&dropped, &[], Some((&held, applied(1, 6))), 1, None)
@@ -719,46 +713,48 @@ mod tests {
                 400
             );
         }
-    }
 
-    #[test]
-    fn test_record_put_create_over_a_held_record_repeats_its_policy() {
-        // After a provider loss, an upload that isn't a create fills a key the service
-        // lacks with the policy it names: nothing ties that key to a policy. An ordinary
-        // policy at a permanent key, deleted, isn't created again at `{0, 0}` with the
-        // permanent policy: a create over a held record repeats its policy, as a later
-        // write does, and so the key never reads as never written (Dispatch spec 10.3.1).
-        let permanent = Policy::new("scope-a", &["scope-a"]).permanent(None);
-        let create = put_at(&permanent, RecordVersion::NONE, 1, false);
+        // A create over a held live or deleted record repeats its policy before CAS.
+        let permanent = ordinary.clone().permanent(None);
+        let perm_create = put_at(&permanent, RecordVersion::NONE, 1, false);
         let mut uploaded = put_at(&permanent, RecordVersion::new(1, 3), 1, false);
-        uploaded.policy = Policy::new("scope-a", &["scope-a"]);
+        uploaded.policy = ordinary;
         let filled = RecordState::after(&uploaded, 1, 4);
-        assert_eq!(filled.key, create.key);
+        assert_eq!(filled.key, perm_create.key);
         let mut delete = put_at(&permanent, RecordVersion::new(1, 4), 1, true);
         delete.policy = filled.policy.clone();
         assert!(check_record_put(&delete, &[], Some((&filled, applied(1, 4))), 1, None).is_ok());
         let deleted = RecordState::after(&delete, 2, 9);
         assert!(deleted.deleted);
-        let refused =
-            check_record_put(&create, &[], Some((&deleted, applied(2, 9))), 1, None).unwrap_err();
-        assert_eq!(refused.status(), 400);
-        // Over the live record too, before the compare-and-swap.
-        let refused =
-            check_record_put(&create, &[], Some((&filled, applied(1, 4))), 1, None).unwrap_err();
-        assert_eq!(refused.status(), 400);
-        // A create of the held policy passes the policy check and meets the compare-and-swap:
-        // `{0, 0}` doesn't hold over a kept delete, only once the service forgets the key.
-        let mut ordinary_create = create.clone();
+        for state in [&deleted, &filled] {
+            let ver = state.version;
+            assert_eq!(
+                check_record_put(
+                    &perm_create,
+                    &[],
+                    Some((state, applied(ver.generation, ver.version))),
+                    1,
+                    None
+                )
+                .unwrap_err()
+                .status(),
+                400
+            );
+        }
+        let mut ordinary_create = perm_create;
         ordinary_create.policy = filled.policy.clone();
-        let refused = check_record_put(
-            &ordinary_create,
-            &[],
-            Some((&deleted, applied(2, 9))),
-            1,
-            None,
-        )
-        .unwrap_err();
-        assert_eq!(refused.status(), 409);
+        assert_eq!(
+            check_record_put(
+                &ordinary_create,
+                &[],
+                Some((&deleted, applied(2, 9))),
+                1,
+                None,
+            )
+            .unwrap_err()
+            .status(),
+            409
+        );
         assert!(check_record_put(&ordinary_create, &[], None, 1, None).is_ok());
     }
 

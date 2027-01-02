@@ -181,7 +181,10 @@ async fn test_trusted_time_missing_says_nothing_about_an_account() {
         uncertainty_ms: 0,
     };
     time.note(sample, replay.clock.monotonic_ms());
-    assert_eq!(service.handle(feed(at)).await.status, 404);
+    assert_eq!(
+        code_of(&service.handle(feed(at)).await),
+        (404, "not_found".to_string())
+    );
     replay.db.drop_database().await.expect("drop");
 }
 
@@ -267,7 +270,7 @@ async fn test_trusted_time_start_serves_with_the_first_sample() {
     source.open.add_permits(1);
     let sampled = async {
         while !time.peek().trusted {
-            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
     // Below the 10 seconds a failed sample waits, so a retry can't pass for the first one.

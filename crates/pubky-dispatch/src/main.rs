@@ -596,6 +596,7 @@ mod tests {
 
     /// Set in a child run of one of these tests: the child does the stalled part.
     const STALLED_CHILD: &str = "PUBKY_DISPATCH_TEST_STALLED_CHILD";
+    /// Set in a child run of the timeout-harness test: the child parks without a deadline.
     const PARKED_CHILD: &str = "PUBKY_DISPATCH_TEST_PARKED_CHILD";
     const CHILD_WAIT: Duration = Duration::from_secs(10);
 
