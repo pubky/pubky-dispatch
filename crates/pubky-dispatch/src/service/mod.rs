@@ -150,6 +150,9 @@ pub struct Service {
     push_enabled: bool,
     /// Resolves relay hosts for the address check (Dispatch wire 8.1, 8.2).
     resolver: Resolver,
+    /// Shared production webhook client cache with per-attempt DNS resolution and SSRF checking
+    /// (Dispatch wire 8.2), lazily retrying initialization if construction initially failed.
+    webhook_client: webhooks::WebhookClientCache,
     /// How many webhooks delivery sends at once (`push.concurrency`).
     push_concurrency: usize,
     /// How long the mark store keeps an erasure's record: the age of the oldest database backup
@@ -488,6 +491,8 @@ impl Service {
                 .unwrap_or(1)
                 .max(1),
         );
+        let resolver = push::system_resolver();
+        let webhook_client = webhooks::WebhookClientCache::new(resolver.clone());
         Self {
             origin,
             store,
@@ -521,7 +526,8 @@ impl Service {
             changes: ChangeHub::new(),
             entry_ids: Arc::new(random_entry_id),
             push_enabled: crate::config::PushConfig::default().enabled,
-            resolver: push::system_resolver(),
+            resolver,
+            webhook_client,
             push_concurrency: crate::config::PushConfig::default().concurrency,
             backup_retention_ms: None,
             push_holds,
@@ -583,8 +589,10 @@ impl Service {
     #[must_use]
     pub fn with_isolated_relays(mut self) -> Self {
         self.isolated_relays = true;
-        self.resolver =
+        let resolver: Resolver =
             Arc::new(|_host| Box::pin(async { Ok(vec![push::ISOLATED_RELAY_ADDRESS]) }));
+        self.webhook_client = webhooks::WebhookClientCache::new(resolver.clone());
+        self.resolver = resolver;
         self
     }
 
@@ -593,6 +601,7 @@ impl Service {
     #[cfg(any(test, feature = "test-util"))]
     #[must_use]
     pub fn with_resolver(mut self, resolver: Resolver) -> Self {
+        self.webhook_client = webhooks::WebhookClientCache::new(resolver.clone());
         self.resolver = resolver;
         self
     }
