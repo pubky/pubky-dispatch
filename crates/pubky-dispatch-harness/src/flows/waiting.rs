@@ -584,7 +584,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_own_wake_pair_leaves_a_future_no_one_woke_unpolled() {
         let polls = Cell::new(0);
         let moves = async {
@@ -598,7 +598,7 @@ mod tests {
         assert_eq!(polls.get(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_own_wake_pair_runs_each_future_to_its_end() {
         let counts = async {
             let mut steps = 0;

@@ -51,7 +51,7 @@ async fn check_winning_receiver(backend: Backend) {
         Box::pin(winning_receiver(world)).await
     }))
     .await;
-    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+    crate::flows::assert_run_ok(backend, result, format!("{backend:?}"));
 }
 
 /// alice's identity, her old signer that hands it over, and the install taking it over with the
@@ -207,10 +207,7 @@ async fn check_undecided_receiver(backend: Backend) {
             Box::pin(undecided_receiver(world, aborted)).await
         }))
         .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "aborted {aborted}: {result:?}"
-        );
+        crate::flows::assert_run_ok(backend, result, format!("aborted {aborted}"));
     }
 }
 

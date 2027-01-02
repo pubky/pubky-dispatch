@@ -1,4 +1,5 @@
 //! Current delivery origins, inventory and the protocol gate on both services.
+use crate::common::{ORIGIN, enroll_and_join};
 use pubky_dispatch_client::app::{
     App, AppBackup, AppConfig, AppEvent, Delivery, DeliveryOrigin, DeliveryView, LocalWrite,
     MissedEntries, OpBatch, OutgoingMessage, Protocol, ReceivedMessage, RecordTarget,
@@ -11,15 +12,12 @@ use pubky_dispatch_core::message::{Message, MessagePlaintext};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_harness::parties::{
-    Asking, NOTE_KIND, notes_collection, notes_protocol, notes_protocol_with_records,
+    NOTE_KIND, notes_collection, notes_protocol, notes_protocol_with_records,
 };
 use pubky_dispatch_harness::{Backend, World};
-use pubky_dispatch_signer::Signer;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-const ORIGIN: &str = "https://dispatch.example";
 
 struct DeliveryPolicy {
     base: Arc<TestProtocol>,
@@ -65,30 +63,14 @@ impl Protocol for DeliveryPolicy {
 }
 
 async fn join(world: &World, who: &TestIdentity, name: &str, protocol: Arc<dyn Protocol>) -> App {
-    let mut signer = Box::pin(Signer::create(
-        world.signer_env(who, Arc::new(MemoryStore::new())).unwrap(),
-        world.keyring(who).unwrap(),
-        ORIGIN,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
-    let asking = Asking::new(world.app_keys(who, name).unwrap()).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let mut app = Box::pin(App::join(
-        world.app_env(Arc::new(MemoryStore::new())),
+    Box::pin(enroll_and_join(
+        world,
+        who,
+        name,
         protocol,
-        AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
+        Arc::new(MemoryStore::new()),
     ))
     .await
-    .unwrap();
-    Box::pin(app.receive_and_look_up(None)).await.unwrap();
-    app
 }
 
 fn note(to: &TestIdentity, text: &str) -> OutgoingMessage {

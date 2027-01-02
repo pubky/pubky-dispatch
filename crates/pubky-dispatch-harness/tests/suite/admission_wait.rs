@@ -1,20 +1,19 @@
 //! Admission custody, exact drop notices and completion on both services.
+use crate::common::{ORIGIN, enroll_and_join};
 use pubky_dispatch_client::app::{
     App, AppConfig, AppEvent, Delivery, LocalWrite, MissedEntries, Outcome, OutgoingMessage,
     Protocol, ReceiveContext, ReceivedMessage, ResendNeeded, StoreFailure,
 };
 use pubky_dispatch_client::store::MemoryStore;
-use pubky_dispatch_client::testing::{TestIdentity, TestProtocol};
+use pubky_dispatch_client::testing::TestProtocol;
 use pubky_dispatch_core::message::Message;
 use pubky_dispatch_core::records::AppCert;
-use pubky_dispatch_harness::parties::{Asking, NOTE_KIND, notes_protocol};
+use pubky_dispatch_harness::parties::{NOTE_KIND, notes_protocol};
 use pubky_dispatch_harness::{Backend, World};
-use pubky_dispatch_signer::Signer;
 use serde_json::json;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const ORIGIN: &str = "https://dispatch.example";
 struct Admission {
     base: Arc<TestProtocol>,
     consume: AtomicBool,
@@ -59,39 +58,6 @@ impl Protocol for Admission {
     }
 }
 
-async fn join(
-    world: &World,
-    who: &TestIdentity,
-    name: &str,
-    protocol: Arc<dyn Protocol>,
-    store: Arc<MemoryStore>,
-) -> App {
-    let mut signer = Box::pin(Signer::create(
-        world.signer_env(who, Arc::new(MemoryStore::new())).unwrap(),
-        world.keyring(who).unwrap(),
-        ORIGIN,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
-    let asking = Asking::new(world.app_keys(who, name).unwrap()).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let mut app = Box::pin(App::join(
-        world.app_env(store),
-        protocol,
-        AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
-    ))
-    .await
-    .unwrap();
-    Box::pin(app.receive_and_look_up(None)).await.unwrap();
-    app
-}
-
 async fn flow(world: &World) -> Vec<u8> {
     let alice = world.identity("alice").unwrap();
     let bob = world.identity("bob").unwrap();
@@ -101,8 +67,15 @@ async fn flow(world: &World) -> Vec<u8> {
         consume: AtomicBool::new(false),
     });
     let store = Arc::new(MemoryStore::new());
-    let mut wallet = Box::pin(join(world, &alice, "wallet", protocol.clone(), store)).await;
-    let mut sender = Box::pin(join(
+    let mut wallet = Box::pin(enroll_and_join(
+        world,
+        &alice,
+        "wallet",
+        protocol.clone(),
+        store,
+    ))
+    .await;
+    let mut sender = Box::pin(enroll_and_join(
         world,
         &bob,
         "sender",

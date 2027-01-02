@@ -25,7 +25,7 @@ async fn check_unchecked_answer(backend: Backend) {
             Box::pin(unchecked_answer(world, method, path)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "{path}: {result:?}");
+        crate::flows::assert_run_ok(backend, result, path);
     }
 }
 
@@ -93,10 +93,7 @@ async fn check_overtaken(backend: Backend) {
             Box::pin(overtaken(world, by, expired)).await
         }))
         .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "{by:?}, expired {expired}: {result:?}"
-        );
+        crate::flows::assert_run_ok(backend, result, format!("{by:?}, expired {expired}"));
     }
 }
 
