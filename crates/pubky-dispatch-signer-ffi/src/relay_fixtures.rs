@@ -17,7 +17,21 @@ const MAX_BODY: usize = 1 << 16;
 #[derive(uniffi::Object)]
 pub struct FixtureRelay {
     url: String,
+    port: u16,
     inbox: Arc<Mutex<Inbox>>,
+}
+
+impl Drop for FixtureRelay {
+    fn drop(&mut self) {
+        crate::relay::unregister_test_relay_port(self.port);
+    }
+}
+
+#[cfg(test)]
+impl FixtureRelay {
+    pub(crate) fn url(&self) -> &str {
+        &self.url
+    }
 }
 
 #[derive(Default)]
@@ -46,6 +60,7 @@ impl FixtureRelay {
     pub fn new() -> Result<Arc<Self>, SignerFfiError> {
         let listener = TcpListener::bind("127.0.0.1:0").map_err(|_| failed("bind"))?;
         let address = listener.local_addr().map_err(|_| failed("address"))?;
+        let port = address.port();
         let inbox = Arc::<Mutex<Inbox>>::default();
         let serving = Arc::clone(&inbox);
         std::thread::spawn(move || {
@@ -54,8 +69,10 @@ impl FixtureRelay {
                 let _ = serve(&serving, stream);
             }
         });
+        crate::relay::register_test_relay_port(port);
         Ok(Arc::new(Self {
             url: format!("http://{address}/inbox/"),
+            port,
             inbox,
         }))
     }
