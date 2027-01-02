@@ -325,6 +325,26 @@ impl App {
         self.confirmed_read().map(|(_, age)| age)
     }
 
+    /// Whether a Homeserver read of the own `identity.json` was tried within [`DOC_CACHE_MS`]
+    /// on the current run of the device clock.
+    pub(super) fn own_doc_paced(&self) -> bool {
+        self.own_doc_tried
+            .as_ref()
+            .and_then(|tried| self.clock.elapsed(tried))
+            .is_some_and(|age| age < DOC_CACHE_MS)
+    }
+
+    /// Whether the most recent own `identity.json` read confirmed the currently held copy
+    /// on the current run of the device clock (Dispatch spec 10.3).
+    pub(super) fn last_try_confirmed(&self) -> bool {
+        let Some((confirmed, _)) = self.confirmed_read() else {
+            return false;
+        };
+        self.own_doc_tried
+            .as_ref()
+            .is_some_and(|tried| tried.same(&confirmed.start))
+    }
+
     fn confirmed_read(&self) -> Option<(&Confirmed, u64)> {
         let read = self.identity_confirmed.as_ref()?;
         if read.version != self.state.own_doc.version() {

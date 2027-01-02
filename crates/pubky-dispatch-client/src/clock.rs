@@ -20,6 +20,13 @@ pub(crate) struct AppClock {
 pub(crate) struct ClockSample {
     pub(crate) at_ms: u64,
     run: Arc<()>,
+    id: u64,
+}
+
+impl ClockSample {
+    pub(crate) fn same(&self, other: &Self) -> bool {
+        self.id == other.id && Arc::ptr_eq(&self.run, &other.run)
+    }
 }
 
 impl AppClock {
@@ -29,6 +36,7 @@ impl AppClock {
             last: Mutex::new(ClockSample {
                 at_ms: 0,
                 run: Arc::new(()),
+                id: 0,
             }),
         }
     }
@@ -46,7 +54,9 @@ impl AppClock {
     }
 
     pub(crate) fn sample(&self) -> ClockSample {
-        self.observe().clone()
+        let mut last = self.observe();
+        last.id = last.id.wrapping_add(1);
+        last.clone()
     }
 
     pub(crate) fn elapsed(&self, start: &ClockSample) -> Option<u64> {

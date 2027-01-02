@@ -91,6 +91,18 @@ const CARE_PREFIX: &str = "rcare/";
 pub(crate) const SEEN_PREFIX: &str = "hw/";
 const NAME_PREFIX: &str = "recname/";
 const FLAG_PREFIX: &str = "flag/";
+const UNCONFIRMED_PREFIX: &str = "unconf/";
+
+fn unconfirmed_key(key: &[u8; 32]) -> String {
+    format!("{UNCONFIRMED_PREFIX}{}", b64(key))
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct UnconfirmedWrite {
+    item_hash: [u8; 32],
+    at_version: u64,
+}
+
 /// The most flagged writes kept for one record ([`App::flagged_writes`]).
 const FLAGGED_WRITES_PER_RECORD: usize = 8;
 const CERT_PREFIX: &str = "ocert/";
@@ -534,6 +546,11 @@ pub enum Unopened {
     /// version only, flagged
     /// ([`super::AppEvent::WriteFlagged`]): its next write builds on it (Dispatch spec 8.2).
     Refused,
+    /// Not taken yet: the first write the app read of the record failed only its writer's
+    /// standing while `identity.json` could not be read from the Homeserver, so no writer
+    /// was named. It is held for its version only until `identity.json` is read and the
+    /// record is judged again (Dispatch spec 8.2, 10.3).
+    Unconfirmed,
 }
 
 /// [`RecordContent`] as the store holds it: a value not open for now is kept as
@@ -545,6 +562,7 @@ enum StoredContent {
     Unreadable,
     DoesNotOpen,
     Refused,
+    Unconfirmed,
 }
 
 impl From<StoredContent> for RecordContent {
@@ -555,6 +573,7 @@ impl From<StoredContent> for RecordContent {
             StoredContent::Unreadable => Self::Unreadable(Unopened::KeyNotHeld { data_epoch: 0 }),
             StoredContent::DoesNotOpen => Self::Unreadable(Unopened::DoesNotOpen),
             StoredContent::Refused => Self::Unreadable(Unopened::Refused),
+            StoredContent::Unconfirmed => Self::Unreadable(Unopened::Unconfirmed),
         }
     }
 }
@@ -567,6 +586,7 @@ impl From<RecordContent> for StoredContent {
             RecordContent::Unreadable(Unopened::KeyNotHeld { .. }) => Self::Unreadable,
             RecordContent::Unreadable(Unopened::DoesNotOpen) => Self::DoesNotOpen,
             RecordContent::Unreadable(Unopened::Refused) => Self::Refused,
+            RecordContent::Unreadable(Unopened::Unconfirmed) => Self::Unconfirmed,
         }
     }
 }
@@ -932,10 +952,18 @@ impl HeldRecord {
     }
 
     /// Whether the app holds a copy of the record, which a delete leaves it where the record
-    /// belongs to a history. A write that may be a delete itself, as its key isn't held yet, is
-    /// no copy: opened, it is taken as any delete (Dispatch spec 8.2).
+    /// belongs to a history. A write that may be a delete itself, as its key isn't held yet, or
+    /// one not taken because `identity.json` was unreadable is no copy (Dispatch spec 8.2).
     fn holds_copy(&self) -> bool {
-        self.live() && !(self.content.waits_for_key() && has_delete_size(&self.op))
+        self.live()
+            && self.content != RecordContent::Unreadable(Unopened::Unconfirmed)
+            && !(self.content.waits_for_key() && has_delete_size(&self.op))
+    }
+
+    /// Whether the held record may have an `unconf/<key>` mark awaiting an `identity.json` read.
+    fn may_have_unconfirmed(&self) -> bool {
+        self.content == RecordContent::Unreadable(Unopened::Unconfirmed)
+            || self.follow.as_ref().is_some_and(|f| !f.named)
     }
 
     fn row(&self) -> HeldRow {
@@ -1050,7 +1078,10 @@ impl HeldRecord {
             && self.op == accepted.op
             && self.applied == accepted.write.applied
             && self.content == accepted.content
-            && self.content != RecordContent::Unreadable(Unopened::Refused)
+            && !matches!(
+                self.content,
+                RecordContent::Unreadable(Unopened::Refused | Unopened::Unconfirmed)
+            )
             && self.doubtful == accepted.doubtful
     }
 
@@ -1579,12 +1610,23 @@ struct WriteDate<'a> {
     proof: Option<&'a SignedDoc>,
 }
 
+/// Scoped context for one re-read of a specific unconfirmed write.
+/// `confirmed` is `Some(true)` / `Some(false)` when this turn already confirmed or
+/// paced the own-identity lookup for that item, or `None` when `resolve_writer`
+/// should perform its normal identity check.
+#[derive(Clone, Copy)]
+struct UnconfirmedIdentity {
+    item_hash: [u8; 32],
+    confirmed: Option<bool>,
+}
+
 /// The local address a read is meant to return (Dispatch wire 6.2 step 3).
 #[derive(Clone, Copy)]
 pub(super) struct ExpectedRecord<'a> {
     key: &'a [u8; 32],
     collection: &'a Collection,
     natural_key: Option<&'a [u8]>,
+    unconfirmed_identity: Option<UnconfirmedIdentity>,
 }
 
 impl<'a> ExpectedRecord<'a> {
@@ -1593,6 +1635,7 @@ impl<'a> ExpectedRecord<'a> {
             key,
             collection,
             natural_key: None,
+            unconfirmed_identity: None,
         }
     }
 }
@@ -1768,6 +1811,11 @@ enum Refused {
     /// time that the app doesn't hold: the record's view decides (Dispatch wire 6.2
     /// "Accepting a write" step 1). It names the member of the collection.
     Unheld(Collection),
+    /// Refusal whose writer's standing could not be confirmed from the Homeserver.
+    Unconfirmed {
+        item_hash: [u8; 32],
+        checked: Option<RefusedVersion>,
+    },
 }
 
 enum RefusedVersion {
@@ -2617,9 +2665,20 @@ impl App {
         collection: &Collection,
         natural_key: Option<&[u8]>,
     ) -> Result<(Fetched, Option<CurrentRead>), AppError> {
+        self.fetch_record_with(key, collection, natural_key, None)
+            .await
+    }
+
+    async fn fetch_record_with(
+        &mut self,
+        key: &[u8; 32],
+        collection: &Collection,
+        natural_key: Option<&[u8]>,
+        unconfirmed_identity: Option<UnconfirmedIdentity>,
+    ) -> Result<(Fetched, Option<CurrentRead>), AppError> {
         let uploads = self.record_uploads(key, collection).await?;
         let answer = Box::pin(self.record_answer(key, uploads)).await?;
-        self.take_fetched(key, collection, natural_key, answer)
+        Box::pin(self.take_fetched(key, collection, natural_key, unconfirmed_identity, answer))
             .await
     }
 
@@ -2629,6 +2688,7 @@ impl App {
         key: &[u8; 32],
         collection: &Collection,
         natural_key: Option<&[u8]>,
+        unconfirmed_identity: Option<UnconfirmedIdentity>,
         answer: RecordAnswer,
     ) -> Result<(Fetched, Option<CurrentRead>), AppError> {
         let record = match answer {
@@ -2651,6 +2711,7 @@ impl App {
             key,
             collection,
             natural_key,
+            unconfirmed_identity,
         });
         let at = match record.at {
             CurrentAt::Answer(v)
@@ -2829,8 +2890,14 @@ impl App {
         let key = &asked.key;
         let fetched = match self.take_record_answer(key, asked.uploads, answer).await {
             Ok(answer) => {
-                self.take_fetched(key, &target.collection, Some(&target.natural_key), answer)
-                    .await
+                self.take_fetched(
+                    key,
+                    &target.collection,
+                    Some(&target.natural_key),
+                    None,
+                    answer,
+                )
+                .await
             }
             Err(error) => Err(error),
         };
@@ -2984,6 +3051,7 @@ impl App {
                 &tx,
             )
             .await?
+            .0
         {
             Ok(accepted) if accepted.current_for_publication() => {
                 let at = self.feed_order(
@@ -4095,11 +4163,35 @@ impl App {
     pub(super) async fn take_view(
         &mut self,
         view: &SharedRecordView,
-        at: CurrentAt,
+        mut at: CurrentAt,
         expect: Option<ExpectedRecord<'_>>,
         covers_uploads: bool,
         tx: &mut Tx,
     ) -> Result<WriteRead, AppError> {
+        // When re-reading an unconfirmed write by key, a view at the known signed
+        // chain tip in `held.observed`'s generation with `held.observed.seq` past
+        // the tip can differ from `held.observed` only by inbox entries (which do
+        // not advance `Dispatch-Head.seq`, Dispatch wire 7.4.9). Treating it as
+        // observed at `held.observed` lets the normal acceptance, observation, and
+        // collection-membership path settle and clear the unconfirmed mark.
+        if let CurrentAt::KeyAtKnownTip(tip, divergent) = at
+            && let Some(target) = expect
+            && let Some(expected) = target.unconfirmed_identity
+            && covers_uploads
+            && view.key == *target.key
+            && SignedOp::peek(&view.op).is_ok_and(|op| {
+                matches!(&op.body().kind, OpKind::RecordPut(put) if put.key == *target.key)
+                    && op.item_hash().is_ok_and(|hash| hash == expected.item_hash)
+            })
+            && let Some(held) = self.held_in(target.key, tx).await?
+            && held.observed.generation == tip.generation
+            && held.observed.seq > tip.version
+        {
+            at = CurrentAt::KeyAtKnownTip(
+                RecordVersion::new(held.observed.generation, held.observed.seq),
+                divergent,
+            );
+        }
         let read = self
             .judge_view(view, at, expect, covers_uploads, tx)
             .await?;
@@ -4152,7 +4244,8 @@ impl App {
         }
         let at = at.with_upload_coverage(covers_uploads && key == view.key);
         let evidence = Evidence::from_view(view, at, None);
-        let (read, divergence) = self.judge_write(&evidence, expect, key, None, tx).await?;
+        let (read, divergence) =
+            Box::pin(self.judge_write(&evidence, expect, key, None, tx)).await?;
         if let Divergence::FromView(divergent) = divergence {
             self.note_view_divergence(&key, divergent, tx).await?;
         }
@@ -4187,9 +4280,8 @@ impl App {
             observation: ObservationSource::Applied,
         };
         let key = put.key;
-        let (read, divergence) = self
-            .judge_write(&evidence, None, key, Some(page_time_ms), tx)
-            .await?;
+        let (read, divergence) =
+            Box::pin(self.judge_write(&evidence, None, key, Some(page_time_ms), tx)).await?;
         if read == WriteRead::Waits {
             return Ok(read);
         }
@@ -4241,7 +4333,8 @@ impl App {
         }
         // Boxed: the checks hold a deep future, which a receive on a small stack can't.
         let mut evidence = *evidence;
-        let mut outcome = Box::pin(self.accept_write(&evidence, expect, tx)).await?;
+        let (mut outcome, mut may_have_unconfirmed) =
+            Box::pin(self.accept_write(&evidence, expect, tx)).await?;
         // A write the app holds no certificate in force at its time for: the record's view,
         // whose cert is the one the service checked the write against, decides (Dispatch
         // wire 6.2 "Accepting a write" step 1, 7.4.9).
@@ -4260,25 +4353,33 @@ impl App {
                 return Ok((WriteRead::Refused, Divergence::Keep));
             }
             evidence = Evidence::from_view(&current_view, at, Some(&evidence));
-            outcome = Box::pin(self.accept_write(
+            (outcome, may_have_unconfirmed) = Box::pin(self.accept_write(
                 &evidence,
                 Some(ExpectedRecord {
                     key: &shown_key,
                     collection: &collection,
                     natural_key: expect.and_then(|target| target.natural_key),
+                    unconfirmed_identity: expect.and_then(|target| target.unconfirmed_identity),
                 }),
                 tx,
             ))
             .await?;
         }
         let mut read = WriteRead::Refused;
+        let mut renewed_unconfirmed = false;
+        let mut clears_unconfirmed = false;
+        let mut settled_item = None;
+        let mut evaluated_item = None;
         let refused = match outcome {
             Ok(accepted) => {
                 let key = accepted.key;
+                let item_hash = accepted.write.applied.item_hash;
+                evaluated_item = Some(item_hash);
                 let source = WriteSource::Read {
                     page_time_ms: page_time_ms.filter(|_| evidence.stub.is_some()),
                 };
-                read = match self.take_write(accepted, source, tx).await?.taken {
+                let taken = Box::pin(self.take_write(accepted, source, tx)).await?.taken;
+                read = match taken {
                     Taken::Waits => WriteRead::Waits,
                     Taken::New => WriteRead::Taken,
                     Taken::Equal | Taken::Reopened => WriteRead::Equal,
@@ -4289,6 +4390,20 @@ impl App {
                     Taken::Historical(h) => h.read(),
                     Taken::Flagged => WriteRead::Refused,
                 };
+                if matches!(read, WriteRead::Older(_)) {
+                    // The writer's standing is known now: this write needs no other look.
+                    settled_item = Some(item_hash);
+                } else if read.says_of_now() {
+                    clears_unconfirmed = true;
+                } else if matches!(taken, Taken::Historical(_))
+                    && may_have_unconfirmed
+                    && self
+                        .held_in(&key, tx)
+                        .await?
+                        .is_some_and(|h| h.item_hash == item_hash && !h.may_have_unconfirmed())
+                {
+                    settled_item = Some(item_hash);
+                }
                 None
             }
             Err(Refused::Misbehaviour(reason)) => {
@@ -4334,6 +4449,8 @@ impl App {
                     )
                     .await?;
                 }
+                settled_item = Some(item);
+                evaluated_item = Some(item);
                 checked
             }
             Err(Refused::Unnamed(checked)) => Some(checked),
@@ -4342,11 +4459,38 @@ impl App {
                 Some(checked)
             }
             Err(Refused::Ignored | Refused::Unheld(_)) => None,
+            Err(Refused::Unconfirmed { item_hash, checked }) => {
+                renewed_unconfirmed = true;
+                tx.put(
+                    &unconfirmed_key(&shown_key),
+                    &UnconfirmedWrite {
+                        item_hash,
+                        at_version: self.state.own_doc.version(),
+                    },
+                )?;
+                checked
+            }
         };
         match refused {
-            Some(RefusedVersion::First(first)) => self.put_held(tx, &shown_key, &first).await?,
+            Some(RefusedVersion::First(first)) => {
+                evaluated_item = Some(first.item_hash);
+                if !renewed_unconfirmed {
+                    clears_unconfirmed = true;
+                }
+                self.put_held(tx, &shown_key, &first).await?;
+            }
             Some(RefusedVersion::Follow(checked)) => {
                 let (write, placement) = *checked;
+                evaluated_item = Some(write.applied.item_hash);
+                if !renewed_unconfirmed {
+                    if placement.historical.is_none()
+                        && matches!(placement.base, Order::Newer | Order::Equal)
+                    {
+                        clears_unconfirmed = true;
+                    } else if settled_item.is_none() {
+                        settled_item = Some(write.applied.item_hash);
+                    }
+                }
                 self.follow_write(&shown_key, write, placement, tx).await?;
                 if let Some(h) = placement.historical {
                     read = h.read();
@@ -4354,11 +4498,36 @@ impl App {
             }
             None => {}
         }
+        if may_have_unconfirmed
+            && !renewed_unconfirmed
+            && (clears_unconfirmed || settled_item.is_some())
+            && !matches!(
+                evidence.current_at,
+                CurrentAt::BeforeUpload(_) | CurrentAt::Local
+            )
+        {
+            let unconf = unconfirmed_key(&shown_key);
+            if let Some(mark) = self.read_in::<UnconfirmedWrite>(&unconf, tx).await? {
+                let mark_is_other_followed = Some(mark.item_hash) != evaluated_item
+                    && self.held_in(&shown_key, tx).await?.is_some_and(|h| {
+                        !h.gone
+                            && h.follow
+                                .as_ref()
+                                .is_some_and(|f| !f.named && f.applied.item_hash == mark.item_hash)
+                    });
+                if !mark_is_other_followed
+                    && (clears_unconfirmed || settled_item == Some(mark.item_hash))
+                {
+                    tx.delete(&unconf)?;
+                }
+            }
+        }
         Ok((read, evidence.observation.upload_divergence(read)))
     }
 
     /// Withdraw only the matching content when its authenticated date disqualifies
-    /// the writer's grant (Dispatch spec 10.3). Keep the application's next-write base.
+    /// the writer's grant, or when an unconfirmed first write is now refused
+    /// (Dispatch spec 10.3). Keep the application's next-write base.
     async fn retire_refused_grant(
         &self,
         key: &[u8; 32],
@@ -4366,12 +4535,15 @@ impl App {
         tx: &mut Tx,
     ) -> Result<(), AppError> {
         if let Some(RefusedVersion::Follow(followed)) = checked
-            && let Some(time) = followed.0.written_at_ms
             && let Some(mut held) = self.held_in(key, tx).await?
             && held.item_hash == followed.0.applied.item_hash
+            && (followed.0.written_at_ms.is_some()
+                || held.content == RecordContent::Unreadable(Unopened::Unconfirmed))
         {
             held.content = RecordContent::Unreadable(Unopened::Refused);
-            held.written_at_ms = Some(time);
+            if let Some(time) = followed.0.written_at_ms {
+                held.written_at_ms = Some(time);
+            }
             if held.follow.is_none() {
                 let mut write = followed.0.clone();
                 write.applied = held.applied;
@@ -4564,23 +4736,24 @@ impl App {
     // The checks of Dispatch wire 6.2 "Accepting a write"
 
     /// `tx` is the transaction at hand, whose certificates kept but not committed yet
-    /// count as known.
+    /// count as known. Also reports whether the held record before this write may carry an
+    /// `unconf/<key>` mark, so ordinary reads incur no extra store lookups.
     async fn accept_write(
         &mut self,
         evidence: &Evidence<'_>,
         expect: Option<ExpectedRecord<'_>>,
         tx: &Tx,
-    ) -> Result<Result<Accepted, Refused>, AppError> {
+    ) -> Result<(Result<Accepted, Refused>, bool), AppError> {
         let identity = self.state.meta.identity;
         let Ok(peeked) = SignedOp::peek(evidence.op) else {
-            return Ok(Err(Refused::Ignored));
+            return Ok((Err(Refused::Ignored), false));
         };
         let body = peeked.body().clone();
         let OpKind::RecordPut(put) = &body.kind else {
-            return Ok(Err(Refused::Ignored));
+            return Ok((Err(Refused::Ignored), false));
         };
         let Some(writer) = body.app_id else {
-            return Ok(Err(Refused::Ignored));
+            return Ok((Err(Refused::Ignored), false));
         };
         // Nothing before the signature check below names the writer: the body isn't verified
         // yet, so a faulty or hostile service could name any app in it. What fails before
@@ -4597,13 +4770,13 @@ impl App {
                         .of_collection(&target.collection.name)
                         .is_none()
                 {
-                    return Ok(Err(Refused::Ignored));
+                    return Ok((Err(Refused::Ignored), false));
                 }
                 target.collection.clone()
             }
             None => match self.collection_of(put) {
                 Some(collection) => collection,
-                None => return Ok(Err(Refused::Ignored)),
+                None => return Ok((Err(Refused::Ignored), false)),
             },
         };
         // Step 1: the writer's certificates and the signature, which binds the identity and
@@ -4617,12 +4790,15 @@ impl App {
             if evidence.cert.is_none()
                 && (doc.listed_cert(&writer).is_some() || doc.lists_removed(&writer))
             {
-                return Ok(Err(Refused::Unheld(Collection::new(
-                    &collection.name,
-                    put.policy.clone(),
-                ))));
+                return Ok((
+                    Err(Refused::Unheld(Collection::new(
+                        &collection.name,
+                        put.policy.clone(),
+                    ))),
+                    false,
+                ));
             }
-            return Ok(Err(Refused::Ignored));
+            return Ok((Err(Refused::Ignored), false));
         };
         // The writer signed it, and the signature binds the identity (`SignedOp::verify`
         // refuses a body naming another): a failed check from here on names an app that made
@@ -4658,9 +4834,10 @@ impl App {
         // plausible write version can change what a later conditional write builds on.
         let date = match self.date(evidence, &certs.op, item_hash) {
             Ok(dated) => dated,
-            Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
+            Err(reason) => return Ok((Err(Refused::Misbehaviour(reason)), false)),
         };
         let held = self.held_in(&put.key, tx).await?;
+        let may_have_unconfirmed = held.as_ref().is_some_and(HeldRecord::may_have_unconfirmed);
         let mut time = date.time;
         let proven = date.proven;
         let checked = if let Some(mut write) =
@@ -4672,7 +4849,7 @@ impl App {
             }
             let placement = match self.place_write(&write, writer, evidence, held.as_ref()) {
                 Ok(placement) => placement,
-                Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
+                Err(reason) => return Ok((Err(Refused::Misbehaviour(reason)), false)),
             };
             Some((write, placement))
         } else {
@@ -4691,23 +4868,29 @@ impl App {
                     "Dispatch wire 6.2 step 3: the protocol does not register this collection and policy",
                 )
         }) {
-            return Ok(Err(if own {
-                Refused::Ignored
-            } else {
-                Refused::invalid(
-                    writer,
-                    item_hash,
-                    reason,
-                    FailedCheck::Shape,
-                    checked.map(|checked| RefusedVersion::follow(checked, true)),
-                )
-            }));
+            return Ok((
+                Err(if own {
+                    Refused::Ignored
+                } else {
+                    Refused::invalid(
+                        writer,
+                        item_hash,
+                        reason,
+                        FailedCheck::Shape,
+                        checked.map(|checked| RefusedVersion::follow(checked, true)),
+                    )
+                }),
+                may_have_unconfirmed,
+            ));
         }
         if let Err(refused) = check_permanent(put, body.generation) {
-            return Ok(Err(match proven {
-                Some(_) => Refused::Misbehaviour(refused.reason),
-                None => Refused::Ignored,
-            }));
+            return Ok((
+                Err(match proven {
+                    Some(_) => Refused::Misbehaviour(refused.reason),
+                    None => Refused::Ignored,
+                }),
+                may_have_unconfirmed,
+            ));
         }
         // A proved new create means the service let the held live record go
         // (Dispatch spec 10.3.1). The writer's grant cannot excuse that application.
@@ -4725,9 +4908,12 @@ impl App {
                 self.state.own_doc.body().recovery_from,
             )
         {
-            return Ok(Err(Refused::Misbehaviour(
-                "Dispatch spec 10.3.1: a create over a permanent record seen live".into(),
-            )));
+            return Ok((
+                Err(Refused::Misbehaviour(
+                    "Dispatch spec 10.3.1: a create over a permanent record seen live".into(),
+                )),
+                may_have_unconfirmed,
+            ));
         }
         let collection = Collection::new(&collection.name, put.policy.clone());
         let is_delete = put.value_sealed.looks_like_delete();
@@ -4738,15 +4924,22 @@ impl App {
             time,
             own,
         };
-        let Some((cert, standing, grant)) = self
-            .resolve_writer(&check, &mut certs, evidence, tx)
+        let expected_confirmed = expect
+            .and_then(|target| target.unconfirmed_identity)
+            .filter(|expected| expected.item_hash == item_hash)
+            .and_then(|expected| expected.confirmed);
+        let Some((cert, standing, grant, confirmed)) = self
+            .resolve_writer(&check, &mut certs, evidence, expected_confirmed, tx)
             .await?
         else {
-            return Ok(Err(Refused::Ignored));
+            return Ok((Err(Refused::Ignored), may_have_unconfirmed));
         };
+        let held_unconfirmed = held
+            .as_ref()
+            .is_some_and(|h| h.content == RecordContent::Unreadable(Unopened::Unconfirmed));
         let uniform_own = check.uniform_own();
         if grant == WriteGrant::Unheld && evidence.cert.is_none() && time.is_some() {
-            return Ok(Err(Refused::Unheld(collection)));
+            return Ok((Err(Refused::Unheld(collection)), may_have_unconfirmed));
         }
         // The write followed without naming its writer. In a collection with a history that
         // keeps the delete itself: the app uploads it in its copy's place (Dispatch spec 8.2).
@@ -4773,9 +4966,12 @@ impl App {
             && !uniform_own
             && !certs.excuses_delete(&self.state.own_doc, &writer, put, time, listed)
         {
-            return Ok(Err(Refused::Misbehaviour(
-                "Dispatch spec 10.3: proved delete without the required scopes".into(),
-            )));
+            return Ok((
+                Err(Refused::Misbehaviour(
+                    "Dispatch spec 10.3: proved delete without the required scopes".into(),
+                )),
+                may_have_unconfirmed,
+            ));
         }
         // Only its writer's standing speaks against this delete of a record that belongs to a
         // history (Dispatch spec 8.2). An app with a copy keeps it and names nobody. One without
@@ -4796,41 +4992,48 @@ impl App {
         // Only the signed record at this collection's key and policy can establish a
         // first next-write base. A refusal keeps its checked version and signed
         // evidence, never its value or a seen mark (Dispatch spec 8.2, 10.3).
-        let refused_version =
-            |(mut write, placement): (FollowedWrite, Placement), why: Unopened, doubtful| {
-                let Some(observed) = placement
-                    .at
-                    .filter(|_| placement.historical.is_none() && held.is_none())
-                else {
-                    return RefusedVersion::follow(
-                        (write, placement),
-                        !own || why == Unopened::DoesNotOpen,
-                    );
-                };
-                write.named = true;
-                RefusedVersion::First(Box::new(HeldRecord {
-                    blinded_key: put.id_inputs.blinded_key,
-                    collection: collection.name.clone(),
-                    policy: put.policy.clone(),
-                    op: evidence.op.clone(),
-                    cert: cert.signed().clone(),
-                    proof: write.proof.clone(),
-                    version: write.version.version,
-                    authenticated: write.version.authenticated,
-                    expected: write.version.expected_version,
-                    written_at_ms: time,
-                    writer,
-                    item_hash,
-                    content: RecordContent::Unreadable(why),
-                    doubtful,
-                    applied: write.applied,
-                    follow: Some(write),
-                    upload_version: placement.upload_version,
-                    observed,
-                    gone: false,
-                    live_in: None,
-                }))
+        let refused_version = |(mut write, placement): (FollowedWrite, Placement),
+                               why: Unopened,
+                               doubtful,
+                               named: bool| {
+            let replaces_unconfirmed = held_unconfirmed
+                && (held.as_ref().is_some_and(|h| {
+                    h.follow
+                        .as_ref()
+                        .is_none_or(|f| f.applied.item_hash == item_hash)
+                }) || (placement.selects_base && placement.base == Order::Newer));
+            let Some(observed) = placement.at.filter(|_| {
+                placement.historical.is_none() && (held.is_none() || replaces_unconfirmed)
+            }) else {
+                return RefusedVersion::follow(
+                    (write, placement),
+                    named && (!own || why == Unopened::DoesNotOpen),
+                );
             };
+            write.named = named;
+            RefusedVersion::First(Box::new(HeldRecord {
+                blinded_key: put.id_inputs.blinded_key,
+                collection: collection.name.clone(),
+                policy: put.policy.clone(),
+                op: evidence.op.clone(),
+                cert: cert.signed().clone(),
+                proof: write.proof.clone(),
+                version: write.version.version,
+                authenticated: write.version.authenticated,
+                expected: write.version.expected_version,
+                written_at_ms: time,
+                writer,
+                item_hash,
+                content: RecordContent::Unreadable(why),
+                doubtful,
+                applied: write.applied,
+                follow: Some(write),
+                upload_version: placement.upload_version,
+                observed,
+                gone: false,
+                live_in: None,
+            }))
+        };
         let followed = |mut checked: (FollowedWrite, Placement), delete: Option<DeleteState>| {
             checked.0.delete = delete.map(|state| SignedDelete {
                 op: evidence.op.clone(),
@@ -4860,6 +5063,53 @@ impl App {
             }
             other => other,
         };
+        // Only the writer's standing speaks against this write, and the `identity.json` held isn't
+        // confirmed: a later read looks again and judges it then (Dispatch spec 10.3).
+        if !confirmed
+            && grant != WriteGrant::Unheld
+            && !delete_forbidden
+            && !own
+            && standing == Standing::None
+            && self.state.cert.holds_scope(&put.policy.read_scope)
+        {
+            // The delete of a record held from a history stays beside the copy (Dispatch spec 8.2).
+            let delete = grants::unnamed_delete(read, has_history, has_role).filter(|_| has_copy);
+            let already_marked = may_have_unconfirmed
+                && self
+                    .read_in::<UnconfirmedWrite>(&unconfirmed_key(&put.key), tx)
+                    .await?
+                    .is_some_and(|u| u.item_hash == item_hash);
+            let waits = already_marked
+                || checked.as_ref().is_some_and(|(w, p)| {
+                    p.at.is_some()
+                        && p.historical.is_none()
+                        && (held.is_none()
+                            || held.as_ref().is_some_and(|h| {
+                                h.follow
+                                    .as_ref()
+                                    .is_some_and(|f| f.applied.item_hash == w.applied.item_hash)
+                            })
+                            || (p.selects_base && p.base != Order::Equal))
+                });
+            let first = !already_marked && (held.is_none() || held_unconfirmed);
+            let refused = if waits {
+                Refused::Unconfirmed {
+                    item_hash,
+                    checked: checked.map(|write| {
+                        if first {
+                            refused_version(write, Unopened::Unconfirmed, false, false)
+                        } else {
+                            followed(write, delete)
+                        }
+                    }),
+                }
+            } else {
+                checked.map_or(Refused::Ignored, |write| {
+                    Refused::Unnamed(followed(write, delete))
+                })
+            };
+            return Ok((Err(refused), may_have_unconfirmed));
+        }
         let doubtful = match decision {
             StandingDecision::Accept => false,
             StandingDecision::Doubtful => true,
@@ -4867,35 +5117,49 @@ impl App {
                 let retires_provisional =
                     time.is_some() && held.as_ref().is_some_and(|h| h.item_hash == item_hash);
                 if own && !retires_provisional {
-                    return Ok(Err(Refused::Ignored));
+                    return Ok((Err(Refused::Ignored), may_have_unconfirmed));
                 }
-                return Ok(Err(Refused::invalid(
-                    writer,
-                    item_hash,
-                    reason,
-                    FailedCheck::Grant,
-                    checked.map(|write| refused_version(write, Unopened::Refused, false)),
-                )));
+                return Ok((
+                    Err(Refused::invalid(
+                        writer,
+                        item_hash,
+                        reason,
+                        FailedCheck::Grant,
+                        checked.map(|write| refused_version(write, Unopened::Refused, false, true)),
+                    )),
+                    may_have_unconfirmed,
+                ));
             }
             StandingDecision::Unnamed | StandingDecision::Invalid(_) => {
                 let delete = grants::unnamed_delete(read, has_history, has_role);
-                return Ok(Err(checked.map_or(Refused::Ignored, |write| {
-                    Refused::Unnamed(followed(write, delete))
-                })));
+                return Ok((
+                    Err(checked.map_or(Refused::Ignored, |write| {
+                        Refused::Unnamed(followed(write, delete))
+                    })),
+                    may_have_unconfirmed,
+                ));
             }
         };
         let Some(checked) = checked else {
-            return Ok(Err(Refused::Ignored));
+            return Ok((Err(Refused::Ignored), may_have_unconfirmed));
         };
         // Step 7: the content.
         let Some(content) = content else {
-            return Ok(Err(Refused::invalid(
-                writer,
-                item_hash,
-                "Dispatch wire 6.2 step 7: the value doesn't open",
-                FailedCheck::Opening,
-                Some(refused_version(checked, Unopened::DoesNotOpen, doubtful)),
-            )));
+            return Ok((
+                Err(Refused::invalid(
+                    writer,
+                    item_hash,
+                    "Dispatch wire 6.2 step 7: the value doesn't open",
+                    FailedCheck::Opening,
+                    Some(refused_version(
+                        checked,
+                        Unopened::DoesNotOpen,
+                        doubtful,
+                        true,
+                    )),
+                )),
+                may_have_unconfirmed,
+            ));
         };
         // The delete of a record that belongs to a history leaves the app its copy, which goes
         // once a history file shows everything in it. An own delete the app settles was made
@@ -4903,11 +5167,14 @@ impl App {
         // from a value that doesn't open. The copy stays either way.
         if is_delete && has_history && !evidence.settles_own() && has_copy {
             let followed = followed(checked, read);
-            return Ok(Err(if content == RecordContent::Deleted {
-                Refused::KeptCopy(followed)
-            } else {
-                Refused::Unnamed(followed)
-            }));
+            return Ok((
+                Err(if content == RecordContent::Deleted {
+                    Refused::KeptCopy(followed)
+                } else {
+                    Refused::Unnamed(followed)
+                }),
+                may_have_unconfirmed,
+            ));
         }
         let (write, placement) = checked;
         // A signed successor can be learned at an earlier position, but only an
@@ -4932,22 +5199,25 @@ impl App {
             }
             _ => false,
         };
-        Ok(Ok(Accepted {
-            blinded_key: put.id_inputs.blinded_key,
-            key: put.key,
-            collection,
-            op: evidence.op.clone(),
-            cert,
-            write,
-            placement,
-            time,
-            writer,
-            current_at: evidence.current_at,
-            observation: evidence.observation,
-            covers_uploads,
-            content,
-            doubtful,
-        }))
+        Ok((
+            Ok(Accepted {
+                blinded_key: put.id_inputs.blinded_key,
+                key: put.key,
+                collection,
+                op: evidence.op.clone(),
+                cert,
+                write,
+                placement,
+                time,
+                writer,
+                current_at: evidence.current_at,
+                observation: evidence.observation,
+                covers_uploads,
+                content,
+                doubtful,
+            }),
+            may_have_unconfirmed,
+        ))
     }
 
     /// The value of `put`, opened with its scope key and its padding removed, or that the app
@@ -4976,24 +5246,37 @@ impl App {
         check: &WriterCheck<'_>,
         certs: &mut WriterCerts,
         evidence: &Evidence<'_>,
+        expected_confirmed: Option<bool>,
         tx: &Tx,
-    ) -> Result<Option<(AppCert, Standing, WriteGrant)>, AppError> {
+    ) -> Result<Option<(AppCert, Standing, WriteGrant, bool)>, AppError> {
         let Some((mut cert, mut standing)) = check.select(certs, &self.state.own_doc) else {
             return Ok(None);
         };
+        let mut confirmed = standing != Standing::None;
         if !check.uniform_own() && standing == Standing::None {
-            let refreshed = self.refresh_identity().await;
-            if let Err(error) = &refreshed
-                && self.must_propagate_refresh_error(error)
-            {
-                return Err(error.clone());
-            }
-            if matches!(
-                refreshed,
-                Ok(IdentityRefresh::Newer { .. } | IdentityRefresh::ClockMovedBack { newer: true })
-            ) && let Some(again) = check.select(certs, &self.state.own_doc)
-            {
-                (cert, standing) = again;
+            if let Some(turn_confirmed) = expected_confirmed {
+                confirmed = turn_confirmed;
+            } else {
+                let refreshed = Box::pin(self.refresh_identity()).await;
+                if let Err(error) = &refreshed
+                    && self.must_propagate_refresh_error(error)
+                {
+                    return Err(error.clone());
+                }
+                confirmed = matches!(
+                    refreshed,
+                    Ok(IdentityRefresh::Current { .. }
+                        | IdentityRefresh::Newer { .. }
+                        | IdentityRefresh::ClockMovedBack { .. })
+                );
+                if matches!(
+                    refreshed,
+                    Ok(IdentityRefresh::Newer { .. }
+                        | IdentityRefresh::ClockMovedBack { newer: true })
+                ) && let Some(again) = check.select(certs, &self.state.own_doc)
+                {
+                    (cert, standing) = again;
+                }
             }
         }
 
@@ -5018,10 +5301,10 @@ impl App {
             {
                 *certs = again;
                 let grant = check.grant(certs, &self.state.own_doc, &cert);
-                return Ok(Some((cert, standing, grant)));
+                return Ok(Some((cert, standing, grant, confirmed)));
             }
         }
-        Ok(Some((cert, standing, grant)))
+        Ok(Some((cert, standing, grant, confirmed)))
     }
 
     /// The writer's certificates whose key verifies the operation: the record view's, and
@@ -5449,10 +5732,12 @@ impl App {
                 .filter(|f| !f.named && f.applied.item_hash == accepted.write.applied.item_hash);
             let reopened = proved_followed.is_some() || held.as_ref().is_some_and(|held| {
                 held.item_hash == accepted.write.applied.item_hash
-                    && (held.content.waits_for_key()
-                        || (held.content == RecordContent::Unreadable(Unopened::Refused)
-                            && (qualified.is_some() || held.follow.as_ref().is_some_and(|f| !f.named))))
-                    && !matches!(accepted.content, RecordContent::Unreadable(_))
+                    && (held.content == RecordContent::Unreadable(Unopened::Unconfirmed)
+                        || ((held.content.waits_for_key()
+                            || (held.content == RecordContent::Unreadable(Unopened::Refused)
+                                && (qualified.is_some()
+                                    || held.follow.as_ref().is_some_and(|f| !f.named))))
+                            && !matches!(accepted.content, RecordContent::Unreadable(_))))
             });
             let placement = accepted.placement;
             let current = placement.at.filter(|_| placement.historical.is_none());
@@ -5555,7 +5840,12 @@ impl App {
                         return Ok(outcome(Taken::Historical(h)));
                     }
                     self.observe_readable_record(&key, &upgraded, Some(held), accepted.observation, false, tx).await?;
-                    return Ok(outcome(if matches!(upgraded.content, RecordContent::Unreadable(Unopened::Refused | Unopened::DoesNotOpen)) {
+                    return Ok(outcome(if matches!(
+                        upgraded.content,
+                        RecordContent::Unreadable(
+                            Unopened::Refused | Unopened::Unconfirmed | Unopened::DoesNotOpen
+                        )
+                    ) {
                         Taken::Flagged
                     } else {
                         Taken::Equal
@@ -5668,7 +5958,13 @@ impl App {
                 };
                 accepted.write.named = name_writer;
                 let writer = accepted.writer;
-                if held.is_none() {
+                let replaces_unconfirmed = held.as_ref().is_some_and(|h| {
+                    h.content == RecordContent::Unreadable(Unopened::Unconfirmed)
+                        && (h.follow.as_ref().is_none_or(|f| {
+                            f.applied.item_hash == accepted.write.applied.item_hash
+                        }) || (selects_base && placement.base == Order::Newer))
+                });
+                if held.is_none() || replaces_unconfirmed {
                     let refused = accepted.into_first_refusal(observed);
                     self.put_held(tx, &key, &refused).await?;
                 } else {
@@ -5750,7 +6046,14 @@ impl App {
                     if reopened {
                         record.applied = previous.applied;
                     }
-                    record.follow = previous.follow.clone();
+                    if previous.content != RecordContent::Unreadable(Unopened::Unconfirmed)
+                        || previous
+                            .follow
+                            .as_ref()
+                            .is_some_and(|f| f.applied.item_hash != record.item_hash)
+                    {
+                        record.follow = previous.follow.clone();
+                    }
                 }
             }
             if placement.historical.is_none() {
@@ -5971,6 +6274,7 @@ impl App {
                 || self.put_back_absence_is_current(key, at).await?);
         let current =
             can_report_absence && held.as_ref().is_none_or(|h| self.covers_record_base(h, at));
+        let may_have_unconfirmed = held.as_ref().is_some_and(HeldRecord::may_have_unconfirmed);
         if let Some(mut held) = held.filter(|_| current) {
             self.check_absent(&held, at.generation).await?;
             // Of a copy kept already this says nothing new: a listing leaves a deleted record
@@ -5988,6 +6292,16 @@ impl App {
             }
         }
         if from == MissingFrom::Key {
+            if current && may_have_unconfirmed {
+                let unconf = unconfirmed_key(key);
+                if self
+                    .read_in::<UnconfirmedWrite>(&unconf, tx)
+                    .await?
+                    .is_some()
+                {
+                    tx.delete(&unconf)?;
+                }
+            }
             self.retire_absent_receipts(*key, at, tx)?;
         }
         Ok(current)
@@ -6149,16 +6463,27 @@ impl App {
             observation: ObservationSource::Applied,
         };
         let key = put.key;
-        let observed = match self
-            .accept_write(&evidence, Some(ExpectedRecord::at(&key, &collection)), tx)
-            .await?
-        {
+        let (accepted, may_have_unconfirmed) =
+            Box::pin(self.accept_write(&evidence, Some(ExpectedRecord::at(&key, &collection)), tx))
+                .await?;
+        let observed = match accepted {
             Ok(accepted) => {
                 // The app's own write at this service clears the record's divergent
                 // uploads there (Dispatch wire 7.4.14).
-                let outcome = self.take_write(accepted, WriteSource::OwnProof, tx).await?;
+                let outcome =
+                    Box::pin(self.take_write(accepted, WriteSource::OwnProof, tx)).await?;
                 if outcome.taken == Taken::New {
                     self.note_divergent(&key, false, tx).await?;
+                    if may_have_unconfirmed {
+                        let unconf = unconfirmed_key(&key);
+                        if self
+                            .read_in::<UnconfirmedWrite>(&unconf, tx)
+                            .await?
+                            .is_some()
+                        {
+                            tx.delete(&unconf)?;
+                        }
+                    }
                 }
                 WriteRead::Taken
             }
@@ -6182,7 +6507,8 @@ impl App {
                 | Refused::Ignored
                 | Refused::Unnamed(_)
                 | Refused::KeptCopy(_)
-                | Refused::Unheld(_),
+                | Refused::Unheld(_)
+                | Refused::Unconfirmed { .. },
             ) => WriteRead::Refused,
         };
         self.observe_collection_write(put, proof.envelope(), observed, tx)
@@ -6607,6 +6933,150 @@ impl App {
                 .map(|registered| registered.name.clone())
         }))
     }
+    /// Re-read keys whose first refusal stayed unnamed while the Homeserver was silent,
+    /// once the feed reached its end and `identity.json` is newer or confirmed on this turn.
+    pub(super) async fn reread_unconfirmed(
+        &mut self,
+        budget: &super::CallBudget,
+    ) -> Result<(bool, bool), AppError> {
+        let rows = self
+            .reader()
+            .scan::<UnconfirmedWrite>(UNCONFIRMED_PREFIX)
+            .await?;
+        if rows.is_empty() {
+            return Ok((false, false));
+        }
+        let version = self.state.own_doc.version();
+        let paced = self.own_doc_paced();
+        let already_confirmed = paced && self.last_try_confirmed();
+        // Waiting on a quiet feed can spend the whole time of every read, so this look doesn't
+        // depend on it.
+        let can_refresh = !already_confirmed && !paced && !budget.gives_way();
+        let can_confirm = already_confirmed || can_refresh;
+        let (newer, same): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|(_, mark)| version > mark.at_version);
+        if newer.is_empty() && !can_confirm {
+            return Ok((false, false));
+        }
+        let limit = super::uploaded::RECORD_REREADS_PER_READ;
+        let (mut stale, mut ready) = (Vec::new(), Vec::new());
+        let newer_count = newer.len();
+        let candidates = newer
+            .into_iter()
+            .chain(if can_confirm { same } else { Vec::new() });
+        let mut scan_stopped = false;
+        let mut newer_left = false;
+        for (seen, (rest, mark)) in candidates.enumerate() {
+            if !ready.is_empty() && self.spent(budget) {
+                scan_stopped = true;
+                newer_left = seen < newer_count;
+                break;
+            }
+            let key = unb64_array::<32>(&rest).map_err(|_| store_corrupt())?;
+            let Some(h) = self.held_record(&key).await?.filter(|h| {
+                !h.gone
+                    && h.follow
+                        .as_ref()
+                        .is_some_and(|f| !f.named && f.applied.item_hash == mark.item_hash)
+                    && self.state.cert.holds_scope(&h.policy.read_scope)
+            }) else {
+                stale.push(key);
+                continue;
+            };
+            let Some(proto) = self.protocols.of_collection(&h.collection) else {
+                stale.push(key);
+                continue;
+            };
+            if self.may_tell_of(Some(&proto.name)) {
+                ready.push((
+                    key,
+                    Collection::new(&h.collection, h.policy),
+                    mark.item_hash,
+                    mark.at_version,
+                ));
+                if ready.len() > limit {
+                    break;
+                }
+            }
+        }
+        if !stale.is_empty() {
+            let mut tx = self.tx()?;
+            for key in stale {
+                tx.delete(&unconfirmed_key(&key))?;
+            }
+            self.commit(tx).await?;
+        }
+        if ready.is_empty() {
+            return Ok((false, false));
+        }
+        let needs_look =
+            !already_confirmed && ready.iter().take(limit).any(|(_, _, _, at)| version <= *at);
+        let refreshed = if needs_look && can_refresh {
+            match Box::pin(self.refresh_identity()).await {
+                Ok(res) => Some(res),
+                Err(error) if self.must_propagate_refresh_error(&error) => return Err(error),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        if self.not_current_here().is_some() || self.state.alarm.is_some() {
+            return Ok((false, true));
+        }
+        let confirmed = already_confirmed
+            || matches!(
+                refreshed,
+                Some(
+                    IdentityRefresh::Current { .. }
+                        | IdentityRefresh::Newer { .. }
+                        | IdentityRefresh::ClockMovedBack { .. }
+                )
+            );
+        let version = self.state.own_doc.version();
+        let mut due: Vec<_> = ready
+            .into_iter()
+            .filter(|(_, _, _, at)| confirmed || version > *at)
+            .collect();
+        if due.is_empty() {
+            return Ok((false, false));
+        }
+        let mut left = (scan_stopped && (confirmed || newer_left)) || due.len() > limit;
+        due.truncate(limit);
+        for (index, (key, collection, item_hash, _)) in due.iter().enumerate() {
+            if index > 0 && self.spent(budget) {
+                left = true;
+                break;
+            }
+            let paced_now = self.own_doc_paced();
+            let turn_confirmed = confirmed || (paced_now && self.last_try_confirmed());
+            let expected = Some(UnconfirmedIdentity {
+                item_hash: *item_hash,
+                confirmed: (turn_confirmed || paced_now).then_some(turn_confirmed),
+            });
+            match Box::pin(self.fetch_record_with(key, collection, None, expected)).await {
+                Ok((Fetched::Read(_) | Fetched::Absent(_), _)) => {}
+                Ok((Fetched::NotHosted(_), _)) => {
+                    left = false;
+                    break;
+                }
+                Err(error) if error.code() == Some(ErrorCode::PermissionMissing) => {
+                    let mut tx = self.tx()?;
+                    tx.delete(&unconfirmed_key(key))?;
+                    self.commit(tx).await?;
+                }
+                Err(error) if error.refused_or_failed() => {
+                    left = false;
+                    break;
+                }
+                Err(error) => return Err(error),
+            }
+            if self.not_current_here().is_some() || self.state.alarm.is_some() {
+                return Ok((false, true));
+            }
+        }
+        Ok((left, false))
+    }
 }
 
 /// Refuse a write by protocol `name` at a target that is another registered protocol's:
@@ -6933,6 +7403,7 @@ pub(super) fn clear_on_leave(tx: &mut Tx) -> Result<(), AppError> {
         CARE_PREFIX,
         SEEN_PREFIX,
         NAME_PREFIX,
+        UNCONFIRMED_PREFIX,
         LISTC_PREFIX,
     ])
 }

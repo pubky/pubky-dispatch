@@ -299,11 +299,17 @@ impl CallBudget {
     /// Whether the call has spent its budget at `now_ms`: it starts no further request. Asked
     /// only with something left to do.
     pub(crate) fn spent(&self, now_ms: u64) -> bool {
-        if self.calls.as_ref().is_some_and(WaitingCalls::any) {
+        self.gives_way() || now_ms.saturating_sub(self.began_ms) >= self.budget_ms
+    }
+
+    /// Whether another call waits for the app. Asked instead of [`CallBudget::spent`] before the
+    /// one step a read takes however long its wait for the feed was.
+    pub(crate) fn gives_way(&self) -> bool {
+        let waited_for = self.calls.as_ref().is_some_and(WaitingCalls::any);
+        if waited_for {
             self.gave_way.store(true, Ordering::Relaxed);
-            return true;
         }
-        now_ms.saturating_sub(self.began_ms) >= self.budget_ms
+        waited_for
     }
 
     /// Whether the call left something because another one waited.
