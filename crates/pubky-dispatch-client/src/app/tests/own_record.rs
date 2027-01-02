@@ -1557,6 +1557,32 @@ async fn test_own_record_later_publication_is_checked_for_the_accepted_record() 
     assert_eq!(w.published(app.app_id()), Some(bytes_of(later.signed())));
 }
 
+#[tokio::test]
+async fn test_own_record_publish_samples_clock_after_homeserver_get() {
+    let w = World::new();
+    let mut app = w.join_publishing("wallet").await;
+    let id = app.app_id();
+    let keys = app_keys("wallet");
+    let cert = app.cert().clone();
+    let updated_at = w
+        .clock
+        .now_ms()
+        .saturating_add(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS)
+        .saturating_add(100);
+    let body = AppRecordBody::new(&cert, w.protocol.accepts(&cert), updated_at);
+    let newer = AppRecord::sign(&keys, body).unwrap();
+    let newer_bytes = bytes_of(newer.signed());
+    w.homeserver
+        .put(w.alice.public(), &app_record_path(&id), newer_bytes.clone());
+    w.homeserver
+        .slow_reads(w.alice.public(), Arc::clone(&w.clock), 200);
+    let writes_before = w.record_writes(id);
+
+    assert_eq!(app.publish_record().await.unwrap(), Publication::Superseded);
+    assert_eq!(w.record_writes(id), writes_before);
+    assert_eq!(w.published(id), Some(newer_bytes));
+}
+
 /// An immediate leave goes on when the delete fails, reporting it; a two-step leave waits
 /// for the delete, and calls `leave` once it is made (Dispatch spec 12.3).
 #[tokio::test]
@@ -1759,7 +1785,9 @@ async fn test_own_record_signing_and_publication_points_wait_for_the_read_after_
     w.homeserver.remove(w.alice.public(), &app_record_path(&id));
     let writes = w.record_writes(id);
     let mut restored = restored_publishing(&w, &backup).await;
-    let body = |app: &App| crate::app::next_body::NextBody::held(&app.state).unwrap();
+    let body = |app: &App| {
+        crate::app::next_body::NextBody::held(&app.state.record, &app.state.meta.identity).unwrap()
+    };
     let next = record_of(&restored).updated_at() + 1;
 
     assert_eq!(
@@ -2536,7 +2564,7 @@ async fn test_own_record_renewal_identity_save_precedes_adoption_and_retries_onc
             let listed = w.dispatch.identity_doc().unwrap();
             let version = listed.version();
             let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
-            app.env.store = crate::store::StoreHandle::inline(store.clone());
+            app.set_store(crate::store::StoreHandle::inline(store.clone()));
             let key = crate::app::state::key::ident_doc(&app.identity());
             let error = if applied {
                 store.apply_put_once_as_unknown(key.as_bytes());
@@ -3072,7 +3100,10 @@ async fn test_take_listed_renewal_kept_record_under_the_old_cert() {
         w.clock.advance_ms(1_000);
         reads.push(app.receive(None).await.map(|r| r.stopped));
     }
-    assert!(app.state.gone.is_none(), "marked gone; reads {reads:?}");
+    assert!(
+        !app.state.provider.is_gone(),
+        "marked gone; reads {reads:?}"
+    );
     assert_eq!(app.cert().hash(), renewed.hash());
     let held = AppRecord::verify(&w.held(id).unwrap(), &app.identity()).unwrap();
     assert_eq!(held.cert().hash(), renewed.hash());
@@ -3852,4 +3883,39 @@ async fn test_own_record_lifetime_reassertion_delivers_after_unanswered_backup()
         let record = record_of(&restored);
         assert_eq!(record.expires_at(), Some(record.updated_at() + day));
     }
+}
+
+#[tokio::test]
+async fn test_take_own_later_short_circuits_when_pending_record_is_set() {
+    use crate::store::StoreHandle;
+
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    w.clock.advance_ms(1_000);
+
+    // Leave a pending local record change staged in memory and storage.
+    edit_while_unreachable(&w, &mut app).await.unwrap_err();
+    assert!(app.state.pending_record.is_some());
+
+    // Build a distinct, valid, newer own record under the same certificate.
+    let held = record_of(&app);
+    let mut body = held.body().clone();
+    body.updated_at = held.updated_at() + 10_000;
+    let newer = AppRecord::sign(&app_keys("wallet"), body).unwrap();
+
+    // Fail any `rmem` read so `take_own_later` errors if it reads edits before short-circuiting.
+    let fault = Arc::new(FaultStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    fault.fail_get(crate::app::state::key::RECORD_MEMBERS.as_bytes(), 0);
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+
+    let mut tx = app.tx().unwrap();
+    let waits = app.take_own_later(newer.signed(), &mut tx).await.unwrap();
+    assert!(!waits);
+    assert!(tx.is_empty());
+    assert_eq!(fault.gets(), 0);
 }

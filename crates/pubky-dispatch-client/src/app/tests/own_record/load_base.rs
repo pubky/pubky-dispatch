@@ -227,7 +227,8 @@ async fn test_own_record_load_signing_before_the_read_is_refused() {
     let id = app.app_id();
     drop(app);
     let mut app = loaded(&w, &store, id).await;
-    let body = crate::app::next_body::NextBody::held(&app.state).unwrap();
+    let body =
+        crate::app::next_body::NextBody::held(&app.state.record, &app.state.meta.identity).unwrap();
     let expiries = app.record_expiries().await.unwrap();
     let updated_at = w.clock.now_ms() + 1;
     let refused = app.sign_record_at(body, &expiries, updated_at);
@@ -237,10 +238,12 @@ async fn test_own_record_load_signing_before_the_read_is_refused() {
     );
     // A read with no work on the record leaves the base unread: still refused.
     app.receive(None).await.unwrap();
-    let body = crate::app::next_body::NextBody::held(&app.state).unwrap();
+    let body =
+        crate::app::next_body::NextBody::held(&app.state.record, &app.state.meta.identity).unwrap();
     assert!(app.sign_record_at(body, &expiries, updated_at + 1).is_err());
     app.read_base_after_load().await.unwrap();
-    let body = crate::app::next_body::NextBody::held(&app.state).unwrap();
+    let body =
+        crate::app::next_body::NextBody::held(&app.state.record, &app.state.meta.identity).unwrap();
     assert!(app.sign_record_at(body, &expiries, updated_at + 2).is_ok());
 }
 

@@ -1583,7 +1583,7 @@ async fn test_send_reply_grant_not_applied_goes_by_what_holds_the_message_then()
             matches!(&delivery, Delivery::Queued { last_error: Some(why), .. } if !why.contains("kept")),
             "{delivery:?}"
         );
-        assert!(shop.kept_ahead().await.unwrap().is_none());
+        assert!(!shop.keeps_batches().await.unwrap());
         if withdrawn {
             assert!(shop.withdraw_message("sample", &waiting).await.unwrap());
         } else {
@@ -1810,6 +1810,124 @@ async fn test_outbox_record_that_fits_only_without_its_failure_text_is_kept() {
     p.clock.advance_ms(10 * MINUTE);
     app.flush_outbox().await.unwrap();
     assert_eq!(p.bob.dispatch().entries_from(&alice), 1, "delivered");
+}
+
+/// An outbox record whose encoded size crosses `MAX_VALUE_BYTES` only once `last_error` is
+/// attached must catch `StoreError::TooLarge` from `tx.put` (not just `commit`), drop the
+/// error text, and stay queued rather than being given up.
+#[tokio::test]
+async fn test_outbox_record_crossing_value_limit_only_with_failure_text_stays_queued() {
+    let p = Pair::new();
+    let protocol = ApiProtocol::new(Mode::Plain);
+    let (store, mut app) = p.wallet_with_store(&protocol).await;
+    let app_id = app.app_id();
+    let mut peer = p.join(&p.bob, "shop", &protocol).await;
+    let alice = p.alice.identity().public();
+    peer.invite(&alice).await.unwrap();
+
+    let mut probe = Pair::note(&p.bob, "hello");
+    probe.invite_code = Some("A".repeat(24));
+    let probe_id = app
+        .queue_signed(app.sign_message(probe).unwrap())
+        .await
+        .unwrap();
+    let probe_len = app
+        .reader()
+        .scan_raw("out/")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k == &probe_id)
+        .unwrap()
+        .1
+        .len();
+    let _ = app.take_events();
+    assert!(app.withdraw_message("sample", &probe_id).await.unwrap());
+    let probe_events = app.take_events();
+    let probe_event_id = match probe_events.as_slice() {
+        [
+            AppEvent::MessageUndelivered {
+                id,
+                msg_id,
+                resend: false,
+            },
+        ] if msg_id == &probe_id => *id,
+        other => panic!("expected only withdrawn probe duty event, got {other:?}"),
+    };
+    app.ack_events(probe_event_id).await.unwrap();
+
+    let cap = usize::try_from(crate::store::MAX_VALUE_BYTES).unwrap();
+    let pad = ((cap - probe_len - 8) / 4) * 4;
+    let mut msg = Pair::note(&p.bob, "hello");
+    msg.invite_code = Some("A".repeat(24 + pad));
+    let msg_id = app
+        .queue_signed(app.sign_message(msg).unwrap())
+        .await
+        .unwrap();
+    let queued_len = app
+        .reader()
+        .scan_raw("out/")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k == &msg_id)
+        .unwrap()
+        .1
+        .len();
+    assert!(
+        queued_len <= cap && cap - queued_len <= 16,
+        "queued row should sit within 16 bytes of MAX_VALUE_BYTES ({queued_len} / {cap})"
+    );
+
+    // Reload so the own-directory check runs fresh, then fail own directory so `try_item`
+    // attaches `last_error` before the first send and `tx.put` hits `MAX_VALUE_BYTES`.
+    drop(app);
+    let mut app = App::load(
+        p.env(&p.alice, store.clone()),
+        protocol.clone(),
+        config(),
+        app_id,
+    )
+    .await
+    .unwrap();
+    p.alice.dispatch().fail_next(Fault::Error {
+        path: "directory".into(),
+        code: ErrorCode::Unavailable,
+        current: Value::Null,
+    });
+    let report = app.flush_outbox().await.unwrap();
+    assert!(
+        report.undelivered.is_empty() && report.unknown.is_empty(),
+        "{report:?}"
+    );
+    assert!(
+        matches!(
+            app.delivery(&msg_id).await.unwrap(),
+            Some(Delivery::Queued {
+                tries: 0,
+                last_error: None,
+                ..
+            })
+        ),
+        "message crossing MAX_VALUE_BYTES only with last_error must stay queued without text"
+    );
+    assert!(!tells_a_give_up(&app.take_events()));
+
+    // A bare row that already exceeds `MAX_VALUE_BYTES` on its own must still propagate
+    // `StoreError::TooLarge` rather than being silently accepted.
+    let mut oversize = Pair::note(&p.bob, "hello");
+    oversize.invite_code = Some("A".repeat(24 + pad + 64));
+    let err = app
+        .queue_signed(app.sign_message(oversize).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            AppError::Store(crate::error::StoreError::TooLarge { .. })
+        ),
+        "expected StoreError::TooLarge for bare row over cap, got {err:?}"
+    );
 }
 
 #[tokio::test]
@@ -6782,7 +6900,7 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
         assert_eq!(p.clock.now_ms(), deadline - 1 + elapsed);
         assert_eq!(restored.now(), deadline - 1 + elapsed - 2 * MINUTE);
         assert_eq!(
-            restored.state.service_time.unwrap().highest_ms,
+            restored.state.commit.service_time.unwrap().highest_ms,
             deadline - 1
         );
         let appends = p
@@ -7237,7 +7355,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
     running_clock.set_ms(live_time + 4 * MINUTE);
     running.check_for_move().await.unwrap();
     assert_eq!(running.highest_service_time(), Some(live_time));
-    assert!(running.service_time_dirty);
+    assert!(running.session.service_time_dirty());
     assert_eq!(
         running
             .reader()
@@ -9659,7 +9777,7 @@ async fn test_backup_outbox_restore_onto_another_store_wipes_its_delivery_state(
     let store = Arc::new(MemoryStore::new());
     let mut left = crate::store::WriteBatch::new();
     for key in ["out/left", "sent/left", "sentt/1/left", "outgone/left"] {
-        left.put(&wallet.ns, key.as_bytes().to_vec(), b"{}".to_vec())
+        left.put(wallet.session.ns(), key.as_bytes().to_vec(), b"{}".to_vec())
             .unwrap();
     }
     store.commit(left).unwrap();

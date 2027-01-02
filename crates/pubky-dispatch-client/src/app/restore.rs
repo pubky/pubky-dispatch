@@ -17,6 +17,8 @@ use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
 use super::chain::ChainView;
+use super::order::FeedOrder;
+use super::records::store::DutyCursor;
 use super::state::{
     BundleState, Cursor, HeldKey, JoinStep, Meta, ParkedEntry, Processed, Reader, RestorePending,
     RestoreState, Tx, key,
@@ -25,9 +27,8 @@ use super::{
     App, AppBackup, AppConfig, AppEnv, AppError, AppEvent, AppParts, AppState, BeyondCursor,
     FIRST_DUTY, FIRST_STORED_ID, ListsLeftOut, LocalView, LocalWrite, MadeBy, ProtocolLayer,
     ProtocolSet, Refusal, RestoreContext, checked, context, corrupt, deletion, display, events,
-    feed, health, held_cursor, history, identity, next_stored_id, own_record, parked, protocols,
-    provider, put_back, record_members, records, recovery, seen_marks, send, state, unverified,
-    writer_certs,
+    feed, health, held_cursor, history, identity, own_record, parked, protocols, provider,
+    put_back, record_members, records, recovery, seen_marks, send, state, unverified, writer_certs,
 };
 use crate::clock::Clock;
 use crate::error::StoreError;
@@ -97,7 +98,7 @@ pub(super) fn restore_build_error(error: AppError) -> Result<Restorable, AppErro
 }
 
 /// What a restore in place carries of what the app owes its protocol
-/// ([`App::kept_for_protocol`]).
+/// ([`kept_for_protocol`]).
 #[derive(Default)]
 struct Carried {
     /// The store's epoch; `None` for one that didn't read, which a new epoch replaces.
@@ -205,7 +206,7 @@ impl Owed {
         mut carried: Carried,
         protocols: &ProtocolSet,
     ) -> Result<Self, AppError> {
-        let (from_backup, calls_left_behind) = App::owed_of_backup(backup, protocols);
+        let (from_backup, calls_left_behind) = owed_of_backup(backup, protocols);
         let mut waiting_notices = Vec::new();
         for notice in &backup.waiting.notices {
             unverified::merge_notice(&mut waiting_notices, notice.clone())?;
@@ -308,9 +309,21 @@ impl Owed {
     }
 
     /// Work out each missed-entries call the store owes, as the restore owes it again or not
-    /// ([`App::restore_missed`]), also before anything is written: one owed no more is
+    /// ([`restore_missed`]), also before anything is written: one owed no more is
     /// nothing the store adds, wherever the build stops.
-    fn match_missed(&mut self, app: &App, backup: &AppBackup) -> Result<(), AppError> {
+    fn match_missed(
+        &mut self,
+        protocols: &ProtocolSet,
+        own_doc: &IdentityDoc,
+        backup: &AppBackup,
+    ) -> Result<(), AppError> {
+        let recovery_from = own_doc.body().recovery_from;
+        let cursor_order = FeedOrder::new(
+            own_doc.generation(),
+            recovery_from,
+            backup.cursor.generation,
+            backup.cursor.seq,
+        );
         for (stored, value) in &self.carried.values {
             let Some(rest) = stored.strip_prefix(key::OWED_PREFIX) else {
                 continue;
@@ -326,7 +339,20 @@ impl Owed {
                 .map(serde_json::from_value::<feed::Owed>)
                 .transpose()
                 .map_err(|_| corrupt())?;
-            let again = app.restore_missed(backup, place, original.as_ref(), &live);
+            let (generation, seq) = place;
+            let after_cursor =
+                FeedOrder::new(own_doc.generation(), recovery_from, generation, seq) > cursor_order;
+            let again = restore_missed(&MissedRestore {
+                protocols,
+                cursor_generation: backup.cursor.generation,
+                beyond_cursor: backup.beyond_cursor.as_ref(),
+                recovery_from: recovery_from.unwrap_or(0),
+                place,
+                after_cursor,
+                in_current_sequence: held_cursor::is_current_sequence(own_doc, generation),
+                original: original.as_ref(),
+                live: &live,
+            });
             let missed = MissedAgain {
                 place,
                 original,
@@ -349,7 +375,7 @@ impl Owed {
     /// to the protocols reach (Dispatch spec 8.3).
     fn write_calls(
         &self,
-        app: &App,
+        own_doc: &IdentityDoc,
         backup: &AppBackup,
         held_denies: &[String],
         tx: &mut Tx,
@@ -358,7 +384,7 @@ impl Owed {
             .beyond_cursor
             .as_ref()
             .and_then(|layer| layer.held_gap);
-        let current_sequence = app.state.own_doc.body().recovery_from.unwrap_or(0);
+        let current_sequence = own_doc.body().recovery_from.unwrap_or(0);
         let mut retain_gap = |generation: u64, held: Option<u64>| {
             if generation > current_sequence
                 && let Some(held) = held
@@ -401,7 +427,13 @@ impl Owed {
                 // the backup: every layer is put back to a moment before it, so a
                 // protocol that took it lost its writes with that state and is owed
                 // it again. Every registered protocol is (Dispatch spec 8.3).
-                None if app.owed_after(stored, backup.cursor) => {
+                None if feed::owed_after(
+                    own_doc.generation(),
+                    own_doc.body().recovery_from,
+                    stored,
+                    backup.cursor,
+                ) =>
+                {
                     tx.put(stored, &owed_to_every(value, &self.names)?)?;
                 }
                 None => tx.put(stored, value)?,
@@ -537,163 +569,9 @@ impl App {
             protocols.validate()?;
             let source = backup.hash()?;
             let app_id = backup.meta.app_id;
-            match Self::restored_before(&env, &protocols, &config, app_id, source).await? {
+            match restored_before(&env, &protocols, &config, app_id, source).await? {
                 Some(app) => Ok(app),
-                None => Self::restore_now(env, protocols, config, backup, source).await,
-            }
-        })
-        .await
-    }
-
-    /// The app its store holds, when the last restore into it was of the very backup `source`
-    /// names, it opens and it still runs: restoring that backup again has nothing to do
-    /// (Dispatch spec 12.4). `None` when there is something to restore: another backup or
-    /// none was restored last, the app stopped, for which the user restores it on purpose,
-    /// or the store is damaged, which the restore repairs as far as it can.
-    ///
-    /// # Errors
-    ///
-    /// A store that can't be used now, over which nothing is restored.
-    async fn restored_before(
-        env: &AppEnv,
-        protocols: &ProtocolSet,
-        config: &AppConfig,
-        app_id: [u8; 16],
-        source: [u8; 32],
-    ) -> Result<Option<App>, AppError> {
-        let reader = Reader {
-            ns: client_namespace(&app_id),
-            store: env.store.clone(),
-        };
-        let opened = async {
-            let last = reader.get::<String>(key::RESTORED_FROM).await?;
-            if last != Some(pubky_dispatch_core::enc::b64(&source)) {
-                return Ok(None);
-            }
-            // Read before the load, whose upkeep may write.
-            for stopped in [key::PAUSE, key::ALARM, key::LEAVE, provider::keys::GONE] {
-                if reader.exists(stopped).await? {
-                    return Ok(None);
-                }
-            }
-            // A load reads only part of the store. What it leaves unread and damaged could
-            // fail every read of the feed, so it is found here and the restore repairs it:
-            // the owed calls as each read takes them, one owed to a protocol not registered
-            // here included, which the restore leaves out, and what is kept of the histories.
-            Self::owed_calls_in(&reader, protocols).await?;
-            let kept = Self::kept_for_protocol(&reader, protocols, false).await?;
-            if kept.is_none_or(|kept| kept.lost_duties > 0)
-                || !reader.reads_whole().await?
-                || !history::unreadable_rows(&reader).await?.is_empty()
-            {
-                return Ok(None);
-            }
-            let mut app =
-                Self::load(env.clone(), protocols.clone(), config.clone(), app_id).await?;
-            app.already_restored = true;
-            Ok(Some(app))
-        }
-        .await;
-        match opened {
-            Err(AppError::Store(error))
-                if !matches!(error, StoreError::Corrupt | StoreError::TooLarge { .. }) =>
-            {
-                Err(AppError::Store(error))
-            }
-            // It doesn't open: the restore replaces it, or says why it can't.
-            Err(_) => Ok(None),
-            opened => opened,
-        }
-    }
-
-    /// [`App::restore`] of the backup `source` names, whatever the store holds.
-    async fn restore_now(
-        env: AppEnv,
-        protocols: ProtocolSet,
-        config: AppConfig,
-        backup: &AppBackup,
-        source: [u8; 32],
-    ) -> Result<App, AppError> {
-        Box::pin(async move {
-            let again = (env.clone(), protocols.clone(), config.clone());
-            let restorable = match Self::restore_commit(
-                env.clone(),
-                protocols.clone(),
-                config.clone(),
-                backup,
-                LayerCheck::Install(source),
-            )
-            .await?
-            {
-                Restorable::NeedsNamingPart {
-                    cert,
-                    accepted_cert,
-                    own_doc,
-                } => {
-                    let renewals: Vec<_> = accepted_cert.into_iter().map(|c| *c).collect();
-                    let part = backup
-                        .fetch_naming_part(&env, &protocols, &cert, &renewals, &own_doc)
-                        .await?;
-                    let mut authenticated = backup.clone();
-                    authenticated.naming_part = Some(part);
-                    Self::restore_commit(
-                        env,
-                        protocols,
-                        config,
-                        &authenticated,
-                        LayerCheck::Install(source),
-                    )
-                    .await?
-                }
-                restorable => restorable,
-            };
-            match restorable {
-                Restorable::Ready(mut app, mut tx, marks) => {
-                    let duties = tx.take_duties();
-                    let (app, marks) = match tx.commit(&app.env.store).await {
-                        Ok(()) => {
-                            duties.apply_without_reports(&mut app.state.next_duty, &mut app.events);
-                            (app, marks)
-                        }
-                        // Out of space with the marks: the restore is taken once more without
-                        // them, as it was before backups carried marks, the marks then
-                        // incomplete (Dispatch spec 12.4).
-                        Err(AppError::Store(StoreError::Full)) if !backup.seen_marks.is_empty() => {
-                            let mut without = backup.clone();
-                            without.naming_part = Some(app.state.naming_part.clone());
-                            without.seen_marks.clear();
-                            without.seen_marks_incomplete = true;
-                            let (env, protocols, config) = again;
-                            let Restorable::Ready(mut app, mut tx, marks) = Self::restore_commit(
-                                env,
-                                protocols,
-                                config,
-                                &without,
-                                LayerCheck::Install(source),
-                            )
-                            .await?
-                            else {
-                                return Err(AppError::Store(StoreError::Full));
-                            };
-                            let duties = tx.take_duties();
-                            tx.commit(&app.env.store).await?;
-                            duties.apply_without_reports(&mut app.state.next_duty, &mut app.events);
-                            (app, marks)
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    Box::pin(finish_restored(*app, marks)).await
-                }
-                Restorable::TooLarge(error) => Err(error),
-                Restorable::CarriedTooLarge {
-                    duty_events,
-                    owed_calls,
-                } => Err(Refusal::CarriedTooLarge {
-                    duty_events,
-                    owed_calls,
-                }
-                .into()),
-                Restorable::NeedsNamingPart { .. } => Err(Refusal::BackupNamingKey.into()),
+                None => restore_now(env, protocols, config, backup, source).await,
             }
         })
         .await
@@ -733,7 +611,7 @@ impl App {
             }
             drop(app);
             let source = backup.hash()?;
-            Self::restore_now(env, protocols, config, &backup, source).await
+            restore_now(env, protocols, config, &backup, source).await
         })
         .await
     }
@@ -769,10 +647,7 @@ impl App {
             // must install on a new device, its carried duty events and all (Dispatch spec
             // 12.4). What a store would carry beside it in place is that restore's own
             // refusal ([`Refusal::CarriedTooLarge`]).
-            let old = Reader {
-                ns: ns.clone(),
-                store: env.store.clone(),
-            };
+            let old = Reader::new(ns.clone(), env.store.clone());
             let Installation { live, naming_part } =
                 installation(&old, backup, &own, layer_check).await?;
             let Some(naming_part) = naming_part else {
@@ -808,7 +683,7 @@ impl App {
                 previous, backup, &own.cert, &protocols, &layers, deletions,
             ))
             .await?;
-            let carried = Self::kept_for_protocol(
+            let carried = kept_for_protocol(
                 &old,
                 &protocols,
                 own.cert.has_permission(Permission::ListsRead),
@@ -834,9 +709,11 @@ impl App {
                     position,
                     record: newer.record.take(),
                     cert_refused: newer.cert_refused.clone(),
-                    deletions: withdrawn.deletions,
-                    receipts: withdrawn.receipts,
-                    put_backs: withdrawn.put_backs,
+                    holds: records::DeletionHolds::from_parts(
+                        withdrawn.deletions,
+                        withdrawn.receipts,
+                        withdrawn.put_backs,
+                    ),
                     seen: entries.seen,
                     parked: entries.parked,
                     health,
@@ -846,486 +723,732 @@ impl App {
             let mut owed = Owed::new(backup, carried, &protocols)?;
             let store =
                 StoreKeeps::read(&old, in_place, &meta, &own.cert, env.clock.as_ref()).await?;
-            set_next_ids(&mut state, &old, backup, &owed.carried).await?;
-            let mut client = Self::client_for(&env, &meta, &backup.keys, &own.cert)?;
+            let ids = next_ids(
+                &old,
+                state.feed.next_stored_id(),
+                state.commit.duty_epoch,
+                backup.stored_next,
+                &backup.duties,
+                &owed.carried,
+            )
+            .await?;
+            state.feed.bump_next_stored_id(ids.next_stored_id);
+            state.commit.next_duty = ids.next_duty;
+            state.commit.duty_epoch = ids.duty_epoch;
+            let mut client =
+                Self::client_for(&env.transport, &env.clock, &meta, &backup.keys, &own.cert)?;
             client.follow_own_reads(meta.generation, state.health.notice(), None);
-            display::restore(&client, &state)?;
-            let mut app = App::from_parts(
-                MadeBy::Restore,
-                AppParts {
-                    env,
-                    clock,
-                    protocols,
-                    config,
-                    ns,
-                    state,
-                    client,
-                },
-            );
-            owed.match_duties(backup, &app.protocols)?;
-            owed.match_missed(&app, backup)?;
+            display::restore(&client, &state.health)?;
+            owed.match_duties(backup, &protocols)?;
+            owed.match_missed(&protocols, &state.own_doc, backup)?;
             // Only the installation itself takes the store's denies: a backup's own checks build
             // its restore onto an empty store.
             let held_denies = match previous.filter(|_| layer_check.installs()) {
                 Some(old) => held_denies(old).await?,
                 None => Vec::new(),
             };
-            let mut tx = Tx::new(&app.ns);
-            let writes = Writes {
-                backup,
-                previous,
-                source: layer_check.source(),
-                newer,
-                skipped: withdrawn.skipped.len() as u64,
-                skipped_holds: withdrawn.skipped_holds,
-                store,
-                processed: entries.processed,
-                layer_writes,
-                held_denies,
-            };
-            let built = Box::pin(write(&mut app, &mut tx, &mut owed, writes)).await;
+            let mut tx = Tx::new(old.ns());
+            let built = Box::pin(async {
+                let mut writes = Writes {
+                    backup,
+                    previous,
+                    source: layer_check.source(),
+                    newer,
+                    skipped: withdrawn.skipped.len() as u64,
+                    skipped_holds: withdrawn.skipped_holds,
+                    store,
+                    processed: entries.processed,
+                    layer_writes,
+                    held_denies,
+                };
+                let ctx = put_back::DisplacementCtx::from_parts(
+                    &state.meta,
+                    &state.cert,
+                    &state.own_doc,
+                    &state.commit,
+                    &protocols,
+                    env.clock.as_ref(),
+                );
+                stage_restore_prelude(
+                    &old,
+                    ctx,
+                    &state.naming,
+                    (&mut state.feed, &mut state.holds, &mut state.cursor),
+                    &mut writes,
+                    &mut tx,
+                )
+                .await?;
+                state.stage_restore(&mut tx)?;
+                let ctx = put_back::DisplacementCtx::from_parts(
+                    &state.meta,
+                    &state.cert,
+                    &state.own_doc,
+                    &state.commit,
+                    &protocols,
+                    env.clock.as_ref(),
+                );
+                stage_restore_tail(
+                    old.ns(),
+                    ctx,
+                    &state.own_doc,
+                    (&state.feed, &state.holds),
+                    &mut owed,
+                    &writes,
+                    &mut tx,
+                )
+            })
+            .await;
             match built {
-                Ok(marks) => Ok(Restorable::Ready(Box::new(app), tx, marks)),
+                Ok(marks) => {
+                    let app = App::from_parts(
+                        MadeBy::Restore,
+                        AppParts {
+                            env,
+                            clock,
+                            protocols,
+                            config,
+                            ns,
+                            state,
+                            client,
+                        },
+                    );
+                    Ok(Restorable::Ready(Box::new(app), tx, marks))
+                }
                 Err(error @ AppError::Store(StoreError::TooLarge { .. })) => {
-                    too_large(error, alone, backup, &app.state.naming_part, &owed).await
+                    too_large(error, alone, backup, &state.naming_part, &owed).await
                 }
                 Err(error) => restore_build_error(error),
             }
         })
         .await
     }
+}
 
-    /// Put a backup's outbox back, in the restore's commit `tx` (Dispatch spec 11, 12.4): for
-    /// each message the backup carries or the store a restore in place replaces (`live`)
-    /// queues, what [`send::restored`] decides from what each holds of it and from whether
-    /// its give-up was told: by a duty event the backup carries or the store still owes
-    /// (`told`), or by the store's own mark. The record each decision leaves is
-    /// [`send::Restored::record`]. A fresh restore holds nothing of any message, so every
-    /// record of the backup goes back, held where a delivery is owed.
-    ///
-    /// In place the store's outbox, sent copies and give-up marks stay as they are
-    /// ([`send::KEPT_IN_PLACE`]), so a record that stands costs the commit nothing, and what
-    /// the world saw of a message is never undone. A record of the backup that goes back
-    /// owed a delivery gets its replay deadline ([`send::OutboxItem::replay_until`]) from the
-    /// backup's verified service time, or its device time without one, less the clock
-    /// tolerance, and never later than either copy's own. A delivery newly held here that
-    /// neither the backup (`AppBackup::held_messages`, `AppBackup::restore_held_messages`)
-    /// nor the store (`store_held`, `store_restore_held`) held already gets a restore hold
-    /// (kept apart from [`App::hold_message`]) and is named for its protocols, each told once
-    /// ([`AppEvent::MessagesHeldAtRestore`]); the store's and backup's own holds stay as they
-    /// were for the deliveries still owed. The messages the backup left out, with nothing of
-    /// them in `live`, are told to the protocol, in the same commit.
-    fn reinstall_outbox(
-        &mut self,
-        backup: &AppBackup,
-        told: &BTreeSet<String>,
-        live: &send::LiveOutbox,
-        store_held: &BTreeSet<String>,
-        store_restore_held: &BTreeSet<String>,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let baseline = backup
-            .taken_service_ms
-            .unwrap_or(backup.taken_ms)
-            .saturating_sub(CLOCK_TOLERANCE_MS);
-        // Each give-up the backup tells stays one, so neither `queue_stored` nor a re-send
-        // after a loss delivers the message again; the store's own marks stay in place.
-        for msg_id in told {
-            send::note_given_up(tx, msg_id, self.now())?;
-        }
-        live.repair(tx, self.now())?;
-        // The record the restore decides on for a message is the last the backup lists.
-        let carried: BTreeMap<&str, &send::OutboxItem> = backup
-            .outbox
-            .iter()
-            .map(|item| (item.msg_id(), item))
-            .collect();
-        let mut messages: Vec<(&str, Option<&send::OutboxItem>)> = carried
-            .iter()
-            .map(|(msg_id, item)| (*msg_id, Some(*item)))
-            .collect();
-        messages.extend(
-            live.items()
-                .into_iter()
-                .filter(|item| !carried.contains_key(item.msg_id()))
-                .map(|item| (item.msg_id(), None)),
-        );
-        // The deliveries owed once restored, and those newly held by this restore per protocol.
-        let mut owed = BTreeSet::new();
-        let mut restore_held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (msg_id, carried) in messages {
-            let newest = live.item(msg_id);
-            let backup_copy = carried.map_or(send::BackupCopy::Nothing, |item| item.backup_copy());
-            // A give-up the backup's duty events tell, one the store still owes, or the
-            // store's own mark of one: told once, it is never undone.
-            let told = told.contains(msg_id) || live.gave_up(msg_id);
-            let decision = send::restored(live.copy(msg_id), backup_copy, told);
-            let rewrite = decision.record(newest, carried, baseline);
-            // The message's record once restored.
-            let record = match &rewrite {
-                send::Rewrite::Leave => newest,
-                send::Rewrite::Put(item) => Some(&**item),
-                send::Rewrite::Delete => None,
-            };
-            if let Some(record) = record.filter(|record| record.delivery_pending()) {
-                owed.insert(msg_id);
-                // One the store or the backup held already (host hold or restore hold) stays
-                // held with their other holds, below, and isn't named again.
-                let already_held = store_held.contains(msg_id)
-                    || store_restore_held.contains(msg_id)
-                    || backup.held_messages.iter().any(|h| h == msg_id)
-                    || backup.restore_held_messages.iter().any(|h| h == msg_id);
-                if decision.holds() && !already_held {
-                    self.note_restore_held(record, &mut restore_held);
-                    send::put_restore_hold(tx, msg_id)?;
-                }
-            }
-            match rewrite {
-                send::Rewrite::Leave => {}
-                send::Rewrite::Put(item) => send::put_outbox_item(tx, &item)?,
-                send::Rewrite::Delete => send::delete_outbox_item(tx, msg_id)?,
-            }
-        }
-        // A record of the store the restored app doesn't sign for went with the repair
-        // above: its protocol is told what ended with it, unless the backup carries the
-        // message, whose record then says what becomes of it.
-        for item in live.refused() {
-            if !carried.contains_key(item.msg_id()) {
-                let to = self.owners_of_kind(item.kind());
-                if let Some(duty) = item.drop_duty() {
-                    self.keep_duty_for(tx, to, duty)?;
-                }
-            }
-        }
-        for rest in &backup.held_counterparties {
-            let pubky = pubky_dispatch_core::enc::unb64_array::<32>(rest)
-                .map_err(|_| AppError::InvalidData("a backup's held counterparty".into()))?;
-            send::put_hold(tx, &pubky)?;
-        }
-        // The store's host holds and restore holds of the deliveries still owed: each hold
-        // lasts as long as its delivery, and the restore's wipe took the marks.
-        for msg_id in store_held {
-            if owed.contains(msg_id.as_str()) {
-                send::put_message_hold(tx, msg_id)?;
-            }
-        }
-        for msg_id in store_restore_held {
-            if owed.contains(msg_id.as_str()) {
-                send::put_restore_hold(tx, msg_id)?;
-            }
-        }
-        // Each held message is one of the outbox the backup carries, its delivery owed, named at
-        // most once: no writer carries the hold of another.
-        let mut seen_held = BTreeSet::new();
-        for msg_id in &backup.held_messages {
-            // A message the backup left out past its budget isn't one it carries.
-            if !seen_held.insert(msg_id.as_str())
-                || !carried
-                    .get(msg_id.as_str())
-                    .is_some_and(|item| item.delivery_pending())
-                || backup
-                    .outbox_left_out
-                    .iter()
-                    .any(|(left, _)| left == msg_id)
-            {
-                return Err(AppError::InvalidData(
-                    "a backup's held message isn't one of its outbox owed a delivery".into(),
-                ));
-            }
-            if owed.contains(msg_id.as_str()) && !store_held.contains(msg_id) {
-                send::put_message_hold(tx, msg_id)?;
-            }
-        }
-        let mut seen_restore_held = BTreeSet::new();
-        for msg_id in &backup.restore_held_messages {
-            if !seen_restore_held.insert(msg_id.as_str())
-                || !carried
-                    .get(msg_id.as_str())
-                    .is_some_and(|item| item.delivery_pending())
-                || backup
-                    .outbox_left_out
-                    .iter()
-                    .any(|(left, _)| left == msg_id)
-            {
-                return Err(AppError::InvalidData(
-                    "a backup's restore-held message isn't one of its outbox owed a delivery"
-                        .into(),
-                ));
-            }
-            if owed.contains(msg_id.as_str()) && !store_restore_held.contains(msg_id) {
-                send::put_restore_hold(tx, msg_id)?;
-            }
-        }
-        // The device the backup came from still holds each message it left out, and may
-        // deliver it: only one it had accepted is known delivered (Dispatch spec 11). One the
-        // store holds anything of goes by that, above.
-        for (msg_id, resend) in &backup.outbox_left_out {
-            if told.contains(msg_id) || live.knows(msg_id) {
-                continue;
-            }
-            let msg_id = msg_id.clone();
-            let duty = if *resend {
-                events::Duty::MessageUndelivered {
-                    msg_id,
-                    resend: true,
-                }
-            } else {
-                events::Duty::DeliveryUnknown { msg_id }
-            };
-            self.keep_duty(tx, duty)?;
-        }
-        for (protocol, msg_ids) in restore_held {
-            self.keep_duty_for(
-                tx,
-                vec![protocol.clone()],
-                events::Duty::MessagesHeldAtRestore {
-                    protocol,
-                    msg_ids: msg_ids.into_iter().collect(),
-                },
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Record `item`'s `msg_id` as newly held by this restore for each protocol its kind's
-    /// events go to.
-    fn note_restore_held(
-        &self,
-        item: &send::OutboxItem,
-        held: &mut BTreeMap<String, BTreeSet<String>>,
-    ) {
-        for owner in self.owners_of_kind(item.kind()) {
-            held.entry(owner)
-                .or_default()
-                .insert(item.msg_id().to_owned());
-        }
-    }
-
-    /// What a restore in place carries across. `None` for a store that holds no epoch. A
-    /// failed store read is the error: the restore can be tried again. A value that reads
-    /// but doesn't decode is left behind and counted; a damaged epoch or counter starts a
-    /// new epoch, since the kept counters may then be below IDs the host acknowledged.
-    async fn kept_for_protocol(
-        reader: &Reader,
-        protocols: &ProtocolSet,
-        lists_read: bool,
-    ) -> Result<Option<Carried>, AppError> {
-        let Some(epoch) = reader.get_raw(key::DUTY_EPOCH.as_bytes()).await? else {
+/// The app its store holds, when the last restore into it was of the very backup `source`
+/// names, it opens and it still runs: restoring that backup again has nothing to do
+/// (Dispatch spec 12.4). `None` when there is something to restore: another backup or
+/// none was restored last, the app stopped, for which the user restores it on purpose,
+/// or the store is damaged, which the restore repairs as far as it can.
+///
+/// # Errors
+///
+/// A store that can't be used now, over which nothing is restored.
+async fn restored_before(
+    env: &AppEnv,
+    protocols: &ProtocolSet,
+    config: &AppConfig,
+    app_id: [u8; 16],
+    source: [u8; 32],
+) -> Result<Option<App>, AppError> {
+    let reader = Reader::new(client_namespace(&app_id), env.store.clone());
+    let opened = async {
+        let last = reader.get::<String>(key::RESTORED_FROM).await?;
+        if last != Some(pubky_dispatch_core::enc::b64(&source)) {
             return Ok(None);
-        };
-        let epoch = state::decode::<state::DutyEpoch>(&epoch).ok();
-        let counter = match reader.get_raw(key::DUTY_NEXT.as_bytes()).await? {
-            None => Some(FIRST_DUTY),
-            Some(bytes) => state::decode::<u64>(&bytes).ok(),
-        };
-        let mut carried = Carried::default();
-        let mut past_kept = FIRST_DUTY;
-        for (rest, bytes) in reader.scan_raw(key::DUTY_PREFIX).await? {
-            let read = state::parse_num(&rest).and_then(|n| {
-                let kept = state::decode::<events::KeptDuty>(&bytes)?;
-                Ok((n, kept))
-            });
-            match read {
-                Ok((n, mut kept)) => {
-                    if matches!(kept.duty, events::Duty::StoredEntryDropped { .. }) {
-                        unverified::notice_id(&kept.duty)?;
-                    }
-                    past_kept = past_kept.max(n.checked_add(1).ok_or_else(corrupt)?);
-                    if let Some(msg_id) = kept.duty.given_up() {
-                        carried.given_up.insert(msg_id.to_owned());
-                    }
-                    if let Some(id) = kept.duty.stored_id() {
-                        carried.stored_past = carried.stored_past.max(id.saturating_add(1));
-                    }
-                    // The restore tells every record edit it holds aside itself, the store's
-                    // too: what the store told of them before isn't kept beside that. Nor is
-                    // the notice of another copy's registration: one from after the backup the
-                    // restored app meets again and tells, and one from before it the backup
-                    // carries.
-                    if matches!(
-                        kept.duty,
-                        events::Duty::RecordEditsHeld { .. }
-                            | events::Duty::RegisteredElsewhere { .. }
-                    ) {
-                        continue;
-                    }
-                    // An event goes on only for the protocols registered here; one for none
-                    // of them is left behind, and counted.
-                    kept.to.retain(|name| protocols.contains(name));
-                    if kept.to.is_empty() {
-                        carried.lost_duties = carried.lost_duties.saturating_add(1);
-                        continue;
-                    }
-                    kept.check_owners(protocols)?;
-                    let value = serde_json::to_value(&kept).map_err(|_| corrupt())?;
-                    carried
-                        .values
-                        .push((format!("{}{rest}", key::DUTY_PREFIX), value));
-                }
-                Err(error) if unverified::waiting_record(&bytes) => return Err(error),
-                Err(_) => carried.lost_duties = carried.lost_duties.saturating_add(1),
+        }
+        // Read before the load, whose upkeep may write.
+        for stopped in [key::PAUSE, key::ALARM, key::LEAVE, provider::keys::GONE] {
+            if reader.exists(stopped).await? {
+                return Ok(None);
             }
         }
-        for (rest, bytes) in reader.scan_raw(key::OWED_PREFIX).await? {
-            // Carried only when whole, as the queue reads it: a key that names a feed
-            // position, and a change not checked yet that keeps its own operation. One that
-            // isn't would fail every read of the restored store; it is counted as left
-            // behind instead, so the restore repairs the store.
-            // Each keeps only the protocols registered here; one owed to none of them is
-            // left behind, and counted.
-            let read = feed::owed_place(&rest)
-                .and_then(|_| state::decode::<feed::Owed>(&bytes))
-                .and_then(|owed| {
-                    owed.check_place(&rest)?;
-                    owed.call.kept_op_body().map(|_| owed)
-                });
-            match read {
-                Ok(mut owed) => {
-                    owed.to.retain(|name| protocols.contains(name));
-                    owed.call.retain_owners(&owed.to);
-                    if owed.check_owners(protocols).is_err() {
-                        carried.lost_owed = carried.lost_owed.saturating_add(1);
-                        continue;
-                    }
-                    // When the app holds `lists.read`, restore owes a fresh deny list gap at
-                    // the backup's position and the feed hands over every change after it
-                    // (Dispatch spec 8.3). Whole deny calls with valid owners are dropped
-                    // rather than carried (not counted as lost); corrupt rows and invalid
-                    // owner lists fail above and still count as lost. Without `lists.read`,
-                    // restore writes no gap so valid deny calls stay carried for copy-only
-                    // updates.
-                    if lists_read && owed.call.is_deny() {
-                        continue;
-                    }
-                    let value = serde_json::to_value(&owed).map_err(|_| corrupt())?;
-                    carried
-                        .values
-                        .push((format!("{}{rest}", key::OWED_PREFIX), value));
-                }
-                Err(_) => carried.lost_owed = carried.lost_owed.saturating_add(1),
-            }
+        // A load reads only part of the store. What it leaves unread and damaged could
+        // fail every read of the feed, so it is found here and the restore repairs it:
+        // the owed calls as each read takes them, one owed to a protocol not registered
+        // here included, which the restore leaves out, and what is kept of the histories.
+        feed::owed_calls_in(&reader, protocols).await?;
+        let kept = kept_for_protocol(&reader, protocols, false).await?;
+        if kept.is_none_or(|kept| kept.lost_duties > 0)
+            || !reader.reads_whole().await?
+            || !history::unreadable_rows(&reader).await?.is_empty()
+        {
+            return Ok(None);
         }
-        match (epoch, counter) {
-            (Some(epoch), Some(counter)) => {
-                carried.epoch = Some(epoch);
-                carried.next_duty = counter.max(past_kept);
-            }
-            _ => carried.next_duty = past_kept,
-        }
-        Ok(Some(carried))
+        let mut app = App::load(env.clone(), protocols.clone(), config.clone(), app_id).await?;
+        app.already_restored = true;
+        Ok(Some(app))
     }
+    .await;
+    match opened {
+        Err(AppError::Store(error))
+            if !matches!(error, StoreError::Corrupt | StoreError::TooLarge { .. }) =>
+        {
+            Err(AppError::Store(error))
+        }
+        // It doesn't open: the restore replaces it, or says why it can't.
+        Err(_) => Ok(None),
+        opened => opened,
+    }
+}
 
-    /// A missed call follows the installed layer. A live call supplies the original
-    /// observation for an owner whose installed state has yet to see the occurrence.
-    fn restore_missed(
-        &self,
-        backup: &AppBackup,
-        place: (u64, u64),
-        original: Option<&feed::Owed>,
-        live: &feed::Owed,
-    ) -> Option<feed::Owed> {
-        let (generation, seq) = place;
-        let after_cursor = self.feed_order(generation, seq)
-            > self.feed_order(backup.cursor.generation, backup.cursor.seq);
-        let gap = live.call.held_gap(seq);
-        let sequence = self.state.own_doc.body().recovery_from.unwrap_or(0);
-        let seen = |layer: &BeyondCursor| match gap {
-            Some(held) => layer.held_gap.is_some_and(|(s, last)| {
-                s == sequence && self.current_sequence(generation) && last >= held
-            }),
-            None => {
-                !after_cursor
-                    || (generation == backup.cursor.generation && layer.missed.contains(&seq))
+/// [`App::restore`] of the backup `source` names, whatever the store holds.
+async fn restore_now(
+    env: AppEnv,
+    protocols: ProtocolSet,
+    config: AppConfig,
+    backup: &AppBackup,
+    source: [u8; 32],
+) -> Result<App, AppError> {
+    Box::pin(async move {
+        let again = (env.clone(), protocols.clone(), config.clone());
+        let restorable = match App::restore_commit(
+            env.clone(),
+            protocols.clone(),
+            config.clone(),
+            backup,
+            LayerCheck::Install(source),
+        )
+        .await?
+        {
+            Restorable::NeedsNamingPart {
+                cert,
+                accepted_cert,
+                own_doc,
+            } => {
+                let renewals: Vec<_> = accepted_cert.into_iter().map(|c| *c).collect();
+                let part = backup
+                    .fetch_naming_part(&env, &protocols, &cert, &renewals, &own_doc)
+                    .await?;
+                let mut authenticated = backup.clone();
+                authenticated.naming_part = Some(part);
+                App::restore_commit(
+                    env,
+                    protocols,
+                    config,
+                    &authenticated,
+                    LayerCheck::Install(source),
+                )
+                .await?
             }
+            restorable => restorable,
         };
-        let mut reads = Vec::new();
-        for name in self.protocols.names() {
-            if let Some(from_backup) = original.filter(|owed| owed.to.contains(&name)) {
-                reads.push((name.clone(), from_backup.call.missed_for(&name)?.clone()));
-                continue;
+        match restorable {
+            Restorable::Ready(mut app, mut tx, marks) => {
+                let duties = tx.take_duties();
+                let (app, marks) = match app.session.commit_initial_snapshot(tx).await {
+                    Ok(()) => {
+                        duties.apply_without_reports(
+                            &mut app.state.commit.next_duty,
+                            &mut app.events,
+                        );
+                        (app, marks)
+                    }
+                    // Out of space with the marks: the restore is taken once more without
+                    // them, as it was before backups carried marks, the marks then
+                    // incomplete (Dispatch spec 12.4).
+                    Err(AppError::Store(StoreError::Full)) if !backup.seen_marks.is_empty() => {
+                        let mut without = backup.clone();
+                        without.naming_part = Some(app.state.naming_part.clone());
+                        without.seen_marks.clear();
+                        without.seen_marks_incomplete = true;
+                        let (env, protocols, config) = again;
+                        let Restorable::Ready(mut app, mut tx, marks) = App::restore_commit(
+                            env,
+                            protocols,
+                            config,
+                            &without,
+                            LayerCheck::Install(source),
+                        )
+                        .await?
+                        else {
+                            return Err(AppError::Store(StoreError::Full));
+                        };
+                        let duties = tx.take_duties();
+                        app.session.commit_initial_snapshot(tx).await?;
+                        duties.apply_without_reports(
+                            &mut app.state.commit.next_duty,
+                            &mut app.events,
+                        );
+                        (app, marks)
+                    }
+                    Err(error) => return Err(error),
+                };
+                Box::pin(finish_restored(*app, marks)).await
             }
-            let installed = backup
-                .beyond_cursor
-                .as_ref()
-                .filter(|layer| layer.protocols.contains(&name));
-            if installed.is_some_and(|layer| original.is_some() || seen(layer)) {
-                continue;
+            Restorable::TooLarge(error) => Err(error),
+            Restorable::CarriedTooLarge {
+                duty_events,
+                owed_calls,
+            } => Err(Refusal::CarriedTooLarge {
+                duty_events,
+                owed_calls,
             }
-            let later =
-                original.is_none() && (after_cursor || (gap.is_some() && installed.is_some()));
-            if live.to.contains(&name) || later {
-                reads.push((name.clone(), live.call.missed_for(&name)?.clone()));
+            .into()),
+            Restorable::NeedsNamingPart { .. } => Err(Refusal::BackupNamingKey.into()),
+        }
+    })
+    .await
+}
+
+/// Narrow inputs for reconciling a backup's outbox with any live in-place store state.
+struct OutboxRestore<'a> {
+    protocols: &'a ProtocolSet,
+    now_ms: u64,
+    next_duty: u64,
+    duty_epoch: state::DutyEpoch,
+    taken_ms: u64,
+    taken_service_ms: Option<u64>,
+    outbox: &'a [send::OutboxItem],
+    held_counterparties: &'a [String],
+    held_messages: &'a [String],
+    restore_held_messages: &'a [String],
+    outbox_left_out: &'a [(String, bool)],
+    told: &'a BTreeSet<String>,
+    live: &'a send::LiveOutbox,
+    store_held: &'a BTreeSet<String>,
+    store_restore_held: &'a BTreeSet<String>,
+}
+
+fn stage_restore_duty(
+    tx: &mut Tx,
+    next_duty: u64,
+    duty_epoch: state::DutyEpoch,
+    now_ms: u64,
+    to: Vec<String>,
+    duty: events::Duty,
+) -> Result<(), AppError> {
+    if let Some(msg_id) = duty.given_up() {
+        send::end_all_message_holds(tx, msg_id)?;
+        send::note_given_up(tx, msg_id, now_ms)?;
+    }
+    tx.stage_duty(next_duty, duty_epoch, to, duty)
+}
+
+/// Put a backup's outbox back, in the restore's commit `tx` (Dispatch spec 11, 12.4): for
+/// each message the backup carries or the store a restore in place replaces (`live`)
+/// queues, what [`send::restored`] decides from what each holds of it and from whether
+/// its give-up was told: by a duty event the backup carries or the store still owes
+/// (`told`), or by the store's own mark. The record each decision leaves is
+/// [`send::Restored::record`]. A fresh restore holds nothing of any message, so every
+/// record of the backup goes back, held where a delivery is owed.
+///
+/// In place the store's outbox, sent copies and give-up marks stay as they are
+/// ([`send::KEPT_IN_PLACE`]), so a record that stands costs the commit nothing, and what
+/// the world saw of a message is never undone. A record of the backup that goes back
+/// owed a delivery gets its replay deadline ([`send::OutboxItem::replay_until`]) from the
+/// backup's verified service time, or its device time without one, less the clock
+/// tolerance, and never later than either copy's own. A delivery newly held here that
+/// neither the backup (`AppBackup::held_messages`, `AppBackup::restore_held_messages`)
+/// nor the store (`store_held`, `store_restore_held`) held already gets a restore hold
+/// (kept apart from [`App::hold_message`]) and is named for its protocols, each told once
+/// ([`AppEvent::MessagesHeldAtRestore`]); the store's and backup's own holds stay as they
+/// were for the deliveries still owed. The messages the backup left out, with nothing of
+/// them in `live`, are told to the protocol, in the same commit.
+fn reinstall_outbox(input: &OutboxRestore<'_>, tx: &mut Tx) -> Result<(), AppError> {
+    let baseline = input
+        .taken_service_ms
+        .unwrap_or(input.taken_ms)
+        .saturating_sub(CLOCK_TOLERANCE_MS);
+    // Each give-up the backup tells stays one, so neither `queue_stored` nor a re-send
+    // after a loss delivers the message again; the store's own marks stay in place.
+    for msg_id in input.told {
+        send::note_given_up(tx, msg_id, input.now_ms)?;
+    }
+    input.live.repair(tx, input.now_ms)?;
+    // The record the restore decides on for a message is the last the backup lists.
+    let carried: BTreeMap<&str, &send::OutboxItem> = input
+        .outbox
+        .iter()
+        .map(|item| (item.msg_id(), item))
+        .collect();
+    let mut messages: Vec<(&str, Option<&send::OutboxItem>)> = carried
+        .iter()
+        .map(|(msg_id, item)| (*msg_id, Some(*item)))
+        .collect();
+    messages.extend(
+        input
+            .live
+            .items()
+            .into_iter()
+            .filter(|item| !carried.contains_key(item.msg_id()))
+            .map(|item| (item.msg_id(), None)),
+    );
+    // The deliveries owed once restored, and those newly held by this restore per protocol.
+    let mut owed = BTreeSet::new();
+    let mut restore_held: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (msg_id, carried) in messages {
+        let newest = input.live.item(msg_id);
+        let backup_copy = carried.map_or(send::BackupCopy::Nothing, |item| item.backup_copy());
+        // A give-up the backup's duty events tell, one the store still owes, or the
+        // store's own mark of one: told once, it is never undone.
+        let told = input.told.contains(msg_id) || input.live.gave_up(msg_id);
+        let decision = send::restored(input.live.copy(msg_id), backup_copy, told);
+        let rewrite = decision.record(newest, carried, baseline);
+        // The message's record once restored.
+        let record = match &rewrite {
+            send::Rewrite::Leave => newest,
+            send::Rewrite::Put(item) => Some(&**item),
+            send::Rewrite::Delete => None,
+        };
+        if let Some(record) = record.filter(|record| record.delivery_pending()) {
+            owed.insert(msg_id);
+            // One the store or the backup held already (host hold or restore hold) stays
+            // held with their other holds, below, and isn't named again.
+            let already_held = input.store_held.contains(msg_id)
+                || input.store_restore_held.contains(msg_id)
+                || input.held_messages.iter().any(|h| h == msg_id)
+                || input.restore_held_messages.iter().any(|h| h == msg_id);
+            if decision.holds() && !already_held {
+                note_restore_held(
+                    input.protocols.owners_of_kind(record.kind()),
+                    record.msg_id(),
+                    &mut restore_held,
+                );
+                send::put_restore_hold(tx, msg_id)?;
             }
         }
-        feed::Owed::missed_owners(reads)
+        match rewrite {
+            send::Rewrite::Leave => {}
+            send::Rewrite::Put(item) => send::put_outbox_item(tx, &item)?,
+            send::Rewrite::Delete => send::delete_outbox_item(tx, msg_id)?,
+        }
     }
+    // A record of the store the restored app doesn't sign for went with the repair
+    // above: its protocol is told what ended with it, unless the backup carries the
+    // message, whose record then says what becomes of it.
+    for item in input.live.refused() {
+        if !carried.contains_key(item.msg_id()) {
+            let to = input.protocols.owners_of_kind(item.kind());
+            if let Some(duty) = item.drop_duty() {
+                stage_restore_duty(
+                    tx,
+                    input.next_duty,
+                    input.duty_epoch,
+                    input.now_ms,
+                    to,
+                    duty,
+                )?;
+            }
+        }
+    }
+    for rest in input.held_counterparties {
+        let pubky = pubky_dispatch_core::enc::unb64_array::<32>(rest)
+            .map_err(|_| AppError::InvalidData("a backup's held counterparty".into()))?;
+        send::put_hold(tx, &pubky)?;
+    }
+    // The store's host holds and restore holds of the deliveries still owed: each hold
+    // lasts as long as its delivery, and the restore's wipe took the marks.
+    for msg_id in input.store_held {
+        if owed.contains(msg_id.as_str()) {
+            send::put_message_hold(tx, msg_id)?;
+        }
+    }
+    for msg_id in input.store_restore_held {
+        if owed.contains(msg_id.as_str()) {
+            send::put_restore_hold(tx, msg_id)?;
+        }
+    }
+    // Each held message is one of the outbox the backup carries, its delivery owed, named at
+    // most once: no writer carries the hold of another.
+    let mut seen_held = BTreeSet::new();
+    for msg_id in input.held_messages {
+        // A message the backup left out past its budget isn't one it carries.
+        if !seen_held.insert(msg_id.as_str())
+            || !carried
+                .get(msg_id.as_str())
+                .is_some_and(|item| item.delivery_pending())
+            || input.outbox_left_out.iter().any(|(left, _)| left == msg_id)
+        {
+            return Err(AppError::InvalidData(
+                "a backup's held message isn't one of its outbox owed a delivery".into(),
+            ));
+        }
+        if owed.contains(msg_id.as_str()) && !input.store_held.contains(msg_id) {
+            send::put_message_hold(tx, msg_id)?;
+        }
+    }
+    let mut seen_restore_held = BTreeSet::new();
+    for msg_id in input.restore_held_messages {
+        if !seen_restore_held.insert(msg_id.as_str())
+            || !carried
+                .get(msg_id.as_str())
+                .is_some_and(|item| item.delivery_pending())
+            || input.outbox_left_out.iter().any(|(left, _)| left == msg_id)
+        {
+            return Err(AppError::InvalidData(
+                "a backup's restore-held message isn't one of its outbox owed a delivery".into(),
+            ));
+        }
+        if owed.contains(msg_id.as_str()) && !input.store_restore_held.contains(msg_id) {
+            send::put_restore_hold(tx, msg_id)?;
+        }
+    }
+    // The device the backup came from still holds each message it left out, and may
+    // deliver it: only one it had accepted is known delivered (Dispatch spec 11). One the
+    // store holds anything of goes by that, above.
+    for (msg_id, resend) in input.outbox_left_out {
+        if input.told.contains(msg_id) || input.live.knows(msg_id) {
+            continue;
+        }
+        let msg_id = msg_id.clone();
+        let duty = if *resend {
+            events::Duty::MessageUndelivered {
+                msg_id,
+                resend: true,
+            }
+        } else {
+            events::Duty::DeliveryUnknown { msg_id }
+        };
+        stage_restore_duty(
+            tx,
+            input.next_duty,
+            input.duty_epoch,
+            input.now_ms,
+            input.protocols.names(),
+            duty,
+        )?;
+    }
+    for (protocol, msg_ids) in restore_held {
+        stage_restore_duty(
+            tx,
+            input.next_duty,
+            input.duty_epoch,
+            input.now_ms,
+            vec![protocol.clone()],
+            events::Duty::MessagesHeldAtRestore {
+                protocol,
+                msg_ids: msg_ids.into_iter().collect(),
+            },
+        )?;
+    }
+    Ok(())
+}
 
-    /// The owed calls a backup carries, by stored key, each whole as a carried one must be
-    /// and owed only to the protocols registered here ([`App::kept_for_protocol`]), and how
-    /// many are left behind: those that aren't whole, those owed to none of them, and a
-    /// deny list change, which no backup carries (the restore's own gap covers it), so one
-    /// there isn't a backup's whole.
-    fn owed_of_backup(
-        backup: &AppBackup,
-        protocols: &ProtocolSet,
-    ) -> (Vec<(String, serde_json::Value)>, u64) {
-        let mut whole = Vec::new();
-        let mut lost = 0u64;
-        for (rest, value) in &backup.owed {
-            let read = feed::owed_place(rest).and_then(|_| {
-                serde_json::from_value::<feed::Owed>(value.clone()).map_err(|_| corrupt())
-            });
-            let mut owed = match read {
-                Ok(owed)
-                    if matches!(
-                        owed.call,
-                        feed::OwedCall::Resend { .. } | feed::OwedCall::Missed { .. }
-                    ) =>
-                {
-                    owed
+/// Narrow inputs for deciding how a live missed-entries call carries across a restore.
+struct MissedRestore<'a> {
+    protocols: &'a ProtocolSet,
+    cursor_generation: u64,
+    beyond_cursor: Option<&'a BeyondCursor>,
+    recovery_from: u64,
+    place: (u64, u64),
+    after_cursor: bool,
+    in_current_sequence: bool,
+    original: Option<&'a feed::Owed>,
+    live: &'a feed::Owed,
+}
+
+/// A missed call follows the installed layer. A live call supplies the original
+/// observation for an owner whose installed state has yet to see the occurrence.
+fn restore_missed(input: &MissedRestore<'_>) -> Option<feed::Owed> {
+    let (generation, seq) = input.place;
+    let gap = input.live.call.held_gap(seq);
+    let seen = |layer: &BeyondCursor| match gap {
+        Some(held) => layer.held_gap.is_some_and(|(s, last)| {
+            s == input.recovery_from && input.in_current_sequence && last >= held
+        }),
+        None => {
+            !input.after_cursor
+                || (generation == input.cursor_generation && layer.missed.contains(&seq))
+        }
+    };
+    let mut reads = Vec::new();
+    for name in input.protocols.names() {
+        if let Some(from_backup) = input.original.filter(|owed| owed.to.contains(&name)) {
+            reads.push((name.clone(), from_backup.call.missed_for(&name)?.clone()));
+            continue;
+        }
+        let installed = input
+            .beyond_cursor
+            .filter(|layer| layer.protocols.contains(&name));
+        if installed.is_some_and(|layer| input.original.is_some() || seen(layer)) {
+            continue;
+        }
+        let later = input.original.is_none()
+            && (input.after_cursor || (gap.is_some() && installed.is_some()));
+        if input.live.to.contains(&name) || later {
+            reads.push((name.clone(), input.live.call.missed_for(&name)?.clone()));
+        }
+    }
+    feed::Owed::missed_owners(reads)
+}
+
+/// Record `msg_id` as newly held by this restore for each protocol in `owners`.
+fn note_restore_held(
+    owners: impl IntoIterator<Item = String>,
+    msg_id: &str,
+    held: &mut BTreeMap<String, BTreeSet<String>>,
+) {
+    for owner in owners {
+        held.entry(owner).or_default().insert(msg_id.to_owned());
+    }
+}
+
+/// What a restore in place carries across. `None` for a store that holds no epoch. A
+/// failed store read is the error: the restore can be tried again. A value that reads
+/// but doesn't decode is left behind and counted; a damaged epoch or counter starts a
+/// new epoch, since the kept counters may then be below IDs the host acknowledged.
+async fn kept_for_protocol(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+    lists_read: bool,
+) -> Result<Option<Carried>, AppError> {
+    let Some(epoch) = reader.get_raw(key::DUTY_EPOCH.as_bytes()).await? else {
+        return Ok(None);
+    };
+    let epoch = state::decode::<state::DutyEpoch>(&epoch).ok();
+    let counter = match reader.get_raw(key::DUTY_NEXT.as_bytes()).await? {
+        None => Some(FIRST_DUTY),
+        Some(bytes) => state::decode::<u64>(&bytes).ok(),
+    };
+    let mut carried = Carried::default();
+    let mut past_kept = FIRST_DUTY;
+    for (rest, bytes) in reader.scan_raw(key::DUTY_PREFIX).await? {
+        let read = state::parse_num(&rest).and_then(|n| {
+            let kept = state::decode::<events::KeptDuty>(&bytes)?;
+            Ok((n, kept))
+        });
+        match read {
+            Ok((n, mut kept)) => {
+                if matches!(kept.duty, events::Duty::StoredEntryDropped { .. }) {
+                    unverified::notice_id(&kept.duty)?;
                 }
-                _ => {
-                    lost = lost.saturating_add(1);
+                past_kept = past_kept.max(n.checked_add(1).ok_or_else(corrupt)?);
+                if let Some(msg_id) = kept.duty.given_up() {
+                    carried.given_up.insert(msg_id.to_owned());
+                }
+                if let Some(id) = kept.duty.stored_id() {
+                    carried.stored_past = carried.stored_past.max(id.saturating_add(1));
+                }
+                // The restore tells every record edit it holds aside itself, the store's
+                // too: what the store told of them before isn't kept beside that. Nor is
+                // the notice of another copy's registration: one from after the backup the
+                // restored app meets again and tells, and one from before it the backup
+                // carries.
+                if matches!(
+                    kept.duty,
+                    events::Duty::RecordEditsHeld { .. } | events::Duty::RegisteredElsewhere { .. }
+                ) {
                     continue;
                 }
-            };
-            if owed.check_place(rest).is_err() {
-                lost = lost.saturating_add(1);
-                continue;
-            }
-            owed.to.retain(|name| protocols.contains(name));
-            owed.call.retain_owners(&owed.to);
-            if owed.check_owners(protocols).is_err() {
-                lost = lost.saturating_add(1);
-                continue;
-            }
-            match serde_json::to_value(&owed) {
-                Ok(value) => whole.push((format!("{}{rest}", key::OWED_PREFIX), value)),
-                Err(_) => lost = lost.saturating_add(1),
-            }
-        }
-        (whole, lost)
-    }
-
-    /// The local ID the store's next entry stored locally would take, for a restore in
-    /// place: its counter (`parkid`) and, past it, every `parked/` and `sretry/` key it
-    /// holds. A counter that doesn't read, from a store that was damaged or of another
-    /// schema, gives way to those keys rather than to the first ID.
-    async fn stored_next_of(reader: &Reader) -> Result<u64, AppError> {
-        let counter = match reader.get_raw(key::STORED_NEXT.as_bytes()).await? {
-            Some(bytes) => state::decode::<u64>(&bytes).ok(),
-            None => None,
-        };
-        let mut next = counter.unwrap_or(FIRST_STORED_ID);
-        for prefix in ["parked/", "sretry/"] {
-            for (rest, _) in reader.scan_raw(prefix).await? {
-                if let Ok(id) = state::parse_num(&rest) {
-                    next = next.max(id.saturating_add(1));
+                // An event goes on only for the protocols registered here; one for none
+                // of them is left behind, and counted.
+                kept.to.retain(|name| protocols.contains(name));
+                if kept.to.is_empty() {
+                    carried.lost_duties = carried.lost_duties.saturating_add(1);
+                    continue;
                 }
+                kept.check_owners(protocols)?;
+                let value = serde_json::to_value(&kept).map_err(|_| corrupt())?;
+                carried
+                    .values
+                    .push((format!("{}{rest}", key::DUTY_PREFIX), value));
+            }
+            Err(error) if unverified::waiting_record(&bytes) => return Err(error),
+            Err(_) => carried.lost_duties = carried.lost_duties.saturating_add(1),
+        }
+    }
+    for (rest, bytes) in reader.scan_raw(key::OWED_PREFIX).await? {
+        // Carried only when whole, as the queue reads it: a key that names a feed
+        // position, and a change not checked yet that keeps its own operation. One that
+        // isn't would fail every read of the restored store; it is counted as left
+        // behind instead, so the restore repairs the store.
+        // Each keeps only the protocols registered here; one owed to none of them is
+        // left behind, and counted.
+        let read = feed::owed_place(&rest)
+            .and_then(|_| state::decode::<feed::Owed>(&bytes))
+            .and_then(|owed| {
+                owed.check_place(&rest)?;
+                owed.call.kept_op_body().map(|_| owed)
+            });
+        match read {
+            Ok(mut owed) => {
+                owed.to.retain(|name| protocols.contains(name));
+                owed.call.retain_owners(&owed.to);
+                if owed.check_owners(protocols).is_err() {
+                    carried.lost_owed = carried.lost_owed.saturating_add(1);
+                    continue;
+                }
+                // When the app holds `lists.read`, restore owes a fresh deny list gap at
+                // the backup's position and the feed hands over every change after it
+                // (Dispatch spec 8.3). Whole deny calls with valid owners are dropped
+                // rather than carried; without `lists.read`, valid deny calls stay
+                // carried for copy-only list updates.
+                if lists_read && owed.call.is_deny() {
+                    continue;
+                }
+                let value = serde_json::to_value(&owed).map_err(|_| corrupt())?;
+                carried
+                    .values
+                    .push((format!("{}{rest}", key::OWED_PREFIX), value));
+            }
+            Err(_) => carried.lost_owed = carried.lost_owed.saturating_add(1),
+        }
+    }
+    match (epoch, counter) {
+        (Some(epoch), Some(counter)) => {
+            carried.epoch = Some(epoch);
+            carried.next_duty = counter.max(past_kept);
+        }
+        _ => carried.next_duty = past_kept,
+    }
+    Ok(Some(carried))
+}
+
+/// The owed calls a backup carries, by stored key, each whole as a carried one must be
+/// and owed only to the protocols registered here ([`kept_for_protocol`]), and how
+/// many are left behind: those that aren't whole, those owed to none of them, and a
+/// deny list change, which no backup carries (the restore's own gap covers it), so one
+/// there isn't a backup's whole.
+fn owed_of_backup(
+    backup: &AppBackup,
+    protocols: &ProtocolSet,
+) -> (Vec<(String, serde_json::Value)>, u64) {
+    let mut whole = Vec::new();
+    let mut lost = 0u64;
+    for (rest, value) in &backup.owed {
+        let read = feed::owed_place(rest).and_then(|_| {
+            serde_json::from_value::<feed::Owed>(value.clone()).map_err(|_| corrupt())
+        });
+        let mut owed = match read {
+            Ok(owed)
+                if matches!(
+                    owed.call,
+                    feed::OwedCall::Resend { .. } | feed::OwedCall::Missed { .. }
+                ) =>
+            {
+                owed
+            }
+            _ => {
+                lost = lost.saturating_add(1);
+                continue;
+            }
+        };
+        if owed.check_place(rest).is_err() {
+            lost = lost.saturating_add(1);
+            continue;
+        }
+        owed.to.retain(|name| protocols.contains(name));
+        owed.call.retain_owners(&owed.to);
+        if owed.check_owners(protocols).is_err() {
+            lost = lost.saturating_add(1);
+            continue;
+        }
+        match serde_json::to_value(&owed) {
+            Ok(value) => whole.push((format!("{}{rest}", key::OWED_PREFIX), value)),
+            Err(_) => lost = lost.saturating_add(1),
+        }
+    }
+    (whole, lost)
+}
+
+/// The local ID the store's next entry stored locally would take, for a restore in
+/// place: its counter (`parkid`) and, past it, every `parked/` and `sretry/` key it
+/// holds. A counter that doesn't read, from a store that was damaged or of another
+/// schema, gives way to those keys rather than to the first ID.
+async fn stored_next_of(reader: &Reader) -> Result<u64, AppError> {
+    let counter = match reader.get_raw(key::STORED_NEXT.as_bytes()).await? {
+        Some(bytes) => state::decode::<u64>(&bytes).ok(),
+        None => None,
+    };
+    let mut next = counter.unwrap_or(FIRST_STORED_ID);
+    for prefix in ["parked/", "sretry/"] {
+        for (rest, _) in reader.scan_raw(prefix).await? {
+            if let Ok(id) = state::parse_num(&rest) {
+                next = next.max(id.saturating_add(1));
             }
         }
-        Ok(next)
     }
+    Ok(next)
 }
 
 fn invalid(why: &str) -> AppError {
@@ -2069,8 +2192,8 @@ fn layer_writes(
                 local: LocalView::new(
                     meta.identity,
                     meta.app_id,
-                    old.store.store().as_ref(),
-                    &old.ns,
+                    old.read_only(),
+                    old.ns(),
                     &registered.name,
                 ),
                 protocols,
@@ -2159,17 +2282,15 @@ struct StateParts {
     /// The store's own record, when it is the later one.
     record: Option<SignedDoc>,
     cert_refused: Option<String>,
-    deletions: deletion::Observations,
-    receipts: deletion::Receipts,
-    put_backs: put_back::Holds,
+    holds: records::DeletionHolds,
     seen: BTreeSet<u64>,
     parked: BTreeMap<u64, ParkedEntry>,
     health: health::ServiceHealth,
 }
 
 /// The restored app's state, in reconcile mode (Dispatch spec 12.4 step 2) and with a receive
-/// key of its own still to register. The counters of local IDs and duty events are set after
-/// ([`set_next_ids`]).
+/// key of its own still to register. The counters of local IDs and duty events are computed
+/// after ([`next_ids`]).
 async fn restored_state(
     backup: &AppBackup,
     old: &Reader,
@@ -2199,37 +2320,37 @@ async fn restored_state(
             ..backup.bundle.clone()
         },
         own_doc: own.own_doc.clone(),
-        receive_keys: parts.position.receive_keys,
-        known_kids: parts.position.known_kids,
-        registrations: BTreeMap::new(),
-        rotation: backup.rotation,
+        receive: super::rotation::ReceiveKeyState {
+            keys: parts.position.receive_keys,
+            known_kids: parts.position.known_kids,
+            registrations: BTreeMap::new(),
+            rotation: backup.rotation,
+        },
         device: backup.device,
         cursor: parts.position.cursor,
         chain: Some(parts.position.chain),
-        held: backup.waiting.held.iter().copied().collect(),
-        deletions: parts.deletions,
-        deletion_receipts: parts.receipts,
+        holds: parts.holds,
         checked: checked::CheckedWrites::default(),
         history: history::HistoryCache::with_stubs(parts.position.stubs),
-        put_backs: parts.put_backs,
-        retries: backup.waiting.feed_retries.iter().copied().collect(),
-        stored_retries: backup.waiting.retries.iter().copied().collect(),
-        next_stored_id: next_stored_id(None, &parts.parked),
-        parked_round: backup.waiting.round,
-        seen: parts.seen,
-        asked: backup
-            .beyond_cursor
-            .iter()
-            .flat_map(|layer| layer.missed.iter().copied())
-            .collect(),
-        parked: parts.parked,
-        departed: parts.position.departed,
+        feed: feed::FeedState::for_restore(feed::RestoreFeedParts {
+            held: backup.waiting.held.iter().copied().collect(),
+            retries: backup.waiting.feed_retries.iter().copied().collect(),
+            stored_retries: backup.waiting.retries.iter().copied().collect(),
+            parked_round: backup.waiting.round,
+            seen: parts.seen,
+            asked: backup
+                .beyond_cursor
+                .iter()
+                .flat_map(|layer| layer.missed.iter().copied())
+                .collect(),
+            parked: parts.parked,
+            departed: parts.position.departed,
+        }),
         join: if backup.parts_to_take {
             JoinStep::Registered
         } else {
             JoinStep::Done
         },
-        pending_effect: None,
         pending_record: None,
         // The newest record the Dispatch accepted, as the backup carries it apart from
         // the record held, which may be one whose `app.put` was refused or never
@@ -2238,7 +2359,6 @@ async fn restored_state(
         // The record held goes to the Dispatch again
         // only with the next change the protocol makes (`own_record.rs`).
         publication: own_record::RecordPublication::restored(backup.accepted.clone()),
-        alarm: None,
         pause: None,
         restore: Some(RestoreState {
             n_floor: parts.position.n_floor,
@@ -2257,14 +2377,15 @@ async fn restored_state(
             restored_at_ms: clock.now_ms(),
             verdict: None,
         }),
-        restore_page_owed: true,
         leave: None,
-        service_time: None,
         health: health::DurableHealth::load_for_restore(old, &backup.meta, parts.health).await?,
-        gone: None,
-        next_duty: FIRST_DUTY,
-        duty_epoch: state::DutyEpoch::random()?,
-        erasing: None,
+        provider: provider::ProviderState::default(),
+        commit: super::session::CommitMetaState {
+            service_time: None,
+            alarm: None,
+            next_duty: FIRST_DUTY,
+            duty_epoch: state::DutyEpoch::random()?,
+        },
     }))
 }
 
@@ -2345,36 +2466,42 @@ impl StoreKeeps {
     }
 }
 
-/// Set the IDs the restored app gives out next, so that none is given twice: the local IDs of
-/// the entries it stores, and the IDs and epoch of its duty events, which go on in place
+/// The local-entry ID counter, duty counter, and duty epoch a restored app starts with
 /// (Dispatch spec 12.4).
-async fn set_next_ids(
-    state: &mut AppState,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct NextIds {
+    next_stored_id: u64,
+    next_duty: u64,
+    duty_epoch: state::DutyEpoch,
+}
+
+/// Compute the IDs the restored app gives out next without mutating state during the store
+/// read: past `stored_floor`, the backup's counter, the store restored in place, every ID a
+/// carried duty event names, and every backup duty event (Dispatch spec 12.4).
+async fn next_ids(
     old: &Reader,
-    backup: &AppBackup,
+    stored_floor: u64,
+    default_epoch: state::DutyEpoch,
+    backup_stored_next: u64,
+    backup_duties: &[events::KeptDuty],
     carried: &Carried,
-) -> Result<(), AppError> {
-    // No local ID is given out twice: past the backup's counter, the counter of the
-    // store restored in place, every ID a carried duty event names, and every entry
-    // the backup brings back.
-    let old_next = App::stored_next_of(old).await?;
-    let duties_past = backup
-        .duties
+) -> Result<NextIds, AppError> {
+    let old_next = stored_next_of(old).await?;
+    let duties_past = backup_duties
         .iter()
         .filter_map(|kept| kept.duty.stored_id())
         .map(|id| id.saturating_add(1))
         .max()
         .unwrap_or(0);
-    let next_stored_id = state
-        .next_stored_id
-        .max(backup.stored_next)
-        .max(old_next)
-        .max(carried.stored_past)
-        .max(duties_past);
-    state.duty_epoch = carried.epoch.unwrap_or(state.duty_epoch);
-    state.next_duty = carried.next_duty.max(FIRST_DUTY);
-    state.next_stored_id = next_stored_id;
-    Ok(())
+    Ok(NextIds {
+        next_stored_id: stored_floor
+            .max(backup_stored_next)
+            .max(old_next)
+            .max(carried.stored_past)
+            .max(duties_past),
+        next_duty: carried.next_duty.max(FIRST_DUTY),
+        duty_epoch: carried.epoch.unwrap_or(default_epoch),
+    })
 }
 
 /// The peers the store denies. On a restore in place they are kept beside the backup's, so a
@@ -2389,7 +2516,8 @@ async fn held_denies(old: &Reader) -> Result<Vec<String>, AppError> {
     Ok(held_denies)
 }
 
-/// What a restore's commit writes beside the app's state and what it owes ([`write`]).
+/// What a restore's commit writes beside the app's state and what it owes
+/// ([`stage_restore_prelude`], [`stage_restore_tail`]).
 struct Writes<'a> {
     backup: &'a AppBackup,
     /// The store restored in place.
@@ -2406,48 +2534,6 @@ struct Writes<'a> {
     layer_writes: Vec<LocalWrite>,
     /// The peers the store denies.
     held_denies: Vec<String>,
-}
-
-/// Every write of the restore's one commit, staged in `tx` (Dispatch spec 12.4): all is decided
-/// and checked before. What fails here is mostly a write the store can't take in one batch,
-/// over its sizes.
-async fn write(
-    app: &mut App,
-    tx: &mut Tx,
-    owed: &mut Owed,
-    writes: Writes<'_>,
-) -> Result<seen_marks::Installed, AppError> {
-    let Writes {
-        backup,
-        previous,
-        source,
-        newer,
-        skipped,
-        skipped_holds,
-        store,
-        processed,
-        layer_writes,
-        held_denies,
-    } = writes;
-    clear(tx, previous.is_some(), &store.unread_history)?;
-    write_recovery(tx, backup, &newer)?;
-    write_state(app, tx, backup, previous, skipped_holds).await?;
-    write_notices(app, tx, backup, owed)?;
-    write_progress(app, tx, &processed, source)?;
-    write_outbox(app, tx, backup, owed, &store)?;
-    write_layers_and_edits(app, tx, &owed.names, &layer_writes, &newer.edits)?;
-    write_deny_gap_and_counters(app, tx, backup, owed)?;
-    owed.write_calls(app, backup, &held_denies, tx)?;
-    write_left_behind(
-        app,
-        tx,
-        owed,
-        previous.is_some(),
-        skipped,
-        newer.edits.left_behind,
-    )?;
-    // Last: they take the room that is left.
-    write_marks(app, tx, backup)
 }
 
 /// Delete what the store holds of the app, but for what a restore in place leaves, and write anew
@@ -2504,25 +2590,130 @@ fn write_recovery(tx: &mut Tx, backup: &AppBackup, newer: &Newer) -> Result<(), 
     Ok(())
 }
 
-/// Write the app's state, once the bounds on stored entries, the settled record writes and the
-/// put-back holds that ended have changed it (Dispatch spec 8.2, 12.4).
-async fn write_state(
-    app: &mut App,
+/// Clear the namespace, write recovery markers, apply unverified bounds, and settle restored
+/// put-back replacements before staging durable state (Dispatch spec 8.2, 12.4, 12.6).
+async fn stage_restore_prelude(
+    reader: &Reader,
+    ctx: put_back::DisplacementCtx<'_>,
+    naming: &NamingKey,
+    (feed, holds, cursor): (
+        &mut feed::FeedState,
+        &mut records::DeletionHolds,
+        &mut Cursor,
+    ),
+    writes: &mut Writes<'_>,
     tx: &mut Tx,
-    backup: &AppBackup,
-    previous: Option<&Reader>,
-    skipped_holds: put_back::SkippedHolds,
 ) -> Result<(), AppError> {
+    clear(tx, writes.previous.is_some(), &writes.store.unread_history)?;
+    write_recovery(tx, writes.backup, &writes.newer)?;
     // Age and capacity selection use the backup's verified observation, never
     // the restoring device's clock. Selection joins the installation commit.
-    let drops = app.waiting_drops_at(None, backup.taken_service_ms);
-    let change = app.waiting_change(tx.next_duty(app.state.next_duty), None, None, &drops)?;
-    change.stage(app, tx)?;
-    app.restore_record_settlements(&backup.record_settlements, previous, tx)
-        .await?;
-    app.end_skipped_publications(skipped_holds, previous, tx)
-        .await?;
-    app.state.stage_restore(tx)
+    let drops = unverified::waiting_drops_at(feed, None, writes.backup.taken_service_ms);
+    let waiting_ctx = unverified::WaitingContext {
+        own_identity: &ctx.drop.meta.identity,
+        ns: reader.ns(),
+        duty: feed::DutyTarget::new(ctx.drop.protocols, ctx.duty.next, ctx.duty.epoch),
+    };
+    let change = unverified::WaitingChange::build(
+        feed,
+        waiting_ctx,
+        tx.next_duty(ctx.duty.next),
+        None,
+        None,
+        &drops,
+    )?;
+    change.stage_into(feed, tx)?;
+    put_back::restore_record_settlements(
+        ctx,
+        naming,
+        holds,
+        cursor,
+        &writes.backup.record_settlements,
+        writes.previous,
+        tx,
+    )
+    .await?;
+    let skipped_holds = std::mem::take(&mut writes.skipped_holds);
+    put_back::end_skipped_publications(
+        reader,
+        ctx,
+        holds,
+        cursor,
+        skipped_holds,
+        writes.previous,
+        tx,
+    )
+    .await
+}
+
+/// Stage post-state restore outputs: peer notices, feed progress, outbox, layers/edits,
+/// deny gap and counters, owed calls, left-behind counts, and seen marks (Dispatch spec 12.4).
+fn stage_restore_tail(
+    ns: &str,
+    ctx: put_back::DisplacementCtx<'_>,
+    own_doc: &IdentityDoc,
+    (feed, holds): (&feed::FeedState, &records::DeletionHolds),
+    owed: &mut Owed,
+    writes: &Writes<'_>,
+    tx: &mut Tx,
+) -> Result<seen_marks::Installed, AppError> {
+    write_notices(
+        &NoticesRestore {
+            generation: ctx.drop.meta.generation,
+            protocols: ctx.drop.protocols,
+            now_ms: ctx.drop.clock.now_ms(),
+            next_duty: ctx.duty.next,
+            duty_epoch: ctx.duty.epoch,
+            holds,
+        },
+        tx,
+        writes.backup,
+        owed,
+    )?;
+    write_progress(
+        ctx.drop.protocols,
+        feed,
+        tx,
+        &writes.processed,
+        writes.source,
+    )?;
+    write_outbox(
+        ctx.drop.protocols,
+        ctx.drop.clock,
+        ctx.duty,
+        tx,
+        writes.backup,
+        owed,
+        &writes.store,
+    )?;
+    write_layers_and_edits(
+        ctx.duty,
+        ctx.drop.protocols,
+        tx,
+        &owed.names,
+        &writes.layer_writes,
+        &writes.newer.edits,
+    )?;
+    write_deny_gap_and_counters(
+        ctx.drop.cert.has_permission(Permission::ListsRead),
+        ctx.duty.next,
+        ctx.duty.epoch,
+        tx,
+        writes.backup.cursor,
+        owed,
+    )?;
+    owed.write_calls(own_doc, writes.backup, &writes.held_denies, tx)?;
+    write_left_behind(
+        ctx.duty.next,
+        ctx.duty.epoch,
+        tx,
+        owed,
+        writes.previous.is_some(),
+        writes.skipped,
+        writes.newer.edits.left_behind,
+    )?;
+    // Last: they take the room that is left.
+    write_marks(ns, tx, writes.backup)
 }
 
 impl AppState {
@@ -2562,53 +2753,14 @@ impl AppState {
             &key::ident_body(&self.meta.identity, doc.version()),
             &pubky_dispatch_core::enc::b64(&doc.body_hash()),
         )?;
-        for (n, held) in &self.receive_keys {
-            tx.put(&key::receive_key(*n), held)?;
-        }
-        for (kid, n) in &self.known_kids {
-            tx.put(&key::kid(kid), &state::KnownKid { n: *n })?;
-        }
-        tx.put(key::ROTATION, &self.rotation)?;
+        self.receive.stage_restore(tx)?;
         tx.put(key::DEVICE, &self.device)?;
         tx.put(key::CURSOR, &self.cursor)?;
-        for (app, at) in &self.departed {
-            tx.put(&key::departed(app), at)?;
-        }
-        for seq in &self.asked {
-            tx.put(&key::asked(*seq), &true)?;
-        }
-        for seq in &self.seen {
-            tx.put(&key::seen(*seq), &())?;
-        }
-        for (id, parked) in &self.parked {
-            tx.put(&key::parked(*id), parked)?;
-        }
-        for observed in self.deletions.values() {
-            tx.put(&observed.store_key(), observed)?;
-        }
-        for receipt in self.deletion_receipts.values() {
-            tx.put(&receipt.store_key(), receipt)?;
-        }
-        for hold in self.put_backs.values() {
-            tx.put(&hold.store_key(), hold)?;
-        }
-        for (seq, held) in &self.held {
-            tx.put(&key::held(*seq), held)?;
-        }
-        for (seq, retry) in &self.retries {
-            tx.put(&key::retry(*seq), retry)?;
-        }
-        for (id, retry) in &self.stored_retries {
-            tx.put(&key::stored_retry(*id), retry)?;
-        }
-        tx.put(key::PARKED_NEXT, &self.parked_round)?;
-        tx.put(key::STORED_NEXT, &self.next_stored_id)?;
+        self.holds.stage_restore(tx)?;
+        self.feed.stage_restore(tx)?;
         tx.put(key::JOIN, &self.join)?;
         if let Some(check) = &self.restore_cursor {
             tx.put(key::RESTORE_CURSOR, check)?;
-        }
-        if self.restore_page_owed {
-            tx.put(key::RESTORE_PAGE, &true)?;
         }
         if let Some(restore) = &self.restore {
             tx.put(key::RESTORE, restore)?;
@@ -2620,11 +2772,21 @@ impl AppState {
     }
 }
 
+/// Narrow inputs for staging restored peer lists and protocol duty notices.
+struct NoticesRestore<'a> {
+    generation: u64,
+    protocols: &'a ProtocolSet,
+    now_ms: u64,
+    next_duty: u64,
+    duty_epoch: state::DutyEpoch,
+    holds: &'a super::records::DeletionHolds,
+}
+
 /// Write the kept peers, and the notices owed that the store doesn't hold (Dispatch spec 7,
 /// 12.4 "Notices owed to the protocol"). Those of the put-back holds join the store's here,
 /// since the settlements before may have ended a hold.
 fn write_notices(
-    app: &mut App,
+    input: &NoticesRestore<'_>,
     tx: &mut Tx,
     backup: &AppBackup,
     owed: &mut Owed,
@@ -2636,8 +2798,12 @@ fn write_notices(
     let (kept, replies) = backup.peers.unverified_counts();
     let left_out = backup.peers.left_out();
     if kept > 0 || replies > 0 || left_out != ListsLeftOut::Nothing {
-        app.keep_duty(
+        stage_restore_duty(
             tx,
+            input.next_duty,
+            input.duty_epoch,
+            input.now_ms,
+            input.protocols.names(),
             events::Duty::ListsUnverified {
                 kept,
                 replies,
@@ -2647,17 +2813,23 @@ fn write_notices(
         )?;
     }
     for notice in &owed.own_notices {
-        app.keep_duty_for(tx, notice.to.clone(), notice.duty.clone())?;
+        stage_restore_duty(
+            tx,
+            input.next_duty,
+            input.duty_epoch,
+            input.now_ms,
+            notice.to.clone(),
+            notice.duty.clone(),
+        )?;
     }
     // The waits the restored holds re-offer, once their settlements are restored,
     // which can end a hold: each joins the store's copy as the backup's do. A hold
     // of an earlier generation can only end, so its wait isn't told again.
     let mut protocol_notices = Vec::new();
-    for hold in app
-        .state
-        .put_backs
-        .values()
-        .filter(|h| h.waited && !app.can_only_end(h))
+    for hold in input
+        .holds
+        .put_backs()
+        .filter(|h| h.waited && !h.can_only_end(input.generation))
     {
         // The protocol's local preparation may have been acknowledged after
         // this backup, or left behind with a layer. Reoffer the same delete.
@@ -2673,13 +2845,27 @@ fn write_notices(
         }
     }
     for notice in &protocol_notices {
-        notice.check_owners(&app.protocols)?;
+        notice.check_owners(input.protocols)?;
         if !owed.join_held(notice)? {
-            app.keep_duty_for(tx, notice.to.clone(), notice.duty.clone())?;
+            stage_restore_duty(
+                tx,
+                input.next_duty,
+                input.duty_epoch,
+                input.now_ms,
+                notice.to.clone(),
+                notice.duty.clone(),
+            )?;
         }
     }
     for notice in &owed.waiting_notices {
-        app.keep_duty_for(tx, notice.to.clone(), notice.duty.clone())?;
+        stage_restore_duty(
+            tx,
+            input.next_duty,
+            input.duty_epoch,
+            input.now_ms,
+            notice.to.clone(),
+            notice.duty.clone(),
+        )?;
     }
     Ok(())
 }
@@ -2687,7 +2873,8 @@ fn write_notices(
 /// Write the messages processed, the first listing owed, the backup's hash and the start of
 /// telling the stored entries again (Dispatch spec 8.2, 12.4).
 fn write_progress(
-    app: &App,
+    protocols: &ProtocolSet,
+    feed: &feed::FeedState,
     tx: &mut Tx,
     processed: &[([u8; 32], String, Processed)],
     source: [u8; 32],
@@ -2695,19 +2882,21 @@ fn write_progress(
     for (sender, msg_id, record) in processed {
         feed::processed_writes(tx, sender, msg_id, &record.kind, record.hash, record.at_ms)?;
     }
-    records::owe_first_listing(tx, &app.protocols)?;
+    records::owe_first_listing(tx, protocols)?;
     // The backup named in the commit that restores it, so the same one restored
     // again finds it done (Dispatch spec 12.4).
     tx.put(key::RESTORED_FROM, &pubky_dispatch_core::enc::b64(&source))?;
     // The entries it brings back are told to the protocol again, in steps after
     // the restore commits (Dispatch spec 12.4).
-    parked::Retell::start(&app.state, tx)?;
+    parked::Retell::start(feed, tx)?;
     Ok(())
 }
 
 /// Write the outbox, and the counterparties held (Dispatch spec 11, 12.4 "The outbox").
 fn write_outbox(
-    app: &mut App,
+    protocols: &ProtocolSet,
+    clock: &dyn Clock,
+    duty: DutyCursor,
     tx: &mut Tx,
     backup: &AppBackup,
     owed: &Owed,
@@ -2722,12 +2911,24 @@ fn write_outbox(
             .iter()
             .filter_map(|kept| kept.duty.given_up().map(str::to_owned)),
     );
-    app.reinstall_outbox(
-        backup,
-        &told,
-        &store.outbox,
-        &store.held_messages,
-        &store.restore_held_messages,
+    reinstall_outbox(
+        &OutboxRestore {
+            protocols,
+            now_ms: clock.now_ms(),
+            next_duty: duty.next,
+            duty_epoch: duty.epoch,
+            taken_ms: backup.taken_ms,
+            taken_service_ms: backup.taken_service_ms,
+            outbox: &backup.outbox,
+            held_counterparties: &backup.held_counterparties,
+            held_messages: &backup.held_messages,
+            restore_held_messages: &backup.restore_held_messages,
+            outbox_left_out: &backup.outbox_left_out,
+            told: &told,
+            live: &store.outbox,
+            store_held: &store.held_messages,
+            store_restore_held: &store.restore_held_messages,
+        },
         tx,
     )?;
     // One the backup holds too is put back with its outbox.
@@ -2746,7 +2947,8 @@ fn write_outbox(
 /// Write the protocols' layers and names, and the record edits held aside with the record's
 /// expiry policies (Dispatch spec 4.2, 12.4).
 fn write_layers_and_edits(
-    app: &mut App,
+    duty: DutyCursor,
+    protocols: &ProtocolSet,
     tx: &mut Tx,
     names: &[String],
     layer_writes: &[LocalWrite],
@@ -2760,16 +2962,18 @@ fn write_layers_and_edits(
     // The store is written anew: every held edit goes back, once, and all are
     // told in one event, in place of what the store told of them before.
     edits.held.put(tx)?;
-    app.tell_held_record_edits(tx, &edits.held)?;
+    record_members::stage_held_record_edits_duty(duty, protocols, tx, &edits.held)?;
     Ok(())
 }
 
 /// Write the deny list gap the protocols are owed, and the counters of the duty events
 /// (Dispatch spec 8.3, 12.4 "Deny list").
 fn write_deny_gap_and_counters(
-    app: &App,
+    lists_read: bool,
+    next_duty: u64,
+    duty_epoch: state::DutyEpoch,
     tx: &mut Tx,
-    backup: &AppBackup,
+    cursor: Cursor,
     owed: &Owed,
 ) -> Result<(), AppError> {
     // Each protocol's layer is its state as committed when the backup was taken,
@@ -2780,25 +2984,26 @@ fn write_deny_gap_and_counters(
     // cursor, owed to every protocol, in this commit, and each is told the full
     // list after the carried calls (Dispatch spec 8.3). The namespace's delete
     // above takes the `dgap` the store held, so no earlier gap moves it.
-    if app.state.cert.has_permission(Permission::ListsRead) {
+    if lists_read {
         tx.put(
             feed::DENY_GAP,
             &feed::OwedGap {
-                generation: backup.cursor.generation,
-                seq: backup.cursor.seq,
+                generation: cursor.generation,
+                seq: cursor.seq,
                 to: owed.names.clone(),
             },
         )?;
     }
-    tx.put(key::DUTY_NEXT, &tx.next_duty(app.state.next_duty))?;
-    tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
+    tx.put(key::DUTY_NEXT, &tx.next_duty(next_duty))?;
+    tx.put(key::DUTY_EPOCH, &duty_epoch)?;
     Ok(())
 }
 
 /// Tell the protocols how much is left behind (Dispatch spec 12.4 "Notices owed to the
 /// protocol").
 fn write_left_behind(
-    app: &mut App,
+    next_duty: u64,
+    duty_epoch: state::DutyEpoch,
     tx: &mut Tx,
     owed: &Owed,
     in_place: bool,
@@ -2821,8 +3026,10 @@ fn write_left_behind(
             .saturating_add(owed.duties_left_behind)
     };
     if lost_duties > 0 || lost_owed > 0 || edits_left_behind > 0 {
-        app.keep_duty(
-            tx,
+        tx.stage_duty(
+            next_duty,
+            duty_epoch,
+            owed.names.clone(),
             events::Duty::RestoreLeftBehind {
                 duty_events: lost_duties,
                 owed_calls: lost_owed,
@@ -2835,14 +3042,13 @@ fn write_left_behind(
 
 /// Write the backup's seen marks, and say which are left out ([`clear`] took the store's own).
 fn write_marks(
-    app: &App,
+    ns: &str,
     tx: &mut Tx,
     backup: &AppBackup,
 ) -> Result<seen_marks::Installed, AppError> {
     // Last, in the room the rest leaves: the backup's marks, in place of the store's
     // own, which the namespace's delete above took (Dispatch spec 12.4).
-    let ns = app.ns.clone();
-    let left = seen_marks::write(&ns, tx, &backup.seen_marks)?;
+    let left = seen_marks::write(ns, tx, &backup.seen_marks)?;
     Ok(seen_marks::Installed {
         incomplete: backup.seen_marks_incomplete || !left.is_empty(),
         left,
@@ -2883,7 +3089,10 @@ async fn too_large(
 /// (Dispatch spec 12.4).
 async fn finish_restored(mut app: App, marks: seen_marks::Installed) -> Result<App, AppError> {
     // Committed: a failure here leaves the rest to the next read.
-    let _ = app.retell_restored().await;
+    {
+        let (feed, protocols, mut writer) = app.feed_commit_writer();
+        let _ = super::parked::retell_restored(feed, protocols, &mut writer).await;
+    }
     let kept = app.kept_duties_noted().await?;
     app.events.queue(kept);
     // Marks left out: each protocol is told once (Dispatch spec 12.4).
@@ -2894,4 +3103,687 @@ async fn finish_restored(mut app: App, marks: seen_marks::Installed) -> Result<A
     }
     app.await_waiting_senders().await?;
     Ok(app)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::MissedEntries;
+    use crate::store::MemoryStore;
+    use crate::testing::{ProtocolSpec, TestProtocol};
+
+    fn two_protocols() -> ProtocolSet {
+        let chat: Arc<dyn super::super::Protocol> = Arc::new(TestProtocol::new(ProtocolSpec {
+            name: "chat".into(),
+            ..Default::default()
+        }));
+        let tasks: Arc<dyn super::super::Protocol> = Arc::new(TestProtocol::new(ProtocolSpec {
+            name: "tasks".into(),
+            ..Default::default()
+        }));
+        ProtocolSet::new(vec![chat, tasks]).unwrap()
+    }
+
+    #[test]
+    fn test_restore_missed_follows_installed_layer_and_held_gap_without_app() {
+        let protocols = two_protocols();
+        let live_notice = MissedEntries {
+            read_at_ms: 500,
+            seq: 12,
+            entries: 3,
+            accepted_from_ms: 400,
+            accepted_until_ms: 450,
+        };
+        let orig_notice = MissedEntries {
+            read_at_ms: 300,
+            seq: 12,
+            entries: 3,
+            accepted_from_ms: 400,
+            accepted_until_ms: 450,
+        };
+        let live = feed::Owed::missed_owners(vec![
+            ("chat".into(), live_notice.clone()),
+            ("tasks".into(), live_notice.clone()),
+        ])
+        .unwrap();
+        let original =
+            feed::Owed::missed_owners(vec![("chat".into(), orig_notice.clone())]).unwrap();
+
+        // Layer covering only `chat` already saw seq 12; `tasks` has no layer so keeps live.
+        let beyond = BeyondCursor {
+            protocols: vec!["chat".into()],
+            missed: vec![12],
+            held_gap: None,
+            seen: Vec::new(),
+            parked: Vec::new(),
+            processed: Vec::new(),
+        };
+        let after = restore_missed(&MissedRestore {
+            protocols: &protocols,
+            cursor_generation: 2,
+            beyond_cursor: Some(&beyond),
+            recovery_from: 1,
+            place: (2, 12),
+            after_cursor: true,
+            in_current_sequence: true,
+            original: None,
+            live: &live,
+        })
+        .unwrap();
+        assert_eq!(after.to, vec!["tasks".to_owned()]);
+
+        // When backup originally owed `chat` (and layer covers `chat`), `chat` keeps original
+        // observation while `tasks` (no layer, in live) keeps live observation.
+        let combined = restore_missed(&MissedRestore {
+            protocols: &protocols,
+            cursor_generation: 2,
+            beyond_cursor: Some(&beyond),
+            recovery_from: 1,
+            place: (2, 12),
+            after_cursor: true,
+            in_current_sequence: true,
+            original: Some(&original),
+            live: &live,
+        })
+        .unwrap();
+        assert_eq!(combined.to, vec!["chat".to_owned(), "tasks".to_owned()]);
+        assert_eq!(combined.call.missed_for("chat"), Some(&orig_notice));
+        assert_eq!(combined.call.missed_for("tasks"), Some(&live_notice));
+
+        // Held-gap call (`entries == 0 && notice.seq > place.1`) is owed when `beyond.held_gap`
+        // stops short of `notice.seq` and skipped once `beyond.held_gap` reaches `notice.seq`.
+        let gap_notice = MissedEntries {
+            seq: 14,
+            entries: 0,
+            accepted_until_ms: u64::MAX,
+            ..live_notice
+        };
+        let live_gap = feed::Owed::missed_owners(vec![("chat".into(), gap_notice)]).unwrap();
+        let short_gap = BeyondCursor {
+            protocols: vec!["chat".into()],
+            missed: Vec::new(),
+            held_gap: Some((1, 13)),
+            seen: Vec::new(),
+            parked: Vec::new(),
+            processed: Vec::new(),
+        };
+        assert_eq!(
+            restore_missed(&MissedRestore {
+                protocols: &protocols,
+                cursor_generation: 2,
+                beyond_cursor: Some(&short_gap),
+                recovery_from: 1,
+                place: (2, 12),
+                after_cursor: false,
+                in_current_sequence: true,
+                original: None,
+                live: &live_gap,
+            })
+            .unwrap()
+            .to,
+            vec!["chat".to_owned()]
+        );
+        let covered_gap = BeyondCursor {
+            held_gap: Some((1, 14)),
+            ..short_gap
+        };
+        assert!(
+            restore_missed(&MissedRestore {
+                protocols: &protocols,
+                cursor_generation: 2,
+                beyond_cursor: Some(&covered_gap),
+                recovery_from: 1,
+                place: (2, 12),
+                after_cursor: false,
+                in_current_sequence: true,
+                original: None,
+                live: &live_gap,
+            })
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_reinstall_outbox_validates_holds_and_stages_left_out_duties_without_app() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/restore-outbox", store.clone());
+        let protocols = two_protocols();
+        let epoch = state::DutyEpoch { epoch: [4; 16] };
+        let live = send::LiveOutbox::default();
+        let empty = BTreeSet::new();
+
+        // Invalid held counterparty fails closed with InvalidData.
+        let bad_cp = vec!["not-base64".to_owned()];
+        let mut tx = Tx::new("client/restore-outbox");
+        assert!(matches!(
+            reinstall_outbox(
+                &OutboxRestore {
+                    protocols: &protocols,
+                    now_ms: 1_000,
+                    next_duty: 1,
+                    duty_epoch: epoch,
+                    taken_ms: 900,
+                    taken_service_ms: None,
+                    outbox: &[],
+                    held_counterparties: &bad_cp,
+                    held_messages: &[],
+                    restore_held_messages: &[],
+                    outbox_left_out: &[],
+                    told: &empty,
+                    live: &live,
+                    store_held: &empty,
+                    store_restore_held: &empty,
+                },
+                &mut tx,
+            ),
+            Err(AppError::InvalidData(_))
+        ));
+
+        // Held message not present in carried outbox fails closed with InvalidData.
+        let orphan_hold = vec!["m-orphan".to_owned()];
+        let mut tx = Tx::new("client/restore-outbox");
+        assert!(matches!(
+            reinstall_outbox(
+                &OutboxRestore {
+                    protocols: &protocols,
+                    now_ms: 1_000,
+                    next_duty: 1,
+                    duty_epoch: epoch,
+                    taken_ms: 900,
+                    taken_service_ms: None,
+                    outbox: &[],
+                    held_counterparties: &[],
+                    held_messages: &orphan_hold,
+                    restore_held_messages: &[],
+                    outbox_left_out: &[],
+                    told: &empty,
+                    live: &live,
+                    store_held: &empty,
+                    store_restore_held: &empty,
+                },
+                &mut tx,
+            ),
+            Err(AppError::InvalidData(_))
+        ));
+
+        // Left-out messages stage MessageUndelivered (resend=true) and DeliveryUnknown
+        // (resend=false), skipping already-told messages and writing give-up marks.
+        let told = BTreeSet::from(["m-already-told".to_owned()]);
+        let left_out = vec![
+            ("m-already-told".to_owned(), true),
+            ("m-resend".to_owned(), true),
+            ("m-unknown".to_owned(), false),
+        ];
+        let mut tx = Tx::new("client/restore-outbox");
+        reinstall_outbox(
+            &OutboxRestore {
+                protocols: &protocols,
+                now_ms: 2_000,
+                next_duty: 1,
+                duty_epoch: epoch,
+                taken_ms: 1_500,
+                taken_service_ms: Some(1_600),
+                outbox: &[],
+                held_counterparties: &[],
+                held_messages: &[],
+                restore_held_messages: &[],
+                outbox_left_out: &left_out,
+                told: &told,
+                live: &live,
+                store_held: &empty,
+                store_restore_held: &empty,
+            },
+            &mut tx,
+        )
+        .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        assert_eq!(
+            reader.get::<events::KeptDuty>(&key::duty(1)).await.unwrap(),
+            Some(events::KeptDuty {
+                to: vec!["chat".into(), "tasks".into()],
+                duty: events::Duty::MessageUndelivered {
+                    msg_id: "m-resend".into(),
+                    resend: true,
+                },
+            })
+        );
+        assert_eq!(
+            reader.get::<events::KeptDuty>(&key::duty(2)).await.unwrap(),
+            Some(events::KeptDuty {
+                to: vec!["chat".into(), "tasks".into()],
+                duty: events::Duty::DeliveryUnknown {
+                    msg_id: "m-unknown".into(),
+                },
+            })
+        );
+        assert_eq!(
+            reader.get::<events::KeptDuty>(&key::duty(3)).await.unwrap(),
+            None
+        );
+        assert_eq!(reader.get::<u64>(key::DUTY_NEXT).await.unwrap(), Some(3));
+    }
+
+    #[tokio::test]
+    async fn test_next_ids_orders_all_floors_and_preserves_counters_on_read_failure_without_app() {
+        use crate::store::{
+            AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreOwner, WriteBatch,
+        };
+
+        struct FailingReadStore;
+
+        impl StateStore for FailingReadStore {
+            fn get(&self, _: &str, _: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                Err(StoreError::Unavailable)
+            }
+            fn scan(
+                &self,
+                _: &str,
+                _: &[u8],
+                _: Option<&[u8]>,
+                _: u32,
+            ) -> Result<Vec<KeyValue>, StoreError> {
+                Err(StoreError::Unavailable)
+            }
+            fn commit(&self, _: WriteBatch) -> Result<(), StoreError> {
+                Err(StoreError::Unavailable)
+            }
+            fn acquire(&self, _: &str, _: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+                Err(StoreError::Unavailable)
+            }
+            fn commit_if(
+                &self,
+                _: &str,
+                _: StoreOwner,
+                _: WriteBatch,
+            ) -> Result<CommitOutcome, StoreError> {
+                Err(StoreError::Unavailable)
+            }
+        }
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/restore-ids", store.clone());
+        let default_epoch = state::DutyEpoch { epoch: [1; 16] };
+        let carried_epoch = state::DutyEpoch { epoch: [2; 16] };
+
+        // Corrupt STORED_NEXT falls back to scanning parked/ and sretry/ keys.
+        let mut seed = Tx::new("client/restore-ids");
+        seed.put_raw(key::STORED_NEXT, b"corrupt".to_vec()).unwrap();
+        seed.put_raw(&key::parked(40), b"{}".to_vec()).unwrap();
+        seed.put_raw(&key::stored_retry(52), b"{}".to_vec())
+            .unwrap();
+        seed.commit(&store).await.unwrap();
+
+        let backup_duties = vec![events::KeptDuty {
+            to: vec!["chat".into()],
+            duty: events::Duty::ReleasedDuplicate {
+                seq: 1,
+                stored_id: 60,
+                sender: [9; 32],
+                msg_id: "m1".into(),
+                conflicting: false,
+            },
+        }];
+
+        // Backup duty stored_id + 1 (61) wins over sretry/52 + 1 (53) and carried (45).
+        let carried = Carried {
+            epoch: Some(carried_epoch),
+            next_duty: 17,
+            stored_past: 45,
+            ..Carried::default()
+        };
+        let ids = next_ids(&reader, 10, default_epoch, 20, &backup_duties, &carried)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            NextIds {
+                next_stored_id: 61,
+                next_duty: 17,
+                duty_epoch: carried_epoch,
+            }
+        );
+
+        // Missing carried epoch falls back to default_epoch; zero next_duty floors at FIRST_DUTY.
+        let fresh_carried = Carried {
+            epoch: None,
+            next_duty: 0,
+            stored_past: 70,
+            ..Carried::default()
+        };
+        let ids = next_ids(&reader, 10, default_epoch, 20, &[], &fresh_carried)
+            .await
+            .unwrap();
+        assert_eq!(
+            ids,
+            NextIds {
+                next_stored_id: 70,
+                next_duty: FIRST_DUTY,
+                duty_epoch: default_epoch,
+            }
+        );
+
+        // Failed store read returns Err before any caller counter or epoch is modified.
+        let failing = Reader::new(
+            "client/restore-ids",
+            StoreHandle::inline(Arc::new(FailingReadStore)),
+        );
+        let (mut next_stored_id, mut next_duty, mut duty_epoch) = (5u64, 3u64, default_epoch);
+        let result = next_ids(
+            &failing,
+            next_stored_id,
+            duty_epoch,
+            99,
+            &backup_duties,
+            &carried,
+        )
+        .await;
+        assert!(matches!(
+            &result,
+            Err(AppError::Store(StoreError::Unavailable))
+        ));
+        if let Ok(applied) = result {
+            next_stored_id = applied.next_stored_id;
+            next_duty = applied.next_duty;
+            duty_epoch = applied.duty_epoch;
+        }
+        assert_eq!(
+            (next_stored_id, next_duty, duty_epoch),
+            (5, 3, default_epoch)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_write_left_behind_and_deny_gap_without_app() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/restore-writers", store.clone());
+        let epoch = state::DutyEpoch { epoch: [8; 16] };
+        let owed = Owed {
+            names: vec!["chat".into(), "tasks".into()],
+            carried: Carried {
+                lost_duties: 2,
+                lost_owed: 3,
+                ..Carried::default()
+            },
+            from_backup: Vec::new(),
+            calls_left_behind: 4,
+            waiting_notices: Vec::new(),
+            backup_notices: Vec::new(),
+            own_notices: Vec::new(),
+            duties_left_behind: 5,
+            held_duties: HashMap::new(),
+            shared_duties: BTreeSet::new(),
+            missed: HashMap::new(),
+        };
+        let cursor = Cursor {
+            generation: 4,
+            seq: 99,
+            at_service: 0,
+            deferred_since_ms: None,
+            time_ms: 1_000,
+            sent: 0,
+        };
+
+        // In-place uses max(carried.lost_duties, duties_left_behind) = max(2, 5) = 5.
+        let mut tx = Tx::new("client/restore-writers");
+        write_deny_gap_and_counters(true, 10, epoch, &mut tx, cursor, &owed).unwrap();
+        write_left_behind(10, epoch, &mut tx, &owed, true, 1, 2).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert_eq!(
+            reader.get::<feed::OwedGap>(feed::DENY_GAP).await.unwrap(),
+            Some(feed::OwedGap {
+                generation: 4,
+                seq: 99,
+                to: vec!["chat".into(), "tasks".into()],
+            })
+        );
+        assert_eq!(
+            reader
+                .get::<events::KeptDuty>(&key::duty(10))
+                .await
+                .unwrap(),
+            Some(events::KeptDuty {
+                to: vec!["chat".into(), "tasks".into()],
+                duty: events::Duty::RestoreLeftBehind {
+                    duty_events: 5,
+                    owed_calls: 8,
+                    record_edits: 2,
+                },
+            })
+        );
+        assert_eq!(reader.get::<u64>(key::DUTY_NEXT).await.unwrap(), Some(11));
+        assert_eq!(
+            reader
+                .get::<state::DutyEpoch>(key::DUTY_EPOCH)
+                .await
+                .unwrap(),
+            Some(epoch)
+        );
+
+        // Fresh restore sums carried + backup lost_duties (2 + 5 = 7) and lists_read=false omits DENY_GAP.
+        let store2 = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader2 = Reader::new("client/restore-writers2", store2.clone());
+        let mut tx2 = Tx::new("client/restore-writers2");
+        write_deny_gap_and_counters(false, 1, epoch, &mut tx2, cursor, &owed).unwrap();
+        write_left_behind(1, epoch, &mut tx2, &owed, false, 0, 0).unwrap();
+        tx2.commit(&store2).await.unwrap();
+        assert!(!reader2.exists(feed::DENY_GAP).await.unwrap());
+        assert_eq!(
+            reader2
+                .get::<events::KeptDuty>(&key::duty(1))
+                .await
+                .unwrap(),
+            Some(events::KeptDuty {
+                to: vec!["chat".into(), "tasks".into()],
+                duty: events::Duty::RestoreLeftBehind {
+                    duty_events: 7,
+                    owed_calls: 7,
+                    record_edits: 0,
+                },
+            })
+        );
+    }
+
+    fn minimal_restore_fixture(
+        generation: u64,
+        recovery_from: Option<u64>,
+        cursor: Cursor,
+    ) -> (IdentityDoc, AppBackup) {
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+        use pubky_dispatch_core::records::{
+            AppCertBody, AppRecordBody, IdentityBody, IdentityPolicy, Inbox, KeyBundleContents,
+            ListedApp,
+        };
+
+        let id_key = IdentityKey::from_secret([61; 32]);
+        let app_keys = AppKeys::from_secrets([62; 32], [63; 32]);
+        let service_key = IdentityKey::from_secret([64; 32]).public();
+        let cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                Vec::new(),
+                &[Permission::ListsRead],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let mut body = IdentityBody::first(
+            id_key.public(),
+            [0; 16],
+            Inbox::new("https://example.invalid", service_key),
+            IdentityPolicy::default(),
+        );
+        body.version = 2;
+        body.generation = generation;
+        body.recovery_from = recovery_from;
+        body.apps.push(ListedApp {
+            app_id: cert.app_id(),
+            cert: cert.hash(),
+        });
+        let own_doc = IdentityDoc::sign(&id_key, body).unwrap();
+        let naming = id_key.naming_key();
+        let naming_part = KeyBundle::seal(
+            &id_key,
+            &cert,
+            &KeyBundleContents {
+                naming_key: naming.clone(),
+                cert: cert.hash(),
+                first_epoch: 1,
+                last_epoch: 1,
+                keys: ScopeKeys::default(),
+            },
+        )
+        .unwrap();
+        let record = AppRecord::sign(&app_keys, AppRecordBody::new(&cert, Vec::new(), 500))
+            .unwrap()
+            .signed()
+            .clone();
+        let meta = Meta {
+            identity: id_key.public(),
+            app_id: cert.app_id(),
+            origin: "https://example.invalid".into(),
+            service_key,
+            generation,
+        };
+        let backup = AppBackup {
+            v: 1,
+            meta,
+            keys: app_keys,
+            cert: cert.signed().clone(),
+            cert_evidence: None,
+            record,
+            accepted: None,
+            naming,
+            naming_part: Some(naming_part),
+            scope_keys: Vec::new(),
+            own_doc: own_doc.signed().clone(),
+            receive_keys: Vec::new(),
+            known: Vec::new(),
+            rotation: state::Rotation::default(),
+            device: state::Device::default(),
+            cursor,
+            parts_to_take: false,
+            chain: state::ChainRecord::default(),
+            chain_at: Vec::new(),
+            chain_batches: Vec::new(),
+            departed: Vec::new(),
+            bundle: BundleState::default(),
+            stored_next: FIRST_STORED_ID,
+            waiting: unverified::WaitingOut::of(&feed::FeedState::for_join(), cursor.seq),
+            deletions: Vec::new(),
+            put_backs: Vec::new(),
+            record_settlements: Vec::new(),
+            peers: super::super::admission::observations::SavedPeers::default(),
+            loss_lists: None,
+            loss_answers: None,
+            finished_list_upload: None,
+            duties: Vec::new(),
+            duties_left_behind: 0,
+            cert_refused: None,
+            taken_ms: 1_000,
+            taken_service_ms: Some(1_000),
+            outbox: Vec::new(),
+            outbox_left_out: Vec::new(),
+            held_counterparties: Vec::new(),
+            held_messages: Vec::new(),
+            restore_held_messages: Vec::new(),
+            record_expiries: Vec::new(),
+            record_members: Vec::new(),
+            record_changes: record_members::RecordChanges::default(),
+            layers: Vec::new(),
+            beyond_cursor: None,
+            owed: Vec::new(),
+            seen_marks: Vec::new(),
+            seen_marks_incomplete: false,
+        };
+        (own_doc, backup)
+    }
+
+    #[tokio::test]
+    async fn test_owed_match_missed_and_write_calls_without_app() {
+        let protocols = two_protocols();
+        let cursor = Cursor {
+            generation: 2,
+            seq: 10,
+            ..Cursor::default()
+        };
+        let (own_doc, mut backup) = minimal_restore_fixture(2, Some(1), cursor);
+        backup.beyond_cursor = Some(BeyondCursor {
+            protocols: vec!["chat".into()],
+            missed: vec![12],
+            held_gap: Some((1, 11)),
+            seen: Vec::new(),
+            parked: Vec::new(),
+            processed: Vec::new(),
+        });
+
+        let missed_notice = MissedEntries {
+            read_at_ms: 500,
+            seq: 12,
+            entries: 2,
+            accepted_from_ms: 400,
+            accepted_until_ms: 450,
+        };
+        let live_missed = feed::Owed::missed_owners(vec![
+            ("chat".into(), missed_notice.clone()),
+            ("tasks".into(), missed_notice),
+        ])
+        .unwrap();
+        let missed_key = key::owed(2, 12);
+
+        let gap_notice = MissedEntries {
+            read_at_ms: 500,
+            seq: 12,
+            entries: 0,
+            accepted_from_ms: 400,
+            accepted_until_ms: 450,
+        };
+        let live_gap = feed::Owed::missed_owners(vec![
+            ("chat".into(), gap_notice.clone()),
+            ("tasks".into(), gap_notice),
+        ])
+        .unwrap();
+        let gap_key = live_gap.call.stored_at(2, 10);
+
+        let carried = Carried {
+            values: vec![
+                (
+                    missed_key.clone(),
+                    serde_json::to_value(&live_missed).unwrap(),
+                ),
+                (gap_key.clone(), serde_json::to_value(&live_gap).unwrap()),
+            ],
+            ..Carried::default()
+        };
+        let mut owed = Owed::new(&backup, carried, &protocols).unwrap();
+        owed.match_missed(&protocols, &own_doc, &backup).unwrap();
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/restore-calls", store.clone());
+        let mut tx = Tx::new("client/restore-calls");
+        owed.write_calls(&own_doc, &backup, &["peer-denied".into()], &mut tx)
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        // `chat` already saw seq 12 in its layer; only `tasks` stays owed.
+        let written: feed::Owed = reader.get(&missed_key).await.unwrap().unwrap();
+        assert_eq!(written.to, vec!["tasks".to_owned()]);
+        // Held-gap call at (2, 10) for held cursor 12 > 11 stays owed to both protocols.
+        let written_gap: feed::Owed = reader.get(&gap_key).await.unwrap().unwrap();
+        assert_eq!(written_gap.to, vec!["chat".to_owned(), "tasks".to_owned()]);
+        // Store deny absent from backup is written under lc/deny/.
+        assert!(reader.exists("lc/deny/peer-denied").await.unwrap());
+        // Held gap advances from 11 to 12 in sequence 1.
+        assert_eq!(
+            reader
+                .get::<(u64, u64)>(held_cursor::GAP_HANDED)
+                .await
+                .unwrap(),
+            Some((1, 12))
+        );
+    }
 }

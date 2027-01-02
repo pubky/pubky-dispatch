@@ -319,7 +319,17 @@ async fn test_held_cursor_restore_move_of_an_ended_sequence_is_unknown() {
             generation: moved,
             seq,
         });
-        restored.note_cursor_sent(&batch).await.unwrap();
+        if let Some(check) = crate::app::held_cursor::plan_cursor_sent(
+            restored.state.restore_cursor,
+            &restored.state.own_doc,
+            &batch,
+        ) {
+            let mut tx = restored.tx().unwrap();
+            tx.put(crate::app::state::key::RESTORE_CURSOR, &check)
+                .unwrap();
+            restored.commit(tx).await.unwrap();
+            restored.state.restore_cursor = Some(check);
+        }
         let check = restored.state.restore_cursor.unwrap();
         assert_eq!(check.verdict, verdict, "backup {backed_up}, move {moved}");
     }

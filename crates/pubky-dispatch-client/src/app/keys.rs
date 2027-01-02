@@ -31,12 +31,14 @@
 //! in memory only: a restart may ask once more.
 
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::ident::NamingKey;
+use pubky_dispatch_core::keys::{AppKeys, ScopeKeys};
 use pubky_dispatch_core::records::{
     AppCert, BundlePart, IdentityDoc, KeyBundle, PartReader, SkipReason, missing_keys, reader_certs,
 };
 
 use super::events::AppEvent;
-use super::state::{JoinStep, key};
+use super::state::{BundleState, JoinStep, Tx, key};
 use super::{App, AppBackup, AppEnv, AppError, ProtocolSet, Refusal};
 
 /// How often, at most, an app whose owed listing waits for a scope key asks for its full
@@ -92,8 +94,8 @@ impl AppBackup {
         let mut meta = self.meta.clone();
         meta.origin.clone_from(&doc.inbox().url);
         meta.service_key = doc.inbox().service_key;
-        let client =
-            App::client_for(env, &meta, &self.keys, cert).map_err(|_| Refusal::BackupNamingKey)?;
+        let client = App::client_for(&env.transport, &env.clock, &meta, &self.keys, cert)
+            .map_err(|_| Refusal::BackupNamingKey)?;
         let answer = client.keys().await.map_err(|_| Refusal::BackupNamingKey)?;
         let parts = bundle_parts(answer);
         let certs = reader_certs(cert, renewals, doc);
@@ -131,30 +133,155 @@ fn bundle_parts(answer: crate::client::answers::KeysAnswer) -> Vec<BundlePart> {
         .collect()
 }
 
-impl App {
-    /// Fetch, read and merge the app's key bundle parts (Dispatch wire 7.4.11), then ask for a
-    /// full bundle if a key is still missing, and reopen the records held `Unreadable` that
-    /// a key taken opens: a reopening that fails stays owed and is reported
-    /// ([`super::AppEvent::ReopeningOwed`]), never this call's error, but for an alarm.
-    ///
-    /// # Errors
-    ///
-    /// [`Refusal::Stopped`] or [`Refusal::Left`] for a stopped or departed app; a failed
-    /// call or commit; an alarm, the reopening's included. A `404` (no part stored) isn't
-    /// one, unless it says that the service doesn't host the account.
-    ///
-    /// [`Refusal::Stopped`]: super::Refusal::Stopped
-    /// [`Refusal::Left`]: super::Refusal::Left
-    pub async fn fetch_key_bundle(&mut self) -> Result<(), AppError> {
-        Box::pin(async move {
-            self.fetch_key_parts().await?;
-            self.reopen_if_due().await
-        })
-        .await
-    }
+/// Outcome of verifying and staging a batch of key bundle parts locally.
+pub(super) struct KeyPartsStaged {
+    /// Whether any part was skipped for a certificate or epoch not yet known to `own_doc`.
+    pub(super) unknown: bool,
+    /// Whether a scope key up to `own_doc.data_epoch()` is still missing after staging.
+    pub(super) missing: bool,
+}
 
+/// Work out `keys_through` from held scope keys, clear a full-bundle request once nothing is
+/// missing, and return whether a key is still missing up to `epoch`.
+pub(super) fn refresh_key_coverage(
+    bundle: &mut BundleState,
+    scope_keys: &ScopeKeys,
+    cert: &AppCert,
+    protocols: &ProtocolSet,
+    epoch: u64,
+) -> bool {
+    let missing = missing_keys(scope_keys, cert, &|scope| protocols.has_keys(scope), epoch);
+    let through = missing
+        .iter()
+        .map(|gap| gap.first_epoch.saturating_sub(1))
+        .min()
+        .unwrap_or(epoch);
+    bundle.keys_through = through;
+    if missing.is_empty() {
+        bundle.full_requested_ms = None;
+    }
+    !missing.is_empty()
+}
+
+/// Refresh `keys_through`, returning whether a scope key is still missing up to `epoch` and
+/// an [`AppEvent::KeysThrough`] if coverage advanced.
+pub(super) fn update_keys_through(
+    bundle: &mut BundleState,
+    scope_keys: &ScopeKeys,
+    cert: &AppCert,
+    protocols: &ProtocolSet,
+    epoch: u64,
+) -> (bool, Option<AppEvent>) {
+    let before = bundle.keys_through;
+    let missing = refresh_key_coverage(bundle, scope_keys, cert, protocols, epoch);
+    let after = bundle.keys_through;
+    let event = (before != after).then_some(AppEvent::KeysThrough { epoch: after });
+    (missing, event)
+}
+
+/// A `key_bundle.put` for this app at service time `at`, seen in the feed: one stored at or
+/// after the full-bundle request answers it, clearing the request so the subsequent fetch can
+/// ask again if a key is still missing (Dispatch wire 7.4.11).
+pub(crate) fn note_part_stored(bundle: &mut BundleState, at: u64) {
+    if bundle
+        .full_requested_ms
+        .is_some_and(|requested| at >= requested)
+    {
+        bundle.full_requested_ms = None;
+    }
+}
+
+/// Verify and merge `parts` into `scope_keys` and `tx`, refresh `bundle` coverage, stage
+/// `key::BUNDLE` (and `key::REOPEN_DUE` when any new key was taken), queue commit-dependent
+/// coverage progress (`KeysThrough`) on `tx`, and append observed skip warnings to `warnings`
+/// before any fallible staging write so warnings survive both staging and commit failures.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn stage_key_parts(
+    parts: &[BundlePart],
+    identity: [u8; 32],
+    app_id: [u8; 16],
+    keys: &AppKeys,
+    naming: &NamingKey,
+    cert: &AppCert,
+    renewal: Option<&AppCert>,
+    own_doc: &IdentityDoc,
+    protocols: &ProtocolSet,
+    scope_keys: &mut ScopeKeys,
+    bundle: &mut BundleState,
+    warnings: &mut Vec<AppEvent>,
+    tx: &mut Tx,
+) -> Result<KeyPartsStaged, AppError> {
+    let mut took = false;
+    let mut unknown = false;
+    let bundle_before = (bundle.keys_through, bundle.full_requested_ms);
+    if !parts.is_empty() {
+        let renewals = renewal.map_or(&[][..], std::slice::from_ref);
+        let certs = reader_certs(cert, renewals, own_doc);
+        let secret = keys.bundle_secret();
+        let has_keys = |scope: &str| protocols.has_keys(scope);
+        let reader = PartReader {
+            identity,
+            app_id,
+            bundle_secret: &secret,
+            newest_epoch: own_doc.data_epoch(),
+            certs: &certs,
+            has_keys: &has_keys,
+        };
+        match reader.read(parts, Some(naming)) {
+            Err(error) => warnings.push(AppEvent::BundlePartSkipped {
+                range: (0, 0),
+                reason: error.to_string(),
+                alert: false,
+            }),
+            Ok(reading) => {
+                for skipped in &reading.skipped {
+                    unknown |= matches!(
+                        skipped.reason,
+                        SkipReason::UnknownCert | SkipReason::AfterNextEpoch
+                    );
+                    warnings.push(AppEvent::BundlePartSkipped {
+                        range: skipped.range,
+                        reason: skip_text(&skipped.reason),
+                        alert: skipped.reason.alerts(),
+                    });
+                }
+                for scope_key in reading.keys.keys {
+                    if scope_keys
+                        .get(scope_key.data_epoch, &scope_key.scope)
+                        .is_none()
+                    {
+                        tx.put(
+                            &key::scope(scope_key.data_epoch, &scope_key.scope),
+                            &scope_key,
+                        )?;
+                        tx.arm_reload();
+                        scope_keys.keys.push(scope_key);
+                        took = true;
+                    }
+                }
+            }
+        }
+    }
+    let (missing, keys_through) =
+        update_keys_through(bundle, scope_keys, cert, protocols, own_doc.data_epoch());
+    if (bundle.keys_through, bundle.full_requested_ms) != bundle_before {
+        tx.arm_reload();
+    }
+    if let Some(event) = keys_through {
+        tx.report(event);
+    }
+    tx.put(key::BUNDLE, bundle)?;
+    // The records held unreadable are owed a reopening from the commit that takes
+    // the key, until one finishes.
+    if took {
+        tx.put(key::REOPEN_DUE, &())?;
+    }
+    Ok(KeyPartsStaged { unknown, missing })
+}
+
+impl App {
     /// [`App::fetch_key_bundle`] without the reopening: the commit that takes a key only
-    /// marks the records held `Unreadable` as owed one ([`super::records::REOPEN_DUE`]). For
+    /// marks the records held `Unreadable` as owed one ([`key::REOPEN_DUE`]). For
     /// a fetch made while a page's writes are open, which may hold a record taken
     /// `Unreadable` that the store doesn't show yet: the read reopens once they are
     /// committed. Returns whether it skipped a part that a newer own `identity.json` than the
@@ -169,7 +296,7 @@ impl App {
     /// so whatever is owed them stays owed.
     async fn stored_key_parts(&mut self) -> Result<Vec<BundlePart>, AppError> {
         Box::pin(async move {
-            self.ready_local_unless_page_open().await?;
+            self.ready_local().await?;
             // A full-bundle request is a write through the service (Dispatch spec 3.5).
             self.refuse_when_halted()?;
             let result = self.client.keys().await;
@@ -191,121 +318,38 @@ impl App {
     async fn read_key_parts(&mut self, parts: Vec<BundlePart>) -> Result<bool, AppError> {
         Box::pin(async move {
             let mut tx = self.tx()?;
-            let mut took = false;
-            let mut unknown = false;
-            if !parts.is_empty() {
-                let renewals = self.kept_renewal().map_or(&[][..], std::slice::from_ref);
-                let certs = reader_certs(&self.state.cert, renewals, &self.state.own_doc);
-                let secret = self.state.keys.bundle_secret();
-                let protocols = self.protocols.clone();
-                let has_keys = |scope: &str| protocols.has_keys(scope);
-                let reader = PartReader {
-                    identity: self.state.meta.identity,
-                    app_id: self.state.meta.app_id,
-                    bundle_secret: &secret,
-                    newest_epoch: self.state.own_doc.data_epoch(),
-                    certs: &certs,
-                    has_keys: &has_keys,
-                };
-                match reader.read(&parts, Some(&self.state.naming)) {
-                    Err(error) => self.events.push(AppEvent::BundlePartSkipped {
-                        range: (0, 0),
-                        reason: error.to_string(),
-                        alert: false,
-                    }),
-                    Ok(reading) => {
-                        for skipped in &reading.skipped {
-                            unknown |= matches!(
-                                skipped.reason,
-                                SkipReason::UnknownCert | SkipReason::AfterNextEpoch
-                            );
-                            self.events.push(AppEvent::BundlePartSkipped {
-                                range: skipped.range,
-                                reason: skip_text(&skipped.reason),
-                                alert: skipped.reason.alerts(),
-                            });
-                        }
-                        for scope_key in reading.keys.keys {
-                            if self
-                                .state
-                                .scope_keys
-                                .get(scope_key.data_epoch, &scope_key.scope)
-                                .is_none()
-                            {
-                                tx.put(
-                                    &key::scope(scope_key.data_epoch, &scope_key.scope),
-                                    &scope_key,
-                                )?;
-                                self.state.scope_keys.keys.push(scope_key);
-                                took = true;
-                            }
-                        }
-                    }
-                }
-            }
-            let missing = self.update_keys_through();
-            tx.put(key::BUNDLE, &self.state.bundle)?;
-            // The records held unreadable are owed a reopening from the commit that takes
-            // the key, until one finishes.
-            if took {
-                tx.put(super::records::REOPEN_DUE, &())?;
-            }
+            let mut warnings = Vec::new();
+            let staged = {
+                let state = &mut *self.state;
+                let renewal = state.renewal.as_ref().map(|kept| &kept.cert);
+                stage_key_parts(
+                    &parts,
+                    state.meta.identity,
+                    state.meta.app_id,
+                    &state.keys,
+                    &state.naming,
+                    &state.cert,
+                    renewal,
+                    &state.own_doc,
+                    &self.protocols,
+                    &mut state.scope_keys,
+                    &mut state.bundle,
+                    &mut warnings,
+                    &mut tx,
+                )
+            };
+            // Report observed skip/security warnings before checking staging or commit results so
+            // a staging error, save failure, cancellation, or uncertain outcome never hides an
+            // alert; `KeysThrough` remains staged on `tx` and is delivered only once committed.
+            self.events.extend(warnings);
+            let staged = staged?;
             self.commit(tx).await?;
-            if missing && self.state.bundle.full_requested_ms.is_none() {
+            if staged.missing && self.state.bundle.full_requested_ms.is_none() {
                 self.request_full_bundle().await?;
             }
-            Ok(unknown)
+            Ok(staged.unknown)
         })
         .await
-    }
-
-    fn update_keys_through(&mut self) -> bool {
-        let before = self.state.bundle.keys_through;
-        let missing = self.refresh_key_coverage();
-        let epoch = self.state.bundle.keys_through;
-        if before != epoch {
-            self.events.push(AppEvent::KeysThrough { epoch });
-        }
-        missing
-    }
-
-    /// Work out `keys_through` from the keys held, clear a full-bundle request that nothing
-    /// lacks any more, and return whether a key is missing up to the current epoch.
-    pub(super) fn refresh_key_coverage(&mut self) -> bool {
-        let epoch = self.state.own_doc.data_epoch();
-        let protocols = self.protocols.clone();
-        let missing = missing_keys(
-            &self.state.scope_keys,
-            &self.state.cert,
-            &|scope| protocols.has_keys(scope),
-            epoch,
-        );
-        let through = missing
-            .iter()
-            .map(|gap| gap.first_epoch.saturating_sub(1))
-            .min()
-            .unwrap_or(epoch);
-        self.state.bundle.keys_through = through;
-        if missing.is_empty() {
-            self.state.bundle.full_requested_ms = None;
-        }
-        !missing.is_empty()
-    }
-
-    /// A `key_bundle.put` for this app at service time `at`, seen in the feed: one stored at
-    /// or after the full-bundle request answers it, so the request clears, and the fetch the
-    /// part leads to asks again if a key is still missing (Dispatch wire 7.4.11). The fetch's
-    /// commit keeps the cleared request. A part stored in the same millisecond as the
-    /// request counts as after it: the error is one more request.
-    pub(crate) fn part_stored(&mut self, at: u64) {
-        if self
-            .state
-            .bundle
-            .full_requested_ms
-            .is_some_and(|requested| at >= requested)
-        {
-            self.state.bundle.full_requested_ms = None;
-        }
     }
 
     /// Ask the signer for a full bundle, once until one arrives (Dispatch spec 3.5).
@@ -313,12 +357,14 @@ impl App {
         self.check_own_key().await?;
         let result = self.client.request_full_bundle().await;
         let requested = self.take(result).await?;
-        self.state.bundle.full_requested_ms = Some(requested);
         self.bundle_asked_ms = Some(self.now());
+        let mut bundle = self.state.bundle.clone();
+        bundle.full_requested_ms = Some(requested);
         let mut tx = self.tx()?;
-        tx.put(key::BUNDLE, &self.state.bundle)?;
+        tx.put(key::BUNDLE, &bundle)?;
+        tx.report(AppEvent::FullBundleRequested);
         self.commit(tx).await?;
-        self.events.push(AppEvent::FullBundleRequested);
+        self.state.bundle = bundle;
         Ok(())
     }
 
@@ -341,16 +387,30 @@ impl App {
     /// reads older data but writes no sealed data until it has it). A part stored later
     /// shows in the feed, which fetches it, and those stored before the app's first
     /// registration are taken here, once.
-    pub(crate) async fn ensure_scope_keys(&mut self) -> Result<(), AppError> {
-        self.update_keys_through();
+    ///
+    /// Returns whether key parts were fetched, signalling the caller to run
+    /// [`App::reopen_if_due`] outside `keys.rs`.
+    pub(crate) async fn ensure_scope_keys(&mut self) -> Result<bool, AppError> {
+        let state = &mut *self.state;
+        let (_, event) = update_keys_through(
+            &mut state.bundle,
+            &state.scope_keys,
+            &state.cert,
+            &self.protocols,
+            state.own_doc.data_epoch(),
+        );
+        if let Some(event) = event {
+            self.events.push(event);
+        }
         if self.state.join == JoinStep::Registered {
             // Boxed, as `App::receive_inner` says: every read awaits this step.
             Box::pin(self.take_keys_after_join()).await?;
         }
         if self.key_parts_owed() {
-            self.fetch_key_bundle().await?;
+            self.fetch_key_parts().await?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 
     /// Once, before the app's cursor first moves: take the key bundle parts stored for it
@@ -411,31 +471,13 @@ impl App {
                 && !missing_keys(&self.state.scope_keys, &self.state.cert, &has_keys, epoch)
                     .is_empty()
     }
-}
 
-/// The data epochs at which the app lacks a scope key its certificate is given (Dispatch
-/// spec 3.5), as ranges, from epoch 1 through the epoch they were worked out to.
-pub(crate) struct KeyGaps {
-    gaps: Vec<(u64, u64)>,
-}
-
-impl KeyGaps {
-    /// Whether a key of `data_epoch` is missing.
-    pub(crate) fn covers(&self, data_epoch: u64) -> bool {
-        self.gaps
-            .iter()
-            .any(|(first, last)| *first <= data_epoch && data_epoch <= *last)
-    }
-}
-
-impl App {
     /// The keys missing through `through`.
     fn key_gaps_through(&self, through: u64) -> KeyGaps {
-        let protocols = self.protocols.clone();
         let gaps = missing_keys(
             &self.state.scope_keys,
             &self.state.cert,
-            &|scope| protocols.has_keys(scope),
+            &|scope| self.protocols.has_keys(scope),
             through,
         )
         .iter()
@@ -449,7 +491,8 @@ impl App {
     pub(crate) fn key_gaps(&self) -> KeyGaps {
         let through = self
             .state
-            .parked
+            .feed
+            .parked()
             .values()
             .filter_map(|stored| stored.reason.awaited_epoch())
             .fold(self.state.own_doc.data_epoch(), u64::max);
@@ -479,6 +522,21 @@ impl App {
     }
 }
 
+/// The data epochs at which the app lacks a scope key its certificate is given (Dispatch
+/// spec 3.5), as ranges, from epoch 1 through the epoch they were worked out to.
+pub(crate) struct KeyGaps {
+    gaps: Vec<(u64, u64)>,
+}
+
+impl KeyGaps {
+    /// Whether a key of `data_epoch` is missing.
+    pub(crate) fn covers(&self, data_epoch: u64) -> bool {
+        self.gaps
+            .iter()
+            .any(|(first, last)| *first <= data_epoch && data_epoch <= *last)
+    }
+}
+
 fn skip_text(reason: &SkipReason) -> String {
     match reason {
         SkipReason::Unverified => "the identity key's signature doesn't verify".into(),
@@ -488,5 +546,554 @@ fn skip_text(reason: &SkipReason) -> String {
         SkipReason::OtherNamingKey => "another naming key than the identity's".into(),
         SkipReason::UnknownCert => "made for a certificate the app doesn't take parts for".into(),
         SkipReason::WrongKeys(why) => format!("not its certificate's keys: {why}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::keys::IdentityKey;
+    use pubky_dispatch_core::message::Message;
+    use pubky_dispatch_core::records::{
+        AppCertBody, IdentityBody, IdentityPolicy, Inbox, KeyBundleContents, ListedApp,
+    };
+
+    use super::*;
+    use crate::app::protocol::{
+        LocalWrite, MissedEntries, Protocol, ReceivedMessage, ResendNeeded, StoreFailure,
+    };
+    use crate::store::{MemoryStore, StoreHandle};
+
+    struct SampleProtocol;
+
+    impl Protocol for SampleProtocol {
+        fn name(&self) -> String {
+            "sample".into()
+        }
+        fn has_keys(&self, scope: &str) -> bool {
+            scope == "sample"
+        }
+        fn sent_between_own_apps(&self, _kind: &str) -> bool {
+            false
+        }
+        fn check_scopes(&self, _: &Message, _: &AppCert, _: &AppCert) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepts(&self, _: &AppCert) -> Vec<String> {
+            Vec::new()
+        }
+        fn check_body(&self, _: &ReceivedMessage) -> Result<(), String> {
+            Ok(())
+        }
+        fn resend_needed(&self, _: &ResendNeeded) -> Result<Vec<LocalWrite>, StoreFailure> {
+            Ok(Vec::new())
+        }
+        fn missed(&self, _: &MissedEntries) -> Result<Vec<LocalWrite>, StoreFailure> {
+            Ok(Vec::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_keys_stage_key_parts_unknown_skip_dedup_and_coverage() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let id_key = IdentityKey::from_secret([31; 32]);
+        let app_keys = AppKeys::from_secrets([32; 32], [33; 32]);
+        let cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let unknown_cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                200,
+                20_000,
+            ),
+        )
+        .unwrap();
+        let mut body = IdentityBody::first(
+            id_key.public(),
+            [0; 16],
+            Inbox::new("https://dispatch.example", [9; 32]),
+            IdentityPolicy::default(),
+        );
+        body.data_epoch = 2;
+        body.apps.push(ListedApp {
+            app_id: cert.app_id(),
+            cert: cert.hash(),
+        });
+        let doc = IdentityDoc::sign(&id_key, body).unwrap();
+        let naming = id_key.naming_key();
+        let protocols = ProtocolSet::new(vec![Arc::new(SampleProtocol)]).unwrap();
+
+        // Part 1 covers epoch 1 for `cert`; Part 2 is for `unknown_cert` (epoch 2).
+        let part1 = BundlePart {
+            bundle: KeyBundle::seal(
+                &id_key,
+                &cert,
+                &KeyBundleContents {
+                    naming_key: naming.clone(),
+                    cert: cert.hash(),
+                    first_epoch: 1,
+                    last_epoch: 1,
+                    keys: ScopeKeys::derive_range(&id_key, &["sample".into()], 1, 1),
+                },
+            )
+            .unwrap(),
+            first_epoch: 1,
+            last_epoch: 1,
+        };
+        let part_unknown = BundlePart {
+            bundle: KeyBundle::seal(
+                &id_key,
+                &unknown_cert,
+                &KeyBundleContents {
+                    naming_key: naming.clone(),
+                    cert: unknown_cert.hash(),
+                    first_epoch: 2,
+                    last_epoch: 2,
+                    keys: ScopeKeys::derive_range(&id_key, &["sample".into()], 2, 2),
+                },
+            )
+            .unwrap(),
+            first_epoch: 2,
+            last_epoch: 2,
+        };
+
+        let mut scope_keys = ScopeKeys::default();
+        let mut bundle = BundleState {
+            keys_through: 0,
+            full_requested_ms: Some(500),
+        };
+        let mut tx = Tx::new("client/k");
+        let mut warnings = Vec::new();
+        let staged = stage_key_parts(
+            &[part1.clone(), part_unknown],
+            id_key.public(),
+            cert.app_id(),
+            &app_keys,
+            &naming,
+            &cert,
+            None,
+            &doc,
+            &protocols,
+            &mut scope_keys,
+            &mut bundle,
+            &mut warnings,
+            &mut tx,
+        )
+        .unwrap();
+        assert!(staged.unknown);
+        assert!(staged.missing);
+        assert_eq!(bundle.keys_through, 1);
+        assert_eq!(bundle.full_requested_ms, Some(500));
+        assert_eq!(tx.pending_state(key::REOPEN_DUE), Some(true));
+        let queued = reported(&mut tx);
+        assert_eq!(queued, vec![AppEvent::KeysThrough { epoch: 1 }]);
+        assert!(
+            warnings
+                .iter()
+                .any(|e| matches!(e, AppEvent::BundlePartSkipped { alert: false, .. }))
+        );
+        tx.commit(&store).await.unwrap();
+
+        // Boundary check on `note_part_stored`: before request keeps it; at request clears it.
+        note_part_stored(&mut bundle, 499);
+        assert_eq!(bundle.full_requested_ms, Some(500));
+        note_part_stored(&mut bundle, 500);
+        assert_eq!(bundle.full_requested_ms, None);
+
+        // Re-staging identical part1 deduplicates keys and does NOT re-stage REOPEN_DUE.
+        let mut tx = Tx::new("client/k");
+        let mut warnings2 = Vec::new();
+        let staged2 = stage_key_parts(
+            &[part1],
+            id_key.public(),
+            cert.app_id(),
+            &app_keys,
+            &naming,
+            &cert,
+            None,
+            &doc,
+            &protocols,
+            &mut scope_keys,
+            &mut bundle,
+            &mut warnings2,
+            &mut tx,
+        )
+        .unwrap();
+        assert!(!staged2.unknown);
+        assert!(staged2.missing);
+        assert!(warnings2.is_empty());
+        assert_eq!(tx.pending_state(key::REOPEN_DUE), None);
+        assert!(reported(&mut tx).is_empty());
+
+        // Delivering epoch 2 completes coverage and clears any outstanding full-bundle request.
+        bundle.full_requested_ms = Some(900);
+        let part2 = BundlePart {
+            bundle: KeyBundle::seal(
+                &id_key,
+                &cert,
+                &KeyBundleContents {
+                    naming_key: naming.clone(),
+                    cert: cert.hash(),
+                    first_epoch: 2,
+                    last_epoch: 2,
+                    keys: ScopeKeys::derive_range(&id_key, &["sample".into()], 2, 2),
+                },
+            )
+            .unwrap(),
+            first_epoch: 2,
+            last_epoch: 2,
+        };
+        let mut tx = Tx::new("client/k");
+        let mut warnings3 = Vec::new();
+        let staged3 = stage_key_parts(
+            &[part2],
+            id_key.public(),
+            cert.app_id(),
+            &app_keys,
+            &naming,
+            &cert,
+            None,
+            &doc,
+            &protocols,
+            &mut scope_keys,
+            &mut bundle,
+            &mut warnings3,
+            &mut tx,
+        )
+        .unwrap();
+        assert!(!staged3.missing);
+        assert!(warnings3.is_empty());
+        assert_eq!(bundle.keys_through, 2);
+        assert_eq!(bundle.full_requested_ms, None);
+        assert!(reported(&mut tx).contains(&AppEvent::KeysThrough { epoch: 2 }));
+    }
+
+    fn reported(tx: &mut Tx) -> Vec<AppEvent> {
+        let mut next_duty = 0;
+        let mut events = crate::app::duty_delivery::EventDelivery::default();
+        let epoch = crate::app::state::DutyEpoch {
+            epoch: [0; crate::app::events::EPOCH_LEN],
+        };
+        tx.take_duties().apply(&mut next_duty, epoch, &mut events);
+        events.pending().to_vec()
+    }
+
+    #[tokio::test]
+    async fn test_stage_key_parts_reports_events_only_after_commit_and_arms_reload_on_drop() {
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::DutyEpoch;
+        use crate::error::StoreError;
+        use crate::store::{Fault, FaultStore, StateStore};
+
+        let id_key = IdentityKey::from_secret([61; 32]);
+        let app_keys = AppKeys::from_secrets([62; 32], [63; 32]);
+        let cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let unknown_cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                200,
+                20_000,
+            ),
+        )
+        .unwrap();
+        let mut body = IdentityBody::first(
+            id_key.public(),
+            [0; 16],
+            Inbox::new("https://dispatch.example", [9; 32]),
+            IdentityPolicy::default(),
+        );
+        body.data_epoch = 2;
+        body.apps.push(ListedApp {
+            app_id: cert.app_id(),
+            cert: cert.hash(),
+        });
+        let doc = IdentityDoc::sign(&id_key, body).unwrap();
+        let naming = id_key.naming_key();
+        let protocols = ProtocolSet::new(vec![Arc::new(SampleProtocol)]).unwrap();
+        let parts = [
+            BundlePart {
+                bundle: KeyBundle::seal(
+                    &id_key,
+                    &cert,
+                    &KeyBundleContents {
+                        naming_key: naming.clone(),
+                        cert: cert.hash(),
+                        first_epoch: 1,
+                        last_epoch: 1,
+                        keys: ScopeKeys::derive_range(&id_key, &["sample".into()], 1, 1),
+                    },
+                )
+                .unwrap(),
+                first_epoch: 1,
+                last_epoch: 1,
+            },
+            BundlePart {
+                bundle: KeyBundle::seal(
+                    &id_key,
+                    &unknown_cert,
+                    &KeyBundleContents {
+                        naming_key: naming.clone(),
+                        cert: unknown_cert.hash(),
+                        first_epoch: 2,
+                        last_epoch: 2,
+                        keys: ScopeKeys::derive_range(&id_key, &["sample".into()], 2, 2),
+                    },
+                )
+                .unwrap(),
+                first_epoch: 2,
+                last_epoch: 2,
+            },
+        ];
+
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::FailBefore(1),
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            "client/keys-tx".to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [6; EPOCH_LEN],
+        };
+
+        // 1. Dropping an uncommitted `tx` after `stage_key_parts` arms reload, withholds
+        // `KeysThrough`, and still records observed skip warnings independently.
+        let mut scope_keys = ScopeKeys::default();
+        let mut bundle = BundleState::default();
+        let mut drop_warnings = Vec::new();
+        {
+            let mut tx = session.tx();
+            stage_key_parts(
+                &parts,
+                id_key.public(),
+                cert.app_id(),
+                &app_keys,
+                &naming,
+                &cert,
+                None,
+                &doc,
+                &protocols,
+                &mut scope_keys,
+                &mut bundle,
+                &mut drop_warnings,
+                &mut tx,
+            )
+            .unwrap();
+        }
+        assert!(session.needs_reload());
+        assert!(events.pending().is_empty());
+        assert!(matches!(
+            drop_warnings.as_slice(),
+            [AppEvent::BundlePartSkipped { alert: false, .. }]
+        ));
+        assert!(!session.reader().exists(key::BUNDLE).await.unwrap());
+        assert!(!session.reader().exists(key::REOPEN_DUE).await.unwrap());
+
+        // 2. Failed save (`Unavailable`) and uncertain save (`StoreError::Unknown`) both set
+        // reload needed, report observed `BundlePartSkipped` warnings (`alert: true`), and
+        // withhold `KeysThrough` until a confirmed commit.
+        let wrong_naming_part = BundlePart {
+            bundle: KeyBundle::seal(
+                &id_key,
+                &cert,
+                &KeyBundleContents {
+                    naming_key: NamingKey::from_bytes([9; 32]),
+                    cert: cert.hash(),
+                    first_epoch: 2,
+                    last_epoch: 2,
+                    keys: ScopeKeys::derive_range(&id_key, &["sample".into()], 2, 2),
+                },
+            )
+            .unwrap(),
+            first_epoch: 2,
+            last_epoch: 2,
+        };
+        session.clear_reloaded();
+        let mut scope_keys = ScopeKeys::default();
+        let mut bundle = BundleState::default();
+        let mut tx = session.tx();
+        let mut failed_warnings = Vec::new();
+        stage_key_parts(
+            &[parts[0].clone(), wrong_naming_part.clone()],
+            id_key.public(),
+            cert.app_id(),
+            &app_keys,
+            &naming,
+            &cert,
+            None,
+            &doc,
+            &protocols,
+            &mut scope_keys,
+            &mut bundle,
+            &mut failed_warnings,
+            &mut tx,
+        )
+        .unwrap();
+        events.extend(failed_warnings);
+        let err = session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+        assert!(session.needs_reload());
+        assert_eq!(events.pending().len(), 1);
+        assert!(matches!(
+            events.pending()[0],
+            AppEvent::BundlePartSkipped { alert: true, .. }
+        ));
+        assert!(!session.reader().exists(key::BUNDLE).await.unwrap());
+
+        // Uncertain outcome (`StoreError::Unknown`): alert still delivered, `KeysThrough` withheld.
+        let unknown_backing = Arc::new(MemoryStore::new());
+        let unknown_fault = Arc::new(FaultStore::new(
+            Arc::clone(&unknown_backing) as Arc<dyn StateStore>,
+            Fault::FailAfter(1),
+        ));
+        let mut unknown_session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&unknown_fault) as Arc<dyn StateStore>),
+            "client/keys-unknown".to_owned(),
+        );
+        let mut unknown_events = EventDelivery::default();
+        let mut unknown_next_duty = 1u64;
+        let mut unknown_scope_keys = ScopeKeys::default();
+        let mut unknown_bundle = BundleState::default();
+        let mut unknown_tx = unknown_session.tx();
+        let mut unknown_warnings = Vec::new();
+        stage_key_parts(
+            &[parts[0].clone(), wrong_naming_part],
+            id_key.public(),
+            cert.app_id(),
+            &app_keys,
+            &naming,
+            &cert,
+            None,
+            &doc,
+            &protocols,
+            &mut unknown_scope_keys,
+            &mut unknown_bundle,
+            &mut unknown_warnings,
+            &mut unknown_tx,
+        )
+        .unwrap();
+        unknown_events.extend(unknown_warnings);
+        let unknown_err = unknown_session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut unknown_next_duty,
+                duty_epoch,
+                &mut unknown_events,
+            )
+            .commit(unknown_tx)
+            .await
+            .unwrap_err();
+        assert!(matches!(unknown_err, AppError::Store(StoreError::Unknown)));
+        assert!(unknown_session.needs_reload());
+        assert_eq!(unknown_events.pending().len(), 1);
+        assert!(matches!(
+            unknown_events.pending()[0],
+            AppEvent::BundlePartSkipped { alert: true, .. }
+        ));
+
+        // 3. Reload and clean replay commits keys/bundle/reopen and delivers `KeysThrough` once
+        // without duplicating the earlier alert.
+        session.clear_reloaded();
+        let mut scope_keys = ScopeKeys::default();
+        let mut bundle = BundleState::default();
+        let mut tx = session.tx();
+        let mut ok_warnings = Vec::new();
+        stage_key_parts(
+            &parts[..1],
+            id_key.public(),
+            cert.app_id(),
+            &app_keys,
+            &naming,
+            &cert,
+            None,
+            &doc,
+            &protocols,
+            &mut scope_keys,
+            &mut bundle,
+            &mut ok_warnings,
+            &mut tx,
+        )
+        .unwrap();
+        assert!(ok_warnings.is_empty());
+        events.extend(ok_warnings);
+        session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(tx)
+            .await
+            .unwrap();
+        assert!(!session.needs_reload());
+        assert!(session.reader().exists(key::REOPEN_DUE).await.unwrap());
+        assert_eq!(
+            session
+                .reader()
+                .get::<BundleState>(key::BUNDLE)
+                .await
+                .unwrap(),
+            Some(BundleState {
+                keys_through: 1,
+                full_requested_ms: None,
+            })
+        );
+        assert_eq!(events.pending().len(), 2);
+        assert!(matches!(
+            events.pending()[0],
+            AppEvent::BundlePartSkipped { alert: true, .. }
+        ));
+        assert_eq!(events.pending()[1], AppEvent::KeysThrough { epoch: 1 });
     }
 }

@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 
 use super::events::{Duty, KeptDuty};
-use super::state::{DutyEpoch, encode, key};
+use super::protocols::ProtocolSet;
+use super::state::{DutyEpoch, Reader, encode, key};
 use super::{AppError, AppEvent, EventId, Refusal};
 
 #[derive(Debug)]
@@ -87,6 +88,11 @@ impl StagedDuties {
     /// Stage an informational event in arrival order with this transaction's duties.
     pub(crate) fn report(&mut self, event: AppEvent) {
         self.reports.push(StagedReport::Info(event));
+    }
+
+    /// Whether any informational or duty event is staged for post-commit delivery.
+    pub(crate) fn has_reports(&self) -> bool {
+        !self.reports.is_empty()
     }
 
     /// Verify that a sub-transaction's staged duty IDs do not overlap this transaction's.
@@ -197,6 +203,44 @@ impl StagedDuties {
         events.note(owners);
         events.queue(reports);
     }
+}
+
+/// Validate one persisted [`KeptDuty`]: every duty names registered protocols and
+/// `StoredEntryDropped` carries a valid notice ID.
+pub(crate) fn check_kept_duty_owned(
+    kept: &KeptDuty,
+    protocols: &ProtocolSet,
+) -> Result<(), AppError> {
+    if matches!(kept.duty, Duty::StoredEntryDropped { .. }) {
+        super::unverified::notice_id(&kept.duty)?;
+    }
+    kept.check_owners(protocols)
+}
+
+/// Load and validate all persisted duties from `reader` without mutating in-memory
+/// [`EventDelivery`] routing state.
+pub(crate) async fn read_checked_duties(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+) -> Result<BTreeMap<u64, KeptDuty>, AppError> {
+    let kept = reader.scan_numbered::<KeptDuty>(key::DUTY_PREFIX).await?;
+    for duty in kept.values() {
+        check_kept_duty_owned(duty, protocols)?;
+    }
+    Ok(kept)
+}
+
+/// Load and validate persisted duty events from `reader` under `duty_epoch`.
+pub(crate) async fn read_kept_duties(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+    duty_epoch: DutyEpoch,
+) -> Result<Vec<AppEvent>, AppError> {
+    Ok(read_checked_duties(reader, protocols)
+        .await?
+        .into_iter()
+        .map(|(n, kept)| kept.duty.event(EventId::new(duty_epoch.epoch, n)))
+        .collect())
 }
 
 /// Survives a reload after an interrupted save. A newly loaded or restored app

@@ -3,8 +3,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::error::{AppError, Refusal};
+use super::health::ServiceHealth;
 use super::state::{Meta, Reader};
-use super::{App, AppState, PeekReport};
+use super::{App, PeekReport};
 use crate::client::answers::FeedQuery;
 use crate::client::own::{Decision, OwnReads};
 use crate::client::{
@@ -101,8 +102,11 @@ pub(super) async fn load(
 }
 
 /// Resume only the exact signed own-account feed GET previously handed to the host.
-pub(super) fn restore(client: &DispatchClient, state: &AppState) -> Result<(), AppError> {
-    if let Some(read) = state.health.display_read() {
+pub(super) fn restore(
+    client: &DispatchClient,
+    health: &super::health::DurableHealth,
+) -> Result<(), AppError> {
+    if let Some(read) = health.display_read() {
         let saved = read.request();
         let timestamp = saved
             .header(pubky_dispatch_core::http::header::TIMESTAMP)
@@ -121,9 +125,45 @@ pub(super) fn restore(client: &DispatchClient, state: &AppState) -> Result<(), A
         }
     }
     if let Some(reads) = &client.own_reads {
-        reads.stored_display(state.health.display_read().is_some(), state.health.notice());
+        reads.stored_display(health.display_read().is_some(), health.notice());
     }
     Ok(())
+}
+
+/// Check the answer to `read`, and note its head on `own_reads` when tracked.
+fn check_display_answer(
+    read: &DisplayRead,
+    response: &Response,
+    own_reads: Option<&OwnReads>,
+) -> Result<CheckedResponse, CallError> {
+    let checked = read.checked(response);
+    if let Some(reads) = own_reads {
+        reads.note_answer_head(&checked);
+    }
+    checked
+}
+
+/// Apply the single display-read observation to `next` without `&App`, clearing
+/// `display_id` and returning `(updated_health, rollback_alarm)`.
+fn resolve_display_outcome(
+    generation: u64,
+    mut next: ServiceHealth,
+    answer: OwnAnswer,
+    received_at_ms: u64,
+    provider_superseded: bool,
+) -> (ServiceHealth, bool) {
+    let reads = OwnReads::new(generation, next.notice);
+    reads.observe(1, answer, received_at_ms);
+    let mut rollback = false;
+    if !provider_superseded {
+        match reads.first() {
+            Some(Decision::Notice(notice)) => next.notice = notice,
+            Some(Decision::Rollback) => rollback = true,
+            None => {}
+        }
+    }
+    next.display_id = None;
+    (next, rollback)
 }
 
 impl App {
@@ -183,19 +223,6 @@ impl App {
         Ok(read)
     }
 
-    /// Check the answer to `read`, and note its head as one of the app's own requests.
-    fn display_answer(
-        &self,
-        read: &DisplayRead,
-        response: &Response,
-    ) -> Result<CheckedResponse, CallError> {
-        let checked = read.checked(response);
-        if let Some(reads) = &self.client.own_reads {
-            reads.note_answer_head(&checked);
-        }
-        checked
-    }
-
     /// Check a returned page for display without changing the app. The host can show a
     /// generic notification on a failed read or for the unread remainder of this page.
     ///
@@ -212,11 +239,17 @@ impl App {
         let response = receipt.response.as_ref().ok_or_else(|| {
             Refusal::NotNow("the display read could not reach the service".into())
         })?;
-        let checked = self
-            .display_answer(read, response)
+        let checked = check_display_answer(read, response, self.client.own_reads.as_deref())
             .map_err(ClientError::from)?;
         let page = self.client.feed_page(&checked)?;
-        let (mut cursor, chain) = self.preview_cursor_and_chain().await?;
+        let reader = self.reader();
+        let (mut cursor, chain) = super::peek::preview_cursor_and_chain(
+            self.needs_reload(),
+            &reader,
+            self.state.cursor,
+            self.state.chain.as_ref(),
+        )
+        .await?;
         let mut chain = chain.ok_or_else(super::corrupt)?;
         let mut report = PeekReport {
             items: Vec::new(),
@@ -226,7 +259,17 @@ impl App {
             more: page.more,
         };
         cursor.seq = cursor.seq.max(read.after);
-        self.display_entries(&page, cursor, &mut report).await?;
+        let cx = super::peek::PeekView {
+            own_identity: self.state.meta.identity,
+            own_cert: &self.state.cert,
+            own_doc: &self.state.own_doc,
+            receive_keys: &self.state.receive.keys,
+            protocols: &self.protocols,
+            reader: &reader,
+            has_alarm: self.state.commit.alarm.is_some(),
+            clock: self.env.clock.as_ref(),
+        };
+        super::peek::display_entries(&cx, &page, cursor, &mut report).await?;
         Ok(report)
     }
 
@@ -240,39 +283,104 @@ impl App {
         &mut self,
         receipt: &DisplayReceipt,
     ) -> Result<bool, AppError> {
-        Box::pin(self.finish_display(receipt)).await
-    }
-
-    async fn finish_display(&mut self, receipt: &DisplayReceipt) -> Result<bool, AppError> {
-        self.ready_local().await?;
-        let Some(read) = self.pending_display_read().filter(|r| r.id == receipt.id) else {
-            return Ok(false);
-        };
-        let generation = read.meta.generation;
-        let answer = receipt.response.as_ref().and_then(|response| {
-            let checked = self.display_answer(read, response);
-            OwnAnswer::from_response(checked.as_ref().map_err(|failure| &failure.error), response)
-        });
-        let answer = answer.unwrap_or(OwnAnswer::Unavailable);
-        let mut next = self
-            .health_after(answer, &mut Absence::default(), receipt.received_at_ms)
-            .await?;
-        let reads = OwnReads::new(generation, next.notice);
-        reads.observe(1, answer, receipt.received_at_ms);
-        let mut alarm = None;
-        if !self.provider_superseded() {
-            match reads.first() {
-                Some(Decision::Notice(notice)) => next.notice = notice,
-                Some(Decision::Rollback) => alarm = Some(self.recovery_rollback().await),
-                None => {}
+        Box::pin(async move {
+            self.ready_local().await?;
+            let Some(read) = self.pending_display_read().filter(|r| r.id == receipt.id) else {
+                return Ok(false);
+            };
+            let generation = read.meta.generation;
+            let answer = receipt
+                .response
+                .as_ref()
+                .and_then(|response| {
+                    let checked =
+                        check_display_answer(read, response, self.client.own_reads.as_deref());
+                    OwnAnswer::from_response(
+                        checked.as_ref().map_err(|failure| &failure.error),
+                        response,
+                    )
+                })
+                .unwrap_or(OwnAnswer::Unavailable);
+            let next = self
+                .health_after(answer, &mut Absence::default(), receipt.received_at_ms)
+                .await?;
+            let (next, rollback) = resolve_display_outcome(
+                generation,
+                next,
+                answer,
+                receipt.received_at_ms,
+                self.provider_superseded(),
+            );
+            let alarm = if rollback {
+                Some(self.recovery_rollback().await)
+            } else {
+                None
+            };
+            self.commit_health(next).await?;
+            if let Some(error) = alarm {
+                return Err(error);
             }
-        }
-        next.display_id = None;
-        self.health_runtime.stage_pending(next);
-        self.keep_health().await?;
-        if let Some(error) = alarm {
-            return Err(error);
-        }
-        Ok(true)
+            Ok(true)
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice as WireRecoveryNotice};
+
+    use super::*;
+    use crate::client::own::RecoveryNotice;
+
+    #[test]
+    fn test_resolve_display_outcome_without_app() {
+        let mut base = ServiceHealth::default();
+        base.display_id = Some([7; 16]);
+
+        // Recovery notice updates `next.notice` and clears `display_id`.
+        let (updated, rollback) = resolve_display_outcome(
+            3,
+            base,
+            OwnAnswer::Notice {
+                notice: Some(WireRecoveryNotice {
+                    generation: 3,
+                    reason: NoticeReason::MarkLost,
+                    permanent: true,
+                }),
+                time_ms: 9_000,
+            },
+            10_000,
+            false,
+        );
+        assert!(!rollback);
+        assert_eq!(updated.display_id, None);
+        assert_eq!(
+            updated.notice,
+            Some(RecoveryNotice {
+                generation: 3,
+                reason: Some(NoticeReason::MarkLost),
+                permanent: true,
+                first_seen_ms: 10_000,
+                service_time_ms: 9_000,
+            })
+        );
+
+        // Success for the same generation after a permanent notice triggers rollback.
+        let mut permanent = ServiceHealth::default();
+        permanent.notice = updated.notice;
+        permanent.display_id = Some([8; 16]);
+        let (after_rollback, rollback) =
+            resolve_display_outcome(3, permanent, OwnAnswer::Success(Some(3)), 12_000, false);
+        assert!(rollback);
+        assert_eq!(after_rollback.display_id, None);
+        assert_eq!(after_rollback.notice, permanent.notice);
+
+        // Superseded provider suppresses notice and rollback while still clearing `display_id`.
+        let (superseded, rollback) =
+            resolve_display_outcome(3, permanent, OwnAnswer::Success(Some(3)), 12_000, true);
+        assert!(!rollback);
+        assert_eq!(superseded.display_id, None);
+        assert_eq!(superseded.notice, permanent.notice);
     }
 }

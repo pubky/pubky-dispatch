@@ -35,7 +35,15 @@ async fn assert_released_skipped_replacement_end_is_restored_once(expired: bool)
     reader.refresh_identity().await.unwrap();
     if expired {
         s.w.clock.advance_ms(31 * DAY_MS);
-        reader.prune_kept_ends().await.unwrap();
+        let reader_view = reader.reader();
+        let now = reader.now();
+        let mut tx = reader.tx().unwrap();
+        crate::app::kept::stage_prune_kept_ends(&reader_view, now, &mut tx)
+            .await
+            .unwrap();
+        if !tx.is_empty() {
+            reader.commit(tx).await.unwrap();
+        }
         assert_eq!(reader.kept_batch(batch_id).await.unwrap(), None);
     }
     drop(reader);
@@ -223,7 +231,7 @@ async fn test_backup_carries_record_replacement_notices_with_every_duty() {
         );
     }
 
-    let damaged_id = reader.state.next_duty;
+    let damaged_id = reader.state.commit.next_duty;
     let mut tx = reader.tx().unwrap();
     tx.put(
         &key::duty(damaged_id),
@@ -273,7 +281,7 @@ async fn test_record_put_back_older_backup_keeps_in_place_work_but_respects_rele
     ack_all(&mut restored).await;
     let mut restored = Box::pin(s.restore_in_place(&held)).await.unwrap();
     assert!(replacement_at(&restored, &key).is_none());
-    assert!(restored.state.deletion_receipts.contains_key(&id));
+    assert!(restored.state.holds.contains_receipt(&id));
     let sent = s.w.dispatch.record_writes_sent();
     restored.refresh_identity().await.unwrap();
     read_put_back_events(&mut restored, 4).await;
@@ -332,7 +340,7 @@ async fn assert_released_put_back_survives_a_fresh_layered_restore(explicit_rele
         (false, 0),
         "{events:?}"
     );
-    assert!(restored.state.deletion_receipts.contains_key(&id));
+    assert!(restored.state.holds.contains_receipt(&id));
     assert!(restored.cursor().seq >= delete.version.version);
     assert_eq!(s.w.dispatch.record_writes_sent(), sent);
 }
@@ -354,7 +362,7 @@ async fn test_record_put_back_first_observe_writes_no_release_tombstone() {
     s.protocol.hold_deletes.store(false, SeqCst);
     s.protocol.observe_deletes.store(true, SeqCst);
     read_on(&mut reader).await;
-    assert!(reader.state.put_backs.is_empty());
+    assert!(reader.state.holds.put_backs_is_empty());
     assert!(
         reader
             .reader()
@@ -401,7 +409,21 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
         hold.pending.as_mut().unwrap().kept_ms = None;
         hold.cursor_generation = None;
         let mut tx = reader.tx().unwrap();
-        reader.keep_put_back(hold.clone(), &mut tx).unwrap();
+        let store_reader = reader.reader();
+        let state = &mut *reader.state;
+        let records = crate::app::records::store::RecordStore::new(
+            &store_reader,
+            &state.meta,
+            &state.own_doc,
+            &state.naming,
+            &state.cert,
+            &state.checked,
+            &reader.protocols,
+        );
+        state
+            .holds
+            .stage_validated_put_back(hold.clone(), &records, &mut tx)
+            .unwrap();
         reader.commit(tx).await.unwrap();
     }
     let observation = hold.observation.clone();
@@ -429,7 +451,7 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
         match setup {
             OlderRelease::Sent => reader.try_put_back(hold).await.unwrap(),
             OlderRelease::Prepared => {
-                reader.state.put_backs.get_mut(&id).unwrap().protects = false;
+                reader.state.holds.put_back_mut(&id).unwrap().protects = false;
                 reader.state.cursor.seq = observation.seq.saturating_sub(1);
                 let mut tx = reader.tx().unwrap();
                 reader
@@ -448,7 +470,21 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
             OlderRelease::SignedUnsent => {
                 hold.observing = true;
                 let mut tx = reader.tx().unwrap();
-                reader.keep_put_back(hold, &mut tx).unwrap();
+                let store_reader = reader.reader();
+                let state = &mut *reader.state;
+                let records = crate::app::records::store::RecordStore::new(
+                    &store_reader,
+                    &state.meta,
+                    &state.own_doc,
+                    &state.naming,
+                    &state.cert,
+                    &state.checked,
+                    &reader.protocols,
+                );
+                state
+                    .holds
+                    .stage_validated_put_back(hold, &records, &mut tx)
+                    .unwrap();
                 reader.commit(tx).await.unwrap();
                 reader
                     .retry_deletions(&reader.begin_budget())
@@ -458,7 +494,7 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
         }
     }
     assert!(replacement_at(&reader, &key).is_none());
-    assert!(reader.state.deletion_receipts.contains_key(&id));
+    assert!(reader.state.holds.contains_receipt(&id));
     if let Some(batch_id) = batch_id
         && matches!(setup, OlderRelease::Sent)
     {
@@ -475,10 +511,11 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
     writer.read_record(&target).await.unwrap();
     writer.delete_record(&target, vec![]).await.unwrap();
     reader.read_record_fresh(&target).await.unwrap();
-    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    assert!(!reader.state.holds.contains_receipt(&id));
     assert!(reader.cursor().seq < observation.seq);
     let delete_base = reader
-        .held_record(&key)
+        .records()
+        .held_for(&key, None)
         .await
         .unwrap()
         .unwrap()
@@ -499,10 +536,11 @@ async fn assert_released_put_back_survives_an_older_in_place_restore(
 
     let mut restored = s.restore_in_place(&older).await.unwrap();
     let hold_recreated = replacement_at(&restored, &key).is_some();
-    let release_preserved = restored.state.deletion_receipts.contains_key(&id);
+    let release_preserved = restored.state.holds.contains_receipt(&id);
     restored.read_record_fresh(&target).await.unwrap();
     let base_preserved = restored
-        .held_record(&key)
+        .records()
+        .held_for(&key, None)
         .await
         .unwrap()
         .unwrap()
@@ -615,7 +653,7 @@ async fn test_record_put_back_in_place_restore_keeps_exact_local_receipt_positio
     let position_preserved = restored_receipt["d"]["seq"] == exact["d"]["seq"];
     put_items(&mut writer, &target, &["different"]).await;
     restored.read_record_fresh(&target).await.unwrap();
-    let receipt_after_write = restored.state.deletion_receipts.contains_key(&id);
+    let receipt_after_write = restored.state.holds.contains_receipt(&id);
     s.protocol.observe_deletes.store(false, SeqCst);
     s.protocol.publish_records.store(true, SeqCst);
     let sent = s.w.dispatch.record_writes_sent();
@@ -659,7 +697,7 @@ async fn test_record_put_back_hold_free_in_place_restore_preserves_the_tombstone
     let survived_hold_free = restored.reader().exists(&tombstone_key).await.unwrap();
     writer.delete_record(&target, vec![]).await.unwrap();
     restored.read_record_fresh(&target).await.unwrap();
-    assert!(!restored.state.deletion_receipts.contains_key(&id));
+    assert!(!restored.state.holds.contains_receipt(&id));
     drop(restored);
 
     let mut restored = s.restore_in_place(&older).await.unwrap();
@@ -699,12 +737,7 @@ async fn test_record_put_back_local_release_does_not_count_as_left_behind() {
         .unwrap();
     let removed = remove_app(&s, writer.app_id());
     reader.refresh_identity().await.unwrap();
-    assert!(
-        reader
-            .state
-            .deletion_receipts
-            .contains_key(&observation.id())
-    );
+    assert!(reader.state.holds.contains_receipt(&observation.id()));
     older.own_doc = removed.signed().clone();
     for layer in &mut older.layers {
         layer.deletions.clear();
@@ -775,10 +808,12 @@ async fn test_record_put_back_tombstone_only_release_does_not_count_as_left_behi
     }
     let mut tx = reader.tx().unwrap();
     reader
-        .retire_deletion_receipts(id.0, None, &mut tx)
+        .state
+        .holds
+        .retire_for_scope(id.0, &reader.state.cert, &mut tx)
         .unwrap();
     reader.commit(tx).await.unwrap();
-    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    assert!(!reader.state.holds.contains_receipt(&id));
     ack_all(&mut reader).await;
     drop(reader);
     let mut restored = s.restore_in_place(&older).await.unwrap();
@@ -787,7 +822,7 @@ async fn test_record_put_back_tombstone_only_release_does_not_count_as_left_behi
         event,
         AppEvent::RestoreLeftBehind { owed_calls, .. } if *owed_calls > 0
     )));
-    assert!(restored.state.deletion_receipts.contains_key(&id));
+    assert!(restored.state.holds.contains_receipt(&id));
 }
 
 async fn restore_tombstone_only_hold(
@@ -832,10 +867,12 @@ async fn restore_tombstone_only_hold(
     }
     let mut tx = reader.tx().unwrap();
     reader
-        .retire_deletion_receipts(id.0, None, &mut tx)
+        .state
+        .holds
+        .retire_for_scope(id.0, &reader.state.cert, &mut tx)
         .unwrap();
     reader.commit(tx).await.unwrap();
-    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    assert!(!reader.state.holds.contains_receipt(&id));
     drop(reader);
     let restored = s.restore_in_place(&older).await.unwrap();
     (s, restored, id, position)
@@ -844,16 +881,16 @@ async fn restore_tombstone_only_hold(
 #[tokio::test]
 async fn test_record_put_back_tombstone_only_release_filters_contradictory_deletion() {
     let (_s, restored, id, _) = restore_tombstone_only_hold(true, false).await;
-    assert!(!restored.state.deletions.contains_key(&id));
-    assert!(!restored.state.put_backs.contains_key(&id));
-    assert!(restored.state.deletion_receipts.contains_key(&id));
+    assert!(!restored.state.holds.contains_deletion(&id));
+    assert!(!restored.state.holds.contains_put_back(&id));
+    assert!(restored.state.holds.contains_receipt(&id));
 }
 
 #[tokio::test]
 async fn test_record_put_back_tombstone_only_release_preserves_carried_receipt_position() {
     let (_s, restored, id, position) = restore_tombstone_only_hold(false, true).await;
     let position = position.unwrap();
-    let receipt = serde_json::to_value(restored.state.deletion_receipts.get(&id).unwrap()).unwrap();
+    let receipt = serde_json::to_value(restored.state.holds.receipt(&id).unwrap()).unwrap();
     assert_eq!(
         (
             receipt["generation"].as_u64().unwrap(),
@@ -919,7 +956,7 @@ async fn test_record_put_back_in_place_restore_requires_durable_release_evidence
     writer.read_record(&target).await.unwrap();
     writer.delete_record(&target, vec![]).await.unwrap();
     reader.read_record_fresh(&target).await.unwrap();
-    assert!(!reader.state.deletion_receipts.contains_key(&id));
+    assert!(!reader.state.holds.contains_receipt(&id));
     let mut tx = reader.tx().unwrap();
     tx.delete(&format!("kb/{}", pubky_dispatch_core::enc::b64(&batch_id)))
         .unwrap();
@@ -930,7 +967,7 @@ async fn test_record_put_back_in_place_restore_requires_durable_release_evidence
 
     let restored = s.restore_in_place(&older).await.unwrap();
     assert!(replacement_at(&restored, &key).is_some());
-    assert!(!restored.state.deletion_receipts.contains_key(&id));
+    assert!(!restored.state.holds.contains_receipt(&id));
     assert!(
         !restored
             .reader()
@@ -983,7 +1020,7 @@ async fn test_record_put_back_in_place_restore_coalesces_only_identical_receipts
         after: 0,
     });
     let _ = reader.receive(None).await;
-    assert!(reader.state.deletion_receipts.len() == 1);
+    assert!(reader.state.holds.receipt_len() == 1);
     let observation = replacement_at(&reader, &key).unwrap().observation.clone();
     ack_all(&mut reader).await;
     let older = reader.backup_layered().await.unwrap();
@@ -996,14 +1033,8 @@ async fn test_record_put_back_in_place_restore_coalesces_only_identical_receipts
         .unwrap();
     drop(reader);
     let mut restored = s.restore_in_place(&older).await.unwrap();
-    assert_eq!(restored.state.deletion_receipts.len(), 1);
-    let receipt_key = restored
-        .state
-        .deletion_receipts
-        .values()
-        .next()
-        .unwrap()
-        .store_key();
+    assert_eq!(restored.state.holds.receipt_len(), 1);
+    let receipt_key = restored.state.holds.receipts().next().unwrap().store_key();
     let raw = restored
         .reader()
         .get_raw(receipt_key.as_bytes())

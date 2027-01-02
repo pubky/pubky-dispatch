@@ -46,11 +46,50 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pubky_dispatch_core::records::IdentityDoc;
 use serde::{Deserialize, Serialize};
 
-use super::records::ListDue;
-use super::state::{Cursor, Tx, key};
-use super::{App, AppError, AppState, FeedPosition, ProtocolSet, corrupt};
+use super::records::{DeletionHolds, ListDue};
+use super::state::{Cursor, Reader, Tx, key};
+use super::{App, AppError, FeedPosition, ProtocolSet, corrupt};
+
+/// Generation horizon defining feed-order classes without borrowing `AppState`
+/// (Dispatch spec 8.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FeedEpoch {
+    pub(crate) known: u64,
+    pub(crate) recovery_from: Option<u64>,
+}
+
+impl FeedEpoch {
+    pub(crate) fn new(known: u64, recovery_from: Option<u64>) -> Self {
+        Self {
+            known,
+            recovery_from,
+        }
+    }
+
+    pub(crate) fn from_doc(doc: &IdentityDoc) -> Self {
+        Self::new(doc.generation(), doc.body().recovery_from)
+    }
+
+    pub(crate) fn order(self, generation: u64, seq: u64) -> FeedOrder {
+        FeedOrder::new(self.known, self.recovery_from, generation, seq)
+    }
+
+    pub(crate) fn received_order(
+        self,
+        a: FeedPosition,
+        b: FeedPosition,
+    ) -> Option<std::cmp::Ordering> {
+        FeedOrder::order(self.known, self.recovery_from, a, b)
+    }
+
+    /// Whether generations `a` and `b` belong to the same feed sequence (Dispatch spec 8.3).
+    pub(crate) fn same_sequence(self, a: u64, b: u64) -> bool {
+        self.order(a, 0).same_sequence(self.order(b, 0))
+    }
+}
 
 /// Delivery requires a total order even where [`App::received_order`]
 /// cannot establish the order of two received items (Dispatch spec 8.3).
@@ -72,7 +111,7 @@ enum SequenceClass {
 }
 
 impl FeedOrder {
-    fn new(known: u64, recovery_from: Option<u64>, generation: u64, seq: u64) -> Self {
+    pub(crate) fn new(known: u64, recovery_from: Option<u64>, generation: u64, seq: u64) -> Self {
         if generation > known {
             Self {
                 class: SequenceClass::Future,
@@ -105,7 +144,7 @@ impl FeedOrder {
         self.same_class(other) && self.generation == other.generation
     }
 
-    fn received_order(self, other: Self) -> Option<std::cmp::Ordering> {
+    pub(crate) fn received_order(self, other: Self) -> Option<std::cmp::Ordering> {
         let by_seq = self.seq.cmp(&other.seq);
         if self.same_sequence(other) {
             return Some(by_seq);
@@ -119,25 +158,28 @@ impl FeedOrder {
         // Without one, seq decides. Only report an order when both agree.
         (self.generation.cmp(&other.generation) == by_seq).then_some(by_seq)
     }
-}
 
-impl AppState {
-    fn feed_order(&self, generation: u64, seq: u64) -> FeedOrder {
-        FeedOrder::new(
-            self.own_doc.generation(),
-            self.own_doc.body().recovery_from,
-            generation,
-            seq,
-        )
-    }
-
-    pub(super) fn received_order(
-        &self,
+    pub(crate) fn order(
+        known: u64,
+        recovery_from: Option<u64>,
         a: FeedPosition,
         b: FeedPosition,
     ) -> Option<std::cmp::Ordering> {
-        self.feed_order(a.generation, a.seq)
-            .received_order(self.feed_order(b.generation, b.seq))
+        Self::new(known, recovery_from, a.generation, a.seq).received_order(Self::new(
+            known,
+            recovery_from,
+            b.generation,
+            b.seq,
+        ))
+    }
+
+    pub(crate) fn covers(
+        known: u64,
+        recovery_from: Option<u64>,
+        at: FeedPosition,
+        earlier: FeedPosition,
+    ) -> bool {
+        Self::order(known, recovery_from, at, earlier).is_some_and(std::cmp::Ordering::is_ge)
     }
 }
 
@@ -187,6 +229,22 @@ pub(crate) struct KeptAhead {
     pub(crate) deny: bool,
 }
 
+/// Decision for one retained call during [`App::retry_owed`] (Dispatch spec 8.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum OwedStep {
+    /// A deny list change at or before the cursor still waits on an unready owner: hold
+    /// the feed and stop retrying later calls.
+    HoldFeed,
+    /// Skip this call for now (no ready owner, or an ahead deny waits on an unready owner).
+    Skip,
+    /// Ready owners may retry this call now, with cursor-relative `behind` and `ahead` flags.
+    Run {
+        ready: Vec<String>,
+        behind: bool,
+        ahead: bool,
+    },
+}
+
 /// The callback's place among prerequisites at one feed position (Dispatch spec 8.3).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Handover {
@@ -214,7 +272,7 @@ impl App {
     /// restore in place may carry, is of a sequence it doesn't know yet: it comes after
     /// everything it knows, and waits until the app follows it.
     pub(crate) fn feed_order(&self, generation: u64, seq: u64) -> FeedOrder {
-        self.state.feed_order(generation, seq)
+        self.state.feed_epoch().order(generation, seq)
     }
 
     /// How far protocol `name` has been told, (generation, `seq`).
@@ -227,7 +285,13 @@ impl App {
     /// to have reached the front of the read and finished its outstanding listing.
     /// If the protocol is behind, the caller must hold the item or retain the call.
     pub(crate) fn may_tell(&self, name: &str) -> bool {
-        self.order.may_tell(&self.state, &self.protocols, name)
+        self.order.may_tell(
+            self.state.feed_epoch(),
+            self.state.cursor,
+            &self.state.holds,
+            &self.protocols,
+            name,
+        )
     }
 
     /// [`App::may_tell`] for the protocol of a record's collection, or, for `None`, a
@@ -244,19 +308,27 @@ impl App {
 
     /// Whether any protocol may be told the next item: a page with none stops.
     pub(crate) fn any_in_step(&self) -> bool {
-        self.protocols
-            .iter()
-            .any(|registered| self.may_tell(&registered.name))
+        self.order.any_in_step(
+            self.state.feed_epoch(),
+            self.state.cursor,
+            &self.state.holds,
+            &self.protocols,
+        )
     }
+}
 
-    /// Replace the working positions and reset the walk only after checking
-    /// every stored position (Dispatch spec 8.3).
-    pub(crate) async fn load_told(&mut self) -> Result<(), AppError> {
-        let stored = self.reader().scan::<Told>(TOLD_PREFIX).await?;
-        self.order.reload(stored, &self.state, &self.protocols)?;
-        self.end_stubs();
-        Ok(())
-    }
+/// Replace the working positions and reset the walk only after checking every stored position
+/// (Dispatch spec 8.3).
+pub(crate) async fn load_told(
+    reader: &Reader,
+    order: &mut ProtocolOrder,
+    epoch: FeedEpoch,
+    cursor: Cursor,
+    read_through: Option<(u64, u64)>,
+    protocols: &ProtocolSet,
+) -> Result<(), AppError> {
+    let stored = reader.scan::<Told>(TOLD_PREFIX).await?;
+    order.reload(stored, epoch, cursor, read_through, protocols)
 }
 
 /// Feed progress and what still stands in the way of each protocol (Dispatch spec 8.3).
@@ -302,49 +374,76 @@ impl ProtocolOrder {
     fn reload(
         &mut self,
         stored: Vec<(String, Told)>,
-        state: &AppState,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        read_through: Option<(u64, u64)>,
         protocols: &ProtocolSet,
     ) -> Result<(), AppError> {
-        self.positions = Positions::from_stored(stored, state, protocols)?;
+        self.positions = Positions::from_stored(stored, epoch, cursor, read_through, protocols)?;
         self.end_walk();
         self.pending_calls.clear();
         Ok(())
     }
 
-    fn told_order(&self, state: &AppState, name: &str) -> FeedOrder {
-        let (generation, seq) = self.positions.at(Some(name), &state.cursor);
-        state.feed_order(generation, seq)
+    fn told_order(&self, epoch: FeedEpoch, cursor: Cursor, name: &str) -> FeedOrder {
+        let (generation, seq) = self.positions.at(Some(name), &cursor);
+        epoch.order(generation, seq)
     }
 
     /// The read's front: the furthest any protocol has been told through.
-    fn front(&self, state: &AppState, protocols: &ProtocolSet) -> FeedOrder {
-        let cursor = state.feed_order(state.cursor.generation, state.cursor.seq);
+    fn front(&self, epoch: FeedEpoch, cursor: Cursor, protocols: &ProtocolSet) -> FeedOrder {
+        let at_cursor = epoch.order(cursor.generation, cursor.seq);
         protocols
             .iter()
-            .map(|registered| self.told_order(state, &registered.name))
+            .map(|registered| self.told_order(epoch, cursor, &registered.name))
             .max()
-            .unwrap_or(cursor)
+            .unwrap_or(at_cursor)
     }
 
     /// The furthest `seq` of the cursor's sequence any protocol has been told through, the
     /// cursor at least.
-    pub(super) fn furthest_told(&self, state: &AppState, protocols: &ProtocolSet) -> u64 {
-        let cursor = state.feed_order(state.cursor.generation, state.cursor.seq);
-        let front = self.front(state, protocols).max(cursor);
-        if front.same_class(cursor) {
+    pub(super) fn furthest_told(
+        &self,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        protocols: &ProtocolSet,
+    ) -> u64 {
+        let at_cursor = epoch.order(cursor.generation, cursor.seq);
+        let front = self.front(epoch, cursor, protocols).max(at_cursor);
+        if front.same_class(at_cursor) {
             front.seq
         } else {
             cursor.seq
         }
     }
 
-    fn may_tell(&self, state: &AppState, protocols: &ProtocolSet, name: &str) -> bool {
+    fn may_tell(
+        &self,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        holds: &DeletionHolds,
+        protocols: &ProtocolSet,
+        name: &str,
+    ) -> bool {
         let through = match self.walk {
-            Some(seq) => state.feed_order(state.cursor.generation, seq),
+            Some(seq) => epoch.order(cursor.generation, seq),
             None if self.listings.at(name).is_some() => return false,
-            None => self.front(state, protocols),
+            None => self.front(epoch, cursor, protocols),
         };
-        self.ready_at(state, name, through, Handover::Through)
+        self.ready_at(epoch, cursor, holds, name, through, Handover::Through)
+    }
+
+    /// Whether any protocol may be told the next item: a page with none stops.
+    pub(super) fn any_in_step(
+        &self,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        holds: &DeletionHolds,
+        protocols: &ProtocolSet,
+    ) -> bool {
+        protocols
+            .iter()
+            .any(|registered| self.may_tell(epoch, cursor, holds, protocols, &registered.name))
     }
 
     /// The walk handled the item at `seq`: each protocol that was in step with it, or is
@@ -352,23 +451,24 @@ impl ProtocolOrder {
     /// but one of `left`, which didn't take it, stays right before it.
     pub(super) fn step_told(
         &mut self,
-        state: &AppState,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        holds: &DeletionHolds,
         protocols: &ProtocolSet,
         seq: u64,
-        left: &BTreeSet<String>,
-        run: &BTreeSet<String>,
+        (left, run): (&BTreeSet<String>, &BTreeSet<String>),
     ) {
-        let generation = state.cursor.generation;
-        let at = state.feed_order(generation, seq);
+        let generation = cursor.generation;
+        let at = epoch.order(generation, seq);
         for registered in protocols.iter() {
             let name = &registered.name;
-            if !self.may_tell(state, protocols, name) && !run.contains(name) {
+            if !self.may_tell(epoch, cursor, holds, protocols, name) && !run.contains(name) {
                 continue;
             }
             if left.contains(name) {
                 self.positions
                     .set(name, (generation, seq.saturating_sub(1)));
-            } else if self.told_order(state, name) < at {
+            } else if self.told_order(epoch, cursor, name) < at {
                 self.positions.set(name, (generation, seq));
             }
         }
@@ -385,7 +485,9 @@ impl ProtocolOrder {
     /// work explicitly even at zero, where there is no preceding position (Dispatch spec 8.3).
     pub(super) fn ready_at(
         &self,
-        state: &AppState,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        holds: &DeletionHolds,
         name: &str,
         at: FeedOrder,
         handover: Handover,
@@ -398,12 +500,12 @@ impl ProtocolOrder {
             Handover::Through => Some(at),
             Handover::Gap => None,
         };
-        if through.is_some_and(|through| self.told_order(state, name) < through) {
+        if through.is_some_and(|through| self.told_order(epoch, cursor, name) < through) {
             return false;
         }
         if handover != Handover::Listing
             && self.listings.at(name).is_some_and(|listing| {
-                listing.is_none_or(|(generation, seq)| state.feed_order(generation, seq) <= at)
+                listing.is_none_or(|(generation, seq)| epoch.order(generation, seq) <= at)
             })
         {
             return false;
@@ -411,10 +513,10 @@ impl ProtocolOrder {
         // A call or deletion can run at its own position. A gap or delivery
         // through that position waits for both to finish.
         let blocks = |generation, seq| {
-            let order = state.feed_order(generation, seq);
+            let order = epoch.order(generation, seq);
             order < at || (order == at && matches!(handover, Handover::Through | Handover::Gap))
         };
-        !state
+        !holds
             .owed_deletions()
             .any(|d| d.owner == name && blocks(d.generation, d.seq))
             && !self.pending_calls.iter().any(|kept| {
@@ -432,8 +534,15 @@ impl ProtocolOrder {
     }
 
     /// Protocol `name` took the kept thing at (`generation`, `seq`): it is told through it.
-    pub(super) fn told_through(&mut self, state: &AppState, name: &str, generation: u64, seq: u64) {
-        if self.told_order(state, name) < state.feed_order(generation, seq) {
+    pub(super) fn told_through(
+        &mut self,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        name: &str,
+        generation: u64,
+        seq: u64,
+    ) {
+        if self.told_order(epoch, cursor, name) < epoch.order(generation, seq) {
             self.positions.set(name, (generation, seq));
         }
     }
@@ -446,15 +555,21 @@ impl ProtocolOrder {
     ///
     /// The one place this is derived, at each read's start and as the kept things are
     /// taken, so a restore, a provider change and a crash all leave it right.
-    pub(super) fn settle_told(&mut self, state: &AppState, protocols: &ProtocolSet, kept: &[Kept]) {
+    pub(super) fn settle_told(
+        &mut self,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        protocols: &ProtocolSet,
+        kept: &[Kept],
+    ) {
         self.pending_calls = kept.iter().filter(|item| item.call).cloned().collect();
-        let cursor = (state.cursor.generation, state.cursor.seq);
-        let cursor_at = state.feed_order(cursor.0, cursor.1);
+        let cursor_pos = (cursor.generation, cursor.seq);
+        let cursor_at = epoch.order(cursor_pos.0, cursor_pos.1);
         for registered in protocols.iter() {
             let name = &registered.name;
-            let held = self.positions.at(Some(name), &state.cursor);
-            let at_least = if state.feed_order(held.0, held.1) < cursor_at {
-                cursor
+            let held = self.positions.at(Some(name), &cursor);
+            let at_least = if epoch.order(held.0, held.1) < cursor_at {
+                cursor_pos
             } else {
                 held
             };
@@ -464,8 +579,7 @@ impl ProtocolOrder {
                 .map(|kept| (kept.generation, kept.seq.saturating_sub(1)));
             let settled = match first {
                 Some(before)
-                    if state.feed_order(before.0, before.1)
-                        < state.feed_order(at_least.0, at_least.1) =>
+                    if epoch.order(before.0, before.1) < epoch.order(at_least.0, at_least.1) =>
                 {
                     before
                 }
@@ -479,16 +593,83 @@ impl ProtocolOrder {
     /// At zero the preceding position is zero itself (Dispatch spec 8.3).
     pub(super) fn unblocked_at(
         &self,
-        state: &AppState,
+        epoch: FeedEpoch,
+        cursor: Cursor,
         name: &str,
         kept: &[Kept],
     ) -> Option<FeedOrder> {
-        let at = self.told_order(state, name);
+        let at = self.told_order(epoch, cursor, name);
         let blocked = kept.iter().any(|item| {
             item.names.iter().any(|owner| owner == name)
-                && state.feed_order(item.generation, item.seq.saturating_sub(1)) == at
+                && epoch.order(item.generation, item.seq.saturating_sub(1)) == at
         });
         (!blocked).then_some(at)
+    }
+
+    /// Settle protocol positions against `kept` and decide how one retained call at
+    /// `place` proceeds during [`App::retry_owed`] (Dispatch spec 8.3).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn plan_owed_call(
+        &mut self,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        holds: &DeletionHolds,
+        protocols: &ProtocolSet,
+        kept: &[Kept],
+        place: (u64, u64),
+        is_deny: bool,
+        held_gap: Option<u64>,
+        to: &[String],
+    ) -> OwedStep {
+        self.settle_told(epoch, cursor, protocols, kept);
+        let cursor_at = epoch.order(cursor.generation, cursor.seq);
+        let order = epoch.order(place.0, place.1);
+        let ready: Vec<String> = to
+            .iter()
+            .filter(|name| {
+                self.ready_at(epoch, cursor, holds, name, order, Handover::Call)
+                    && !kept.iter().any(|earlier| {
+                        earlier.call
+                            && earlier.names.contains(name)
+                            && epoch.order(earlier.generation, earlier.seq) == order
+                            && earlier.held_gap < held_gap
+                    })
+            })
+            .cloned()
+            .collect();
+        let behind = order < cursor_at;
+        let ahead = order > cursor_at && epoch.same_sequence(place.0, cursor.generation);
+        if is_deny && ready.len() < to.len() {
+            return if order <= cursor_at {
+                OwedStep::HoldFeed
+            } else {
+                OwedStep::Skip
+            };
+        }
+        if ready.is_empty() {
+            return OwedStep::Skip;
+        }
+        OwedStep::Run {
+            ready,
+            behind,
+            ahead,
+        }
+    }
+
+    /// Settle protocol positions against `kept` and return whether every registered
+    /// protocol is blocked on a retained prerequisite in `kept` at its current position.
+    pub(super) fn every_protocol_stuck(
+        &mut self,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        protocols: &ProtocolSet,
+        kept: &[Kept],
+    ) -> bool {
+        self.settle_told(epoch, cursor, protocols, kept);
+        protocols.iter().all(|registered| {
+            self.unblocked_at(epoch, cursor, &registered.name, kept)
+                .is_none()
+        })
     }
 
     /// Start delivery and the next page at the same position. A protocol
@@ -496,16 +677,16 @@ impl ProtocolOrder {
     /// move, but never before the cursor (Dispatch spec 8.3).
     pub(super) fn begin_walk(
         &mut self,
-        state: &AppState,
+        epoch: FeedEpoch,
+        cursor: Cursor,
         protocols: &ProtocolSet,
         from: u64,
         kept: &[Kept],
     ) -> u64 {
-        let cursor = state.cursor;
-        let cursor_at = state.feed_order(cursor.generation, cursor.seq);
+        let cursor_at = epoch.order(cursor.generation, cursor.seq);
         let mut start = from;
         for registered in protocols.iter() {
-            let Some(at) = self.unblocked_at(state, &registered.name, kept) else {
+            let Some(at) = self.unblocked_at(epoch, cursor, &registered.name, kept) else {
                 continue;
             };
             // One behind the cursor waits for what is kept for it; one of another sequence
@@ -547,12 +728,14 @@ impl Positions {
     /// all other protocols. Reject unknown protocols and future generations too.
     fn from_stored(
         stored: Vec<(String, Told)>,
-        state: &AppState,
+        epoch: FeedEpoch,
+        cursor: Cursor,
+        read_through: Option<(u64, u64)>,
         protocols: &ProtocolSet,
     ) -> Result<Self, AppError> {
-        let mut read = state.feed_order(state.cursor.generation, state.cursor.seq);
-        if let Some(chain) = &state.chain {
-            let scanned = state.feed_order(chain.read_through.0, chain.read_through.1);
+        let mut read = epoch.order(cursor.generation, cursor.seq);
+        if let Some((generation, seq)) = read_through {
+            let scanned = epoch.order(generation, seq);
             if scanned.class == SequenceClass::Future {
                 return Err(corrupt());
             }
@@ -560,7 +743,7 @@ impl Positions {
         }
         let mut by_name = BTreeMap::new();
         for (name, at) in stored {
-            let order = state.feed_order(at.generation, at.seq);
+            let order = epoch.order(at.generation, at.seq);
             if !protocols.contains(&name) || order.class == SequenceClass::Future || order > read {
                 return Err(corrupt());
             }
@@ -674,5 +857,124 @@ mod tests {
             assert_eq!(earlier.received_order(at(b, 9)), Some(Less));
             assert_eq!(at(b, 9).received_order(earlier), Some(Greater));
         }
+    }
+
+    #[test]
+    fn test_protocol_order_operates_on_feed_epoch_and_cursor_without_app_state() {
+        use std::sync::Arc;
+
+        use pubky_dispatch_core::message::Message;
+        use pubky_dispatch_core::records::AppCert;
+
+        use super::{FeedEpoch, Handover, Kept, ProtocolOrder, Told};
+        use crate::app::protocol::{
+            LocalWrite, MissedEntries, Protocol, ReceivedMessage, ResendNeeded, StoreFailure,
+        };
+        use crate::app::records::DeletionHolds;
+        use crate::app::state::Cursor;
+        use crate::app::{ProtocolSet, records::Collection};
+
+        struct DummyProtocol(&'static str);
+        impl Protocol for DummyProtocol {
+            fn name(&self) -> String {
+                self.0.into()
+            }
+            fn has_keys(&self, _: &str) -> bool {
+                true
+            }
+            fn sent_between_own_apps(&self, _: &str) -> bool {
+                false
+            }
+            fn check_scopes(&self, _: &Message, _: &AppCert, _: &AppCert) -> Result<(), String> {
+                Ok(())
+            }
+            fn accepts(&self, _: &AppCert) -> Vec<String> {
+                Vec::new()
+            }
+            fn check_body(&self, _: &ReceivedMessage) -> Result<(), String> {
+                Ok(())
+            }
+            fn resend_needed(&self, _: &ResendNeeded) -> Result<Vec<LocalWrite>, StoreFailure> {
+                Ok(Vec::new())
+            }
+            fn missed(&self, _: &MissedEntries) -> Result<Vec<LocalWrite>, StoreFailure> {
+                Ok(Vec::new())
+            }
+            fn collections(&self) -> Vec<Collection> {
+                Vec::new()
+            }
+        }
+
+        let protocols = ProtocolSet::new(vec![
+            Arc::new(DummyProtocol("chat")) as Arc<dyn Protocol>,
+            Arc::new(DummyProtocol("tasks")),
+        ])
+        .unwrap();
+        let epoch = FeedEpoch::new(4, Some(2));
+        let cursor = Cursor {
+            generation: 4,
+            seq: 10,
+            ..Cursor::default()
+        };
+        let holds = DeletionHolds::default();
+        let mut order = ProtocolOrder::default();
+        order
+            .reload(
+                vec![
+                    (
+                        "chat".into(),
+                        Told {
+                            generation: 4,
+                            seq: 10,
+                        },
+                    ),
+                    (
+                        "tasks".into(),
+                        Told {
+                            generation: 4,
+                            seq: 12,
+                        },
+                    ),
+                ],
+                epoch,
+                cursor,
+                Some((4, 12)),
+                &protocols,
+            )
+            .unwrap();
+        assert_eq!(order.furthest_told(epoch, cursor, &protocols), 12);
+        let kept = vec![Kept {
+            generation: 4,
+            seq: 11,
+            names: vec!["chat".into()],
+            call: true,
+            held_gap: None,
+            deny: false,
+        }];
+        order.settle_told(epoch, cursor, &protocols, &kept);
+        assert!(order.ready_at(
+            epoch,
+            cursor,
+            &holds,
+            "chat",
+            epoch.order(4, 11),
+            Handover::Call
+        ));
+        assert!(!order.ready_at(
+            epoch,
+            cursor,
+            &holds,
+            "chat",
+            epoch.order(4, 11),
+            Handover::Through
+        ));
+        assert!(order.ready_at(
+            epoch,
+            cursor,
+            &holds,
+            "tasks",
+            epoch.order(4, 12),
+            Handover::Through
+        ));
     }
 }

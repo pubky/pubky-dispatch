@@ -1090,7 +1090,7 @@ async fn test_restore_key_a_loss_registered_is_stored_after_a_failed_feed_read()
         .await
         .unwrap();
     assert!(!app.state.restore.as_ref().unwrap().key_open);
-    assert!(app.state.receive_keys[&1].registered);
+    assert!(app.state.receive.keys[&1].registered);
 }
 
 #[tokio::test]
@@ -1266,13 +1266,13 @@ async fn test_restore_key_shown_as_current_counts_as_registered() {
     assert!(app.rotate().await.is_err());
     let backup = app.backup().await.unwrap();
     let mut restored = restore_elsewhere(&w, &backup).await;
-    assert!(!restored.state.receive_keys[&1].registered);
+    assert!(!restored.state.receive.keys[&1].registered);
     w.dispatch.fail_next(Fault::Unreachable {
         path: "feed".into(),
         after: 0,
     });
     assert!(restored.receive(None).await.is_err());
-    assert!(restored.state.receive_keys[&1].registered);
+    assert!(restored.state.receive.keys[&1].registered);
     assert!(restored.state.restore.as_ref().unwrap().key_current);
     assert!(!restored.restore_key_open());
     assert_eq!(w.dispatch.app(&restored.app_id()).receive_n, Some(2));
@@ -1301,7 +1301,7 @@ async fn test_pause_before_a_received_effect_is_kept_after_a_load() {
     assert_eq!(loaded.feed_wait(0).wait().await, Woken::ReadLater);
     drop(loaded);
     let loaded = load_through(&w, me, transport).await;
-    assert!(loaded.state.pending_effect.is_none());
+    assert!(loaded.state.feed.pending_effect().is_none());
 }
 
 #[tokio::test]
@@ -1605,6 +1605,90 @@ async fn test_restore_whose_number_is_taken_registers_above_it() {
     }
 }
 
+#[tokio::test]
+async fn test_take_device_keys_lost_ack_reload_and_reapply_keeps_single_duty_and_monotonic_id() {
+    use crate::error::StoreError;
+    use crate::store::StoreHandle;
+
+    let w = World::new();
+    let mut app = w.join("wallet").await;
+    app.set_multi_device(true).await.unwrap();
+    let backup = app.backup().await.unwrap();
+    assert!(app.rotate().await.unwrap());
+
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let mut device = App::restore(
+        w.env_on(Arc::clone(&backing)),
+        w.protocol.clone(),
+        World::config(),
+        &backup,
+    )
+    .await
+    .unwrap();
+    w.dispatch.fail_next(Fault::Unreachable {
+        path: "ops".into(),
+        after: 1,
+    });
+    assert!(device.receive(None).await.is_err());
+    assert_eq!(device.receive_key_numbers().last(), Some(&2));
+    other_copy_registers(&w.dispatch, &app.cert().clone(), 2);
+    let report = device.receive(None).await.unwrap();
+    assert!(!report.stopped && !report.more);
+    assert!(device.unacknowledged_events().await.unwrap().is_empty());
+    device.take_events();
+
+    // Commit of `take_device_keys` succeeds on disk but returns `StoreError::Unknown`.
+    let keys = app.device_keys();
+    let fault = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    fault.apply_put_once_as_unknown(crate::app::state::key::DEVICE.as_bytes());
+    device.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+    let err = device.take_device_keys(keys.clone()).await.unwrap_err();
+    assert_eq!(err, AppError::Store(StoreError::Unknown));
+    assert!(device.take_events().is_empty());
+
+    // Switch back to the healthy backing store, reload via reapply, and verify exactly one
+    // `RegisteredElsewhere { n: 2, .. }` duty with `DUTY_NEXT == 2`.
+    device.set_store(StoreHandle::inline(Arc::clone(&backing)));
+    device.take_device_keys(keys).await.unwrap();
+    let unacked = device.unacknowledged_events().await.unwrap();
+    let first_ids: Vec<(u64, u64)> = unacked
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::RegisteredElsewhere { id, n, .. } => Some((id.counter(), *n)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(first_ids, vec![(1, 2)], "{unacked:?}");
+    assert_eq!(
+        device
+            .reader()
+            .get::<u64>(crate::app::state::key::DUTY_NEXT)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // A follow-up duty receives distinct monotonic ID counter 2 (never colliding with 1).
+    device.end_reconcile_for("sample").await.unwrap();
+    let above = other_key(&app, 4).signed().clone();
+    w.dispatch
+        .app_op(&app_keys("wallet"), OpKind::ReceiveKeyPut { record: above })
+        .unwrap();
+    assert!(device.receive(None).await.unwrap().stopped);
+    assert_paused(device.take_device_keys(app.device_keys()).await);
+    let after = device.unacknowledged_events().await.unwrap();
+    let all_ids: Vec<(u64, u64)> = after
+        .iter()
+        .filter_map(|event| match event {
+            AppEvent::RegisteredElsewhere { id, n, .. } => Some((id.counter(), *n)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(all_ids, vec![(1, 2), (2, 4)], "{after:?}");
+}
+
 /// `app` reads until its feed is at its end: every event told.
 async fn read_to_the_end(app: &mut App) -> Vec<AppEvent> {
     let mut events = Vec::new();
@@ -1757,7 +1841,7 @@ async fn test_device_sync_answers_a_registration_still_to_send() {
         // The other device takes the key, and then reads its registration.
         app.take_device_keys(device.device_keys()).await.unwrap();
         app.receive(None).await.unwrap();
-        assert!(app.state.receive_keys[&own].registered);
+        assert!(app.state.receive.keys[&own].registered);
         device.take_device_keys(app.device_keys()).await.unwrap();
         for load in [false, true] {
             if load {
@@ -1766,7 +1850,7 @@ async fn test_device_sync_answers_a_registration_still_to_send() {
                     .await
                     .unwrap();
             }
-            let held = &device.state.receive_keys[&own];
+            let held = &device.state.receive.keys[&own];
             assert!(
                 held.registered && held.pending.is_empty(),
                 "{restored} {load}"
@@ -1803,8 +1887,8 @@ async fn test_device_sync_keeps_the_restore_key_still_to_be_answered() {
     let (note, _) = w.note(app.app_id(), "to the restored device's key");
 
     device.take_device_keys(app.device_keys()).await.unwrap();
-    assert!(device.state.receive_keys[&1].registered);
-    assert!(!device.state.receive_keys[&2].pending.is_empty());
+    assert!(device.state.receive.keys[&1].registered);
+    assert!(!device.state.receive.keys[&2].pending.is_empty());
     assert!(device.restore_key_open());
     let events = read_to_the_end(&mut device).await;
     assert!(received(&events, note), "{events:?}");
@@ -1842,7 +1926,7 @@ async fn test_device_sync_keeps_a_later_key_registered_with_the_unanswered_one()
     let (note, _) = w.note(app.app_id(), "to the other device's key");
 
     device.take_device_keys(app.device_keys()).await.unwrap();
-    let kid = app.state.receive_keys[&2].key.kid;
+    let kid = app.state.receive.keys[&2].key.kid;
     for load in [false, true] {
         if load {
             let env = w.env_on(Arc::clone(&store));
@@ -1850,8 +1934,12 @@ async fn test_device_sync_keeps_a_later_key_registered_with_the_unanswered_one()
                 .await
                 .unwrap();
         }
-        assert!(device.state.receive_keys.contains_key(&2), "{load}");
-        assert_eq!(device.state.known_kids.get(&kid), Some(&2), "{load}");
+        assert!(device.state.receive.keys.contains_key(&2), "{load}");
+        assert_eq!(
+            device.state.receive.known_kids.get(&kid),
+            Some(&2),
+            "{load}"
+        );
     }
     let events = read_to_the_end(&mut device).await;
     assert!(received(&events, note), "{events:?}");
@@ -1880,7 +1968,7 @@ async fn test_device_sync_lets_go_of_a_key_the_service_refused() {
         app.receive(None).await.unwrap();
         app.take_device_keys(device.device_keys()).await.unwrap();
     }
-    assert!(app.state.receive_keys[&1].registered);
+    assert!(app.state.receive.keys[&1].registered);
 
     device.take_device_keys(app.device_keys()).await.unwrap();
     assert!(!device.restore_key_open());
@@ -1915,14 +2003,14 @@ async fn test_restore_key_still_to_be_answered_stays_when_a_lower_one_is_registe
         after: 0,
     });
     let result = device.receive(None).await;
-    assert!(device.state.receive_keys[&1].registered, "{result:?}");
+    assert!(device.state.receive.keys[&1].registered, "{result:?}");
     assert!(
-        !device.state.receive_keys[&2].pending.is_empty(),
+        !device.state.receive.keys[&2].pending.is_empty(),
         "{result:?}"
     );
     // The next rotation sends it.
     assert!(device.rotate().await.unwrap());
-    assert!(device.state.receive_keys[&2].registered);
+    assert!(device.state.receive.keys[&2].registered);
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
 }
 

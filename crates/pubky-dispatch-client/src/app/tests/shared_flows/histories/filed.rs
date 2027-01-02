@@ -146,7 +146,7 @@ async fn test_history_lets_nothing_go_where_the_store_refuses_the_values() {
         }
         let app = if moves { &mut phone } else { &mut tablet };
         let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
-        app.env.store = StoreHandle::inline(store.clone());
+        app.set_store(StoreHandle::inline(store.clone()));
         store.fail_put_once(b"histr/");
         let run = HistoryRun::moving(finished_since(&s, app, 0).await);
         let error = error_of(&s, app, run).await;
@@ -289,7 +289,7 @@ async fn test_history_shows_what_moved_after_a_failed_save() {
     filed_alone(&s, &mut phone, &["a"]).await;
     fill(&s, &mut phone).await;
     let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
-    phone.env.store = StoreHandle::inline(store.clone());
+    phone.set_store(StoreHandle::inline(store.clone()));
     store.fail_put_once(b"");
     let put = phone
         .put_record(&s.target("b"), &value(&["1"]), vec![])

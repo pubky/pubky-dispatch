@@ -156,10 +156,20 @@ async fn test_record_lifetime_waits_for_a_delete_view_covering_the_upload() {
             seq: s.w.dispatch.seq(),
         };
         let mut tx = wallet.tx().unwrap();
-        wallet
-            .mark_uploaded(upload, vec![key], vec![], &mut tx)
-            .await
-            .unwrap();
+        crate::app::uploaded::mark_uploaded(
+            &wallet.reader(),
+            &wallet.state.cert,
+            crate::app::order::FeedEpoch::from_doc(&wallet.state.own_doc),
+            crate::app::uploaded::RecordReread {
+                marked_ms: wallet.now(),
+                upload,
+            },
+            vec![key],
+            vec![],
+            &mut tx,
+        )
+        .await
+        .unwrap();
         wallet.commit(tx).await.unwrap();
         s.w.dispatch.fail_next(Fault::Head {
             path: "/records/".into(),

@@ -1394,7 +1394,12 @@ async fn test_scripted_records_current_condition_on_a_forgotten_delete_shows_zer
     read_on(&mut phone).await;
     assert!(!held_at_dispatch(&s, &key), "forgotten");
     // The held delete named exactly, as over a write not read since a provider loss.
-    let held = wallet.held_record(&key).await.unwrap().unwrap();
+    let held = wallet
+        .records()
+        .held_for(&key, None)
+        .await
+        .unwrap()
+        .unwrap();
     let named = held.condition(&key, Some(u64::MAX));
     assert!(
         matches!(named, Condition::RecordCurrent { deleted: true, .. }),

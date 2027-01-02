@@ -39,7 +39,9 @@
 //! of a protocol's format is an input of one of the Dispatch's, now or later.
 
 use pubky_dispatch_core::labels::is_dispatch_label;
-use pubky_dispatch_core::records::{AppRecord, CLOCK_TOLERANCE_MS, app_record_path, is_renewal};
+use pubky_dispatch_core::records::{
+    AppCert, AppRecord, CLOCK_TOLERANCE_MS, app_record_path, is_renewal,
+};
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_core::time::MAX_TIME_MS;
 use serde::{Deserialize, Serialize};
@@ -47,12 +49,17 @@ use serde_json::{Map, Value};
 
 use std::collections::BTreeMap;
 
+use super::duty_delivery::EventDelivery;
 use super::events::{AppEvent, RecordBaseCause};
 use super::next_body::NextBody;
-use super::record_members::{PendingPolicy, RecordEdits};
-use super::state::{PendingRecord, Reader, RestoreState, Rotation, Tx, UnreadEntry, key};
+use super::protocols::ProtocolSet;
+use super::record_members::{
+    PendingPolicy, RecordEdits, check_members, holds_record_edits_aside, read_record_members,
+};
+use super::state::{Meta, PendingRecord, Reader, RestoreState, Rotation, Tx, UnreadEntry, key};
 use super::{App, AppError, Refusal};
 use crate::client::Batch;
+use crate::clock::Clock;
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
@@ -283,6 +290,15 @@ impl RecordBase {
     }
 }
 
+/// Outcome of resolving the base after a load once a directory answer is taken
+/// ([`App::base_after_load_taken`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct LoadBaseResolution {
+    /// Whether resolving the load base unblocked any kept listed renewal for immediate
+    /// adoption by the caller.
+    pub(super) renewal_due: bool,
+}
+
 /// What a refusal says while a read left the base unread ([`App::record_base_known`]).
 fn base_unread_text(cause: RecordBaseCause) -> &'static str {
     match cause {
@@ -300,6 +316,21 @@ fn base_unread_text(cause: RecordBaseCause) -> &'static str {
              read (receive) again, then submit the change or publish again"
         }
     }
+}
+
+/// Read and validate stored protocol expiry policies (`rexp`) without borrowing [`App`].
+pub(super) async fn read_record_expiries(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+) -> Result<RecordExpiries, AppError> {
+    let expiries: RecordExpiries = reader.get(key::RECORD_EXPIRIES).await?.unwrap_or_default();
+    if expiries
+        .iter()
+        .any(|(name, expiry)| !protocols.contains(name) || !expiry.valid())
+    {
+        return Err(super::corrupt());
+    }
+    Ok(expiries)
 }
 
 fn expiry_refused(protocol: &str) -> AppError {
@@ -322,6 +353,8 @@ fn after_record_time(held: u64) -> Result<u64, AppError> {
 pub(super) struct RecordPublication {
     accepted: Option<SignedDoc>,
     owed: bool,
+    /// Device-clock time and signature of the accepted record last confirmed published.
+    published_check: Option<(u64, String)>,
 }
 
 impl RecordPublication {
@@ -333,7 +366,11 @@ impl RecordPublication {
             .await?
             .is_some();
         let accepted = reader.get(key::ACCEPTED_RECORD).await?;
-        Ok(Self { accepted, owed })
+        Ok(Self {
+            accepted,
+            owed,
+            published_check: None,
+        })
     }
 
     /// A backup carries acceptance alone. Repair waits for the first read (Dispatch spec 12.4).
@@ -341,6 +378,7 @@ impl RecordPublication {
         Self {
             accepted,
             owed: false,
+            published_check: None,
         }
     }
 
@@ -359,6 +397,18 @@ impl RecordPublication {
         self.owed
     }
 
+    pub(super) fn clear_published_check(&mut self) {
+        self.published_check = None;
+    }
+
+    /// Preserve an in-memory publication check across an ordinary store reload when the
+    /// reloaded accepted record matches the previously held accepted record.
+    pub(super) fn preserve_published_check(&mut self, previous: &Self) {
+        if self.accepted == previous.accepted {
+            self.published_check = previous.published_check.clone();
+        }
+    }
+
     /// Taking another device's record changes the next publication's bytes without
     /// settling or creating a pending write (Dispatch spec 4.2).
     pub(super) fn adopt(&self, record: SignedDoc, tx: &mut Tx) -> Result<Self, AppError> {
@@ -374,6 +424,7 @@ impl RecordPublication {
         Ok(Self {
             accepted: Some(record),
             owed: self.owed || publish,
+            published_check: None,
         })
     }
 
@@ -386,20 +437,75 @@ impl RecordPublication {
 
     /// Provider loss ends both facts from the previous service (Dispatch spec 12.6).
     pub(super) fn forget(&mut self, tx: &mut Tx) -> Result<(), AppError> {
+        tx.arm_reload();
         *self = Self::default();
         tx.delete(key::ACCEPTED_RECORD)?;
         Self::write_pending(None, tx)
     }
-}
 
-impl super::AppState {
-    pub(super) fn verified_accepted_record(&self) -> Result<Option<AppRecord>, AppError> {
-        self.publication
-            .accepted()
-            .map(|record| AppRecord::verify(record, &self.meta.identity))
+    /// Verify and return the newest Dispatch-accepted own record, if any.
+    pub(super) fn verified_accepted(
+        &self,
+        identity: &[u8; 32],
+    ) -> Result<Option<AppRecord>, AppError> {
+        self.accepted()
+            .map(|record| AppRecord::verify(record, identity))
             .transpose()
             .map_err(AppError::from)
     }
+
+    /// Whether `record` was signed with a strictly later `updated_at` than the accepted copy.
+    pub(super) fn is_older_than(
+        &self,
+        id: &[u8; 32],
+        record: &SignedDoc,
+    ) -> Result<bool, AppError> {
+        let held = AppRecord::verify(record, id)?;
+        let accepted = self.verified_accepted(id)?;
+        Ok(accepted.is_none_or(|accepted| held.updated_at() > accepted.updated_at()))
+    }
+
+    /// Whether `record` differs from the accepted copy with no pending delivery kept.
+    pub(super) fn needs_delivery(
+        &self,
+        pending: Option<&PendingRecord>,
+        record: &SignedDoc,
+    ) -> bool {
+        pending.is_none() && self.accepted().is_some_and(|accepted| accepted != record)
+    }
+}
+
+/// Remove the first unsigned member draft whose absolute expiry is at or before `updated_at`,
+/// restoring that protocol's previous expiry policy (or removing it if newly added).
+fn prune_expired_draft(
+    edits: &mut RecordEdits,
+    expiries: &mut RecordExpiries,
+    updated_at: u64,
+) -> Option<String> {
+    let expired = expiries.iter().find(|(name, expiry)| {
+        edits.members.contains_key(*name)
+            && matches!(expiry, RecordExpiry::At(at) if *at <= updated_at)
+    })?;
+    let name = expired.0.clone();
+    edits.members.remove(&name);
+    let previous = edits
+        .changes
+        .policies
+        .remove(&name)
+        .and_then(|policy| policy.previous);
+    match previous {
+        Some(policy) => expiries.insert(name.clone(), policy),
+        None => expiries.remove(&name),
+    };
+    Some(name)
+}
+
+/// Record a publication failure event and return [`Publication::Owed`].
+fn fail_publication(events: &mut EventDelivery, error: TransportError) -> Publication {
+    events.push(AppEvent::RecordPublishFailed {
+        error: error.to_string(),
+    });
+    Publication::Owed { error }
 }
 
 /// The delivery and publication changes staged together by [`App::note_accepted`].
@@ -411,11 +517,15 @@ pub(super) struct RecordAcceptance {
 
 impl RecordAcceptance {
     /// Apply after commit, or in the feed's guarded step with the rest of the item.
-    pub(super) fn apply(self, state: &mut super::AppState) {
+    pub(super) fn apply(
+        self,
+        pending_record: &mut Option<PendingRecord>,
+        publication: &mut RecordPublication,
+    ) {
         if self.clears_pending {
-            state.pending_record = None;
+            *pending_record = None;
         }
-        state.publication = self.publication;
+        *publication = self.publication;
     }
 }
 
@@ -546,10 +656,11 @@ impl App {
                     return self.put_own_record(body, false, None).await;
                 }
                 let policies = self.record_expiries().await?;
-                if policies.get(&protocol) == Some(&expiry)
-                    && !self.record_needs_new_delivery()
-                    && old_edits.is_empty()
-                {
+                let s = &self.state;
+                let needs = s
+                    .publication
+                    .needs_delivery(s.pending_record.as_ref(), &s.record);
+                if policies.get(&protocol) == Some(&expiry) && !needs && old_edits.is_empty() {
                     let now = self.now().max(self.highest_service_time().unwrap_or(0));
                     for (name, policy) in &policies {
                         if matches!(policy, RecordExpiry::At(at) if *at <= now) {
@@ -606,6 +717,7 @@ impl App {
         let previous = body.body().updated_at;
         let verified = self
             .state
+            .commit
             .service_time
             .filter(|time| time.key == self.state.meta.service_key)
             .map_or(0, |time| time.highest_ms);
@@ -618,13 +730,13 @@ impl App {
             Ok(())
         };
         check_owner(earliest)?;
-        self.check_record_members(edits)?;
+        check_members(edits, &self.protocols)?;
         body.check_writable(self.state.meta.generation, earliest, None)
             .map_err(refused)?;
         self.save_record_members(edits, expiries).await?;
 
         let updated_at = self.next_record_time(previous).await?;
-        let expires_at = self.resolve_record_expiries(expiries, updated_at);
+        let expires_at = resolve_record_expiries(expiries, updated_at, max_age);
         let writable = check_owner(updated_at).and_then(|()| {
             if let Ok(at) = expires_at {
                 body.check_writable(self.state.meta.generation, updated_at, at)
@@ -659,34 +771,20 @@ impl App {
     /// A read with verified service time can finish an unsigned edit. It reports a
     /// draft past its own deadline once. A lapsed signed policy waits for its owner.
     pub(super) async fn prepare_pending_members(&mut self) -> Result<(), AppError> {
-        let mut edits = self.record_members().await?;
+        let mut edits = read_record_members(&self.reader(), &self.protocols).await?;
         if edits.is_empty() {
             return Ok(());
         }
-        let mut body = NextBody::held(&self.state)?;
+        let mut body = NextBody::held(&self.state.record, &self.state.meta.identity)?;
         let updated_at = self.next_record_time(body.body().updated_at).await?;
         let mut expiries = self.record_expiries().await?;
-        let expired = expiries.iter().find(|(name, expiry)| {
-            edits.members.contains_key(*name)
-                && matches!(expiry, RecordExpiry::At(at) if *at <= updated_at)
-        });
-        if let Some((name, _)) = expired {
-            let name = name.clone();
-            edits.members.remove(&name);
-            let previous = edits
-                .changes
-                .policies
-                .remove(&name)
-                .and_then(|policy| policy.previous);
-            match previous {
-                Some(policy) => expiries.insert(name.clone(), policy),
-                None => expiries.remove(&name),
-            };
+        if let Some(name) = prune_expired_draft(&mut edits, &mut expiries, updated_at) {
             self.save_record_members(&edits, &expiries).await?;
             return Err(expiry_refused(&name));
         }
         edits.apply(&mut body);
-        let Ok(expires_at) = self.resolve_record_expiries(&expiries, updated_at) else {
+        let max_age = self.state.own_doc.record_max_age_ms();
+        let Ok(expires_at) = resolve_record_expiries(&expiries, updated_at, max_age) else {
             return Ok(());
         };
         // A finite expiry may put an otherwise valid draft over the operation size.
@@ -750,35 +848,7 @@ impl App {
     }
 
     pub(super) async fn record_expiries(&self) -> Result<RecordExpiries, AppError> {
-        let expiries: RecordExpiries = self
-            .reader()
-            .get(key::RECORD_EXPIRIES)
-            .await?
-            .unwrap_or_default();
-        if expiries
-            .iter()
-            .any(|(name, expiry)| !self.protocols.contains(name) || !expiry.valid())
-        {
-            return Err(super::corrupt());
-        }
-        Ok(expiries)
-    }
-
-    pub(super) fn resolve_record_expiries(
-        &self,
-        expiries: &RecordExpiries,
-        updated_at: u64,
-    ) -> Result<Option<u64>, AppError> {
-        let mut earliest = None;
-        for (name, expiry) in expiries {
-            if let Some(at) = expiry
-                .at(updated_at, self.state.own_doc.record_max_age_ms())
-                .ok_or_else(|| expiry_refused(name))?
-            {
-                earliest = Some(earliest.map_or(at, |held: u64| held.min(at)));
-            }
-        }
-        Ok(earliest)
+        read_record_expiries(&self.reader(), &self.protocols).await
     }
 
     /// Bring the record's `accepts` to the kinds [`super::Protocol::accepts`] gives for the
@@ -833,7 +903,7 @@ impl App {
             self.record_base_known()?;
             self.read_base_after_load().await?;
             // The copy is read whatever the last check.
-            self.published_check = None;
+            self.state.publication.clear_published_check();
             self.deliver_record().await
         })
         .await
@@ -875,7 +945,10 @@ impl App {
         // Before the base is known nothing is saved either: an edit worked out against the
         // backup's record could say something else on the record published since.
         self.record_gate()?;
-        Ok((NextBody::held(&self.state)?, self.record_members().await?))
+        Ok((
+            NextBody::held(&self.state.record, &self.state.meta.identity)?,
+            read_record_members(&self.reader(), &self.protocols).await?,
+        ))
     }
 
     /// Sign `body` as the app's next record, unless it is the record held and `renew` is
@@ -903,12 +976,22 @@ impl App {
         // after a restore from a backup taken while its `app.put` was refused or unanswered,
         // goes again with this change, signed anew: the backup carries the accepted record
         // apart, and only that one is published (Dispatch spec 4.2).
-        let unaccepted = self.record_needs_new_delivery();
-        let pending_members = expiries.is_none() && !self.record_members().await?.is_empty();
+        let s = &self.state;
+        let unaccepted = s
+            .publication
+            .needs_delivery(s.pending_record.as_ref(), &s.record);
+        let pending_members = expiries.is_none()
+            && !read_record_members(&self.reader(), &self.protocols)
+                .await?
+                .is_empty();
         if renew || unaccepted || pending_members || body.body() != held.body() {
             let record = match expiries {
                 Some((expiries, updated_at)) => self.sign_record_at(body, expiries, updated_at)?,
-                None => self.sign_next_record(body, held.updated_at()).await?,
+                None => {
+                    let expiries = self.record_expiries().await?;
+                    let updated_at = self.next_record_time(held.updated_at()).await?;
+                    self.sign_record_at(body, &expiries, updated_at)?
+                }
             };
             let mut tx = self.tx()?;
             let pending = self.stage_own_record(&record, &mut tx)?;
@@ -943,26 +1026,6 @@ impl App {
         Ok(pending)
     }
 
-    pub(super) fn record_needs_new_delivery(&self) -> bool {
-        self.state.pending_record.is_none()
-            && self
-                .state
-                .publication
-                .accepted()
-                .is_some_and(|accepted| accepted != &self.state.record)
-    }
-
-    /// Every new signature uses one timestamp and resolves every protocol policy at it.
-    pub(super) async fn sign_next_record(
-        &mut self,
-        body: NextBody,
-        previous: u64,
-    ) -> Result<AppRecord, AppError> {
-        let expiries = self.record_expiries().await?;
-        let updated_at = self.next_record_time(previous).await?;
-        self.sign_record_at(body, &expiries, updated_at)
-    }
-
     pub(super) fn sign_record_at(
         &self,
         body: NextBody,
@@ -981,13 +1044,14 @@ impl App {
         expiries: &RecordExpiries,
         updated_at: u64,
     ) -> Result<AppRecord, AppError> {
-        let expires_at = self.resolve_record_expiries(expiries, updated_at)?;
+        let expires_at =
+            resolve_record_expiries(expiries, updated_at, self.state.own_doc.record_max_age_ms())?;
         body.check_writable(self.state.meta.generation, updated_at, expires_at)
             .map_err(refused)?;
         let record = body
             .sign(&self.state.keys, updated_at, expires_at)
             .map_err(refused)?;
-        self.read_back(&record)
+        read_back(&self.state.meta.identity, &record)
     }
 
     /// Reassess after each directory answer or commit. A key check can
@@ -1008,7 +1072,16 @@ impl App {
 
     /// A receive without record work can defer a load's first read only.
     pub(super) fn read_base_before_feed(&self) -> bool {
-        self.record_base().needs_read(|| self.own_record_work_due())
+        self.record_base().needs_read(|| {
+            self.state.pending_record.is_some()
+                || self.kept_renewal().is_some()
+                || super::renewal::other_listed_cert(
+                    &self.state.own_doc,
+                    &self.state.meta.app_id,
+                    &self.state.cert,
+                )
+                .is_some()
+        })
     }
 
     pub(super) fn restore_read_due(&self) -> bool {
@@ -1049,7 +1122,11 @@ impl App {
     /// one it presents (`403 not_current`, Dispatch wire 6.2), and a kept one would be refused
     /// at every read before its feed.
     fn listing_refused(&self) -> bool {
-        let Some(listed) = self.state.other_listed_cert() else {
+        let Some(listed) = super::renewal::other_listed_cert(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            &self.state.cert,
+        ) else {
             return false;
         };
         self.state
@@ -1087,7 +1164,7 @@ impl App {
     }
 
     /// Before the first operation on the app's record after a load, resolve the base the next
-    /// record builds on, as a read with work on that record does ([`App::own_record_work_due`];
+    /// record builds on, as a read with work on that record does ([`App::read_base_before_feed`];
     /// Dispatch spec 4.2, "The base after a load"): read the app's own entry at the Dispatch
     /// once and take the answer as after a restore ([`App::take_listed_cert`]). A later record
     /// under the certificate presented becomes the base; a record kept from an earlier run that
@@ -1119,35 +1196,20 @@ impl App {
         Ok(())
     }
 
-    /// Whether a read has work on the app's record that waits for the base after a load
-    /// (Dispatch spec 4.2, "The base after a load"): a kept record to send, or a renewal to
-    /// take, kept or listed and not taken yet. Without it a read makes no directory read:
-    /// none of its steps signs the record or takes a renewal while the base is due.
-    fn own_record_work_due(&self) -> bool {
-        self.state.pending_record.is_some()
-            || self.kept_renewal().is_some()
-            || self.state.other_listed_cert().is_some()
-    }
-
     /// The step of every directory answer for the app's own entry once it is taken and
-    /// classified ([`App::take_directory_cert`]): the base after a load is resolved, and a
-    /// kept renewal the newest `identity.json` lists is taken now, on that base, under the
-    /// rules a cause the answer left sets ([`App::take_listed_renewal`]).
-    ///
-    /// # Errors
-    ///
-    /// The renewal's own error.
-    pub(super) async fn base_after_load_taken(&mut self) -> Result<(), AppError> {
+    /// classified ([`App::take_directory_cert`]): resolves the base after a load and reports
+    /// whether a kept renewal the newest `identity.json` lists is now unblocked for adoption
+    /// by the caller ([`App::adopt_renewal`]).
+    pub(super) fn base_after_load_taken(&mut self) -> LoadBaseResolution {
         // An entry that doesn't verify shows no base: the read stays due until one does or
         // the app went on without it, so a record kept from before the load is still
         // compared with the one shown then ([`App::take_published_over_kept`]).
         let base = self.record_base();
         if base.first != FirstRead::Load || base.blocked == Some(RecordBaseCause::EntryUnverified) {
-            return Ok(());
+            return LoadBaseResolution { renewal_due: false };
         }
         self.base_read = true;
-        Box::pin(self.adopt_renewal(None)).await?;
-        Ok(())
+        LoadBaseResolution { renewal_due: true }
     }
 
     /// The gate where a record of the app is sent (`app.put`): no base a read after a
@@ -1240,16 +1302,16 @@ impl App {
         // feed.
         if shown.receive_key.is_unreadable()
             && self.current_kid() == entry.kid
-            && !self.state.rotation.due_now
+            && !self.state.receive.rotation.due_now
         {
             let rotation = Rotation {
                 due_now: true,
-                ..self.state.rotation
+                ..self.state.receive.rotation
             };
             let mut tx = self.tx()?;
             tx.put(key::ROTATION, &rotation)?;
             self.commit(tx).await?;
-            self.state.rotation = rotation;
+            self.state.receive.rotation = rotation;
         }
         // Its record, when that verifies, is the base by now.
         let unread = shown.record.is_unreadable();
@@ -1276,7 +1338,7 @@ impl App {
         if let Some(record) = record {
             self.state.record = record.signed().clone();
             self.state.pending_record = pending;
-            self.published_check = None;
+            self.state.publication.clear_published_check();
         }
         Ok(true)
     }
@@ -1286,7 +1348,7 @@ impl App {
     /// too far ahead for a reader to use the record (Dispatch wire 3.2). `None` when it can't be signed as it is, as when the
     /// fixed expiry a protocol asked for has passed: that protocol's next change signs it.
     async fn sign_held_again(&mut self, shown: Option<u64>) -> Result<Option<AppRecord>, AppError> {
-        let body = NextBody::held(&self.state)?;
+        let body = NextBody::held(&self.state.record, &self.state.meta.identity)?;
         let latest = self.now().saturating_add(CLOCK_TOLERANCE_MS);
         let shown = shown.filter(|shown| *shown < latest).unwrap_or_default();
         let expiries = self.record_expiries().await?;
@@ -1326,11 +1388,6 @@ impl App {
         Ok(copy.updated_at() < held.updated_at() || copy.signed() == held.signed())
     }
 
-    /// `record`, signed by the app, as the Dispatch and its readers read it.
-    pub(super) fn read_back(&self, record: &AppRecord) -> Result<AppRecord, AppError> {
-        AppRecord::verify(record.signed(), &self.state.meta.identity).map_err(refused)
-    }
-
     /// The next writable timestamp, at least one millisecond after the held record. A service
     /// that holds no record of the app yet stamps it no time: before the registration there
     /// the device clock dates the record, as it dates the first one at join.
@@ -1360,7 +1417,13 @@ impl App {
         record: SignedDoc,
         tx: &mut Tx,
     ) -> Result<RecordAcceptance, AppError> {
-        let clears_pending = self.delivery_kept(&record);
+        let clears_pending = self.state.pending_record.as_ref().is_some_and(|pending| {
+            Batch::from_body(pending.body.clone())
+                .ok()
+                .and_then(|batch| super::renewal::delivered_record(&batch).ok())
+                .as_ref()
+                == Some(&record)
+        });
         if clears_pending {
             tx.delete(key::PENDING_RECORD)?;
         }
@@ -1374,15 +1437,6 @@ impl App {
         })
     }
 
-    /// Whether the delivery kept (`pending/record`) is the one of `record`.
-    fn delivery_kept(&self, record: &SignedDoc) -> bool {
-        self.state.pending_record.as_ref().is_some_and(|pending| {
-            let batch = Batch::from_body(pending.body.clone()).ok();
-            let kept = batch.and_then(|batch| super::renewal::delivered_record(&batch).ok());
-            kept.as_ref() == Some(record)
-        })
-    }
-
     /// The delivery kept of the record held, signed again in `tx` for the generation the app
     /// now follows. The registration there carries the record too, and the delivery goes
     /// once it is accepted ([`App::note_accepted`]).
@@ -1392,6 +1446,7 @@ impl App {
                 body: self.record_batch(&self.state.record)?.body().to_vec(),
             };
             tx.put(key::PENDING_RECORD, &pending)?;
+            tx.arm_reload();
             self.state.pending_record = Some(pending);
         }
         Ok(())
@@ -1402,7 +1457,7 @@ impl App {
     /// is read first: one that is the record already settles what is owed, and one with a
     /// later `updated_at`, as after a restore from an older backup, is never written over
     /// ([`Publication::Superseded`]), nor is one under another certificate than the app's own
-    /// ([`App::shows_other_cert`]). A newer unresolved local choice defers the older
+    /// ([`shows_other_cert`]). A newer unresolved local choice defers the older
     /// accepted copy ([`Publication::AwaitingRecord`]), without failing the read that can
     /// settle that choice. With nothing owed the copy is read at most once per
     /// [`PUBLISHED_CHECK_MS`], unless `check`. Nothing is published once the app has begun
@@ -1436,31 +1491,33 @@ impl App {
         let awaiting_record = self.publication_waits_for_record().await?;
         let owed = self.state.publication.owed();
         let now = self.now();
-        let checked_lately = self
-            .published_check
-            .as_ref()
-            .is_some_and(|(at, signature)| {
-                signature == &record.sig
-                    && now
-                        .checked_sub(*at)
-                        .is_some_and(|age| age < PUBLISHED_CHECK_MS)
-            });
+        let checked_lately =
+            self.state
+                .publication
+                .published_check
+                .as_ref()
+                .is_some_and(|(at, signature)| {
+                    *signature == record.sig
+                        && now
+                            .checked_sub(*at)
+                            .is_some_and(|age| age < PUBLISHED_CHECK_MS)
+                });
         if !awaiting_record && !owed && !check && checked_lately {
             return Ok(Publication::Published);
         }
-        self.published_check = None;
-        let writer = self.publisher()?;
+        self.state.publication.clear_published_check();
+        let writer = publisher(&self.env, &self.config)?;
         let identity = self.state.meta.identity;
         let path = app_record_path(&self.state.meta.app_id);
         let bytes = serde_json::to_vec(&record)
             .map_err(|_| AppError::InvalidData("the record doesn't serialize".into()))?;
         let copy = match self.env.homeserver.get(identity, path.clone(), None).await {
             Ok(copy) => copy,
-            Err(error) if owed => return Ok(self.publication_failed(error)),
+            Err(error) if owed => return Ok(fail_publication(&mut self.events, error)),
             Err(error) => return Ok(Publication::Unchecked { error }),
         };
         let outcome = match copy {
-            Some(held) if self.later_copy(&held, &record) => {
+            Some(held) if later_copy(&self.state.meta, self.env.clock.as_ref(), &held, &record) => {
                 if let Ok(copy) = serde_json::from_slice::<SignedDoc>(&held) {
                     let mut tx = self.tx()?;
                     if !Box::pin(self.take_own_later(&copy, &mut tx)).await? {
@@ -1474,7 +1531,9 @@ impl App {
             }
             _ if awaiting_record => return Ok(Publication::AwaitingRecord),
             Some(held) if held == bytes => Publication::Published,
-            Some(held) if self.shows_other_cert(&held) => Publication::Superseded,
+            Some(held) if shows_other_cert(&self.state.meta, &self.state.cert, &held) => {
+                Publication::Superseded
+            }
             None if self.state.device.multi_device && !current => {
                 self.save_pending_publication(Some(&record)).await?;
                 return Ok(Publication::AwaitingRead);
@@ -1491,7 +1550,7 @@ impl App {
                     // A repair that failed stays owed, so the next read tries it again
                     // without waiting out the check's interval.
                     self.save_pending_publication(Some(&record)).await?;
-                    return Ok(self.publication_failed(error));
+                    return Ok(fail_publication(&mut self.events, error));
                 }
                 Publication::Published
             }
@@ -1503,7 +1562,8 @@ impl App {
         // owed write-back failed to commit would leave nothing owed in the store and skip
         // the next read's repair for the interval; the branches that owe a publication
         // need no mark, since what is owed goes at every call.
-        self.published_check = (outcome == Publication::Published).then_some((now, record.sig));
+        self.state.publication.published_check =
+            (outcome == Publication::Published).then_some((now, record.sig));
         Ok(outcome)
     }
 
@@ -1511,18 +1571,17 @@ impl App {
     /// repairing an older accepted copy (Dispatch spec 4.2). Equal or older signed bytes
     /// do not keep repair waiting after the current choice has been superseded.
     async fn publication_waits_for_record(&self) -> Result<bool, AppError> {
-        if !self.record_members().await?.is_empty() || self.holds_record_edits_aside().await? {
+        let reader = self.reader();
+        if !read_record_members(&reader, &self.protocols)
+            .await?
+            .is_empty()
+            || holds_record_edits_aside(&reader).await?
+        {
             return Ok(true);
         }
-        self.record_is_newer_than_accepted()
-    }
-
-    /// Signed ordering, shared by publication and an exact held record seen in the feed.
-    pub(super) fn record_is_newer_than_accepted(&self) -> Result<bool, AppError> {
-        let identity = self.state.meta.identity;
-        let held = AppRecord::verify(&self.state.record, &identity)?;
-        let accepted = self.state.verified_accepted_record()?;
-        Ok(accepted.is_none_or(|accepted| held.updated_at() > accepted.updated_at()))
+        self.state
+            .publication
+            .is_older_than(&self.state.meta.identity, &self.state.record)
     }
 
     /// Keep a failed or deferred repair, or settle it without changing the accepted
@@ -1542,57 +1601,15 @@ impl App {
         Ok(())
     }
 
-    /// A publication that couldn't be made now: reported, and owed.
-    fn publication_failed(&mut self, error: TransportError) -> Publication {
-        self.events.push(AppEvent::RecordPublishFailed {
-            error: error.to_string(),
-        });
-        Publication::Owed { error }
-    }
-
-    /// Whether the Homeserver copy `held` is a record of this app with an `updated_at`
-    /// later than `record`'s. A copy ahead of the reader's clock does not participate in
-    /// comparison or adoption (Dispatch spec 4.2, wire 3.2).
-    fn later_copy(&self, held: &[u8], record: &SignedDoc) -> bool {
-        let identity = self.state.meta.identity;
-        let Ok(held) = serde_json::from_slice::<SignedDoc>(held) else {
-            return false;
-        };
-        let (Ok(held), Ok(record)) = (
-            AppRecord::verify(&held, &identity),
-            AppRecord::verify(record, &identity),
-        ) else {
-            return false;
-        };
-        held.cert().app_id() == self.state.meta.app_id
-            && !held.is_ahead(self.now())
-            && held.updated_at() > record.updated_at()
-    }
-
-    /// Whether the Homeserver copy `held` is a record of this app under a certificate that is
-    /// neither the app's own nor an earlier one of its own: another copy of the app took a
-    /// renewal this one doesn't hold, and the record is that copy's (Dispatch spec 3.6).
-    fn shows_other_cert(&self, held: &[u8]) -> bool {
-        let own = &self.state.cert;
-        serde_json::from_slice::<SignedDoc>(held)
-            .ok()
-            .and_then(|held| AppRecord::verify(&held, &self.state.meta.identity).ok())
-            .is_some_and(|held| {
-                held.cert().app_id() == self.state.meta.app_id
-                    && held.cert().hash() != own.hash()
-                    && !is_renewal(held.cert(), own)
-            })
-    }
-
     /// The first step of a publishing app's leave (Dispatch spec 12.3): delete its Homeserver
     /// record. The leave's state is committed before, so nothing republishes it after,
     /// across a restart too. A record under another certificate than the app's own
-    /// ([`App::shows_other_cert`]) stays, and the leave goes on.
-    pub(crate) async fn unpublish_to_leave(&mut self) -> Result<(), AppError> {
+    /// ([`shows_other_cert`]) stays, and the leave goes on.
+    pub(crate) async fn unpublish_to_leave(&self) -> Result<(), AppError> {
         if !self.config.publishes_record {
             return Ok(());
         }
-        let writer = self.publisher()?;
+        let writer = publisher(&self.env, &self.config)?;
         let identity = self.state.meta.identity;
         let path = app_record_path(&self.state.meta.app_id);
         let copy = self
@@ -1601,7 +1618,7 @@ impl App {
             .get(identity, path.clone(), None)
             .await
             .map_err(AppError::Transport)?;
-        if copy.is_none_or(|held| self.shows_other_cert(&held)) {
+        if copy.is_none_or(|held| shows_other_cert(&self.state.meta, &self.state.cert, &held)) {
             return Ok(());
         }
         writer
@@ -1609,15 +1626,74 @@ impl App {
             .await
             .map_err(AppError::Transport)
     }
+}
 
-    /// The Homeserver writer of an app that publishes its record.
-    pub(crate) fn publisher(&self) -> Result<std::sync::Arc<dyn HomeserverWriter>, AppError> {
-        check_publisher(&self.env, &self.config)?;
-        self.env
-            .homeserver_writer
-            .clone()
-            .ok_or_else(|| Refusal::Usage(NO_WRITER.into()).into())
+/// Resolve every protocol expiry policy at `updated_at` within `max_age_ms`.
+pub(super) fn resolve_record_expiries(
+    expiries: &RecordExpiries,
+    updated_at: u64,
+    max_age_ms: u64,
+) -> Result<Option<u64>, AppError> {
+    let mut earliest = None;
+    for (name, expiry) in expiries {
+        if let Some(at) = expiry
+            .at(updated_at, max_age_ms)
+            .ok_or_else(|| expiry_refused(name))?
+        {
+            earliest = Some(earliest.map_or(at, |held: u64| held.min(at)));
+        }
     }
+    Ok(earliest)
+}
+
+/// `record`, signed by the app, as the Dispatch and its readers read it.
+pub(super) fn read_back(identity: &[u8; 32], record: &AppRecord) -> Result<AppRecord, AppError> {
+    AppRecord::verify(record.signed(), identity).map_err(refused)
+}
+
+/// Whether the Homeserver copy `held` is a record of this app with an `updated_at`
+/// later than `record`'s. A copy ahead of the reader's clock does not participate in
+/// comparison or adoption (Dispatch spec 4.2, wire 3.2).
+fn later_copy(meta: &Meta, clock: &dyn Clock, held: &[u8], record: &SignedDoc) -> bool {
+    let Ok(held) = serde_json::from_slice::<SignedDoc>(held) else {
+        return false;
+    };
+    let (Ok(held), Ok(record)) = (
+        AppRecord::verify(&held, &meta.identity),
+        AppRecord::verify(record, &meta.identity),
+    ) else {
+        return false;
+    };
+    held.cert().app_id() == meta.app_id
+        && !held.is_ahead(clock.now_ms())
+        && held.updated_at() > record.updated_at()
+}
+
+/// Whether the Homeserver copy `held` is a record of this app under a certificate that is
+/// neither the app's own nor an earlier one of its own: another copy of the app took a
+/// renewal this one doesn't hold, and the record is that copy's (Dispatch spec 3.6).
+fn shows_other_cert(meta: &Meta, own: &AppCert, held: &[u8]) -> bool {
+    serde_json::from_slice::<SignedDoc>(held)
+        .ok()
+        .and_then(|held| AppRecord::verify(&held, &meta.identity).ok())
+        .is_some_and(|held| {
+            held.cert().app_id() == meta.app_id
+                && held.cert().hash() != own.hash()
+                && !is_renewal(held.cert(), own)
+        })
+}
+
+/// The Homeserver writer of an app that publishes its record.
+fn publisher(
+    env: &super::AppRuntimeEnv,
+    config: &super::AppConfig,
+) -> Result<std::sync::Arc<dyn HomeserverWriter>, AppError> {
+    if config.publishes_record && env.homeserver_writer.is_none() {
+        return Err(Refusal::Usage(NO_WRITER.into()).into());
+    }
+    env.homeserver_writer
+        .clone()
+        .ok_or_else(|| Refusal::Usage(NO_WRITER.into()).into())
 }
 
 const NO_WRITER: &str = "an app that publishes its record needs a Homeserver writer";
@@ -1705,5 +1781,235 @@ mod tests {
             assert!(checked.for_signature().is_err());
             assert_eq!(checked.renewal(), RenewalBase::CheckShown);
         }
+    }
+
+    #[test]
+    fn test_own_record_prune_expired_draft_and_verified_accepted() {
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+        use pubky_dispatch_core::records::{AppCert, AppCertBody, AppRecordBody};
+
+        // 1. Expired draft with a previous policy restores previous policy; without one removes it.
+        let mut edits = RecordEdits::default();
+        edits.members.insert("p1".into(), Some(Map::new()));
+        edits.members.insert("p2".into(), Some(Map::new()));
+        edits.changes.policies.insert(
+            "p1".into(),
+            PendingPolicy {
+                previous: Some(RecordExpiry::Never),
+                renew: false,
+            },
+        );
+        edits.changes.policies.insert(
+            "p2".into(),
+            PendingPolicy {
+                previous: None,
+                renew: false,
+            },
+        );
+        let mut expiries = RecordExpiries::new();
+        expiries.insert("p1".into(), RecordExpiry::At(1_000));
+        expiries.insert("p2".into(), RecordExpiry::At(2_000));
+
+        // Before either deadline: nothing pruned.
+        assert_eq!(prune_expired_draft(&mut edits, &mut expiries, 999), None);
+        // At p1's exact boundary (<= updated_at): p1 pruned and restored to Never.
+        assert_eq!(
+            prune_expired_draft(&mut edits, &mut expiries, 1_000).as_deref(),
+            Some("p1")
+        );
+        assert!(!edits.members.contains_key("p1"));
+        assert_eq!(expiries.get("p1"), Some(&RecordExpiry::Never));
+        // Past p2's deadline: p2 pruned and removed from expiries.
+        assert_eq!(
+            prune_expired_draft(&mut edits, &mut expiries, 2_500).as_deref(),
+            Some("p2")
+        );
+        assert!(!expiries.contains_key("p2"));
+
+        // 2. `RecordPublication::verified_accepted` verifies under own identity and fails under wrong identity.
+        let id_key = IdentityKey::from_secret([71; 32]);
+        let app_keys = AppKeys::from_secrets([72; 32], [73; 32]);
+        let cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let rec = AppRecord::sign(&app_keys, AppRecordBody::new(&cert, Vec::new(), 500)).unwrap();
+        let pub_state = RecordPublication::restored(Some(rec.signed().clone()));
+        assert_eq!(
+            pub_state
+                .verified_accepted(&id_key.public())
+                .unwrap()
+                .unwrap()
+                .updated_at(),
+            500
+        );
+        assert!(pub_state.verified_accepted(&[0xFF; 32]).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_record_publication_forget_arms_reload_on_uncommitted_tx_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        use crate::store::{MemoryStore, StoreHandle};
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let rec = SignedDoc::from_parts(b"record", &[9; 64]);
+        let mut setup = Tx::new("client/pub-tx");
+        setup.put(key::ACCEPTED_RECORD, &rec).unwrap();
+        setup.put(key::PENDING_PUBLISH, &rec).unwrap();
+        setup.commit(&store).await.unwrap();
+
+        let reload = Arc::new(AtomicBool::new(false));
+        let mut pub_state = RecordPublication::read(&Reader::new("client/pub-tx", store.clone()))
+            .await
+            .unwrap();
+        assert_eq!(pub_state.accepted(), Some(&rec));
+        assert!(pub_state.owed());
+
+        // Dropping an uncommitted tx after `forget` must arm reload and leave store intact.
+        {
+            let mut tx = Tx::new_with_reload("client/pub-tx", Arc::clone(&reload));
+            pub_state.forget(&mut tx).unwrap();
+            assert!(pub_state.accepted().is_none());
+            assert!(!pub_state.owed());
+        }
+        assert!(reload.load(Ordering::Acquire));
+        let reader = Reader::new("client/pub-tx", store.clone());
+        assert_eq!(
+            reader.get::<SignedDoc>(key::ACCEPTED_RECORD).await.unwrap(),
+            Some(rec.clone())
+        );
+        assert!(reader.exists(key::PENDING_PUBLISH).await.unwrap());
+
+        // Committing the forget clears both rows without triggering reload.
+        reload.store(false, Ordering::Release);
+        let mut reloaded = RecordPublication::read(&reader).await.unwrap();
+        let mut tx = Tx::new_with_reload("client/pub-tx", Arc::clone(&reload));
+        reloaded.forget(&mut tx).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(!reload.load(Ordering::Acquire));
+        assert!(!reader.exists(key::ACCEPTED_RECORD).await.unwrap());
+        assert!(!reader.exists(key::PENDING_PUBLISH).await.unwrap());
+    }
+
+    #[test]
+    fn test_later_copy_samples_clock_only_after_parsing_and_verification() {
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+        use pubky_dispatch_core::records::{AppCertBody, AppRecordBody};
+
+        struct CountingClock {
+            now_ms: AtomicU64,
+            calls: AtomicUsize,
+        }
+
+        impl CountingClock {
+            fn new(ms: u64) -> Self {
+                Self {
+                    now_ms: AtomicU64::new(ms),
+                    calls: AtomicUsize::new(0),
+                }
+            }
+
+            fn take_calls(&self) -> usize {
+                self.calls.swap(0, Ordering::SeqCst)
+            }
+        }
+
+        impl Clock for CountingClock {
+            fn now_ms(&self) -> u64 {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.now_ms.load(Ordering::SeqCst)
+            }
+        }
+
+        let id_key = IdentityKey::from_secret([61; 32]);
+        let other_id = IdentityKey::from_secret([62; 32]);
+        let app_keys = AppKeys::from_secrets([63; 32], [64; 32]);
+        let other_app_keys = AppKeys::from_secrets([65; 32], [66; 32]);
+        let make_cert = |id: &IdentityKey, keys: &AppKeys| {
+            AppCert::issue(
+                id,
+                AppCertBody::new(
+                    id.public(),
+                    keys.signing_public(),
+                    keys.bundle_public(),
+                    vec!["sample-a".into()],
+                    &[],
+                    100,
+                    100_000_000,
+                ),
+            )
+            .unwrap()
+        };
+        let cert = make_cert(&id_key, &app_keys);
+        let other_app_cert = make_cert(&id_key, &other_app_keys);
+        let foreign_cert = make_cert(&other_id, &other_app_keys);
+        let meta = Meta {
+            identity: id_key.public(),
+            app_id: app_keys.app_id_bytes(),
+            origin: "https://dispatch.example".into(),
+            service_key: [9; 32],
+            generation: 1,
+        };
+        let sign_record = |keys: &AppKeys, c: &AppCert, updated_at: u64| {
+            AppRecord::sign(keys, AppRecordBody::new(c, vec![], updated_at)).unwrap()
+        };
+        let base = sign_record(&app_keys, &cert, 1_000);
+        let newer = sign_record(&app_keys, &cert, 2_000);
+        let ahead = sign_record(&app_keys, &cert, 1_000 + CLOCK_TOLERANCE_MS + 500);
+        let wrong_app = sign_record(&other_app_keys, &other_app_cert, 2_000);
+        let foreign_sig = sign_record(&other_app_keys, &foreign_cert, 2_000);
+
+        let clock = CountingClock::new(1_500);
+
+        // 1. Invalid JSON, unverified signature, and mismatched app_id never sample the clock.
+        assert!(!later_copy(&meta, &clock, b"not json", base.signed()));
+        assert_eq!(clock.take_calls(), 0);
+        assert!(!later_copy(
+            &meta,
+            &clock,
+            &serde_json::to_vec(foreign_sig.signed()).unwrap(),
+            base.signed(),
+        ));
+        assert_eq!(clock.take_calls(), 0);
+        assert!(!later_copy(
+            &meta,
+            &clock,
+            &serde_json::to_vec(wrong_app.signed()).unwrap(),
+            base.signed(),
+        ));
+        assert_eq!(clock.take_calls(), 0);
+
+        // 2. Valid newer same-cert copy within tolerance returns true and samples clock once.
+        assert!(later_copy(
+            &meta,
+            &clock,
+            &serde_json::to_vec(newer.signed()).unwrap(),
+            base.signed(),
+        ));
+        assert_eq!(clock.take_calls(), 1);
+
+        // 3. Valid copy ahead of the post-verification clock returns false (1 clock sample);
+        // once clock advances inside tolerance, returns true (1 clock sample).
+        clock.now_ms.store(1_000, Ordering::SeqCst);
+        let ahead_bytes = serde_json::to_vec(ahead.signed()).unwrap();
+        assert!(!later_copy(&meta, &clock, &ahead_bytes, base.signed()));
+        assert_eq!(clock.take_calls(), 1);
+
+        clock.now_ms.store(2_000, Ordering::SeqCst);
+        assert!(later_copy(&meta, &clock, &ahead_bytes, base.signed()));
+        assert_eq!(clock.take_calls(), 1);
     }
 }

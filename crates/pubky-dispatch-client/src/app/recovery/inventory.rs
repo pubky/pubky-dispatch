@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::{App, AppError, LossRecord, corrupt, keys};
-use crate::app::state::Tx;
+use crate::app::protocols::{self, ProtocolSet};
+use crate::app::state::{PROTOCOL_PREFIX, Reader, Tx};
 use crate::client::answers::{UploadAnswer, UploadChanges};
 use crate::client::read::Obj;
 
@@ -235,7 +236,7 @@ impl Attempt {
         self.sent_generation >= self.generation
     }
 
-    fn key(&self) -> String {
+    pub(super) fn key(&self) -> String {
         format!(
             "{UPLOADS_PREFIX}{}/{}/{}",
             self.generation,
@@ -269,6 +270,200 @@ impl Attempt {
             }
         })
     }
+
+    /// Reconcile a freshly constructed attempt against a previously stored copy under `key`,
+    /// returning the kept attempt and whether it changed and must be written back.
+    fn reconcile_prior(
+        self,
+        mut prior: Self,
+        key: &str,
+        send: bool,
+    ) -> Result<(Self, bool), AppError> {
+        // The same inputs seen again: at the generation of their last send under the key
+        // pinned for it, or at a later one, after a key change in place.
+        if prior.identity != self.identity
+            || prior.app_id != self.app_id
+            || prior.recovery_from != self.recovery_from
+            || !prior.sent_in_order()
+            || prior.sent_generation > self.sent_generation
+            || (prior.sent_generation == self.sent_generation
+                && prior.service_key != self.service_key)
+            || prior.key() != key
+        {
+            return Err(corrupt());
+        }
+        let answered = matches!(prior.outcome, StoredOutcome::Answered { .. });
+        let mut changed = false;
+        // An answer stays with the generation and key it came under. Any other outcome
+        // moves to the generation followed, where the inputs go again (Dispatch spec 12.5).
+        if !answered && prior.sent_generation < self.sent_generation {
+            prior.sent_generation = self.sent_generation;
+            prior.service_key = self.service_key;
+            changed = true;
+        }
+        // A retry can land even when the service refused an earlier send of the same body.
+        if send
+            && matches!(
+                prior.outcome,
+                StoredOutcome::Refused(_) | StoredOutcome::TooLarge
+            )
+        {
+            prior.outcome = StoredOutcome::Pending;
+            changed = true;
+        }
+        Ok((prior, changed))
+    }
+
+    /// Apply `reply` to this attempt's outcome; returns `true` when the attempt changed and
+    /// must be persisted.
+    pub(super) fn apply_reply(&mut self, reply: UploadReply) -> bool {
+        if matches!(self.outcome, StoredOutcome::Answered { .. }) {
+            return false;
+        }
+        self.outcome = match reply {
+            UploadReply::TooLarge => StoredOutcome::TooLarge,
+            UploadReply::Refused(code) => StoredOutcome::Refused(code.as_str().to_owned()),
+            UploadReply::DenyListFull(_) => {
+                StoredOutcome::Refused(ErrorCode::QuotaExceeded.as_str().to_owned())
+            }
+            UploadReply::Answered(answer) => {
+                let Some((head, proof)) =
+                    checked_upload(&answer, self.app_id, self.sent_generation)
+                else {
+                    return false;
+                };
+                StoredOutcome::Answered {
+                    head: head.to_value(),
+                    proof: proof.signed().clone(),
+                }
+            }
+        };
+        true
+    }
+}
+
+/// Read all registered protocol checkpoints and their pre-scan hashes from `reader`.
+pub(super) async fn read_loss_checkpoints(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+) -> Result<Vec<LossCheckpoint>, AppError> {
+    let mut checkpoints = Vec::new();
+    for (protocol, key) in reader.scan::<Vec<u8>>("loss-checkpoint/").await? {
+        let before = read_checkpoint_hash(reader, protocols, &protocol, &key).await?;
+        checkpoints.push(LossCheckpoint {
+            protocol,
+            key,
+            before,
+            after: None,
+        });
+    }
+    Ok(checkpoints)
+}
+
+/// Hash a registered protocol's checkpoint key directly from `reader`.
+pub(super) async fn read_checkpoint_hash(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+    protocol: &str,
+    key: &[u8],
+) -> Result<Option<[u8; 32]>, AppError> {
+    if !protocols.contains(protocol) {
+        return Ok(None);
+    }
+    let full = [PROTOCOL_PREFIX, &protocols::qualified_key(protocol, key)].concat();
+    Ok(reader.get_raw(&full).await?.as_deref().map(hash))
+}
+
+/// Reassemble and hash-verify a chunked loss-upload blob from `reader`.
+async fn read_loss_bytes(
+    reader: &Reader,
+    generation: u64,
+    blob: Blob,
+) -> Result<Vec<u8>, AppError> {
+    let mut bytes = Vec::new();
+    for part in 0..blob.chunks() {
+        let key = blob.key(generation, part);
+        let chunk = reader.get_raw(key.as_bytes()).await?.ok_or_else(corrupt)?;
+        if chunk.len() != CHUNK.min(blob.size - bytes.len()) {
+            return Err(corrupt());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    if hash(&bytes) != blob.hash {
+        return Err(corrupt());
+    }
+    Ok(bytes)
+}
+
+/// Read and verify all retained loss-upload observations for `generation` from `reader`.
+async fn read_loss_uploads(
+    reader: &Reader,
+    identity: [u8; 32],
+    app_id: [u8; 16],
+    generation: u64,
+) -> Result<Vec<LossUpload>, AppError> {
+    let prefix = format!("{UPLOADS_PREFIX}{generation}/");
+    reader
+        .scan::<Attempt>(&prefix)
+        .await?
+        .into_iter()
+        .map(|(suffix, entry)| {
+            if entry.identity != identity
+                || entry.app_id != app_id
+                || entry.generation != generation
+                || entry.key() != format!("{prefix}{suffix}")
+            {
+                return Err(corrupt());
+            }
+            Ok(LossUpload {
+                identity: entry.identity,
+                app_id: entry.app_id,
+                recovery_from: entry.recovery_from,
+                generation,
+                sent_generation: entry.sent_generation,
+                service_key: entry.service_key,
+                opening_hash: entry.opening_hash,
+                body_hash: entry.body.hash,
+                details_hash: entry.omitted.hash,
+                outcome: entry.outcome()?,
+            })
+        })
+        .collect()
+}
+
+/// Read and verify the exact body and inventory details for `upload` from `reader`.
+async fn read_loss_upload_inputs(
+    reader: &Reader,
+    identity: [u8; 32],
+    app_id: [u8; 16],
+    upload: &LossUpload,
+) -> Result<(UploadBody, LossInventoryDetails), AppError> {
+    let key = format!(
+        "{UPLOADS_PREFIX}{}/{}/{}",
+        upload.generation,
+        b64(&upload.body_hash),
+        b64(&upload.details_hash)
+    );
+    let entry = reader.get::<Attempt>(&key).await?.ok_or_else(corrupt)?;
+    if entry.key() != key
+        || entry.identity != identity
+        || entry.app_id != app_id
+        || entry.identity != upload.identity
+        || entry.app_id != upload.app_id
+        || entry.service_key != upload.service_key
+        || entry.recovery_from != upload.recovery_from
+        || entry.opening_hash != upload.opening_hash
+        || entry.sent_generation != upload.sent_generation
+        || !entry.sent_in_order()
+    {
+        return Err(corrupt());
+    }
+    let body = UploadBody::parse(&read_loss_bytes(reader, entry.generation, entry.body).await?)
+        .map_err(|_| corrupt())?;
+    let omitted =
+        serde_json::from_slice(&read_loss_bytes(reader, entry.generation, entry.omitted).await?)
+            .map_err(|_| corrupt())?;
+    Ok((body, omitted))
 }
 
 pub(super) enum UploadReply {
@@ -320,31 +515,6 @@ impl App {
         self.commit(tx).await
     }
 
-    pub(super) async fn loss_checkpoints(&self) -> Result<Vec<LossCheckpoint>, AppError> {
-        let mut checkpoints = Vec::new();
-        for (protocol, key) in self.reader().scan::<Vec<u8>>("loss-checkpoint/").await? {
-            let before = self.checkpoint_hash(&protocol, &key).await?;
-            checkpoints.push(LossCheckpoint {
-                protocol,
-                key,
-                before,
-                after: None,
-            });
-        }
-        Ok(checkpoints)
-    }
-
-    pub(super) async fn checkpoint_hash(
-        &self,
-        protocol: &str,
-        key: &[u8],
-    ) -> Result<Option<[u8; 32]>, AppError> {
-        if !self.protocols.contains(protocol) {
-            return Ok(None);
-        }
-        Ok(self.protocol_get(protocol, key).await?.as_deref().map(hash))
-    }
-
     /// Discard this installation's observations for one generation once its protocols
     /// have durably accounted for all their duties. This also discards the exact inputs.
     /// Other generations and future capture are independent (Dispatch spec 12.6).
@@ -358,43 +528,6 @@ impl App {
         tx.delete_prefix(&format!("{UPLOADS_PREFIX}{generation}/"))?;
         tx.delete_prefix(&format!("{DATA_PREFIX}{generation}/"))?;
         self.commit(tx).await
-    }
-
-    async fn keep_loss_bytes(
-        &mut self,
-        generation: u64,
-        blob: Blob,
-        bytes: &[u8],
-    ) -> Result<(), AppError> {
-        for (part, chunk) in bytes.chunks(CHUNK).enumerate() {
-            let key = blob.key(generation, part);
-            if !self.reader().exists(&key).await? {
-                let mut tx = self.tx()?;
-                tx.put_raw(&key, chunk.to_vec())?;
-                self.commit(tx).await?;
-            }
-        }
-        Ok(())
-    }
-
-    async fn loss_bytes(&self, generation: u64, blob: Blob) -> Result<Vec<u8>, AppError> {
-        let mut bytes = Vec::new();
-        for part in 0..blob.chunks() {
-            let key = blob.key(generation, part);
-            let chunk = self
-                .reader()
-                .get_raw(key.as_bytes())
-                .await?
-                .ok_or_else(corrupt)?;
-            if chunk.len() != CHUNK.min(blob.size - bytes.len()) {
-                return Err(corrupt());
-            }
-            bytes.extend_from_slice(&chunk);
-        }
-        if hash(&bytes) != blob.hash {
-            return Err(corrupt());
-        }
-        Ok(bytes)
     }
 
     pub(super) async fn keep_loss_inputs(
@@ -433,42 +566,8 @@ impl App {
         };
         let key = entry.key();
         if let Some(prior) = self.reader().get::<Attempt>(&key).await? {
-            // The same inputs seen again: at the generation of their last send under the key
-            // pinned for it, or at a later one, after a key change in place.
-            if prior.identity != entry.identity
-                || prior.app_id != entry.app_id
-                || prior.recovery_from != entry.recovery_from
-                || !prior.sent_in_order()
-                || prior.sent_generation > sent_generation
-                || (prior.sent_generation == sent_generation
-                    && prior.service_key != entry.service_key)
-                || prior.key() != key
-            {
-                return Err(corrupt());
-            }
-            let (current_key, answered) = (
-                entry.service_key,
-                matches!(prior.outcome, StoredOutcome::Answered { .. }),
-            );
-            entry = prior;
-            let mut changed = false;
-            // An answer stays with the generation and key it came under. Any other outcome
-            // moves to the generation followed, where the inputs go again (Dispatch spec 12.5).
-            if !answered && entry.sent_generation < sent_generation {
-                entry.sent_generation = sent_generation;
-                entry.service_key = current_key;
-                changed = true;
-            }
-            // A retry can land even when the service refused an earlier send of the same body.
-            if send
-                && matches!(
-                    entry.outcome,
-                    StoredOutcome::Refused(_) | StoredOutcome::TooLarge
-                )
-            {
-                entry.outcome = StoredOutcome::Pending;
-                changed = true;
-            }
+            let (reconciled, changed) = entry.reconcile_prior(prior, &key, send)?;
+            entry = reconciled;
             if changed {
                 let mut tx = self.tx()?;
                 tx.put(&key, &entry)?;
@@ -480,9 +579,16 @@ impl App {
             tx.put(&key, &entry)?;
             self.commit(tx).await?;
         }
-        self.keep_loss_bytes(loss.generation, body, bytes).await?;
-        self.keep_loss_bytes(loss.generation, omitted, &details.bytes)
-            .await?;
+        for (blob, data) in [(body, bytes), (omitted, &details.bytes)] {
+            for (part, chunk) in data.chunks(CHUNK).enumerate() {
+                let chunk_key = blob.key(loss.generation, part);
+                if !self.reader().exists(&chunk_key).await? {
+                    let mut tx = self.tx()?;
+                    tx.put_raw(&chunk_key, chunk.to_vec())?;
+                    self.commit(tx).await?;
+                }
+            }
+        }
         if !send && matches!(entry.outcome, StoredOutcome::Pending) {
             entry.outcome = StoredOutcome::NoRequest;
             let mut tx = self.tx()?;
@@ -490,37 +596,6 @@ impl App {
             self.commit(tx).await?;
         }
         Ok(entry)
-    }
-
-    pub(super) async fn keep_loss_answer(
-        &mut self,
-        mut entry: Attempt,
-        reply: UploadReply,
-    ) -> Result<(), AppError> {
-        if matches!(entry.outcome, StoredOutcome::Answered { .. }) {
-            return Ok(());
-        }
-        entry.outcome = match reply {
-            UploadReply::TooLarge => StoredOutcome::TooLarge,
-            UploadReply::Refused(code) => StoredOutcome::Refused(code.as_str().to_owned()),
-            UploadReply::DenyListFull(_) => {
-                StoredOutcome::Refused(ErrorCode::QuotaExceeded.as_str().to_owned())
-            }
-            UploadReply::Answered(answer) => {
-                let Some((head, proof)) =
-                    checked_upload(&answer, entry.app_id, entry.sent_generation)
-                else {
-                    return Ok(());
-                };
-                StoredOutcome::Answered {
-                    head: head.to_value(),
-                    proof: proof.signed().clone(),
-                }
-            }
-        };
-        let mut tx = self.tx()?;
-        tx.put(&entry.key(), &entry)?;
-        self.commit(tx).await
     }
 
     /// The distinct inputs this app retained before each request of its ordinary evidence step
@@ -532,33 +607,7 @@ impl App {
     ///
     /// A failed read or invalid retained evidence.
     pub async fn loss_uploads(&self, generation: u64) -> Result<Vec<LossUpload>, AppError> {
-        let prefix = format!("{UPLOADS_PREFIX}{generation}/");
-        self.reader()
-            .scan::<Attempt>(&prefix)
-            .await?
-            .into_iter()
-            .map(|(suffix, entry)| {
-                if entry.identity != self.identity()
-                    || entry.app_id != self.app_id()
-                    || entry.generation != generation
-                    || entry.key() != format!("{prefix}{suffix}")
-                {
-                    return Err(corrupt());
-                }
-                Ok(LossUpload {
-                    identity: entry.identity,
-                    app_id: entry.app_id,
-                    recovery_from: entry.recovery_from,
-                    generation,
-                    sent_generation: entry.sent_generation,
-                    service_key: entry.service_key,
-                    opening_hash: entry.opening_hash,
-                    body_hash: entry.body.hash,
-                    details_hash: entry.omitted.hash,
-                    outcome: entry.outcome()?,
-                })
-            })
-            .collect()
+        read_loss_uploads(&self.reader(), self.identity(), self.app_id(), generation).await
     }
 
     /// The exact records, claims, heads and proofs of this observation's request, and
@@ -572,36 +621,7 @@ impl App {
         &self,
         upload: &LossUpload,
     ) -> Result<(UploadBody, LossInventoryDetails), AppError> {
-        let key = format!(
-            "{UPLOADS_PREFIX}{}/{}/{}",
-            upload.generation,
-            b64(&upload.body_hash),
-            b64(&upload.details_hash)
-        );
-        let entry = self
-            .reader()
-            .get::<Attempt>(&key)
-            .await?
-            .ok_or_else(corrupt)?;
-        if entry.key() != key
-            || entry.identity != self.identity()
-            || entry.app_id != self.app_id()
-            || entry.identity != upload.identity
-            || entry.app_id != upload.app_id
-            || entry.service_key != upload.service_key
-            || entry.recovery_from != upload.recovery_from
-            || entry.opening_hash != upload.opening_hash
-            || entry.sent_generation != upload.sent_generation
-            || !entry.sent_in_order()
-        {
-            return Err(corrupt());
-        }
-        let body = UploadBody::parse(&self.loss_bytes(entry.generation, entry.body).await?)
-            .map_err(|_| corrupt())?;
-        let omitted =
-            serde_json::from_slice(&self.loss_bytes(entry.generation, entry.omitted).await?)
-                .map_err(|_| corrupt())?;
-        Ok((body, omitted))
+        read_loss_upload_inputs(&self.reader(), self.identity(), self.app_id(), upload).await
     }
 }
 
@@ -639,5 +659,144 @@ mod tests {
             assert!(attempt(2, 2, outcome(which)).outcome().is_ok());
             assert!(attempt(3, 2, outcome(which)).outcome().is_err());
         }
+    }
+
+    #[test]
+    fn test_attempt_reconcile_prior_and_apply_reply_without_app() {
+        use crate::error::StoreError;
+
+        let prior = attempt(2, 2, StoredOutcome::Refused("conflict".into()));
+        let key = prior.key();
+
+        // Retrying at a later generation after key change updates generation, key, and outcome.
+        let mut next = attempt(2, 3, StoredOutcome::Pending);
+        next.service_key = [8; 32];
+        let (reconciled, changed) = next.reconcile_prior(prior, &key, true).unwrap();
+        assert!(changed);
+        assert_eq!(reconciled.sent_generation, 3);
+        assert_eq!(reconciled.service_key, [8; 32]);
+        assert!(matches!(reconciled.outcome, StoredOutcome::Pending));
+
+        // Applying a terminal reply updates the outcome; DenyListFull maps to QuotaExceeded.
+        let mut entry = reconciled;
+        assert!(entry.apply_reply(UploadReply::DenyListFull(2)));
+        assert_eq!(
+            entry.outcome().unwrap(),
+            LossUploadOutcome::Refused(ErrorCode::QuotaExceeded)
+        );
+        assert!(entry.apply_reply(UploadReply::TooLarge));
+        assert_eq!(entry.outcome().unwrap(), LossUploadOutcome::TooLarge);
+
+        // Mismatched service key at the same generation fails closed as StoreError::Corrupt.
+        let same_gen_prior = attempt(2, 2, StoredOutcome::Pending);
+        let mut wrong_key = attempt(2, 2, StoredOutcome::Pending);
+        wrong_key.service_key = [9; 32];
+        assert!(matches!(
+            wrong_key.reconcile_prior(same_gen_prior, &key, true),
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_loss_inventory_reads_verify_chunks_hashes_and_corrupt_rows_without_app() {
+        use std::sync::Arc;
+
+        use crate::error::StoreError;
+        use crate::store::{MemoryStore, StoreHandle};
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/inventory", store.clone());
+        let body_bytes = b"{}";
+        let details = LossInventoryDetails::default();
+        let details_bytes = serde_json::to_vec(&details).unwrap();
+        let entry = Attempt {
+            identity: [1; 32],
+            app_id: [2; 16],
+            generation: 2,
+            recovery_from: 1,
+            sent_generation: 2,
+            service_key: [3; 32],
+            opening_hash: None,
+            body: Blob::of(body_bytes),
+            omitted: Blob::of(&details_bytes),
+            outcome: StoredOutcome::TooLarge,
+        };
+        let mut tx = Tx::new("client/inventory");
+        tx.put(&entry.key(), &entry).unwrap();
+        tx.put_raw(&entry.body.key(2, 0), body_bytes.to_vec())
+            .unwrap();
+        tx.put_raw(&entry.omitted.key(2, 0), details_bytes.clone())
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        let uploads = read_loss_uploads(&reader, [1; 32], [2; 16], 2)
+            .await
+            .unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].outcome, LossUploadOutcome::TooLarge);
+        let (_, read_details) = read_loss_upload_inputs(&reader, [1; 32], [2; 16], &uploads[0])
+            .await
+            .unwrap();
+        assert_eq!(read_details, details);
+
+        // Corrupt chunk bytes (hash mismatch) fails closed with StoreError::Corrupt.
+        let mut bad_hash = Tx::new("client/inventory");
+        bad_hash
+            .put_raw(&entry.body.key(2, 0), b"[]".to_vec())
+            .unwrap();
+        bad_hash.commit(&store).await.unwrap();
+        assert!(matches!(
+            read_loss_upload_inputs(&reader, [1; 32], [2; 16], &uploads[0]).await,
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+
+        // Corrupt chunk length fails closed with StoreError::Corrupt.
+        let mut bad_len = Tx::new("client/inventory");
+        bad_len
+            .put_raw(&entry.body.key(2, 0), b"{ }".to_vec())
+            .unwrap();
+        bad_len.commit(&store).await.unwrap();
+        assert!(matches!(
+            read_loss_bytes(&reader, 2, entry.body).await,
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+
+        // Checkpoint hashes resolve for registered protocols and return None for unknown ones.
+        let protocols = ProtocolSet::from(Arc::new(crate::testing::TestProtocol::new(
+            crate::testing::ProtocolSpec {
+                name: "chat".into(),
+                ..Default::default()
+            },
+        )));
+        let chat_cp_key = [PROTOCOL_PREFIX, &protocols::qualified_key("chat", b"cp")].concat();
+        let mut cp_tx = Tx::new("client/inventory");
+        cp_tx
+            .put_raw_bytes(chat_cp_key, b"checkpoint-v1".to_vec())
+            .unwrap();
+        cp_tx
+            .put(&keys::checkpoint("chat"), &b"cp".to_vec())
+            .unwrap();
+        cp_tx
+            .put(&keys::checkpoint("missing"), &b"k".to_vec())
+            .unwrap();
+        cp_tx.commit(&store).await.unwrap();
+        assert_eq!(
+            read_checkpoint_hash(&reader, &protocols, "chat", b"cp")
+                .await
+                .unwrap(),
+            Some(hash(b"checkpoint-v1"))
+        );
+        assert_eq!(
+            read_checkpoint_hash(&reader, &protocols, "missing", b"k")
+                .await
+                .unwrap(),
+            None
+        );
+        let checkpoints = read_loss_checkpoints(&reader, &protocols).await.unwrap();
+        assert_eq!(checkpoints.len(), 2);
+        assert_eq!(checkpoints[0].protocol, "chat");
+        assert_eq!(checkpoints[0].before, Some(hash(b"checkpoint-v1")));
+        assert_eq!(checkpoints[1].protocol, "missing");
+        assert_eq!(checkpoints[1].before, None);
     }
 }

@@ -490,7 +490,7 @@ async fn test_history_names_no_index_beside_an_unanswered_effect() {
             after: 0,
         });
         assert!(phone.receive_and_look_up(None).await.is_err(), "{joins}");
-        assert!(phone.state.pending_effect.is_some(), "{joins}");
+        assert!(phone.state.feed.pending_effect().is_some(), "{joins}");
         let applied = s.w.dispatch.applied().len();
         phone.finish_history_task(&mut run, answer).await.unwrap();
         assert_eq!(finish(&s, &mut phone, &mut run).await, 0, "{joins}");

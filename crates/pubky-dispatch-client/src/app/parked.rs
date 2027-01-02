@@ -11,18 +11,22 @@
 //! for it: a call whose hash doesn't match is refused, so a host never settles an entry it
 //! didn't mean.
 
+use std::sync::Arc;
+
 use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_core::message::{Message, MessagePlaintext, message_hash};
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::Value;
 
+use super::duty_delivery::read_kept_duties;
 use super::error::Refusal;
-use super::events::Duty;
 use super::events::{AppEvent, ParkReason};
-use super::feed::processed_writes;
+use super::feed::{DutyTarget, FeedState, processed_writes};
 use super::protocol::EntryReceipt;
-use super::state::{ParkedEntry, Processed, Tx, key};
-use super::{App, AppError, AppState};
+use super::protocols::ProtocolSet;
+use super::session::CommitWriter;
+use super::state::{ParkedEntry, Processed, Reader, Tx, key};
+use super::{App, AppError};
 use crate::error::StoreError;
 
 /// An entry stored locally, as [`App::parked_entries`] lists it.
@@ -163,6 +167,329 @@ fn names_stored(event: &AppEvent) -> Option<u64> {
     }
 }
 
+/// Summaries of all locally stored entries in ascending local ID order.
+pub(super) fn list_summaries(feed: &FeedState) -> Vec<ParkedSummary> {
+    feed.parked()
+        .iter()
+        .map(|(id, stored)| summary(*id, stored))
+        .collect()
+}
+
+/// Inspect the locally stored entry at `id` from `feed`, returning `None` if absent.
+pub(super) fn read_message(feed: &FeedState, id: u64) -> Result<Option<ParkedMessage>, AppError> {
+    let Some(stored) = feed.parked().get(&id).cloned() else {
+        return Ok(None);
+    };
+    let plaintext = MessagePlaintext::decode(&stored.plaintext)
+        .map_err(|_| AppError::Store(StoreError::Corrupt))?;
+    let message = super::protocols::kept_message(plaintext.json());
+    let retry = feed.stored_retries().get(&id).copied();
+    Ok(Some(ParkedMessage {
+        receipt: stored.receipt,
+        stored_id: id,
+        seq: stored.seq,
+        generation: stored.generation,
+        sender: stored.sender,
+        sender_verified: stored.reason != ParkReason::Unverifiable,
+        accepted_at_ms: stored.accepted_at_ms,
+        reason: stored.reason,
+        plaintext,
+        message,
+        cert: stored.cert,
+        retry_reads: retry.map_or(0, |r| r.reads),
+        retrying_since_ms: retry.map(|r| r.since_ms),
+    }))
+}
+
+/// Verify that `id` exists in `feed.parked()` and matches `hash`.
+fn find_verified<'a>(
+    feed: &'a FeedState,
+    id: u64,
+    hash: &[u8; 32],
+) -> Result<&'a ParkedEntry, AppError> {
+    let stored = feed.parked().get(&id).ok_or_else(|| {
+        AppError::from(Refusal::Usage(format!(
+            "no entry is stored locally at local ID {id}"
+        )))
+    })?;
+    if summary(id, stored).hash != *hash {
+        return Err(Refusal::Usage(format!(
+            "the entry stored at local ID {id} has another hash: it isn't the one named"
+        ))
+        .into());
+    }
+    Ok(stored)
+}
+
+/// Pure update describing how to forget a stored message and all matching stored copies.
+pub(super) struct ForgetPlan {
+    going: Vec<u64>,
+    processed: Option<([u8; 32], Opened)>,
+}
+
+/// Validate `id`, `hash`, and in-memory pending-effect guards before scanning stored duties.
+fn prepare_forget_targets(
+    feed: &FeedState,
+    id: u64,
+    hash: &[u8; 32],
+) -> Result<ForgetPlan, AppError> {
+    let stored = find_verified(feed, id, hash)?;
+    let named = opened(stored);
+    let named_checked = stored.reason != ParkReason::Unverifiable;
+    // Every entry stored for the message, the named one first.
+    let mut going = vec![id];
+    for (other, copy) in feed.parked() {
+        if *other == id || copy.sender != stored.sender {
+            continue;
+        }
+        let same = match (&named, opened(copy)) {
+            (Some(this), Some(copy)) if named_checked => copy.msg_id == this.msg_id,
+            (Some(this), Some(copy)) => copy.plaintext.hash() == this.plaintext.hash(),
+            (None, None) => copy.plaintext == stored.plaintext,
+            _ => false,
+        };
+        if same {
+            going.push(*other);
+        }
+    }
+    // An effect a retry of one of them built and kept, unanswered, may still apply:
+    // the read that settles it decides, not the forget.
+    if let Some(kept) = feed
+        .pending_effect()
+        .and_then(|pending| pending.stored)
+        .filter(|kept| going.contains(kept))
+    {
+        return Err(Refusal::NotNow(format!(
+            "the effect of the entry at local ID {kept} is kept unanswered: try again \
+             once a read has settled it"
+        ))
+        .into());
+    }
+    // The message stays processed if one of the entries had its sender's standing
+    // checked and reads as a message.
+    let processed = going.iter().find_map(|gone| {
+        let entry = feed.parked().get(gone)?;
+        if entry.reason == ParkReason::Unverifiable {
+            return None;
+        }
+        opened(entry).map(|opened| (entry.sender, opened))
+    });
+    Ok(ForgetPlan { going, processed })
+}
+
+/// Reject forgetting any stored entry still named by an unacknowledged duty event.
+fn check_forget_duties(plan: ForgetPlan, kept_duties: &[AppEvent]) -> Result<ForgetPlan, AppError> {
+    if let Some(named) = kept_duties
+        .iter()
+        .filter_map(names_stored)
+        .find(|named| plan.going.contains(named))
+    {
+        return Err(Refusal::Usage(format!(
+            "a duty event not acknowledged yet names the entry at local ID {named}: \
+             it can't be forgotten before the protocol acts on it"
+        ))
+        .into());
+    }
+    Ok(plan)
+}
+
+/// Validate and resolve forgetting `id` (verified by `hash`) against `feed` and unacknowledged
+/// `kept_duties`, without touching durable storage or mutating `feed`.
+#[cfg(test)]
+pub(super) fn plan_forget(
+    feed: &FeedState,
+    kept_duties: &[AppEvent],
+    id: u64,
+    hash: &[u8; 32],
+) -> Result<ForgetPlan, AppError> {
+    let plan = prepare_forget_targets(feed, id, hash)?;
+    check_forget_duties(plan, kept_duties)
+}
+
+/// Stage the deletes and optional processed-pair preservation for this forget update into `tx`.
+pub(super) async fn stage_forget(
+    plan: &ForgetPlan,
+    reader: &Reader,
+    now_ms: impl FnOnce() -> u64,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    for gone in &plan.going {
+        tx.delete(&key::parked(*gone))?;
+        tx.delete(&key::stored_retry(*gone))?;
+    }
+    if let Some((sender, this)) = &plan.processed {
+        let pair = key::processed(sender, &this.msg_id);
+        if !reader.exists(&pair).await? {
+            let now = now_ms();
+            let hash = this.plaintext.hash();
+            processed_writes(tx, sender, &this.msg_id, &this.kind, hash, now)?;
+        }
+    }
+    Ok(())
+}
+
+/// Apply a committed [`ForgetPlan`] to in-memory [`FeedState`], returning the count removed.
+pub(super) fn apply_forget(plan: &ForgetPlan, feed: &mut FeedState) -> u64 {
+    for gone in &plan.going {
+        feed.remove_parked_and_retry(*gone);
+    }
+    u64::try_from(plan.going.len()).unwrap_or(u64::MAX)
+}
+
+/// Pure update describing how to release an uncertain stored entry for one more delivery attempt.
+pub(super) struct ReleasePlan {
+    id: u64,
+    sender: [u8; 32],
+    msg_id: String,
+    released: ParkedEntry,
+}
+
+/// Validate and resolve releasing `id` (verified by `hash`) from [`ParkReason::Uncertain`] to
+/// [`ParkReason::Released`].
+pub(super) fn plan_release(
+    feed: &FeedState,
+    id: u64,
+    hash: &[u8; 32],
+) -> Result<ReleasePlan, AppError> {
+    let stored = find_verified(feed, id, hash)?;
+    if stored.reason != ParkReason::Uncertain {
+        return Err(Refusal::Usage(format!(
+            "the entry at local ID {id} is stored as {:?}, not Uncertain: it can't \
+             be released",
+            stored.reason
+        ))
+        .into());
+    }
+    let msg_id = opened(stored)
+        .ok_or(AppError::Store(StoreError::Corrupt))?
+        .msg_id;
+    let released = ParkedEntry {
+        reason: ParkReason::Released,
+        released: true,
+        ..stored.clone()
+    };
+    Ok(ReleasePlan {
+        id,
+        sender: stored.sender,
+        msg_id,
+        released,
+    })
+}
+
+/// Stage removing the processed pair and marking the entry [`ParkReason::Released`] in `tx`.
+pub(super) async fn stage_release(
+    plan: &ReleasePlan,
+    reader: &Reader,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let pair = key::processed(&plan.sender, &plan.msg_id);
+    if let Some(processed) = reader.get::<Processed>(&pair).await? {
+        tx.delete(&pair)?;
+        tx.delete(&key::processed_at(
+            processed.at_ms,
+            &plan.sender,
+            &plan.msg_id,
+        ))?;
+    }
+    tx.put(&key::parked(plan.id), &plan.released)
+}
+
+/// Apply a committed [`ReleasePlan`] to in-memory [`FeedState`].
+pub(super) fn apply_release(plan: ReleasePlan, feed: &mut FeedState) {
+    feed.insert_parked(plan.id, plan.released);
+}
+
+/// Stage one chunk of [`Retell`] duty notices for permanently parked entries brought back by a
+/// restore, advancing or clearing `key::RETELL` in `tx`.
+pub(super) fn stage_retell_step(
+    feed: &FeedState,
+    duty: DutyTarget<'_>,
+    mut retell: Retell,
+    kept_duties: &[AppEvent],
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let named: std::collections::BTreeSet<u64> =
+        kept_duties.iter().filter_map(names_stored).collect();
+    let step: Vec<(u64, &ParkedEntry)> = feed
+        .parked()
+        .range(retell.next..retell.until)
+        .filter(|(_, stored)| !stored.reason.tried_again())
+        .take(RETELL_PER_COMMIT)
+        .map(|(id, stored)| (*id, stored))
+        .collect();
+    for (id, stored) in &step {
+        if named.contains(id) {
+            continue;
+        }
+        duty.stage_parked(feed, tx, stored.seq, *id, stored.reason)?;
+    }
+    match step.last() {
+        Some((last, _)) if step.len() == RETELL_PER_COMMIT => {
+            retell.next = last.saturating_add(1);
+            tx.put(key::RETELL, &retell)?;
+        }
+        _ => tx.delete(key::RETELL)?,
+    }
+    Ok(())
+}
+
+/// Validate, stage, commit, and apply forgetting stored entries matching `(id, hash)` through a
+/// narrow [`CommitWriter`], leaving `feed` untouched if the commit fails.
+pub(super) async fn commit_forget(
+    feed: &mut FeedState,
+    protocols: &ProtocolSet,
+    id: u64,
+    hash: &[u8; 32],
+    now_ms: impl FnOnce() -> u64,
+    writer: &mut CommitWriter<'_>,
+) -> Result<u64, AppError> {
+    let plan = prepare_forget_targets(feed, id, hash)?;
+    let reader = writer.reader();
+    let kept = read_kept_duties(&reader, protocols, writer.duty_epoch()).await?;
+    let plan = check_forget_duties(plan, &kept)?;
+    let mut tx = writer.tx();
+    stage_forget(&plan, &reader, now_ms, &mut tx).await?;
+    writer.commit(tx).await?;
+    Ok(apply_forget(&plan, feed))
+}
+
+/// Validate, stage, commit, and apply releasing an uncertain stored entry `(id, hash)` through a
+/// narrow [`CommitWriter`], leaving `feed` untouched if the commit fails.
+pub(super) async fn commit_release(
+    feed: &mut FeedState,
+    id: u64,
+    hash: &[u8; 32],
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    let plan = plan_release(feed, id, hash)?;
+    let reader = writer.reader();
+    let mut tx = writer.tx();
+    stage_release(&plan, &reader, &mut tx).await?;
+    writer.commit(tx).await?;
+    apply_release(plan, feed);
+    Ok(())
+}
+
+/// Tell the protocol again of the entries stored for good a restore brought back, in steps
+/// ([`Retell`]), committing each chunk through a narrow [`CommitWriter`].
+pub(crate) async fn retell_restored(
+    feed: &FeedState,
+    protocols: &ProtocolSet,
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    loop {
+        let reader = writer.reader();
+        let Some(retell) = reader.get::<Retell>(key::RETELL).await? else {
+            return Ok(());
+        };
+        let kept = read_kept_duties(&reader, protocols, writer.duty_epoch()).await?;
+        let mut tx = writer.tx();
+        let duty = DutyTarget::new(protocols, writer.next_duty(), writer.duty_epoch());
+        stage_retell_step(feed, duty, retell, &kept, &mut tx)?;
+        writer.commit(tx).await?;
+    }
+}
+
 impl App {
     /// The entries stored locally, in local ID order, which is the order they were stored
     /// in.
@@ -173,12 +500,7 @@ impl App {
     pub async fn parked_entries(&mut self) -> Result<Vec<ParkedSummary>, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            Ok(self
-                .state
-                .parked
-                .iter()
-                .map(|(id, stored)| summary(*id, stored))
-                .collect())
+            Ok(list_summaries(&self.state.feed))
         })
         .await
     }
@@ -223,13 +545,8 @@ impl App {
             // that are processed.
             Ok(self
                 .state
-                .held
-                .iter()
-                .any(|(seq, held)| held.sender == *sender && !self.state.seen.contains(seq))
-                || self.state.parked.values().any(|stored| {
-                    stored.sender == *sender
-                        && (stored.reason == ParkReason::Unverifiable || opened(stored).is_none())
-                }))
+                .feed
+                .has_undecided_from(sender, |stored| opened(stored).is_some()))
         })
         .await
     }
@@ -247,28 +564,7 @@ impl App {
     pub async fn parked_entry(&mut self, id: u64) -> Result<Option<ParkedMessage>, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let Some(stored) = self.state.parked.get(&id).cloned() else {
-                return Ok(None);
-            };
-            let plaintext = MessagePlaintext::decode(&stored.plaintext)
-                .map_err(|_| AppError::Store(StoreError::Corrupt))?;
-            let message = super::protocols::kept_message(plaintext.json());
-            let retry = self.state.stored_retries.get(&id).copied();
-            Ok(Some(ParkedMessage {
-                receipt: stored.receipt,
-                stored_id: id,
-                seq: stored.seq,
-                generation: stored.generation,
-                sender: stored.sender,
-                sender_verified: stored.reason != ParkReason::Unverifiable,
-                accepted_at_ms: stored.accepted_at_ms,
-                reason: stored.reason,
-                plaintext,
-                message,
-                cert: stored.cert,
-                retry_reads: retry.map_or(0, |r| r.reads),
-                retrying_since_ms: retry.map(|r| r.since_ms),
-            }))
+            read_message(&self.state.feed, id)
         })
         .await
     }
@@ -315,81 +611,12 @@ impl App {
     pub async fn forget_parked(&mut self, id: u64, hash: &[u8; 32]) -> Result<u64, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let stored = self.stored(id, hash)?;
-            let named = opened(&stored);
-            let named_checked = stored.reason != ParkReason::Unverifiable;
-            // Every entry stored for the message, the named one first.
-            let mut going = vec![id];
-            for (other, copy) in &self.state.parked {
-                if *other == id || copy.sender != stored.sender {
-                    continue;
-                }
-                let same = match (&named, opened(copy)) {
-                    (Some(this), Some(copy)) if named_checked => copy.msg_id == this.msg_id,
-                    (Some(this), Some(copy)) => copy.plaintext.hash() == this.plaintext.hash(),
-                    (None, None) => copy.plaintext == stored.plaintext,
-                    _ => false,
-                };
-                if same {
-                    going.push(*other);
-                }
-            }
-            // An effect a retry of one of them built and kept, unanswered, may still apply:
-            // the read that settles it decides, not the forget.
-            if let Some(kept) = self
-                .state
-                .pending_effect
-                .as_ref()
-                .and_then(|pending| pending.stored)
-                .filter(|kept| going.contains(kept))
-            {
-                return Err(Refusal::NotNow(format!(
-                    "the effect of the entry at local ID {kept} is kept unanswered: try again \
-                     once a read has settled it"
-                ))
-                .into());
-            }
-            let kept = self.kept_duties().await?;
-            if let Some(named) = kept
-                .iter()
-                .filter_map(names_stored)
-                .find(|named| going.contains(named))
-            {
-                return Err(Refusal::Usage(format!(
-                    "a duty event not acknowledged yet names the entry at local ID {named}: \
-                     it can't be forgotten before the protocol acts on it"
-                ))
-                .into());
-            }
-            // The message stays processed if one of the entries had its sender's standing
-            // checked and reads as a message.
-            let checked = going.iter().find_map(|gone| {
-                let entry = self.state.parked.get(gone)?;
-                if entry.reason == ParkReason::Unverifiable {
-                    return None;
-                }
-                opened(entry).map(|opened| (entry.sender, opened))
-            });
-            let mut tx = self.tx()?;
-            for gone in &going {
-                tx.delete(&key::parked(*gone))?;
-                tx.delete(&key::stored_retry(*gone))?;
-            }
-            if let Some((sender, this)) = checked {
-                let pair = key::processed(&sender, &this.msg_id);
-                if !self.reader().exists(&pair).await? {
-                    let now = self.now();
-                    let hash = this.plaintext.hash();
-                    processed_writes(&mut tx, &sender, &this.msg_id, &this.kind, hash, now)?;
-                }
-            }
-            self.commit(tx).await?;
-            for gone in &going {
-                self.state.parked.remove(gone);
-                self.state.stored_retries.remove(gone);
-            }
+            let clock = Arc::clone(&self.env.clock);
+            let (feed, protocols, mut writer) = self.feed_commit_writer();
+            let count =
+                commit_forget(feed, protocols, id, hash, || clock.now_ms(), &mut writer).await?;
             self.forget_unawaited();
-            Ok(u64::try_from(going.len()).unwrap_or(u64::MAX))
+            Ok(count)
         })
         .await
     }
@@ -424,51 +651,10 @@ impl App {
     pub async fn release_parked(&mut self, id: u64, hash: &[u8; 32]) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let stored = self.stored(id, hash)?;
-            if stored.reason != ParkReason::Uncertain {
-                return Err(Refusal::Usage(format!(
-                    "the entry at local ID {id} is stored as {:?}, not Uncertain: it can't \
-                     be released",
-                    stored.reason
-                ))
-                .into());
-            }
-            let msg_id = opened(&stored)
-                .ok_or(AppError::Store(StoreError::Corrupt))?
-                .msg_id;
-            let released = ParkedEntry {
-                reason: ParkReason::Released,
-                released: true,
-                ..stored.clone()
-            };
-            let mut tx = self.tx()?;
-            let pair = key::processed(&stored.sender, &msg_id);
-            if let Some(processed) = self.reader().get::<Processed>(&pair).await? {
-                tx.delete(&pair)?;
-                tx.delete(&key::processed_at(processed.at_ms, &stored.sender, &msg_id))?;
-            }
-            tx.put(&key::parked(id), &released)?;
-            self.commit(tx).await?;
-            self.state.parked.insert(id, released);
-            Ok(())
+            let (feed, _, mut writer) = self.feed_commit_writer();
+            commit_release(feed, id, hash, &mut writer).await
         })
         .await
-    }
-
-    /// The entry stored at `id`, if `hash` is its [`ParkedSummary::hash`].
-    fn stored(&self, id: u64, hash: &[u8; 32]) -> Result<ParkedEntry, AppError> {
-        let stored = self.state.parked.get(&id).ok_or_else(|| {
-            AppError::from(Refusal::Usage(format!(
-                "no entry is stored locally at local ID {id}"
-            )))
-        })?;
-        if summary(id, stored).hash != *hash {
-            return Err(Refusal::Usage(format!(
-                "the entry stored at local ID {id} has another hash: it isn't the one named"
-            ))
-            .into());
-        }
-        Ok(stored.clone())
     }
 }
 
@@ -490,15 +676,15 @@ pub(crate) struct Retell {
 
 impl Retell {
     /// Start telling, in the restore's commit, if it brings back an entry stored for good.
-    pub(crate) fn start(state: &AppState, tx: &mut Tx) -> Result<(), AppError> {
-        if state
-            .parked
+    pub(crate) fn start(feed: &FeedState, tx: &mut Tx) -> Result<(), AppError> {
+        if feed
+            .parked()
             .values()
             .any(|stored| !stored.reason.tried_again())
         {
             let retell = Retell {
                 next: 0,
-                until: state.next_stored_id,
+                until: feed.next_stored_id(),
             };
             tx.put(key::RETELL, &retell)?;
         }
@@ -506,50 +692,584 @@ impl Retell {
     }
 }
 
-impl App {
-    /// Tell the protocol again of the entries stored for good a restore brought back, in
-    /// steps ([`Retell`]).
-    pub(crate) async fn retell_restored(&mut self) -> Result<(), AppError> {
-        loop {
-            let Some(mut retell) = self.reader().get::<Retell>(key::RETELL).await? else {
-                return Ok(());
-            };
-            let named: std::collections::BTreeSet<u64> = self
-                .kept_duties()
-                .await?
-                .iter()
-                .filter_map(names_stored)
-                .collect();
-            let step: Vec<(u64, ParkedEntry)> = self
-                .state
-                .parked
-                .range(retell.next..retell.until)
-                .filter(|(_, stored)| !stored.reason.tried_again())
-                .take(RETELL_PER_COMMIT)
-                .map(|(id, stored)| (*id, stored.clone()))
-                .collect();
-            let mut tx = self.tx()?;
-            for (id, stored) in &step {
-                if named.contains(id) {
-                    continue;
-                }
-                self.keep_duty(
-                    &mut tx,
-                    Duty::Parked {
-                        seq: stored.seq,
-                        stored_id: *id,
-                        reason: stored.reason,
-                    },
-                )?;
-            }
-            match step.last() {
-                Some((last, _)) if step.len() == RETELL_PER_COMMIT => {
-                    retell.next = last.saturating_add(1);
-                    tx.put(key::RETELL, &retell)?;
-                }
-                _ => tx.delete(key::RETELL)?,
-            }
-            self.commit(tx).await?;
+#[cfg(test)]
+mod tests {
+    use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+    use pubky_dispatch_core::message::{Message, Sender};
+    use serde_json::Map;
+
+    use super::*;
+    use crate::app::events::{Duty, EPOCH_LEN, EventId, KeptDuty};
+    use crate::app::state::{DutyEpoch, KeptEntry, PendingEffect};
+    use crate::store::{MemoryStore, StateStore, StoreHandle};
+    use crate::testing::{ProtocolSpec, TestProtocol};
+
+    const NS: &str = "client/detached-parked";
+
+    fn signed_pt(
+        kind: &str,
+        msg_id: &str,
+        sender_seed: u8,
+        tag: Option<u64>,
+    ) -> (MessagePlaintext, [u8; 32]) {
+        let id = IdentityKey::from_secret([sender_seed; 32]);
+        let app = AppKeys::from_secrets([sender_seed + 1; 32], [sender_seed + 2; 32]);
+        let mut body = Map::new();
+        if let Some(tag) = tag {
+            body.insert("tag".into(), serde_json::json!(tag));
         }
+        let message = Message {
+            kind: kind.into(),
+            msg_id: msg_id.into(),
+            created_at_ms: 1_000,
+            from: Sender {
+                identity: id.public(),
+                app_id: app.app_id_bytes(),
+            },
+            to: [8; 32],
+            refs: Vec::new(),
+            body,
+        };
+        (message.sign(&app).unwrap(), id.public())
+    }
+
+    fn parked(seq: u64, sender: [u8; 32], reason: ParkReason, plaintext: Vec<u8>) -> ParkedEntry {
+        ParkedEntry {
+            receipt: EntryReceipt {
+                entry_id: [seq as u8; 16],
+                invite_code_hash: None,
+                service_key: [3; 32],
+                read_at_ms: 2_000,
+            },
+            seq,
+            generation: 2,
+            sender,
+            cert: SignedDoc::from_parts(b"{}", &[0; 64]),
+            accepted_at_ms: 1_000,
+            plaintext,
+            reason,
+            round: 1,
+            released: false,
+            keys_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_forget_and_release_plans_and_staging_without_app() {
+        let memory = Arc::new(MemoryStore::new());
+        let handle = StoreHandle::inline(Arc::clone(&memory) as Arc<dyn StateStore>);
+        let reader = Reader::new(NS, handle.clone());
+        let msg_id = "00000000-0000-4000-8000-000000000010";
+        let (pt1, sender) = signed_pt("tasks.note", msg_id, 40, None);
+        let (pt2, _) = signed_pt("tasks.note", msg_id, 40, Some(2));
+
+        let mut feed = FeedState::for_join();
+        feed.insert_parked(1, parked(10, sender, ParkReason::Refused, pt1.encode()));
+        feed.insert_parked(
+            2,
+            parked(11, sender, ParkReason::Unverifiable, pt2.encode()),
+        );
+        feed.insert_parked(3, parked(12, sender, ParkReason::Uncertain, pt1.encode()));
+
+        // Wrong hash and missing ID refuse with Usage.
+        assert!(matches!(
+            plan_forget(&feed, &[], 99, &pt1.hash()),
+            Err(AppError::Refused(Refusal::Usage(_)))
+        ));
+        assert!(matches!(
+            plan_forget(&feed, &[], 1, &[0; 32]),
+            Err(AppError::Refused(Refusal::Usage(_)))
+        ));
+
+        // Unacknowledged duty naming any copy blocks forget with Usage.
+        let unacked = vec![AppEvent::Parked {
+            id: Some(EventId::new([1; EPOCH_LEN], 1)),
+            seq: 10,
+            stored_id: 1,
+            reason: ParkReason::Refused,
+        }];
+        assert!(matches!(
+            plan_forget(&feed, &unacked, 1, &pt1.hash()),
+            Err(AppError::Refused(Refusal::Usage(_)))
+        ));
+
+        // Pending effect naming a copy blocks forget with NotNow.
+        feed.set_pending_effect(PendingEffect {
+            body: Vec::new(),
+            seq: 10,
+            sender,
+            msg_id: msg_id.into(),
+            hash: pt1.hash(),
+            accepted_at_ms: 1_000,
+            kind: "tasks.note".into(),
+            local: Vec::new(),
+            cursor_to: None,
+            past_held: false,
+            generation: 2,
+            stored: Some(1),
+            deadlines: Vec::new(),
+            kept_ms: 1_000,
+            forget: Vec::new(),
+            entry: KeptEntry {
+                receipt: EntryReceipt {
+                    entry_id: [1; 16],
+                    invite_code_hash: None,
+                    service_key: [3; 32],
+                    read_at_ms: 2_000,
+                },
+                cert: SignedDoc::from_parts(b"{}", &[0; 64]),
+                plaintext: pt1.encode(),
+            },
+        });
+        assert!(matches!(
+            plan_forget(&feed, &[], 1, &pt1.hash()),
+            Err(AppError::Refused(Refusal::NotNow(_)))
+        ));
+        feed.clear_pending_effect();
+
+        // Unverifiable forget matches ONLY identical hash (not entry 1 or 3 which have pt1).
+        let unv_plan = plan_forget(&feed, &[], 2, &pt2.hash()).unwrap();
+        assert_eq!(unv_plan.going, vec![2]);
+        assert!(unv_plan.processed.is_none());
+
+        // Checked forget matches all copies sharing (sender, msg_id) and writes processed pair.
+        let plan = plan_forget(&feed, &[], 1, &pt1.hash()).unwrap();
+        assert_eq!(plan.going, vec![1, 2, 3]);
+        {
+            let mut tx = Tx::new(NS);
+            stage_forget(&plan, &reader, || 5_000, &mut tx)
+                .await
+                .unwrap();
+            tx.commit(&handle).await.unwrap();
+        }
+        assert!(
+            reader
+                .exists(&key::processed(&sender, msg_id))
+                .await
+                .unwrap()
+        );
+        assert_eq!(apply_forget(&plan, &mut feed), 3);
+        assert!(feed.parked().is_empty());
+
+        // Release requires Uncertain, removes processed pair, and rewrites as Released.
+        feed.insert_parked(5, parked(20, sender, ParkReason::Refused, pt1.encode()));
+        assert!(matches!(
+            plan_release(&feed, 5, &pt1.hash()),
+            Err(AppError::Refused(Refusal::Usage(_)))
+        ));
+        feed.insert_parked(6, parked(21, sender, ParkReason::Uncertain, pt1.encode()));
+        let rel = plan_release(&feed, 6, &pt1.hash()).unwrap();
+        {
+            let mut tx = Tx::new(NS);
+            stage_release(&rel, &reader, &mut tx).await.unwrap();
+            tx.commit(&handle).await.unwrap();
+        }
+        apply_release(rel, &mut feed);
+        assert!(
+            !reader
+                .exists(&key::processed(&sender, msg_id))
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            feed.parked().get(&6).map(|p| (p.reason, p.released)),
+            Some((ParkReason::Released, true))
+        );
+
+        // Retell skips already-named entries and deletes RETELL when done.
+        let proto = Arc::new(TestProtocol::new(ProtocolSpec {
+            name: "tasks".into(),
+            accepts: vec!["tasks.note".into()],
+            ..ProtocolSpec::default()
+        }));
+        let protocols = ProtocolSet::from(proto);
+        let duty = DutyTarget::new(
+            &protocols,
+            1,
+            DutyEpoch {
+                epoch: [2; EPOCH_LEN],
+            },
+        );
+        let mut retell_tx = Tx::new(NS);
+        retell_tx
+            .put(key::RETELL, &Retell { next: 0, until: 10 })
+            .unwrap();
+        stage_retell_step(
+            &feed,
+            duty,
+            Retell { next: 0, until: 10 },
+            &[],
+            &mut retell_tx,
+        )
+        .unwrap();
+        retell_tx.commit(&handle).await.unwrap();
+        assert!(!reader.exists(key::RETELL).await.unwrap());
+        let saved: KeptDuty = reader.get(&key::duty(1)).await.unwrap().unwrap();
+        assert!(matches!(
+            saved.duty,
+            Duty::Parked {
+                stored_id: 5,
+                reason: ParkReason::Refused,
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_commit_forget_release_and_retell_preserve_state_on_failed_save_without_app() {
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::store::{Fault, FaultStore};
+
+        let ns = "client/parked-commit-writer";
+        let backing = Arc::new(MemoryStore::new());
+        let seed_handle = StoreHandle::inline(Arc::clone(&backing) as Arc<dyn StateStore>);
+        let proto = Arc::new(TestProtocol::new(ProtocolSpec {
+            name: "tasks".into(),
+            accepts: vec!["tasks.note".into()],
+            ..ProtocolSpec::default()
+        }));
+        let protocols = ProtocolSet::from(proto);
+        let msg_forget = "00000000-0000-4000-8000-000000000021";
+        let msg_release = "00000000-0000-4000-8000-000000000022";
+        let msg_retell = "00000000-0000-4000-8000-000000000023";
+        let (pt_f, sender) = signed_pt("tasks.note", msg_forget, 50, None);
+        let (pt_r, _) = signed_pt("tasks.note", msg_release, 50, None);
+        let (pt_t, _) = signed_pt("tasks.note", msg_retell, 50, None);
+
+        let entry_f = parked(10, sender, ParkReason::Refused, pt_f.encode());
+        let entry_r = parked(11, sender, ParkReason::Uncertain, pt_r.encode());
+        let entry_t = parked(12, sender, ParkReason::Refused, pt_t.encode());
+        let mut seed_tx = Tx::new(ns);
+        seed_tx.put(&key::parked(1), &entry_f).unwrap();
+        seed_tx.put(&key::parked(2), &entry_r).unwrap();
+        seed_tx.put(&key::parked(3), &entry_t).unwrap();
+        processed_writes(
+            &mut seed_tx,
+            &sender,
+            msg_release,
+            "tasks.note",
+            pt_r.hash(),
+            1_000,
+        )
+        .unwrap();
+        seed_tx
+            .put(key::RETELL, &Retell { next: 3, until: 4 })
+            .unwrap();
+        seed_tx.commit(&seed_handle).await.unwrap();
+
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::None,
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut feed = FeedState::load(&session.reader()).await.unwrap();
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [4; EPOCH_LEN],
+        };
+
+        // 1. `commit_forget` leaves `feed` and store intact on commit error, converges on retry.
+        fault.fail_put_once(b"");
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_forget(
+                &mut feed,
+                &protocols,
+                1,
+                &pt_f.hash(),
+                || 5_000,
+                &mut writer,
+            )
+            .await
+            .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+        assert!(session.needs_reload());
+        assert!(feed.parked().contains_key(&1));
+        assert!(session.reader().exists(&key::parked(1)).await.unwrap());
+        assert!(
+            !session
+                .reader()
+                .exists(&key::processed(&sender, msg_forget))
+                .await
+                .unwrap()
+        );
+
+        session.clear_reloaded();
+        let forgotten = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_forget(
+                &mut feed,
+                &protocols,
+                1,
+                &pt_f.hash(),
+                || 5_000,
+                &mut writer,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(forgotten, 1);
+        assert!(!feed.parked().contains_key(&1));
+        assert!(!session.reader().exists(&key::parked(1)).await.unwrap());
+        assert!(
+            session
+                .reader()
+                .exists(&key::processed(&sender, msg_forget))
+                .await
+                .unwrap()
+        );
+
+        // 2. `commit_release` leaves entry Uncertain and processed pair intact on commit error.
+        fault.fail_put_once(b"");
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_release(&mut feed, 2, &pt_r.hash(), &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+        assert_eq!(
+            feed.parked().get(&2).map(|p| p.reason),
+            Some(ParkReason::Uncertain)
+        );
+        assert!(
+            session
+                .reader()
+                .exists(&key::processed(&sender, msg_release))
+                .await
+                .unwrap()
+        );
+
+        session.clear_reloaded();
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_release(&mut feed, 2, &pt_r.hash(), &mut writer)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            feed.parked().get(&2).map(|p| (p.reason, p.released)),
+            Some((ParkReason::Released, true))
+        );
+        assert!(
+            !session
+                .reader()
+                .exists(&key::processed(&sender, msg_release))
+                .await
+                .unwrap()
+        );
+
+        // 3. `retell_restored` keeps RETELL and emits zero duties on commit error, converges on retry.
+        fault.fail_put_once(b"");
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            retell_restored(&feed, &protocols, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+        assert!(session.reader().exists(key::RETELL).await.unwrap());
+        assert_eq!(next_duty, 1);
+        assert!(events.pending().is_empty());
+
+        session.clear_reloaded();
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            retell_restored(&feed, &protocols, &mut writer)
+                .await
+                .unwrap();
+        }
+        assert!(!session.reader().exists(key::RETELL).await.unwrap());
+        assert_eq!(next_duty, 2);
+        assert!(matches!(
+            events.pending(),
+            [AppEvent::Parked {
+                stored_id: 3,
+                reason: ParkReason::Refused,
+                ..
+            }]
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_commit_forget_validates_id_hash_and_pending_effect_before_duty_scan() {
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::store::{Fault, FaultStore};
+
+        let ns = "client/parked-precedence";
+        let backing = Arc::new(MemoryStore::new());
+        let seed_handle = StoreHandle::inline(Arc::clone(&backing) as Arc<dyn StateStore>);
+        let proto = Arc::new(TestProtocol::new(ProtocolSpec {
+            name: "tasks".into(),
+            accepts: vec!["tasks.note".into()],
+            ..ProtocolSpec::default()
+        }));
+        let protocols = ProtocolSet::from(proto);
+        let msg_id = "00000000-0000-4000-8000-000000000031";
+        let (pt, sender) = signed_pt("tasks.note", msg_id, 50, None);
+        let entry = parked(10, sender, ParkReason::Refused, pt.encode());
+        let mut seed_tx = Tx::new(ns);
+        seed_tx.put(&key::parked(1), &entry).unwrap();
+        seed_tx.commit(&seed_handle).await.unwrap();
+
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::None,
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut feed = FeedState::load(&session.reader()).await.unwrap();
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [5; EPOCH_LEN],
+        };
+
+        let scans_before = fault.scans();
+        fault.fail_scan(key::DUTY_PREFIX.as_bytes(), 0);
+
+        // 1. Missing ID refuses with Usage without scanning `duty/`.
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_forget(&mut feed, &protocols, 99, &pt.hash(), || 5_000, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Refused(Refusal::Usage(_))));
+        assert_eq!(fault.scans(), scans_before);
+
+        // 2. Wrong hash refuses with Usage without scanning `duty/`.
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_forget(&mut feed, &protocols, 1, &[0xFF; 32], || 5_000, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Refused(Refusal::Usage(_))));
+        assert_eq!(fault.scans(), scans_before);
+
+        // 3. Pending effect naming the entry refuses with NotNow without scanning `duty/`.
+        feed.set_pending_effect(PendingEffect {
+            body: Vec::new(),
+            seq: 10,
+            sender,
+            msg_id: msg_id.into(),
+            hash: pt.hash(),
+            accepted_at_ms: 1_000,
+            kind: "tasks.note".into(),
+            local: Vec::new(),
+            cursor_to: None,
+            past_held: false,
+            generation: 2,
+            stored: Some(1),
+            deadlines: Vec::new(),
+            kept_ms: 1_000,
+            forget: Vec::new(),
+            entry: KeptEntry {
+                receipt: EntryReceipt {
+                    entry_id: [1; 16],
+                    invite_code_hash: None,
+                    service_key: [3; 32],
+                    read_at_ms: 2_000,
+                },
+                cert: SignedDoc::from_parts(b"{}", &[0; 64]),
+                plaintext: pt.encode(),
+            },
+        });
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_forget(&mut feed, &protocols, 1, &pt.hash(), || 5_000, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Refused(Refusal::NotNow(_))));
+        assert_eq!(fault.scans(), scans_before);
+
+        // 4. Once in-memory checks pass, the `duty/` scan executes and hits the armed fault;
+        // retrying succeeds cleanly.
+        feed.clear_pending_effect();
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_forget(&mut feed, &protocols, 1, &pt.hash(), || 5_000, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert_eq!(err, AppError::Store(StoreError::Unavailable));
+        assert_eq!(fault.scans(), scans_before + 1);
+
+        let forgotten = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_forget(&mut feed, &protocols, 1, &pt.hash(), || 5_000, &mut writer)
+                .await
+                .unwrap()
+        };
+        assert_eq!(forgotten, 1);
+        assert!(!feed.parked().contains_key(&1));
     }
 }

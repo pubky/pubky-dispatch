@@ -15,7 +15,7 @@ use futures_util::future::{Either, FutureExt, maybe_done, select};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::scopes::Permission;
 
-use super::batch::New;
+use super::batch::{New, check_at_once, kept_or_dropped, refuse_before_upload};
 use super::records::{LIST_PAGE, RecordAsked};
 use super::{
     App, AppError, ClaimLookup, ClaimRead, FeedPosition, IdentityRefresh, OpBatch, RecordRead,
@@ -294,8 +294,8 @@ impl App {
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             self.may_write_own()?;
-            Self::check_at_once(&batches)?;
-            self.refuse_before_upload().await?;
+            check_at_once(&batches)?;
+            refuse_before_upload(&self.reader(), None).await?;
             if batches.is_empty() {
                 return Ok(Vec::new());
             }
@@ -314,9 +314,10 @@ impl App {
                 Ok(answers) => return Ok(answers),
                 Err(error) => error,
             };
+            let reader = self.reader();
             let mut answers = Vec::with_capacity(new.len());
             for one in &new {
-                answers.push(Err(self.kept_or_dropped(one.id, error.clone()).await));
+                answers.push(Err(kept_or_dropped(&reader, one.id, error.clone()).await));
             }
             Ok(answers)
         })
@@ -390,9 +391,10 @@ impl App {
                 }
             }
         }
+        let reader = self.reader();
         for (one, result) in new.iter().zip(&mut results) {
             if let Err(error) = result {
-                *error = self.kept_or_dropped(one.id, error.clone()).await;
+                *error = kept_or_dropped(&reader, one.id, error.clone()).await;
             }
         }
         Ok(results)
@@ -523,7 +525,10 @@ impl App {
         let key = self.record_key(target)?;
         Ok(RecordAsked {
             key,
-            uploads: self.record_uploads(&key, &target.collection).await?,
+            uploads: self
+                .records()
+                .record_uploads(&key, &target.collection)
+                .await?,
             client: self.client_beside(together)?,
         })
     }

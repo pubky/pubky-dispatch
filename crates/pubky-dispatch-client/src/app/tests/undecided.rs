@@ -33,7 +33,7 @@ async fn app_with_bobs_note_stored(w: &World) -> (App, u64) {
     w.clock.advance_ms(World::config().park_after_ms + 1);
     app.receive_known(None).await.unwrap();
     assert_eq!(app.stored_at(seq).unwrap().reason, ParkReason::Unverifiable);
-    assert!(app.state.held.is_empty());
+    assert!(app.state.feed.held().is_empty());
     (app, seq)
 }
 
@@ -101,8 +101,8 @@ async fn test_undecided_entry_processed_ahead_of_the_cursor_doesnt_count() {
     let (ahead, _) = w.note(app.app_id(), "goes on");
     app.receive(None).await.unwrap();
     assert!(app.cursor().seq < held);
-    assert!(app.state.held.contains_key(&ahead));
-    assert!(app.state.seen.contains(&ahead));
+    assert!(app.state.feed.held().contains_key(&ahead));
+    assert!(app.state.feed.seen().contains(&ahead));
     let carol = carol.identity.public();
     let bob = w.bob.public();
     assert!(app.has_undecided_from(&carol).await.unwrap());
@@ -194,17 +194,18 @@ async fn test_undecided_stored_entry_that_doesnt_read_ends_at_its_retry() {
         let (mut app, seq) = app_with_bobs_note_stored(&w).await;
         w.homeserver.set_down(false);
         let id = app.stored_id_at(seq).unwrap();
-        let stored = app.state.parked.get_mut(&id).unwrap();
-        stored.reason = ParkReason::StoreUnavailable;
-        let read = MessagePlaintext::decode(&stored.plaintext).unwrap();
-        stored.plaintext = if decodes {
-            let json = b"no message".to_vec();
-            MessagePlaintext::from_parts(read.sender_app_id(), read.signature(), json)
-                .unwrap()
-                .encode()
-        } else {
-            b"no message".to_vec()
-        };
+        app.state.feed.update_parked(id, |stored| {
+            stored.reason = ParkReason::StoreUnavailable;
+            let read = MessagePlaintext::decode(&stored.plaintext).unwrap();
+            stored.plaintext = if decodes {
+                let json = b"no message".to_vec();
+                MessagePlaintext::from_parts(read.sender_app_id(), read.signature(), json)
+                    .unwrap()
+                    .encode()
+            } else {
+                b"no message".to_vec()
+            };
+        });
         assert!(app.has_undecided_from(&bob).await.unwrap());
         let read = app.receive_known(None).await;
         if decodes {
@@ -245,7 +246,9 @@ async fn test_undecided_entry_stored_for_another_reason_doesnt_count() {
     let (mut app, seq) = app_with_bobs_note_stored(&w).await;
     let id = app.stored_id_at(seq).unwrap();
     for reason in SENDER_CHECKED {
-        app.state.parked.get_mut(&id).unwrap().reason = reason;
+        app.state
+            .feed
+            .update_parked(id, |stored| stored.reason = reason);
         assert!(!app.has_undecided_from(&bob).await.unwrap(), "{reason:?}");
     }
 }
@@ -259,9 +262,13 @@ async fn test_undecided_stored_entry_that_doesnt_read_counts_until_forgotten() {
     let other = peer(&w, "other").identity.public();
     let (mut app, seq) = app_with_bobs_note_stored(&w).await;
     let id = app.stored_id_at(seq).unwrap();
-    app.state.parked.get_mut(&id).unwrap().plaintext = b"no message".to_vec();
+    app.state
+        .feed
+        .update_parked(id, |stored| stored.plaintext = b"no message".to_vec());
     for reason in SENDER_CHECKED {
-        app.state.parked.get_mut(&id).unwrap().reason = reason;
+        app.state
+            .feed
+            .update_parked(id, |stored| stored.reason = reason);
         assert!(app.has_undecided_from(&bob).await.unwrap(), "{reason:?}");
         assert!(!app.has_undecided_from(&other).await.unwrap(), "{reason:?}");
     }
@@ -398,7 +405,7 @@ async fn test_undecided_read_that_brings_nothing_leaves_held_entries_alone() {
             app.receive(None).await.unwrap();
             let written = keys(&store.take().1);
             assert!(observed(&written));
-            assert!(app.state.held.contains_key(&seq));
+            assert!(app.state.feed.held().contains_key(&seq));
         }
         // The first read after a change may still settle something: compare those after it.
         app.receive(None).await.unwrap();
@@ -413,7 +420,7 @@ async fn test_undecided_read_that_brings_nothing_leaves_held_entries_alone() {
             assert!(!observed(&read_again), "held: {held}");
             assert!(!observed(&keys(&written_again)), "held: {held}");
         }
-        assert_eq!(app.state.held.len(), usize::from(held));
+        assert_eq!(app.state.feed.held().len(), usize::from(held));
     }
 }
 
@@ -461,7 +468,7 @@ async fn drop_page(write_record: bool) {
     // of its sender's cached document, before the page commits.
     let (first, message) = notice(&s.w, &phone, me, "first");
     let second = s.note(me);
-    app.env.store = StoreHandle::blocking(store.clone());
+    app.set_store(StoreHandle::blocking(store.clone()));
     let sender = key::ident_doc(&bob);
     store.drop_at(sender, 0, app.receive(None)).await;
     assert_eq!(app.cursor().seq, first);

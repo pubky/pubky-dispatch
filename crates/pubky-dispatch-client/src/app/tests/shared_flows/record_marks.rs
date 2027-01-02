@@ -956,8 +956,15 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
         assert_eq!(displayed.authenticated, held.authenticated);
         assert_eq!(displayed.written_at_ms, held.written_at_ms);
         assert!(displayed.flagged);
-        let stored =
-            serde_json::to_value(phone.held_record(&held.key).await.unwrap().unwrap()).unwrap();
+        let stored = serde_json::to_value(
+            phone
+                .records()
+                .held_for(&held.key, None)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .unwrap();
         let f = &stored["follow"];
         assert_eq!(
             f["version"]["expected"],
@@ -974,8 +981,15 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
     let id = phone.app_id();
     drop(phone);
     let mut phone = s.load(id).await.unwrap();
-    let stored =
-        serde_json::to_value(phone.held_record(&held.key).await.unwrap().unwrap()).unwrap();
+    let stored = serde_json::to_value(
+        phone
+            .records()
+            .held_for(&held.key, None)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert_eq!(stored["follow"]["proof"], json!(proved));
     assert_eq!(stored["follow"]["version"]["authenticated"], true);
     assert_eq!(
@@ -994,8 +1008,15 @@ async fn test_records_followed_proof_upgrades_and_survives_a_proofless_read() {
     assert!(promoted.authenticated && !promoted.flagged && !promoted.not_taken);
     assert_eq!(promoted.written_at_ms, refused.written_at_ms);
     assert_eq!(ids(promoted.content.value()), ["a", "b"]);
-    let stored =
-        serde_json::to_value(phone.held_record(&held.key).await.unwrap().unwrap()).unwrap();
+    let stored = serde_json::to_value(
+        phone
+            .records()
+            .held_for(&held.key, None)
+            .await
+            .unwrap()
+            .unwrap(),
+    )
+    .unwrap();
     assert!(stored["follow"].is_null());
     assert_eq!(stored["proof"], json!(proved));
 }

@@ -665,7 +665,7 @@ async fn refuse_undated_value(settle: bool) {
             pubky_dispatch_core::chain::TransitionProof::peek(&held.proof.unwrap()).unwrap();
         let mut tx = writer.tx().unwrap();
         // Both grants are known at settlement: the closed one and the reduced one.
-        writer.keep_cert(&reduced, &mut tx).unwrap();
+        crate::app::records::store::keep_cert(&reduced, &mut tx).unwrap();
         writer.cache_own_write(&op, &proof, &mut tx).await.unwrap();
         writer.commit(tx).await.unwrap();
         let refused = writer.shared_record(&key).await.unwrap().unwrap();
@@ -743,9 +743,9 @@ async fn test_reopened_delete_without_acknowledgement_calls_owner_once() {
     read_record_answer(&mut reader, &target, &answer).await;
     assert_eq!(s.protocol.deletion_calls.load(SeqCst), 1);
     assert!(
-        reader.state.deletion_receipts.is_empty()
-            && reader.state.deletions.is_empty()
-            && reader.state.put_backs.is_empty()
+        reader.state.holds.receipts_is_empty()
+            && reader.state.holds.deletions_is_empty()
+            && reader.state.holds.put_backs_is_empty()
     );
 
     // The content was observed, and its undated application is now followed unnamed.
@@ -856,8 +856,8 @@ async fn test_rule_reader_automatic_update_at_feed_date() {
         reader.refresh_identity().await.unwrap();
         // The reader holds every candidate, so no missing certificate calls for a reread.
         let mut tx = reader.tx().unwrap();
-        reader.keep_cert(&reduced, &mut tx).unwrap();
-        reader.keep_cert(&later, &mut tx).unwrap();
+        crate::app::records::store::keep_cert(&reduced, &mut tx).unwrap();
+        crate::app::records::store::keep_cert(&later, &mut tx).unwrap();
         reader.commit(tx).await.unwrap();
         read_on(&mut reader).await;
         let record = reader.shared_record(&update.key).await.unwrap().unwrap();

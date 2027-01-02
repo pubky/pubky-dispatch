@@ -12,19 +12,21 @@ use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::history::{
     HistoryFile, KEY_PREFIX_LEN, Sealing, Stored, StoredKind, key_prefix,
 };
-use pubky_dispatch_core::ident::Policy;
+use pubky_dispatch_core::ident::{NamingKey, Policy, collection_id};
 use pubky_dispatch_core::ops::RecordVersion;
 use serde::{Deserialize, Serialize};
 
 use super::super::context::RecordView;
 use super::super::records::{Collection, PolicyFamily, store_corrupt};
-use super::super::state::decode;
-use super::super::{App, AppError};
+use super::super::state::{Reader, decode};
+use super::super::{App, AppError, ProtocolSet};
 use super::Place;
-use super::files::{Opened, Unusable};
+use super::copies::{collections_of, is_all_seen};
+use super::files::{FileAccess, Opened, Unusable, open_stored};
 use super::index::{
     FileKeys, KeptIndex, Standing, covers, last_index, row_name, row_names, standing,
 };
+use super::join::SealContext;
 use super::look_up::Wanted;
 use super::run::{FilesFor, Reads, Work};
 
@@ -133,7 +135,10 @@ pub(super) fn kept_value(
 }
 
 /// The files of `place` that the device has rows of, by their names.
-fn file_rows(cx: &RecordView<'_>, place: &Place) -> Result<BTreeMap<[u8; 32], FileRow>, AppError> {
+pub(super) fn file_rows(
+    cx: &RecordView<'_>,
+    place: &Place,
+) -> Result<BTreeMap<[u8; 32], FileRow>, AppError> {
     let rows = cx.committed_under(&files_prefix(place))?.into_iter();
     rows.map(|(rest, value)| Ok((row_name(&rest)?, decode(&value)?)))
         .collect()
@@ -163,7 +168,15 @@ impl App {
     ///
     /// A store failure.
     pub async fn filed_records(&self, collection: &str) -> Result<Vec<FiledCopy>, AppError> {
-        self.filed_under(collection, "").await
+        filed_under_in(
+            &self.reader(),
+            &self.protocols,
+            &self.state.meta.identity,
+            &self.state.naming,
+            collection,
+            "",
+        )
+        .await
     }
 
     /// As [`App::filed_records`], for the record at `key` alone.
@@ -176,7 +189,15 @@ impl App {
         collection: &str,
         key: &[u8; 32],
     ) -> Result<Vec<FiledCopy>, AppError> {
-        self.filed_under(collection, &b64(key)).await
+        filed_under_in(
+            &self.reader(),
+            &self.protocols,
+            &self.state.meta.identity,
+            &self.state.naming,
+            collection,
+            &b64(key),
+        )
+        .await
     }
 
     /// How many records the device may lack in [`App::filed_records`]: those the index lists in a
@@ -245,12 +266,12 @@ impl App {
     ///
     /// A store failure, or [`super::super::Refusal::Usage`] for a history the protocol can't have.
     pub async fn filed_in_full(&self, wanted: &[Wanted]) -> Result<BTreeSet<[u8; 32]>, AppError> {
+        if self.session.save_needs_reload() {
+            return Ok(BTreeSet::new());
+        }
         let view = self.history_view();
         let mut histories = BTreeMap::new();
         let mut whole = BTreeSet::new();
-        if self.save_needs_reload {
-            return Ok(whole);
-        }
         for one in wanted {
             let Some(place) = self.place_of(&one.collection, &one.policy)? else {
                 continue;
@@ -259,14 +280,22 @@ impl App {
                 Entry::Occupied(known) => known.into_mut(),
                 Entry::Vacant(new) => new.insert(match standing(&view, &place)? {
                     (Standing::Whole(index), known) => Some((index, known)),
-                    _ => None,
+                    (
+                        Standing::None
+                        | Standing::Left
+                        | Standing::Unreadable
+                        | Standing::Unknown(_)
+                        | Standing::Unjoined { .. }
+                        | Standing::Behind(_),
+                        _,
+                    ) => None,
                 }),
             };
             let Some((index, known)) = history else {
                 continue;
             };
             let files = index.files_of(&one.key);
-            let id = self.collection_id(&one.collection);
+            let id = view.collection_id(&one.collection);
             let mut has_all = !files.is_empty();
             for file in &files {
                 has_all = has_all && kept_value(&view, &place, &id, &one.key, file)?.is_some();
@@ -281,48 +310,6 @@ impl App {
         Ok(whole)
     }
 
-    /// [`App::filed_records`] whose keys begin with `head`, in base64url.
-    async fn filed_under(&self, collection: &str, head: &str) -> Result<Vec<FiledCopy>, AppError> {
-        let prefix = values_prefix(&self.collection_id(collection)) + head;
-        let rows: Vec<(_, ValueRow)> = self.reader().scan(&prefix).await?;
-        let mut members = BTreeMap::new();
-        let mut copies = Vec::new();
-        for (rest, row) in rows {
-            let names = row_names(&format!("{head}{rest}"));
-            let (key, file) = names.ok_or_else(store_corrupt)?;
-            let member = match members.entry((row.history, row.scope)) {
-                Entry::Occupied(known) => known.into_mut(),
-                Entry::Vacant(new) => {
-                    let (history, scope) = new.key();
-                    let member = self.member_of(collection, scope, history);
-                    new.insert(member)
-                }
-            };
-            // A file can name any collection, also one whose records this history never has.
-            if let Some(member) = member {
-                copies.push(FiledCopy {
-                    key,
-                    policy: member.policy.clone(),
-                    file,
-                    value: row.value.into_bytes(),
-                });
-            }
-        }
-        Ok(copies)
-    }
-
-    /// The registered collection `name` as its records at the read scope `scope` are, where they
-    /// belong to the history whose record is at `history`.
-    fn member_of(&self, name: &str, scope: &str, history: &[u8; 32]) -> Option<Collection> {
-        let named = self.protocols.collections().into_iter();
-        let named = named.filter(|collection| collection.name == name);
-        let mut members = named.filter_map(|collection| collection.at_scope(scope));
-        members.find(|member| {
-            let place = self.place_of(&member.name, &member.policy);
-            matches!(place, Ok(Some(place)) if place.key == *history)
-        })
-    }
-
     /// The histories of the records of `collection` that this app reads: of a family, those of the
     /// sub-scopes that a certificate of an own app or a history record names.
     async fn histories_of(&self, collection: &str) -> Result<Vec<Place>, AppError> {
@@ -332,7 +319,7 @@ impl App {
         if named.iter().any(|c| c.family == PolicyFamily::SubScopes) {
             scopes = self.own_scopes().await?;
             for histories in self.protocols.history_collections() {
-                scopes.extend(self.read_scopes_of(&histories).await?);
+                scopes.extend(self.records().read_scopes_of(&histories).await?);
             }
         }
         let mut places = BTreeMap::new();
@@ -349,71 +336,6 @@ impl App {
         Ok(places.into_values().collect())
     }
 
-    /// Read the latest file of `index` that the device doesn't have all of. One that the Homeserver
-    /// answered for and didn't give, or gave in a form the app can't read yet, waits as long as
-    /// that lasts ([`Unusable::lasts`]).
-    pub(super) fn next_file(
-        &self,
-        place: &Place,
-        index: &KeptIndex,
-    ) -> Result<Option<Work>, AppError> {
-        let kept = kept_files(&self.history_view(), place)?;
-        let withheld = &self.state.history.withheld_indexes.files;
-        let next = index.latest_first().find(|file| {
-            let answer = withheld.get(*file);
-            !kept.contains(*file) && !answer.is_some_and(|a| a.lasts(&self.state, place))
-        });
-        Ok(next.map(|file| Work::Read(Reads::Files(FilesFor::Listed), vec![*file])))
-    }
-
-    /// The history files that the device has rows of and that aren't `there`, among the names a
-    /// listing gave, with the first bytes of the keys that `index` lists in each. One that was too
-    /// large for the Homeserver is left out while that lasts. One that isn't marked as whole counts
-    /// too: a damaged row takes the mark from every file, and [`App::file_again`] tells which one
-    /// the device lacks something of.
-    pub(super) fn missing_files(
-        &self,
-        place: &Place,
-        index: &KeptIndex,
-        there: &BTreeSet<[u8; 32]>,
-    ) -> Result<FileKeys, AppError> {
-        let too_large = &self.state.history.compared_copies.too_large;
-        let mut missing = file_rows(&self.history_view(), place)?;
-        missing.retain(|name, _| {
-            let refused = too_large.get(&(*name, RecordVersion::NONE));
-            !there.contains(name) && !refused.is_some_and(|r| r.lasts(&self.state, place))
-        });
-        Ok(index.keys_in(&missing))
-    }
-
-    /// The missing file `name`, whose keys begin with `keys`, as it was at the Homeserver, byte for
-    /// byte, from the device's rows of it. `None` where they don't give the same bytes: the device
-    /// lacks a row or its key, or an app of a later version wrote it, or it has a record of a
-    /// collection that this app doesn't know.
-    pub(super) async fn file_again(
-        &self,
-        place: &Place,
-        name: &[u8; 32],
-        keys: &[[u8; KEY_PREFIX_LEN]],
-    ) -> Result<Option<Stored>, AppError> {
-        let row: Option<FileRow> = self.reader().get(&file_key(place, name)).await?;
-        let mut file = HistoryFile::default();
-        for collection in self.collections_of(place) {
-            for prefix in keys {
-                let copies = self.filed_under(&collection, &b64(prefix)).await?;
-                for copy in copies.iter().filter(|copy| copy.file == *name) {
-                    file.add(&collection, copy.key, &copy.value)?;
-                }
-            }
-        }
-        let Some(FileRow { sealing, .. }) = row.filter(|_| !file.records().is_empty()) else {
-            return Ok(None);
-        };
-        let (binding, json) = (place.binding(&self.state.meta.identity), file.to_json()?);
-        let keys = &self.state.scope_keys;
-        Ok(binding.seal_again(StoredKind::File, keys, name, &sealing, &json)?)
-    }
-
     /// Open the history file `name`, read under `certificate`, and keep what it has of each record,
     /// before the app gives up anything for it.
     pub(super) async fn take_file(
@@ -423,7 +345,15 @@ impl App {
         name: &[u8; 32],
         bytes: Option<&[u8]>,
     ) -> Result<Opened<HistoryFile>, AppError> {
-        let opened = self.open_history_file(place, name, bytes);
+        let opened = open_stored(
+            place,
+            &self.state.meta.identity,
+            &self.state.scope_keys,
+            StoredKind::File,
+            name,
+            bytes,
+            HistoryFile::read,
+        );
         let closed = match &opened {
             Opened::File(file) => {
                 let sealing = Sealing::of(bytes.unwrap_or_default())?;
@@ -456,6 +386,7 @@ impl App {
         let mut tx = self.tx()?;
         let view = self.history_view();
         let (standing, known) = standing(&view, place)?;
+        let (identity, naming) = (&self.state.meta.identity, &self.state.naming);
         let mut members = BTreeMap::new();
         for record in file.records() {
             let (key, collection) = (record.key, record.collection.as_str());
@@ -466,15 +397,22 @@ impl App {
                 value: value.to_owned(),
             };
             let (id, member) = members.entry(collection).or_insert_with(|| {
-                let member = self.member_of(collection, place.read_scope(), &place.key);
-                (self.collection_id(collection), member)
+                let member = member_of(
+                    &self.protocols,
+                    identity,
+                    naming,
+                    collection,
+                    place.read_scope(),
+                    &place.key,
+                );
+                (view.collection_id(collection), member)
             });
             tx.put(&value_key(id, &key, name), &row)?;
             if let Some(member) = member
                 && matches!(&standing, Standing::Whole(index) if index.lists(name, &key))
                 && view.held(&key, None)?.is_none()
                 && covers(&view, known, collection, &key)?
-                && self.is_all_seen(&view, member, &key, record.value())?
+                && is_all_seen(&view, member, &key, record.value())?
             {
                 let filed = FiledCopy {
                     key,
@@ -482,7 +420,12 @@ impl App {
                     file: *name,
                     value: record.value().to_vec(),
                 };
-                self.let_seen_go(member, filed, &mut tx)?;
+                super::super::records::writer::let_seen_go(
+                    &self.record_callback_view(),
+                    member,
+                    filed,
+                    &mut tx,
+                )?;
             }
         }
         let row = FileRow {
@@ -491,5 +434,238 @@ impl App {
         };
         tx.put(&done, &row)?;
         self.commit(tx).await
+    }
+}
+
+/// The registered collection `name` as its records at the read scope `scope` are, where they
+/// belong to the history whose record is at `history`.
+fn member_of(
+    protocols: &ProtocolSet,
+    identity: &[u8; 32],
+    naming: &NamingKey,
+    name: &str,
+    scope: &str,
+    history: &[u8; 32],
+) -> Option<Collection> {
+    let named = protocols.collections().into_iter();
+    let named = named.filter(|collection| collection.name == name);
+    let mut members = named.filter_map(|collection| collection.at_scope(scope));
+    members.find(|member| {
+        let place = Place::of(protocols, identity, naming, &member.name, &member.policy);
+        matches!(place, Ok(Some(place)) if place.key == *history)
+    })
+}
+
+/// [`App::filed_records`] whose keys begin with `head`, in base64url, read via [`Reader`] without
+/// borrowing [`App`].
+async fn filed_under_in(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+    identity: &[u8; 32],
+    naming: &NamingKey,
+    collection: &str,
+    head: &str,
+) -> Result<Vec<FiledCopy>, AppError> {
+    let id = collection_id(identity, naming, collection);
+    let prefix = values_prefix(&id) + head;
+    let rows: Vec<(_, ValueRow)> = reader.scan(&prefix).await?;
+    let mut members = BTreeMap::new();
+    let mut copies = Vec::new();
+    for (rest, row) in rows {
+        let names = row_names(&format!("{head}{rest}"));
+        let (key, file) = names.ok_or_else(store_corrupt)?;
+        let member = match members.entry((row.history, row.scope)) {
+            Entry::Occupied(known) => known.into_mut(),
+            Entry::Vacant(new) => {
+                let (history, scope) = new.key();
+                let member = member_of(protocols, identity, naming, collection, scope, history);
+                new.insert(member)
+            }
+        };
+        // A file can name any collection, also one whose records this history never has.
+        if let Some(member) = member {
+            copies.push(FiledCopy {
+                key,
+                policy: member.policy.clone(),
+                file,
+                value: row.value.into_bytes(),
+            });
+        }
+    }
+    Ok(copies)
+}
+
+/// Choose the latest file of `index` not in `kept` and not still withheld under `access`.
+pub(super) fn next_file_from(
+    kept: &BTreeSet<[u8; 32]>,
+    withheld: &BTreeMap<[u8; 32], Unusable>,
+    access: &FileAccess<'_>,
+    index: &KeptIndex,
+) -> Option<Work> {
+    let next = index.latest_first().find(|file| {
+        let answer = withheld.get(*file);
+        !kept.contains(*file) && !answer.is_some_and(|a| access.still_unusable(a))
+    });
+    next.map(|file| Work::Read(Reads::Files(FilesFor::Listed), vec![*file]))
+}
+
+/// Filter locally kept file rows to those absent from `there` and not refused as too large under
+/// `access`, returning the key prefixes that `index` lists in each.
+pub(super) fn missing_files_from(
+    mut missing: BTreeMap<[u8; 32], FileRow>,
+    too_large: &BTreeMap<([u8; 32], RecordVersion), Unusable>,
+    access: &FileAccess<'_>,
+    index: &KeptIndex,
+    there: &BTreeSet<[u8; 32]>,
+) -> FileKeys {
+    missing.retain(|name, _| {
+        let refused = too_large.get(&(*name, RecordVersion::NONE));
+        !there.contains(name) && !refused.is_some_and(|r| access.still_unusable(r))
+    });
+    index.keys_in(&missing)
+}
+
+/// The missing file `name`, whose keys begin with `keys`, as it was at the Homeserver, byte for
+/// byte, from the device's rows of it. `None` where they don't give the same bytes: the device
+/// lacks a row or its key, or an app of a later version wrote it, or it has a record of a
+/// collection that this app doesn't know.
+pub(super) async fn file_again_in(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+    naming: &NamingKey,
+    seal: &SealContext<'_>,
+    place: &Place,
+    name: &[u8; 32],
+    keys: &[[u8; KEY_PREFIX_LEN]],
+) -> Result<Option<Stored>, AppError> {
+    let row: Option<FileRow> = reader.get(&file_key(place, name)).await?;
+    let mut file = HistoryFile::default();
+    for collection in collections_of(protocols, seal.identity, naming, place) {
+        for prefix in keys {
+            let copies = filed_under_in(
+                reader,
+                protocols,
+                seal.identity,
+                naming,
+                &collection,
+                &b64(prefix),
+            )
+            .await?;
+            for copy in copies.iter().filter(|copy| copy.file == *name) {
+                file.add(&collection, copy.key, &copy.value)?;
+            }
+        }
+    }
+    let Some(FileRow { sealing, .. }) = row.filter(|_| !file.records().is_empty()) else {
+        return Ok(None);
+    };
+    let (binding, json) = (place.binding(seal.identity), file.to_json()?);
+    Ok(binding.seal_again(StoredKind::File, seal.scope_keys, name, &sealing, &json)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use pubky_dispatch_core::history::{Binding, Index, ListedFile};
+    use pubky_dispatch_core::keys::{ScopeKey, ScopeKeys};
+
+    use super::super::files::Closed;
+    use super::*;
+
+    fn test_keys(epochs: &[u64]) -> ScopeKeys {
+        ScopeKeys {
+            keys: epochs
+                .iter()
+                .map(|&data_epoch| ScopeKey {
+                    data_epoch,
+                    scope: "sample-a".into(),
+                    key: [0x22; 32],
+                })
+                .collect(),
+        }
+    }
+
+    fn test_sealing(keys: &ScopeKeys) -> Sealing {
+        let binding = Binding {
+            identity: &[0x11; 32],
+            record_key: &[0x33; 32],
+            read_scope: "sample-a",
+        };
+        let stored = binding.seal(StoredKind::File, keys, 1, b"{}").unwrap();
+        Sealing::of(&stored.bytes).unwrap()
+    }
+
+    #[test]
+    fn test_next_file_and_missing_files_honor_order_withheld_keys_and_too_large_refusals() {
+        let k1 = [0xA1; 32];
+        let k2 = [0xB2; 32];
+        let f1 = ListedFile::new([1; 32], [&k1]).unwrap();
+        let f2 = ListedFile::new([2; 32], [&k2]).unwrap();
+        let update = Index::with_files(None, [&f1, &f2], None).unwrap().unwrap();
+        let index = Index::new(update.root(&[[9; 32]]).unwrap(), update.pages).unwrap();
+        let kept_index = KeptIndex::open([8; 32], &index, &[], None);
+
+        let keys_e1 = test_keys(&[1]);
+        let keys_e2 = test_keys(&[1, 2]);
+        let cert1 = [0xC1; 32];
+        let cert2 = [0xC2; 32];
+        let access_e1 = FileAccess {
+            certificate: cert1,
+            keys: &keys_e1,
+            scope: "sample-a",
+        };
+
+        // `next_file_from` picks latest file first (`f2`), skips already-kept `f2`, respects
+        // withheld missing-key refusals, and retries once the key arrives.
+        let mut kept = BTreeSet::new();
+        let mut withheld = BTreeMap::new();
+        assert!(matches!(
+            next_file_from(&kept, &withheld, &access_e1, &kept_index),
+            Some(Work::Read(Reads::Files(FilesFor::Listed), ref names)) if names == &[f2.name]
+        ));
+        kept.insert(f2.name);
+        withheld.insert(f1.name, Unusable::new(cert1, Some(Closed::Key(2))));
+        assert!(next_file_from(&kept, &withheld, &access_e1, &kept_index).is_none());
+        let access_e2 = FileAccess {
+            keys: &keys_e2,
+            ..access_e1
+        };
+        assert!(matches!(
+            next_file_from(&kept, &withheld, &access_e2, &kept_index),
+            Some(Work::Read(Reads::Files(FilesFor::Listed), ref names)) if names == &[f1.name]
+        ));
+
+        // `missing_files_from` filters out files present on Homeserver and too-large refusals
+        // until the certificate renews.
+        let sealing = test_sealing(&keys_e1);
+        let rows = BTreeMap::from([
+            (
+                f1.name,
+                FileRow {
+                    whole: true,
+                    sealing,
+                },
+            ),
+            (
+                f2.name,
+                FileRow {
+                    whole: false,
+                    sealing,
+                },
+            ),
+        ]);
+        let there = BTreeSet::from([f2.name]);
+        let mut too_large = BTreeMap::new();
+        too_large.insert((f1.name, RecordVersion::NONE), Unusable::new(cert1, None));
+        assert!(
+            missing_files_from(rows.clone(), &too_large, &access_e1, &kept_index, &there)
+                .is_empty()
+        );
+        let renewed = FileAccess {
+            certificate: cert2,
+            ..access_e1
+        };
+        let missing = missing_files_from(rows, &too_large, &renewed, &kept_index, &there);
+        assert_eq!(missing.get(&f1.name), Some(&vec![key_prefix(&k1)]));
+        assert!(!missing.contains_key(&f2.name));
     }
 }

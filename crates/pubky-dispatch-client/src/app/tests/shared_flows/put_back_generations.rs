@@ -2,6 +2,16 @@
 
 use super::*;
 
+fn take_observation(
+    app: &mut App,
+    hold: crate::app::put_back::RecordHold,
+    tx: &mut crate::app::state::Tx,
+) {
+    let duty = app.duty_cursor();
+    let (view, holds) = app.record_callback_and_holds();
+    crate::app::records::writer::take_put_back_observation(&view, holds, duty, hold, tx).unwrap();
+}
+
 #[track_caller]
 fn assert_refused_stale_generation(status: &Option<crate::app::KeptBatchStatus>) {
     assert!(
@@ -24,9 +34,9 @@ async fn test_record_put_back_provider_loss_ends_the_hold() {
     reader.refresh_identity().await.unwrap();
     // Ended in the loss's own commit: a follow without a read leaves no hold.
     reader.follow_provider().await.unwrap();
-    assert!(reader.state.put_backs.is_empty());
+    assert!(reader.state.holds.put_backs_is_empty());
     reader.receive(None).await.unwrap();
-    assert!(reader.state.put_backs.is_empty());
+    assert!(reader.state.holds.put_backs_is_empty());
     // The owner is told the wait ended, whether or not a replacement was signed.
     assert!(
         reader
@@ -154,7 +164,13 @@ async fn test_receive_after_a_loss_tells_every_item_beside_a_call_from_before() 
     s.protocol.hold_deletes.store(true, SeqCst);
     writer.delete_record(&target, vec![]).await.unwrap();
     read_to_the_end(&mut reader).await;
-    assert_ne!(reader.put_back_limit(None), u64::MAX);
+    assert_ne!(
+        reader
+            .state
+            .holds
+            .min_cursor_floor(reader.state.cursor, None),
+        u64::MAX
+    );
     assert_eq!(reader.cursor().generation, 2);
 
     s.protocol.sample.missed.lock().unwrap().clear();
@@ -254,7 +270,7 @@ async fn test_record_put_back_observing_hold_of_an_earlier_generation_ends_at_it
     let key = reader.record_key(&target).unwrap();
     read_on(&mut reader).await;
     let id = replacement_at(&reader, &key).unwrap().observation.id();
-    reader.state.put_backs.get_mut(&id).unwrap().observing = true;
+    reader.state.holds.put_back_mut(&id).unwrap().observing = true;
     reader.state.meta.generation += 1;
     let mut tx = reader.tx().unwrap();
     reader.end_earlier_put_backs(&mut tx).await.unwrap();
@@ -262,7 +278,7 @@ async fn test_record_put_back_observing_hold_of_an_earlier_generation_ends_at_it
     let hold = replacement_at(&reader, &key).unwrap().clone();
     assert!(hold.observing);
     let mut tx = reader.tx().unwrap();
-    reader.take_put_back_observation(hold, &mut tx).unwrap();
+    take_observation(&mut reader, hold, &mut tx);
     reader.commit(tx).await.unwrap();
     assert!(replacement_at(&reader, &key).is_none());
     let events = reader.unacknowledged_events_for("sample").await.unwrap();
@@ -280,14 +296,14 @@ async fn test_record_put_back_observing_hold_with_a_sent_replacement_ends_at_its
         }])
         .await;
         let id = replacement_at(&reader, &key).unwrap().observation.id();
-        reader.state.put_backs.get_mut(&id).unwrap().observing = true;
+        reader.state.holds.put_back_mut(&id).unwrap().observing = true;
         reader.state.meta.generation += 1;
         let mut tx = reader.tx().unwrap();
         reader.end_earlier_put_backs(&mut tx).await.unwrap();
         assert!(tx.is_empty());
         let hold = replacement_at(&reader, &key).unwrap().clone();
         let mut tx = reader.tx().unwrap();
-        reader.take_put_back_observation(hold, &mut tx).unwrap();
+        take_observation(&mut reader, hold, &mut tx);
         reader.commit(tx).await.unwrap();
         let hold = replacement_at(&reader, &key).unwrap().clone();
         assert!(!hold.observing);
@@ -320,7 +336,7 @@ async fn test_record_put_back_unsent_replacement_at_an_earlier_observation_ends_
         }])
         .await;
         let id = replacement_at(&reader, &key).unwrap().observation.id();
-        let held = reader.state.put_backs.get_mut(&id).unwrap();
+        let held = reader.state.holds.put_back_mut(&id).unwrap();
         held.pending.as_mut().unwrap().kept_ms = None;
         held.cursor_generation = None;
         held.observing = true;
@@ -334,7 +350,7 @@ async fn test_record_put_back_unsent_replacement_at_an_earlier_observation_ends_
         reader.state.meta.generation += 1;
         let hold = replacement_at(&reader, &key).unwrap().clone();
         let mut tx = reader.tx().unwrap();
-        reader.take_put_back_observation(hold, &mut tx).unwrap();
+        take_observation(&mut reader, hold, &mut tx);
         reader.commit(tx).await.unwrap();
         assert!(replacement_at(&reader, &key).is_none());
         let events = reader.unacknowledged_events_for("sample").await.unwrap();
@@ -687,7 +703,7 @@ async fn test_record_put_back_layered_backup_in_place_after_a_loss_keeps_the_hol
         let key = reader.record_key(&target).unwrap();
         read_on(&mut reader).await;
         let id = replacement_at(&reader, &key).unwrap().observation.id();
-        assert!(reader.state.deletion_receipts.contains_key(&id));
+        assert!(reader.state.holds.contains_receipt(&id));
         let backup = reader.backup_layered().await.unwrap();
         s.w.clock.advance_ms(60_000);
         let signing = next_key();
@@ -785,10 +801,24 @@ async fn successor_after_a_change(publish: bool) -> (Setup, App, [u8; 32], [u8; 
     put_items(&mut writer, &target, &["trusted", "later"]).await;
     read_on(&mut writer).await;
     let hold_id = replacement_at(&reader, &key).unwrap().observation.id();
-    let mut hold = reader.state.put_backs.get(&hold_id).unwrap().clone();
+    let mut hold = reader.state.holds.put_back(&hold_id).unwrap().clone();
     hold.observing = true;
     let mut tx = reader.tx().unwrap();
-    reader.keep_put_back(hold, &mut tx).unwrap();
+    let store_reader = reader.reader();
+    let state = &mut *reader.state;
+    let records = crate::app::records::store::RecordStore::new(
+        &store_reader,
+        &state.meta,
+        &state.own_doc,
+        &state.naming,
+        &state.cert,
+        &state.checked,
+        &reader.protocols,
+    );
+    state
+        .holds
+        .stage_validated_put_back(hold, &records, &mut tx)
+        .unwrap();
     reader.commit(tx).await.unwrap();
     let changed = change_the_key_in_place(&s);
     for _ in 0..12 {
@@ -1034,18 +1064,25 @@ async fn test_record_put_back_ended_wait_keeps_a_receipt_of_its_delete() {
     let mut tx = reader.tx().unwrap();
     reader.end_earlier_put_backs(&mut tx).await.unwrap();
     reader.commit(tx).await.unwrap();
-    assert!(reader.state.deletion_receipts.contains_key(&id));
+    assert!(reader.state.holds.contains_receipt(&id));
     // The same delete observed again, its receipt gone: ended at the observation, which
     // keeps the receipt again.
     let mut tx = reader.tx().unwrap();
-    reader.retire_deletion_receipts(key, None, &mut tx).unwrap();
+    reader
+        .state
+        .holds
+        .retire_for_scope(key, &reader.state.cert, &mut tx)
+        .unwrap();
     reader.commit(tx).await.unwrap();
-    assert!(!reader.state.deletion_receipts.contains_key(&id));
-    let observed = reader.deletion_hold(hold.observation);
+    assert!(!reader.state.holds.contains_receipt(&id));
+    let observed = crate::app::put_back::RecordHold::from_observation(
+        hold.observation,
+        reader.state.cursor.at_service,
+    );
     let mut tx = reader.tx().unwrap();
-    reader.take_put_back_observation(observed, &mut tx).unwrap();
+    take_observation(&mut reader, observed, &mut tx);
     reader.commit(tx).await.unwrap();
-    assert!(reader.state.deletion_receipts.contains_key(&id));
+    assert!(reader.state.holds.contains_receipt(&id));
     assert!(replacement_at(&reader, &key).is_none());
 }
 
@@ -1183,9 +1220,27 @@ async fn test_record_put_back_absence_ignores_a_hold_of_an_earlier_generation() 
         generation: generation + 1,
         seq,
     };
+    async fn put_back_absence_is_current(
+        app: &mut App,
+        key: &[u8; 32],
+        through: crate::app::FeedPosition,
+    ) -> Result<bool, AppError> {
+        let records = app.records();
+        match app
+            .state
+            .holds
+            .check_absence(&records, app.state.cursor.generation, key, through)?
+        {
+            Ok(current) => Ok(current),
+            Err(reason) => Err(app
+                .raise(crate::app::Alarm::Rollback {
+                    reason: reason.into(),
+                })
+                .await),
+        }
+    }
     assert!(
-        reader
-            .put_back_absence_is_current(&key, later)
+        put_back_absence_is_current(&mut reader, &key, later)
             .await
             .is_ok()
     );
@@ -1194,8 +1249,7 @@ async fn test_record_put_back_absence_ignores_a_hold_of_an_earlier_generation() 
     reader.state.cursor.generation -= 1;
     let same = crate::app::FeedPosition { generation, seq };
     assert!(
-        reader
-            .put_back_absence_is_current(&key, same)
+        put_back_absence_is_current(&mut reader, &key, same)
             .await
             .is_err()
     );
@@ -1353,9 +1407,21 @@ async fn test_record_put_back_limit_ignores_a_hold_of_an_earlier_generation() {
     let hold = replacement_at(&reader, &key).unwrap();
     assert!(hold.protects);
     let seq = hold.observation.seq;
-    assert_eq!(reader.put_back_limit(None), seq - 1);
+    assert_eq!(
+        reader
+            .state
+            .holds
+            .min_cursor_floor(reader.state.cursor, None),
+        seq - 1
+    );
     reader.state.cursor.generation += 1;
-    assert_eq!(reader.put_back_limit(None), u64::MAX);
+    assert_eq!(
+        reader
+            .state
+            .holds
+            .min_cursor_floor(reader.state.cursor, None),
+        u64::MAX
+    );
 }
 
 #[tokio::test]
@@ -1431,7 +1497,7 @@ async fn test_certificate_adoption_failed_reduction_keeps_put_back() {
     let earlier = reader.cert().clone();
     let renewed = remove_put_back_scope(&s, &reader);
     let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
-    reader.env.store = StoreHandle::inline(store.clone());
+    reader.set_store(StoreHandle::inline(store.clone()));
     store.fail_put_once(crate::app::state::key::PENDING_RECORD.as_bytes());
 
     assert!(matches!(
@@ -1439,7 +1505,7 @@ async fn test_certificate_adoption_failed_reduction_keeps_put_back() {
         Err(AppError::Store(crate::error::StoreError::Unavailable))
     ));
     assert_eq!(reader.cert(), &earlier);
-    assert!(reader.state.put_backs.contains_key(&id));
+    assert!(reader.state.holds.contains_put_back(&id));
     assert!(
         !reader
             .take_events()
@@ -1447,12 +1513,12 @@ async fn test_certificate_adoption_failed_reduction_keeps_put_back() {
             .any(|e| matches!(e, AppEvent::PutBackRefused { .. }))
     );
     assert_eq!(
-        reader.state.next_duty,
+        reader.state.commit.next_duty,
         App::next_duty(&reader.reader()).await.unwrap()
     );
     let report = reader.receive(None).await.unwrap();
     assert_eq!(reader.cert(), &renewed);
-    assert!(!reader.state.put_backs.contains_key(&id));
+    assert!(!reader.state.holds.contains_put_back(&id));
     assert_eq!(
         report
             .events
@@ -1493,7 +1559,7 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
                 (id, item.owners)
             })
             .collect();
-        let mut receipts: Vec<_> = app.state.deletion_receipts.keys().copied().collect();
+        let mut receipts: Vec<_> = app.state.holds.receipts().map(|r| r.id()).collect();
         receipts.sort();
         let kept_batches = app
             .kept_batches()
@@ -1504,9 +1570,9 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
             .collect();
         Snapshot {
             cursor: app.state.cursor,
-            next_duty: app.state.next_duty,
+            next_duty: app.state.commit.next_duty,
             pending_record_body: app.state.pending_record.as_ref().map(|p| p.body.clone()),
-            put_backs: app.state.put_backs.len(),
+            put_backs: app.state.holds.put_back_len(),
             receipts,
             kept_batches,
             duties,
@@ -1535,15 +1601,23 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
         let renewed = remove_put_back_scope(&s, &reader);
         reader.refresh_identity().await.unwrap();
         let mut tx = reader.tx().unwrap();
-        reader
-            .note_renewal(renewed.signed(), (1, s.w.dispatch.tip_seq()), &mut tx)
-            .unwrap();
+        let tip = s.w.dispatch.tip_seq();
+        let state = &mut *reader.state;
+        crate::app::renewal::KeptRenewal::note_from_feed(
+            &mut state.renewal,
+            &state.meta.identity,
+            &state.cert,
+            renewed.signed(),
+            (1, tip),
+            &mut tx,
+        )
+        .unwrap();
         reader.commit(tx).await.unwrap();
         reader.fresh_service_time().await.unwrap();
         let before_cursor = reader.state.cursor;
-        let before_next_duty = reader.state.next_duty;
+        let before_next_duty = reader.state.commit.next_duty;
         let next_event_id =
-            crate::app::EventId::new(reader.state.duty_epoch.epoch, before_next_duty);
+            crate::app::EventId::new(reader.state.commit.duty_epoch.epoch, before_next_duty);
 
         match mode {
             Mode::Success => {
@@ -1552,7 +1626,7 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
             }
             Mode::FailBeforeCommit => {
                 let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
-                reader.env.store = StoreHandle::inline(store.clone());
+                reader.set_store(StoreHandle::inline(store.clone()));
                 store.fail_put_once(crate::app::state::key::PENDING_RECORD.as_bytes());
                 assert!(matches!(
                     reader.take_renewal_to_register().await,
@@ -1561,8 +1635,8 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
                 assert!(reader.needs_reload());
                 assert_eq!(reader.cert(), &earlier);
                 assert_eq!(reader.state.cursor, before_cursor);
-                assert_eq!(reader.state.next_duty, before_next_duty);
-                assert!(reader.state.put_backs.contains_key(&id));
+                assert_eq!(reader.state.commit.next_duty, before_next_duty);
+                assert!(reader.state.holds.contains_put_back(&id));
                 assert!(reader.state.pending_record.is_none());
                 assert_eq!(reader.event_owners(next_event_id), None);
                 assert!(
@@ -1575,8 +1649,8 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
                 reader.ready_local().await.unwrap();
                 assert_eq!(reader.cert(), &earlier);
                 assert_eq!(reader.state.cursor, before_cursor);
-                assert_eq!(reader.state.next_duty, before_next_duty);
-                assert!(reader.state.put_backs.contains_key(&id));
+                assert_eq!(reader.state.commit.next_duty, before_next_duty);
+                assert!(reader.state.holds.contains_put_back(&id));
                 assert!(reader.state.pending_record.is_none());
                 assert_eq!(reader.event_owners(next_event_id), None);
                 assert!(
@@ -1591,7 +1665,7 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
             }
             Mode::LostAck => {
                 let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::FailAfter(1)));
-                reader.env.store = StoreHandle::inline(store);
+                reader.set_store(StoreHandle::inline(store));
                 assert!(matches!(
                     reader.take_renewal_to_register().await,
                     Err(AppError::Store(crate::error::StoreError::Unknown))
@@ -1599,8 +1673,8 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
                 assert!(reader.needs_reload());
                 assert_eq!(reader.cert(), &earlier);
                 assert_eq!(reader.state.cursor, before_cursor);
-                assert_eq!(reader.state.next_duty, before_next_duty);
-                assert!(reader.state.put_backs.contains_key(&id));
+                assert_eq!(reader.state.commit.next_duty, before_next_duty);
+                assert!(reader.state.holds.contains_put_back(&id));
                 assert!(reader.state.pending_record.is_none());
                 assert_eq!(reader.event_owners(next_event_id), None);
                 assert!(
@@ -1609,7 +1683,7 @@ async fn test_certificate_adoption_queued_duty_outcomes_agree_with_reopen() {
                         .iter()
                         .any(|e| matches!(e, AppEvent::PutBackRefused { .. }))
                 );
-                reader.env.store = StoreHandle::inline(s.w.store.clone());
+                reader.set_store(StoreHandle::inline(s.w.store.clone()));
                 reader.ready_local().await.unwrap();
                 assert_eq!(reader.cert(), &renewed);
             }

@@ -309,7 +309,7 @@ async fn test_rest_of_a_page_that_renewed_the_certificate_is_asked_for_anew() {
         assert!(received(&cut(&mut app).await.events).is_empty());
     }
     assert_eq!(app.cert().hash(), renewed.hash());
-    let kept = app.peer_requests.page.as_ref().expect("a page kept");
+    let kept = app.peer_requests.kept_page().expect("a page kept");
     assert!(kept.rest.is_some() && kept.page.items.len() >= notes.len());
     assert!(!goes_on_in(&s, &mut app, &notes, notes[1]).await);
 }
@@ -523,7 +523,7 @@ async fn test_rest_of_a_page_isnt_taken_once_one_thing_changed() {
             "generation" => app.state.cursor.generation += 1,
             "position" => after -= 1,
             "state, loaded again" => {
-                app.save_needs_reload = true;
+                app.session.mark_save_needs_reload();
                 app.ready_local().await.unwrap();
             }
             "restore, its held cursor not judged" => app.state.restore_cursor = Some(check(None)),
@@ -531,7 +531,7 @@ async fn test_rest_of_a_page_isnt_taken_once_one_thing_changed() {
                 let chain = app.state.chain.as_mut().unwrap();
                 chain.restore = Some(RestorePending::Cursor);
             }
-            "restore, the feed's end not seen" => app.state.restore_page_owed = true,
+            "restore, the feed's end not seen" => app.state.feed.set_restore_page_owed(true),
             "restore, all of it done" => {
                 app.state.restore_cursor = Some(check(Some(HeldCursor::Clean)));
             }
@@ -630,7 +630,7 @@ async fn test_rest_of_a_page_is_asked_for_anew_until_a_restore_is_finished() {
         }
         let restore = app.state.chain.as_ref().unwrap().restore;
         assert_eq!(restore, pending, "{done}");
-        assert_eq!(app.state.restore_page_owed, done == 0);
+        assert_eq!(app.state.feed.restore_page_owed(), done == 0);
         let notes: Vec<u64> = (0..4).map(|_| w.note(me, "hello").0).collect();
         let mut reads = 0;
         while w.protocol.received.lock().unwrap().is_empty() {

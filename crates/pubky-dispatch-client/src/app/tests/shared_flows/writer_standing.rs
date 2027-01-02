@@ -563,7 +563,7 @@ async fn test_records_own_removed_write_selects_a_certificate_within_its_cutoffs
     let until = s.w.clock.now_ms();
     let other = renewal_of(&s, "wallet", &["sample-c"]);
     let mut tx = wallet.tx().unwrap();
-    wallet.keep_cert(&other, &mut tx).unwrap();
+    crate::app::records::store::keep_cert(&other, &mut tx).unwrap();
     wallet.commit(tx).await.unwrap();
     let key = wallet
         .put_record(&target, &value(&["a"]), vec![])
@@ -1181,8 +1181,16 @@ async fn test_records_unnamed_write_follows_the_version_its_proof_gives() {
         .count();
     assert_eq!(told, 1, "the protocol is told once");
     assert!(phone.flagged_writes().await.unwrap().is_empty());
-    let held = phone.held_record(&key).await.unwrap().unwrap();
-    assert_eq!(held.base(&key, &phone.state).0, proven);
+    let held = phone.records().held_for(&key, None).await.unwrap().unwrap();
+    assert_eq!(
+        held.base(
+            &key,
+            phone.state.meta.generation,
+            phone.state.own_doc.body().recovery_from,
+        )
+        .0,
+        proven
+    );
     let shared = phone.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(ids(shared.content.value()), vec!["a"]);
     assert!(!shared.flagged);
@@ -2125,7 +2133,7 @@ async fn test_unconfirmed_writer_list_before_feed_keeps_mark_across_older_and_hi
     // before `identity.json` catches up) so the feed item for H2 verifies `writer`'s signature
     // and reaches `accept_write`'s standing check directly without calling `/directory`.
     let mut tx = phone.tx().unwrap();
-    phone.keep_cert(writer.cert(), &mut tx).unwrap();
+    crate::app::records::store::keep_cert(writer.cert(), &mut tx).unwrap();
     phone.commit(tx).await.unwrap();
 
     known.receive(None).await.unwrap();
@@ -2282,7 +2290,8 @@ async fn test_unconfirmed_writer_list_before_feed_keeps_mark_across_older_and_hi
         assert!(!held.flagged && held.not_taken);
         assert_eq!(
             phone
-                .held_record(&key)
+                .records()
+                .held_for(&key, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2308,7 +2317,8 @@ async fn test_unconfirmed_writer_list_before_feed_keeps_mark_across_older_and_hi
         );
         assert_eq!(
             phone
-                .held_record(&key)
+                .records()
+                .held_for(&key, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2843,7 +2853,8 @@ async fn test_unconfirmed_writer_refused_or_regressed_first_write_preserves_late
         s.w.dispatch.lock().shared.hide_proofs = false;
         assert_eq!(
             phone
-                .held_record(&key)
+                .records()
+                .held_for(&key, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2874,7 +2885,8 @@ async fn test_unconfirmed_writer_refused_or_regressed_first_write_preserves_late
 
         assert_eq!(
             phone
-                .held_record(&key)
+                .records()
+                .held_for(&key, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -2999,7 +3011,8 @@ async fn test_unconfirmed_writer_refused_or_regressed_first_write_preserves_late
         // B stays the followed next-write base AND its `unconf/` mark survives for reread.
         assert_eq!(
             phone
-                .held_record(&key)
+                .records()
+                .held_for(&key, None)
                 .await
                 .unwrap()
                 .unwrap()
@@ -3034,7 +3047,7 @@ async fn test_unconfirmed_writer_historical_write_while_homeserver_silent_is_not
 
     let mut writer = s.join("writer").await;
     let mut tx = phone.tx().unwrap();
-    phone.keep_cert(writer.cert(), &mut tx).unwrap();
+    crate::app::records::store::keep_cert(writer.cert(), &mut tx).unwrap();
     phone.commit(tx).await.unwrap();
 
     known.receive(None).await.unwrap();
@@ -3155,7 +3168,7 @@ async fn test_unconfirmed_writer_rereads_past_inbox_entry_after_gap_listing() {
             for _ in 0..4 {
                 phone.receive(None).await.unwrap();
             }
-            let held = phone.held_record(&key).await.unwrap().unwrap();
+            let held = phone.records().held_for(&key, None).await.unwrap().unwrap();
             assert_eq!(
                 held.observed().seq,
                 inbox_seq,

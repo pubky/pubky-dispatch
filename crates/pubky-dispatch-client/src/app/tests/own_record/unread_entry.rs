@@ -173,7 +173,7 @@ async fn test_own_record_directory_that_never_verifies_gets_one_record_and_one_k
         assert_eq!(told(&mut app).await, [RecordBaseCause::EntryUnverified]);
         // The registration was accepted with its proof: the key is the app's current one.
         assert_eq!(app.receive_key_numbers().last(), Some(&1));
-        assert!(app.state.receive_keys[&1].registered);
+        assert!(app.state.receive.keys[&1].registered);
         app.set_protocol_member(PROTO, member(json!({ "a": 3 })), None)
             .await
             .unwrap();
@@ -495,7 +495,7 @@ async fn test_own_record_conflict_naming_a_bad_key_ends_the_one_attempt() {
         w.clock.advance_ms(1_000);
         app.receive(None).await.unwrap();
         assert_eq!(registrations(&w), keys);
-        assert!(!app.state.rotation.due_now);
+        assert!(!app.state.receive.rotation.due_now);
     }
     // An earlier send may have been applied: the key stays held, to open what it receives.
     assert_eq!(app.receive_key_numbers().last(), Some(&1));
@@ -646,7 +646,7 @@ async fn test_rotation_refused_with_an_unread_key_is_not_sent_again() {
     assert_eq!(app.receive_key_numbers().last(), Some(&1));
     w.note(id, "opens the key");
     app.receive(None).await.unwrap();
-    assert!(app.state.rotation.opened_since);
+    assert!(app.state.receive.rotation.opened_since);
     w.clock.advance_ms(rotation_ms);
     refuses_with_an_unread_key(&w.dispatch, Some(&unread_key(&w, 2)));
     let keys = registrations(&w);
@@ -662,13 +662,13 @@ async fn test_rotation_refused_with_an_unread_key_is_not_sent_again() {
     assert_eq!(registrations(&w), keys);
     // Sent again, the key would be registered. It stays held: an earlier send may have been
     // applied.
-    let held = &app.state.receive_keys[&2];
+    let held = &app.state.receive.keys[&2];
     assert!(!held.registered && held.pending.is_empty());
     refuses_with_an_unread_key(&w.dispatch, Some(&unread_key(&w, 3)));
     w.clock.advance_ms(rotation_ms);
     app.receive(None).await.unwrap();
     assert_eq!(app.receive_key_numbers().last(), Some(&3));
-    assert!(!app.state.receive_keys[&3].registered);
+    assert!(!app.state.receive.keys[&3].registered);
     assert_eq!(app.pause(), None);
 }
 
@@ -697,9 +697,9 @@ async fn test_rotation_after_a_reduction_ends_only_for_a_later_key() {
             entry.receive_key = None;
             entry.shown_key = shown.map(|n| unread_key(&w, n));
         }
-        app.state.rotation.due_now = true;
+        app.state.receive.rotation.due_now = true;
         let mut tx = app.tx().unwrap();
-        tx.put(key::ROTATION, &app.state.rotation).unwrap();
+        tx.put(key::ROTATION, &app.state.receive.rotation).unwrap();
         app.commit(tx).await.unwrap();
         // One without a number is the app's own record.
         let named = named.map(|n| n.map_or_else(|| w.held(id).unwrap(), |n| unread_key(&w, n)));
@@ -713,10 +713,10 @@ async fn test_rotation_after_a_reduction_ends_only_for_a_later_key() {
             let refused = matches!(read, Err(AppError::InvalidData(_)));
             assert!(refused, "{row}: {read:?}");
         }
-        assert_eq!(app.state.rotation.due_now, !ends, "{row}");
+        assert_eq!(app.state.receive.rotation.due_now, !ends, "{row}");
         w.clock.advance_ms(1_000);
         app.receive(None).await.unwrap();
-        assert!(!app.state.rotation.due_now, "{row}");
+        assert!(!app.state.receive.rotation.due_now, "{row}");
         assert_eq!(registrations(&w), keys + usize::from(!ends), "{row}");
     }
 }
@@ -792,7 +792,7 @@ async fn test_loss_refused_with_an_unread_key_goes_on() {
     );
     assert_eq!(app.cursor().generation, 2);
     assert_eq!(app.receive_key_numbers().last(), Some(&1));
-    assert!(!app.state.receive_keys[&1].registered);
+    assert!(!app.state.receive.keys[&1].registered);
     assert_eq!(app.pause(), None);
     assert_eq!(next.app(&id).record.as_ref(), Some(app.record()));
 }
@@ -1281,7 +1281,7 @@ async fn test_own_record_listing_signs_nothing_once_paused_or_alarmed() {
             let mut tx = app.tx().unwrap();
             tx.put(key::ALARM, &alarm).unwrap();
             app.commit(tx).await.unwrap();
-            app.state.alarm = Some(alarm);
+            app.state.commit.alarm = Some(alarm);
         }
         let (puts, keys) = (w.app_puts(), registrations(&w));
         for _ in 0..3 {
@@ -1289,7 +1289,7 @@ async fn test_own_record_listing_signs_nothing_once_paused_or_alarmed() {
             let _ = app.receive(None).await;
         }
         assert_eq!(
-            (app.pause().is_some(), app.state.alarm.is_some()),
+            (app.pause().is_some(), app.state.commit.alarm.is_some()),
             (paused, !paused)
         );
         assert_eq!((w.app_puts(), registrations(&w)), (puts, keys));

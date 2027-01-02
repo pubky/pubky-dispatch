@@ -15,7 +15,6 @@ use pubky_dispatch_core::scopes::holds;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::{Map, Value};
 
-use super::AppState;
 use super::own_record::{RecordExpiries, RecordExpiry};
 use super::protocols::ProtocolSet;
 
@@ -36,8 +35,11 @@ pub(super) struct OverBody {
 
 impl NextBody {
     /// The body of the record the app holds.
-    pub(super) fn held(state: &AppState) -> pubky_dispatch_core::Result<Self> {
-        let record = AppRecord::verify(&state.record, &state.meta.identity)?;
+    pub(super) fn held(
+        record: &SignedDoc,
+        identity: &[u8; 32],
+    ) -> pubky_dispatch_core::Result<Self> {
+        let record = AppRecord::verify(record, identity)?;
         Ok(Self(record.body().clone(), Box::new(record.cert().clone())))
     }
 

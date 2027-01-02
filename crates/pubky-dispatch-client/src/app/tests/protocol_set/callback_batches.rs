@@ -547,8 +547,8 @@ async fn test_resend_callback_crash_keeps_the_first_feed_observation() {
     assert!(c.app.receive(None).await.is_err());
     c.reload().await;
     assert!(c.app.cursor().seq < held && held < seq);
-    assert!(c.app.state.held.contains_key(&held));
-    assert!(c.app.state.asked.contains(&seq));
+    assert!(c.app.state.feed.held().contains_key(&held));
+    assert!(c.app.state.feed.asked().contains(&seq));
     assert_eq!(
         c.app.protocol_get(NAMES[0], b"resend").await.unwrap(),
         Some(vec![1])
@@ -556,7 +556,8 @@ async fn test_resend_callback_crash_keeps_the_first_feed_observation() {
     let kept = c
         .app
         .state
-        .held
+        .feed
+        .held()
         .get(&seq)
         .expect("first resend callback committed ahead of cursor without its feed observation");
     assert_eq!(kept.receipt.read_at_ms, observed_at);

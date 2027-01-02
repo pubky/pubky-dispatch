@@ -20,18 +20,24 @@
 //! copy was last replaced (`lc/lists_at`); a protocol's receive step reads both, with the
 //! deny list, as a [`SenderDisposition`].
 
+use std::collections::BTreeSet;
+
 use pubky_dispatch_core::admission::PeerReason;
 use pubky_dispatch_core::enc::{b64, pubky_id, random_bytes, serde_b64};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ident::{invite_code_hash, invite_code_uri};
 use pubky_dispatch_core::ops::{InviteCodePut, OpKind, Position};
+use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::scopes::Permission;
 use serde::{Deserialize, Serialize};
 
 use super::batch::OpBatch;
+use super::chain::ChainView;
 use super::error::Refusal;
 use super::feed::DENY_GAP;
-use super::state::{Reader, Tx};
+use super::protocols::ProtocolSet;
+use super::session::CommitWriter;
+use super::state::{Cursor, Reader, Tx};
 use super::{App, AppError, FeedPosition};
 use crate::client::answers::{AllowList, ConnectList, ObservedAllowList};
 use crate::error::{ClientError, StoreError};
@@ -80,11 +86,41 @@ pub(super) const LIST_POSITION: &str = "lc/list_position";
 pub(crate) const LISTS_TOO_LARGE: &str = "lc/too_large";
 
 /// What the app keeps in memory of the answer to its own list read ([`App::allow_list`]),
-/// until a read tells the gap that call noted ([`App::take_own_lists`]).
+/// until a read tells the gap that call noted ([`take_own_lists`]).
 pub(super) struct OwnLists {
     deny: Vec<[u8; 32]>,
     position: Position,
     at_ms: u64,
+}
+
+impl OwnLists {
+    pub(super) fn new(deny: Vec<[u8; 32]>, position: Position, at_ms: u64) -> Self {
+        Self {
+            deny,
+            position,
+            at_ms,
+        }
+    }
+
+    /// Whether this snapshot still matches `lists_at`, `cursor_generation`, and is at or past
+    /// the newest observed or verified head `seen_seq`.
+    pub(super) fn stands_at(
+        &self,
+        lists_at: Option<u64>,
+        cursor_generation: u64,
+        seen_seq: Option<u64>,
+    ) -> bool {
+        lists_at == Some(self.at_ms)
+            && self.position.generation == cursor_generation
+            && seen_seq.is_some_and(|seen| self.position.seq >= seen)
+    }
+
+    /// Return the snapshot's deny list when it equals `stored_deny` (already sorted).
+    pub(super) fn into_matching_deny(self, stored_deny: &[[u8; 32]]) -> Option<Vec<[u8; 32]>> {
+        let mut read = self.deny.clone();
+        read.sort_unstable();
+        (stored_deny == read.as_slice()).then_some(self.deny)
+    }
 }
 
 /// How long a read waits, in service time, before it tries again a refresh of the lists
@@ -183,6 +219,99 @@ impl InviteCode {
     /// 7).
     pub fn uri(&self, identity: &[u8; 32]) -> String {
         invite_code_uri(identity, &self.code)
+    }
+}
+
+/// Whether the app's copy of the lists denies `pubky`. A provider loss's own deny entries
+/// deny until a list read after their upload.
+async fn read_is_denied(reader: &Reader, pubky: &[u8; 32]) -> Result<bool, AppError> {
+    Ok(reader.exists(&deny_key(pubky)).await?
+        || super::recovery::lists::read_owed_contributed_denies(reader)
+            .await?
+            .contains(pubky))
+}
+
+/// The deny list of the app's own list read, for the gap that read noted, while it still
+/// stands: the gap is told from it and the lists aren't read again (Dispatch spec 8.3). Taken
+/// once, so a tell that doesn't complete reads the lists anew.
+pub(super) async fn take_own_lists(
+    own_lists: &mut Option<Box<OwnLists>>,
+    chain: Option<&ChainView>,
+    cursor_generation: u64,
+    reader: &Reader,
+) -> Result<Option<Vec<[u8; 32]>>, AppError> {
+    let Some(own) = own_lists.take() else {
+        return Ok(None);
+    };
+    let seen = chain.map(|chain| {
+        let newest = chain.newest.map_or(0, |head| head.seq);
+        newest.max(chain.verified_seq())
+    });
+    let lists_at = reader.get::<u64>(LISTS_AT).await?;
+    if !own.stands_at(lists_at, cursor_generation, seen) {
+        return Ok(None);
+    }
+    let stored_deny = super::provider::read_lists_copy(reader).await?.deny;
+    Ok(own.into_matching_deny(&stored_deny))
+}
+
+/// Stage and commit a deny-list history gap when the copy of the lists isn't known to be
+/// complete (`lc/lists_at` absent) and the app holds `lists.read` (Dispatch spec 8.3).
+pub(crate) async fn refresh_lists_if_owed(
+    cert: &AppCert,
+    cursor: Cursor,
+    protocols: &ProtocolSet,
+    highest_service_time: Option<u64>,
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    let has_lists_read = cert.has_permission(Permission::ListsRead);
+    if !has_lists_read {
+        return Ok(());
+    }
+    let reader = writer.reader();
+    if !lists_refresh_owed(&reader, has_lists_read, highest_service_time).await? {
+        return Ok(());
+    }
+    let mut tx = writer.tx();
+    super::feed::stage_deny_gap(
+        &reader,
+        protocols,
+        true,
+        cursor.generation,
+        cursor.seq,
+        &mut tx,
+    )
+    .await?;
+    writer.commit(tx).await
+}
+
+/// Replace the copy of the lists from `list` in one commit through `writer`; if the commit
+/// exceeds batch size limits, record `lc/too_large` in its own commit and return the error.
+pub(crate) async fn commit_take_lists(
+    app_id: [u8; 16],
+    list: &ObservedAllowList,
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    let reader = writer.reader();
+    let replaced = async {
+        let mut tx = writer.tx();
+        stage_lists(list, app_id, &mut tx)?;
+        tx.delete_prefix(super::recovery::lists::HELD)?;
+        let owed_denies = super::recovery::lists::read_owed_contributed_denies(&reader).await?;
+        stage_preserved_owed_denies(list, &owed_denies, &mut tx)?;
+        super::recovery::lists::list_read_after_upload(&reader, &mut tx).await?;
+        writer.commit(tx).await
+    }
+    .await;
+    match replaced {
+        Ok(()) => Ok(()),
+        Err(error @ AppError::Store(StoreError::TooLarge { .. })) => {
+            let mut tx = writer.tx();
+            tx.put(LISTS_TOO_LARGE, &list.at_ms)?;
+            writer.commit(tx).await?;
+            Err(error)
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -317,33 +446,23 @@ impl App {
                 return self.list_op(OpKind::DenyDelete { pubky: *pubky }).await;
             }
             self.need(Permission::ListsRead).await?;
-            if !self
-                .leave_out_of_upload(super::recovery::lists::List::Deny, pubky)
-                .await?
-            {
+            let list = super::recovery::lists::List::Deny;
+            let reader = self.reader();
+            if super::recovery::lists::upload_still_carries(&reader, false, list, pubky).await? {
+                let mut tx = self.tx()?;
+                if super::recovery::lists::stage_leave_out(&reader, &mut tx, list, pubky).await? {
+                    let cursor = self.state.cursor;
+                    self.note_deny_gap(cursor.generation, cursor.seq, &mut tx)
+                        .await?;
+                }
+                self.commit(tx).await?;
+            } else {
                 // Nothing to leave out, and no permission to remove it at the service.
                 self.need(Permission::ListsManage).await?;
             }
             Ok(())
         })
         .await
-    }
-
-    /// Leave `pubky` out of `list` in the owed list upload when a page not yet confirmed
-    /// carries it, for an app that may only leave entries out (`lists.read` alone): there is
-    /// no removal at the service to settle (Dispatch wire 7.4.14).
-    async fn leave_out_of_upload(
-        &mut self,
-        list: super::recovery::lists::List,
-        pubky: &[u8; 32],
-    ) -> Result<bool, AppError> {
-        if !self.upload_still_carries(list, pubky).await? {
-            return Ok(false);
-        }
-        let mut tx = self.tx()?;
-        self.leave_out(&mut tx, list, pubky, false).await?;
-        self.commit(tx).await?;
-        Ok(true)
     }
 
     /// The local checks an own write passes before it is sent, run before anything of it is
@@ -353,7 +472,7 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         self.may_write_own()?;
-        self.refuse_before_upload().await
+        super::batch::refuse_before_upload(&self.reader(), None).await
     }
 
     async fn list_op(&mut self, kind: OpKind) -> Result<(), AppError> {
@@ -373,7 +492,7 @@ impl App {
     /// A store failure.
     pub async fn admits(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let reader = self.reader();
-        Ok(!self.is_denied(&reader, pubky).await?
+        Ok(!read_is_denied(&reader, pubky).await?
             && (observations::verified_row(&reader, true, pubky).await?
                 || observations::verified_row(&reader, false, pubky).await?))
     }
@@ -391,7 +510,7 @@ impl App {
     /// A store failure.
     pub async fn is_kept_peer(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         let reader = self.reader();
-        Ok(!self.is_denied(&reader, pubky).await?
+        Ok(!read_is_denied(&reader, pubky).await?
             && observations::verified_row(&reader, true, pubky).await?)
     }
 
@@ -406,20 +525,7 @@ impl App {
     ///
     /// A store failure.
     pub async fn allow_reasons(&self, pubky: &[u8; 32]) -> Result<Vec<PeerReason>, AppError> {
-        let (reader, mut reasons) = (self.reader(), Vec::new());
-        for (kept, reason) in [(true, PeerReason::Kept), (false, PeerReason::Reply)] {
-            if observations::verified_row(&reader, kept, pubky).await? {
-                reasons.push(reason);
-            }
-        }
-        Ok(reasons)
-    }
-
-    /// Whether the app's copy of the lists denies `pubky`. A provider loss's own deny entries
-    /// deny until a list read after their upload.
-    async fn is_denied(&self, reader: &Reader, pubky: &[u8; 32]) -> Result<bool, AppError> {
-        Ok(reader.exists(&deny_key(pubky)).await?
-            || self.owed_contributed_denies().await?.contains(pubky))
+        read_allow_reasons(&self.reader(), pubky).await
     }
 
     /// The signed `GET /allow` lists (`lists.read`, Dispatch wire 7.4.6). Each peer has a
@@ -510,126 +616,17 @@ impl App {
                 generation: at.generation,
                 seq: at.seq,
             });
-            self.take_lists(&list).await?;
+            let app_id = self.state.meta.app_id;
+            let mut writer = self.commit_writer();
+            commit_take_lists(app_id, &list, &mut writer).await?;
             if !gap_owed {
-                self.own_lists = list.position.map(|position| OwnLists {
-                    deny: list.list.deny.clone(),
-                    position,
-                    at_ms: list.at_ms,
+                self.own_lists = list.position.map(|position| {
+                    Box::new(OwnLists::new(list.list.deny.clone(), position, list.at_ms))
                 });
             }
             Ok((list.list, head))
         })
         .await
-    }
-
-    /// The deny list of the app's own list read, for the gap that read noted, while it
-    /// still stands: the gap is told from it and the lists aren't read again (Dispatch spec
-    /// 8.3). Taken once, so a tell that doesn't complete reads the lists anew.
-    ///
-    /// `None` unless all of these hold, since a list older than what the gap covers would let
-    /// a denied sender through:
-    /// - the copy of the lists is still known complete from that answer: every gap noted
-    ///   since, a provider loss and a renewal that adds `lists.read` delete `lc/lists_at`;
-    /// - the answer's head is of the current generation, and at or past the newest head the
-    ///   app has seen and the chain it has verified. An answer from before the app's own
-    ///   acknowledged deny would take that deny out of the copy, and the feed's item of it
-    ///   wouldn't put it back;
-    /// - no deny list change since is in the copy, the app's own included, nor an entry a
-    ///   provider loss's upload still owes.
-    pub(super) async fn take_own_lists(&mut self) -> Result<Option<Vec<[u8; 32]>>, AppError> {
-        let Some(own) = self.own_lists.take() else {
-            return Ok(None);
-        };
-        let seen = self.state.chain.as_ref().map(|chain| {
-            let newest = chain.newest.map_or(0, |head| head.seq);
-            newest.max(chain.verified_seq())
-        });
-        if self.reader().get::<u64>(LISTS_AT).await? != Some(own.at_ms)
-            || own.position.generation != self.state.cursor.generation
-            || seen.is_none_or(|seen| own.position.seq < seen)
-        {
-            return Ok(None);
-        }
-        let mut read = own.deny.clone();
-        read.sort_unstable();
-        Ok((self.lists_copy().await?.deny == read).then_some(own.deny))
-    }
-
-    /// The refresh a read owes when the copy of the lists isn't known to be complete
-    /// (`lc/lists_at` absent: never refreshed, as after a join, restored, after a provider
-    /// loss, after a renewal that added `lists.read`, or after a gap told without the list)
-    /// and the app holds `lists.read`.
-    /// The protocol then has no baseline either, so the refresh is a deny list gap at the
-    /// cursor (Dispatch spec 8.3): the read tells it after the owed calls, with the lists read
-    /// for it, and takes the copy from the same answer (`App::tell_deny_gap_if_owed`), so
-    /// the copy and the protocol are set from one list. Not while a gap is owed already,
-    /// nor while a move or a provider loss is in progress, whose steps read and upload the
-    /// copy as the app kept it. After lists too large for one commit (`lc/too_large`), not
-    /// before [`LISTS_TOO_LARGE_RETRY_MS`] of service time has passed.
-    pub(crate) async fn refresh_lists_if_owed(&mut self) -> Result<(), AppError> {
-        if !self.state.cert.has_permission(Permission::ListsRead) {
-            return Ok(());
-        }
-        let reader = self.reader();
-        if reader.exists(LISTS_AT).await?
-            || reader.exists(DENY_GAP).await?
-            || reader.exists(super::provider::keys::MOVE).await?
-            || self.loss_record().await?.is_some_and(|loss| !loss.done())
-        {
-            return Ok(());
-        }
-        // Lists too large for one commit are tried again a day later, not at every read.
-        // The day is judged on the highest service time verified, which every read's page
-        // moves on: at most one read later than a fresh time would, and no request of its
-        // own.
-        if let Some(at) = reader.get::<u64>(LISTS_TOO_LARGE).await?
-            && self
-                .highest_service_time()
-                .is_none_or(|now| now < at.saturating_add(LISTS_TOO_LARGE_RETRY_MS))
-        {
-            return Ok(());
-        }
-        let cursor = self.state.cursor;
-        let mut tx = self.tx()?;
-        self.note_deny_gap(cursor.generation, cursor.seq, &mut tx)
-            .await?;
-        self.commit(tx).await
-    }
-
-    /// The copy of the lists replaced from `list`, the answer just read, in one commit: too
-    /// large for one, `lc/too_large` is kept instead, in a commit of its own, so the reads
-    /// don't fetch the same lists again before [`LISTS_TOO_LARGE_RETRY_MS`].
-    pub(crate) async fn take_lists(&mut self, list: &ObservedAllowList) -> Result<(), AppError> {
-        match self.replace_lists(list).await {
-            Err(error @ AppError::Store(StoreError::TooLarge { .. })) => {
-                let mut tx = self.tx()?;
-                tx.put(LISTS_TOO_LARGE, &list.at_ms)?;
-                self.commit(tx).await?;
-                Err(error)
-            }
-            replaced => replaced,
-        }
-    }
-
-    /// Replace the lists and their service position from the same signed answer in one commit.
-    async fn replace_lists(&mut self, observed: &ObservedAllowList) -> Result<(), AppError> {
-        let mut tx = self.tx()?;
-        stage_lists(observed, self.state.meta.app_id, &mut tx)?;
-        // While a provider loss's list upload is owed, the new service's lists lack this app's
-        // own deny entries: the copy keeps them denied, as the upload will, each row marked
-        // as held for the upload (Dispatch spec 12.6 step 2).
-        tx.delete_prefix(super::recovery::lists::HELD)?;
-        let read: std::collections::BTreeSet<_> = observed.list.deny.iter().collect();
-        for pubky in self.owed_contributed_denies().await? {
-            if !read.contains(&pubky) {
-                let row = deny_key(&pubky);
-                tx.put(&format!("{}{row}", super::recovery::lists::HELD), &())?;
-                tx.put_raw(&row, Vec::new())?;
-            }
-        }
-        self.list_read_after_upload(&mut tx).await?;
-        self.commit(tx).await
     }
 
     // ---------------------------------------------------------------------------------
@@ -704,13 +701,7 @@ impl App {
     ///
     /// A store failure.
     pub async fn invite_codes(&self) -> Result<Vec<InviteCode>, AppError> {
-        Ok(self
-            .reader()
-            .scan::<InviteCode>(INVITE_PREFIX)
-            .await?
-            .into_iter()
-            .map(|(_, code)| code)
-            .collect())
+        read_invite_codes(&self.reader()).await
     }
 
     // ---------------------------------------------------------------------------------
@@ -726,7 +717,7 @@ impl App {
     /// takes no connect requests; `429` when its list is full; a failed call.
     pub async fn ask_to_connect(&mut self, pubky: &[u8; 32]) -> Result<bool, AppError> {
         Box::pin(async move {
-            let _reads = self.begin_reads();
+            let _reads = self.peer_requests.begin_reads();
             self.ready_local().await?;
             self.refuse_when_stopped()?;
             if *pubky == self.state.meta.identity {
@@ -801,6 +792,79 @@ impl App {
         })
         .await
     }
+}
+
+/// Verified allow-list reasons kept locally for `pubky`, including while denied.
+async fn read_allow_reasons(
+    reader: &Reader,
+    pubky: &[u8; 32],
+) -> Result<Vec<PeerReason>, AppError> {
+    let mut reasons = Vec::new();
+    for (kept, reason) in [(true, PeerReason::Kept), (false, PeerReason::Reply)] {
+        if observations::verified_row(reader, kept, pubky).await? {
+            reasons.push(reason);
+        }
+    }
+    Ok(reasons)
+}
+
+/// Invite codes registered by this app and not yet withdrawn.
+async fn read_invite_codes(reader: &Reader) -> Result<Vec<InviteCode>, AppError> {
+    Ok(reader
+        .scan::<InviteCode>(INVITE_PREFIX)
+        .await?
+        .into_iter()
+        .map(|(_, code)| code)
+        .collect())
+}
+
+/// Decide whether a feed read owes scheduling a deny-list refresh gap from the current local
+/// store markers and verified service time.
+async fn lists_refresh_owed(
+    reader: &Reader,
+    has_lists_read: bool,
+    highest_service_time: Option<u64>,
+) -> Result<bool, AppError> {
+    if !has_lists_read {
+        return Ok(false);
+    }
+    if reader.exists(LISTS_AT).await?
+        || reader.exists(DENY_GAP).await?
+        || reader.exists(super::provider::keys::MOVE).await?
+        || super::recovery::LossRecord::load(reader)
+            .await?
+            .is_some_and(|loss| !loss.done())
+    {
+        return Ok(false);
+    }
+    // Lists too large for one commit are tried again a day later, not at every read.
+    // The day is judged on the highest service time verified, which every read's page
+    // moves on: at most one read later than a fresh time would, and no request of its
+    // own.
+    if let Some(at) = reader.get::<u64>(LISTS_TOO_LARGE).await?
+        && highest_service_time.is_none_or(|now| now < at.saturating_add(LISTS_TOO_LARGE_RETRY_MS))
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Stage preserving contributed deny entries still owed to a provider-loss list upload
+/// alongside the replaced list copy (Dispatch spec 12.6 step 2).
+fn stage_preserved_owed_denies(
+    observed: &ObservedAllowList,
+    owed_denies: &BTreeSet<[u8; 32]>,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let read: BTreeSet<_> = observed.list.deny.iter().collect();
+    for pubky in owed_denies {
+        if !read.contains(pubky) {
+            let row = deny_key(pubky);
+            tx.put(&format!("{}{row}", super::recovery::lists::HELD), &())?;
+            tx.put_raw(&row, Vec::new())?;
+        }
+    }
+    Ok(())
 }
 
 /// Stage the membership rows and the signed position of their complete read.
@@ -950,6 +1014,639 @@ mod tests {
         assert!(
             code.uri(&[2; 32])
                 .contains("dispatch=invite&code=secret-code")
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lists_refresh_owed_gates_on_permission_markers_loss_and_too_large_backoff() {
+        use super::super::recovery::{LossRecord, RecoveryStep, keys as recovery_keys};
+        use crate::store::{MemoryStore, StoreHandle};
+        use std::sync::Arc;
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/adm", store.clone());
+
+        // Without lists.read permission, no refresh is owed.
+        assert!(
+            !lists_refresh_owed(&reader, false, Some(10_000))
+                .await
+                .unwrap()
+        );
+
+        // During an in-progress loss, no refresh is owed.
+        let active_loss = LossRecord {
+            lost_generation: 1,
+            generation: 2,
+            step: RecoveryStep::Lists,
+            newest_head: None,
+            cursor_time_ms: 0,
+            declared_at_ms: Some(1_000),
+            key_n: 1,
+            batch: Vec::new(),
+            reply_peers: Vec::new(),
+            reply_peers_left_out: 0,
+            claim_entries_left_out: 0,
+            unverified: 0,
+            evidence_sent: None,
+            callback_owners: Vec::new(),
+            answered: 0,
+        };
+        let mut tx = Tx::new("client/adm");
+        tx.put(recovery_keys::LOSS, &active_loss).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(
+            !lists_refresh_owed(&reader, true, Some(10_000))
+                .await
+                .unwrap()
+        );
+
+        // Once loss finishes or is absent, refresh is owed.
+        let mut tx = Tx::new("client/adm");
+        tx.delete(recovery_keys::LOSS).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(
+            lists_refresh_owed(&reader, true, Some(10_000))
+                .await
+                .unwrap()
+        );
+
+        // `LISTS_TOO_LARGE` suppresses refresh until LISTS_TOO_LARGE_RETRY_MS has elapsed.
+        let mut tx = Tx::new("client/adm");
+        tx.put(LISTS_TOO_LARGE, &1_000u64).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(!lists_refresh_owed(&reader, true, None).await.unwrap());
+        assert!(
+            !lists_refresh_owed(&reader, true, Some(1_000 + LISTS_TOO_LARGE_RETRY_MS - 1))
+                .await
+                .unwrap()
+        );
+        assert!(
+            lists_refresh_owed(&reader, true, Some(1_000 + LISTS_TOO_LARGE_RETRY_MS))
+                .await
+                .unwrap()
+        );
+
+        // Once LISTS_AT is present, refresh is no longer owed.
+        let mut tx = Tx::new("client/adm");
+        tx.put(LISTS_AT, &2_000u64).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(
+            !lists_refresh_owed(&reader, true, Some(1_000 + LISTS_TOO_LARGE_RETRY_MS))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_lists_refresh_owed_short_circuits_before_reading_loss_record() {
+        use super::super::recovery::keys as recovery_keys;
+        use crate::error::StoreError;
+        use crate::store::{Fault as StoreFault, FaultStore, MemoryStore, StateStore, StoreHandle};
+        use std::sync::Arc;
+
+        let ns = "client/adm-short";
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            StoreFault::None,
+        ));
+        let handle = StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>);
+        let reader = Reader::new(ns, handle.clone());
+
+        // 1. `!has_lists_read` short-circuits before reading LOSS.
+        fault.fail_get(recovery_keys::LOSS.as_bytes(), 0);
+        assert!(
+            !lists_refresh_owed(&reader, false, Some(10_000))
+                .await
+                .unwrap()
+        );
+        assert!(fault.withdraw_failing_get());
+
+        // 2. Each marker (`LISTS_AT`, `DENY_GAP`, `provider::keys::MOVE`) short-circuits before LOSS.
+        for marker in [LISTS_AT, DENY_GAP, super::super::provider::keys::MOVE] {
+            let mut seed = Tx::new(ns);
+            seed.put_raw(marker, Vec::new()).unwrap();
+            seed.commit(&handle).await.unwrap();
+
+            fault.fail_get(recovery_keys::LOSS.as_bytes(), 0);
+            assert!(
+                !lists_refresh_owed(&reader, true, Some(10_000))
+                    .await
+                    .unwrap()
+            );
+            assert!(
+                fault.withdraw_failing_get(),
+                "expected LOSS read to be skipped when {marker} is present"
+            );
+
+            let mut clear = Tx::new(ns);
+            clear.delete(marker).unwrap();
+            clear.commit(&handle).await.unwrap();
+        }
+
+        // 3. When none of the short-circuit markers are set, LOSS IS read.
+        fault.fail_get(recovery_keys::LOSS.as_bytes(), 0);
+        let err = lists_refresh_owed(&reader, true, Some(10_000))
+            .await
+            .unwrap_err();
+        assert_eq!(err, AppError::Store(StoreError::Unavailable));
+        assert!(!fault.withdraw_failing_get());
+    }
+
+    #[tokio::test]
+    async fn test_stage_replace_lists_preserves_owed_contributed_denies_as_held() {
+        use crate::store::{MemoryStore, StoreHandle};
+        use std::sync::Arc;
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/adm2", store.clone());
+        let observed_peer = [1; 32];
+        let owed_only = [2; 32];
+        let stale_held = [3; 32];
+
+        let mut tx = Tx::new("client/adm2");
+        tx.put(
+            &format!(
+                "{}{}",
+                super::super::recovery::lists::HELD,
+                deny_key(&stale_held)
+            ),
+            &(),
+        )
+        .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        let observed = ObservedAllowList {
+            list: AllowList {
+                peers: Vec::new(),
+                deny: vec![observed_peer],
+                flagged: Vec::new(),
+                invite_codes: Vec::new(),
+            },
+            position: Some(Position {
+                generation: 2,
+                seq: 10,
+            }),
+            at_ms: 5_000,
+        };
+        let mut tx = Tx::new("client/adm2");
+        let owed = BTreeSet::from([observed_peer, owed_only]);
+        stage_lists(&observed, [9; 16], &mut tx).unwrap();
+        tx.delete_prefix(super::super::recovery::lists::HELD)
+            .unwrap();
+        stage_preserved_owed_denies(&observed, &owed, &mut tx).unwrap();
+        tx.commit(&store).await.unwrap();
+
+        assert!(reader.exists(&deny_key(&observed_peer)).await.unwrap());
+        assert!(reader.exists(&deny_key(&owed_only)).await.unwrap());
+        assert!(
+            !reader
+                .exists(&format!(
+                    "{}{}",
+                    super::super::recovery::lists::HELD,
+                    deny_key(&observed_peer)
+                ))
+                .await
+                .unwrap()
+        );
+        assert!(
+            reader
+                .exists(&format!(
+                    "{}{}",
+                    super::super::recovery::lists::HELD,
+                    deny_key(&owed_only)
+                ))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !reader
+                .exists(&format!(
+                    "{}{}",
+                    super::super::recovery::lists::HELD,
+                    deny_key(&stale_held)
+                ))
+                .await
+                .unwrap()
+        );
+        assert_eq!(reader.get::<u64>(LISTS_AT).await.unwrap(), Some(5_000));
+    }
+
+    #[tokio::test]
+    async fn test_commit_take_lists_refresh_lists_if_owed_and_take_own_lists_without_app() {
+        use std::sync::Arc;
+
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+        use pubky_dispatch_core::records::AppCertBody;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::feed::OwedGap;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::DutyEpoch;
+        use crate::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+        use crate::testing::{ProtocolSpec, TestProtocol};
+
+        let ns = "client/adm-detached";
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::None,
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [5; EPOCH_LEN],
+        };
+        let app_id = [9; 16];
+        let peer_a = [11; 32];
+        let peer_b = [12; 32];
+
+        // 1. `commit_take_lists` commits lc/* and LISTS_AT on happy path.
+        let list_a = ObservedAllowList {
+            list: AllowList {
+                peers: Vec::new(),
+                deny: vec![peer_a],
+                flagged: Vec::new(),
+                invite_codes: Vec::new(),
+            },
+            position: Some(Position {
+                generation: 2,
+                seq: 10,
+            }),
+            at_ms: 4_000,
+        };
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_take_lists(app_id, &list_a, &mut writer)
+                .await
+                .unwrap();
+        }
+        assert!(session.reader().exists(&deny_key(&peer_a)).await.unwrap());
+        assert_eq!(
+            session.reader().get::<u64>(LISTS_AT).await.unwrap(),
+            Some(4_000)
+        );
+
+        // 2. `take_own_lists` returns the cached deny list only when chain, LISTS_AT,
+        // generation, and stored deny rows match, and consumes it once.
+        let chain = ChainView::anchored(2, 10, [0; 32]);
+        let mut no_chain = Some(Box::new(OwnLists::new(
+            vec![peer_a],
+            Position {
+                generation: 2,
+                seq: 10,
+            },
+            4_000,
+        )));
+        assert_eq!(
+            take_own_lists(&mut no_chain, None, 2, &session.reader())
+                .await
+                .unwrap(),
+            None
+        );
+
+        let mut own_lists = Some(Box::new(OwnLists::new(
+            vec![peer_a],
+            Position {
+                generation: 2,
+                seq: 10,
+            },
+            4_000,
+        )));
+        assert_eq!(
+            take_own_lists(&mut own_lists, Some(&chain), 2, &session.reader())
+                .await
+                .unwrap(),
+            Some(vec![peer_a])
+        );
+        assert_eq!(
+            take_own_lists(&mut own_lists, Some(&chain), 2, &session.reader())
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Wrong generation rejects the cached own list.
+        let mut own_lists = Some(Box::new(OwnLists::new(
+            vec![peer_a],
+            Position {
+                generation: 2,
+                seq: 10,
+            },
+            4_000,
+        )));
+        assert_eq!(
+            take_own_lists(&mut own_lists, Some(&chain), 3, &session.reader())
+                .await
+                .unwrap(),
+            None
+        );
+
+        // 3. `commit_take_lists` hitting TooLarge records `LISTS_TOO_LARGE` while preserving
+        // `LISTS_AT` and `lc/*`; only a separate gap clearing `LISTS_AT` invalidates cached
+        // `OwnLists` for `at_ms = 4_000`.
+        let list_b = ObservedAllowList {
+            list: AllowList {
+                peers: Vec::new(),
+                deny: vec![peer_b],
+                flagged: Vec::new(),
+                invite_codes: Vec::new(),
+            },
+            position: Some(Position {
+                generation: 2,
+                seq: 15,
+            }),
+            at_ms: 6_000,
+        };
+        fault.refuse_puts_as_too_large_once(b"lc/");
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_take_lists(app_id, &list_b, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Store(StoreError::TooLarge { .. })));
+        assert!(session.reader().exists(&deny_key(&peer_a)).await.unwrap());
+        assert!(!session.reader().exists(&deny_key(&peer_b)).await.unwrap());
+        assert_eq!(
+            session.reader().get::<u64>(LISTS_AT).await.unwrap(),
+            Some(4_000)
+        );
+        assert_eq!(
+            session.reader().get::<u64>(LISTS_TOO_LARGE).await.unwrap(),
+            Some(6_000)
+        );
+        session.clear_reloaded();
+
+        // Preserved `LISTS_AT = 4_000` still admits a matching `OwnLists`, while mismatched
+        // `at_ms = 6_000` is rejected.
+        let mut preserved_own_lists = Some(Box::new(OwnLists::new(
+            vec![peer_a],
+            Position {
+                generation: 2,
+                seq: 10,
+            },
+            4_000,
+        )));
+        assert_eq!(
+            take_own_lists(&mut preserved_own_lists, Some(&chain), 2, &session.reader())
+                .await
+                .unwrap(),
+            Some(vec![peer_a])
+        );
+        let mut mismatched_own_lists = Some(Box::new(OwnLists::new(
+            vec![peer_a],
+            Position {
+                generation: 2,
+                seq: 10,
+            },
+            6_000,
+        )));
+        assert_eq!(
+            take_own_lists(
+                &mut mismatched_own_lists,
+                Some(&chain),
+                2,
+                &session.reader()
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        // Clearing `LISTS_AT` (as a deny-gap commit does) invalidates even the `4_000` cache.
+        let mut gap_tx = session.tx();
+        gap_tx.delete(LISTS_AT).unwrap();
+        session
+            .test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(gap_tx)
+            .await
+            .unwrap();
+        let mut invalidated_own_lists = Some(Box::new(OwnLists::new(
+            vec![peer_a],
+            Position {
+                generation: 2,
+                seq: 10,
+            },
+            4_000,
+        )));
+        assert_eq!(
+            take_own_lists(
+                &mut invalidated_own_lists,
+                Some(&chain),
+                2,
+                &session.reader()
+            )
+            .await
+            .unwrap(),
+            None
+        );
+
+        // OwnLists validation boundaries.
+        let pos = Position {
+            generation: 2,
+            seq: 10,
+        };
+        let lists = OwnLists::new(vec![peer_b, peer_a], pos, 5_000);
+        assert!(lists.stands_at(Some(5_000), 2, Some(10)));
+        assert!(lists.stands_at(Some(5_000), 2, Some(9)));
+        assert!(!lists.stands_at(Some(4_999), 2, Some(10)));
+        assert!(!lists.stands_at(None, 2, Some(10)));
+        assert!(!lists.stands_at(Some(5_000), 3, Some(10)));
+        assert!(!lists.stands_at(Some(5_000), 2, Some(11)));
+        assert!(!lists.stands_at(Some(5_000), 2, None));
+        assert_eq!(
+            lists.into_matching_deny(&[peer_a, peer_b]),
+            Some(vec![peer_b, peer_a])
+        );
+        assert_eq!(
+            OwnLists::new(vec![peer_b, peer_a], pos, 5_000).into_matching_deny(&[peer_a]),
+            None
+        );
+
+        // 4. `refresh_lists_if_owed` stages DENY_GAP and deletes LISTS_AT when baseline is absent.
+        let id_key = IdentityKey::from_secret([81; 32]);
+        let keys = AppKeys::from_secrets([82; 32], [83; 32]);
+        let cert_no_read = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                vec!["tasks".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let cert_read = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                vec!["tasks".into()],
+                &[Permission::ListsRead],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let proto = Arc::new(TestProtocol::new(ProtocolSpec {
+            name: "tasks".into(),
+            accepts: vec!["tasks.note".into()],
+            ..ProtocolSpec::default()
+        }));
+        let protocols = ProtocolSet::from(proto);
+        let cursor = Cursor {
+            generation: 2,
+            seq: 12,
+            ..Cursor::default()
+        };
+
+        // Clear LISTS_AT and LISTS_TOO_LARGE so a refresh is owed.
+        let mut clear_tx = session.tx();
+        clear_tx.delete(LISTS_AT).unwrap();
+        clear_tx.delete(LISTS_TOO_LARGE).unwrap();
+        session
+            .test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(clear_tx)
+            .await
+            .unwrap();
+
+        // Without ListsRead permission: no-op.
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            refresh_lists_if_owed(&cert_no_read, cursor, &protocols, Some(10_000), &mut writer)
+                .await
+                .unwrap();
+        }
+        assert!(!session.reader().exists(DENY_GAP).await.unwrap());
+
+        // With ListsRead permission: commits DENY_GAP at cursor and leaves LISTS_AT deleted.
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            refresh_lists_if_owed(&cert_read, cursor, &protocols, Some(10_000), &mut writer)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            session.reader().get::<OwedGap>(DENY_GAP).await.unwrap(),
+            Some(OwedGap {
+                generation: 2,
+                seq: 12,
+                to: vec!["tasks".into()],
+            })
+        );
+        assert!(!session.reader().exists(LISTS_AT).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_commit_take_lists_catches_too_large_before_owed_denies_read() {
+        use std::sync::Arc;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::DutyEpoch;
+        use crate::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+        use pubky_dispatch_core::ops::Position;
+
+        // If staging `list` exceeds batch size limits, `commit_take_lists` must catch
+        // `TooLarge` inside the fallback and record `LISTS_TOO_LARGE` without first failing
+        // on the owed-denies lookup (`loss`).
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::None,
+        ));
+        fault.fail_get(super::super::recovery::keys::LOSS.as_bytes(), 0);
+        let ns = format!("client/{}", "a".repeat(65_536));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns,
+        );
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [13; crate::app::events::EPOCH_LEN],
+        };
+        let mut events = EventDelivery::default();
+        // 600 entries under a 64 KiB namespace exceed MAX_BATCH_BYTES inside `stage_lists`.
+        let deny: Vec<[u8; 32]> = (0..600u32)
+            .map(|i| {
+                let mut k = [0u8; 32];
+                k[..4].copy_from_slice(&i.to_le_bytes());
+                k
+            })
+            .collect();
+        let observed = ObservedAllowList {
+            list: AllowList {
+                peers: Vec::new(),
+                deny,
+                flagged: Vec::new(),
+                invite_codes: Vec::new(),
+            },
+            position: Some(Position {
+                generation: 2,
+                seq: 10,
+            }),
+            at_ms: 9_000,
+        };
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            commit_take_lists([9; 16], &observed, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(
+            matches!(err, AppError::Store(StoreError::TooLarge { .. })),
+            "expected TooLarge from stage_lists before owed-denies lookup, got {err:?}"
+        );
+        assert_eq!(
+            session.reader().get::<u64>(LISTS_TOO_LARGE).await.unwrap(),
+            Some(9_000)
         );
     }
 }

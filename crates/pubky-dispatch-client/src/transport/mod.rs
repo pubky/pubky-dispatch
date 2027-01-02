@@ -23,6 +23,10 @@ pub use crate::error::TransportError;
 /// A boxed future that can move between threads.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// How long a first turn is: a first message to a counterparty, with two new connections and four
+/// requests, takes under 2 seconds on a phone.
+pub(crate) const TURN_MS: u64 = 2_000;
+
 /// One header of a request or a response.
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Header {

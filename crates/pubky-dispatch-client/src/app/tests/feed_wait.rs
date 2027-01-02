@@ -306,7 +306,7 @@ async fn held(w: &World, reads: usize) {
 
 /// The app's keys in the store, with their values, and its state in memory.
 pub(super) fn snapshot(app: &App, store: &MemoryStore) -> (Vec<crate::store::KeyValue>, String) {
-    let stored = store.scan(&app.ns, b"", None, u32::MAX).unwrap();
+    let stored = store.scan(app.session.ns(), b"", None, u32::MAX).unwrap();
     (stored, format!("{:?}", app.state))
 }
 
@@ -571,7 +571,7 @@ async fn test_feed_wait_passes_no_writes_of_an_earlier_generation() {
         first: read_through + 1,
         last: read_through + 2,
     };
-    app.effect_writes = Some(writes);
+    app.feed.set_effect_writes(Some(writes));
     let came = s.note(me);
     assert_eq!(app.feed_wait(25).wait().await, Woken::Ready);
     assert_eq!(s.gate.last("after"), format!("2:{read_through}"));
@@ -688,7 +688,7 @@ async fn test_service_recovery_notice_orders_concurrent_waits_by_the_original_re
                 app.may_attempt(true),
                 Err(crate::app::Refusal::RecoveryRequired { generation: 1 })
             );
-            assert!(app.state.alarm.is_none());
+            assert!(app.state.commit.alarm.is_none());
             assert!(matches!(
                 app.follow_provider().await,
                 Err(AppError::Alarm(crate::app::Alarm::Rollback { .. }))
@@ -761,7 +761,7 @@ async fn test_feed_wait_rollback_stops_signing_before_and_after_receive() {
     );
 
     // A fresh client has the stored alarm but no pending read decisions.
-    let env = app.env.clone();
+    let env = app.env_for_test();
     let id = app.app_id();
     drop(app);
     let mut loaded = App::load(env, s.protocol.clone(), World::config(), id)
@@ -2946,7 +2946,7 @@ async fn test_failed_read_counts_until_the_outer_call_ends() {
     let mut app = s.join("wallet").await;
     let carol = identity("carol").public();
     s.w.homeserver.set_down(true);
-    let outer = app.begin_reads();
+    let outer = app.peer_requests.begin_reads();
     app.peer_identity(&carol, false).await.unwrap_err();
     app.peer_identity(&carol, true).await.unwrap_err();
     app.ask_to_connect(&carol).await.unwrap_err();

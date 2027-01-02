@@ -1189,6 +1189,709 @@ async fn test_app_unreadable_entry_asks_only_after_a_verified_departure() {
 }
 
 #[tokio::test]
+async fn test_mixed_page_claim_changed_and_unreadable_preserves_order_and_retry_semantics() {
+    use crate::app::{ClaimOp, ObligationDeadline};
+    use crate::error::StoreError;
+    use crate::store::{StateStore, StoreHandle};
+
+    let w = World::new();
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let wallet_req = w
+        .signer
+        .approve(
+            &app_keys("wallet"),
+            &AppSpec::new(&["sample-a"]).with_permissions(&Permission::ALL),
+        )
+        .unwrap();
+    let mut wallet = App::join(
+        w.env_on(Arc::clone(&backing)),
+        w.protocol.clone(),
+        World::config(),
+        wallet_req,
+    )
+    .await
+    .unwrap();
+    wallet.know(&w.bob.public()).await;
+    let mut phone = join_holding(&w, "phone", &Permission::ALL).await;
+    let mut writer = join_holding(&w, "writer", &Permission::ALL).await;
+    wallet.receive(None).await.unwrap();
+
+    // (a) `ClaimChanged` followed by `Unreadable { resend_asked: false }` on one page:
+    // both informational events emit immediately in exact FIFO order `[ClaimChanged, Unreadable]`
+    // on both the failed commit and its retry (at-least-once immediate notification, not
+    // exactly-once suppression), and retry commits the page cleanly.
+    let claim_a = [0x41; 32];
+    phone
+        .write_claim(
+            ClaimOp::attempt(claim_a, 0, [0x51; 16], 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    let seq_no_resend = w.dispatch.push_unreadable(w.bob.public(), w.clock.now_ms());
+
+    let fault_a = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    fault_a.fail_put_once(crate::app::state::key::CURSOR.as_bytes());
+    wallet.set_store(StoreHandle::inline(
+        Arc::clone(&fault_a) as Arc<dyn StateStore>
+    ));
+    assert!(matches!(
+        wallet.receive(None).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+    let failed_a = wallet.take_events();
+    let failed_claim_pos = failed_a
+        .iter()
+        .position(|e| matches!(e, AppEvent::ClaimChanged { claim_key } if *claim_key == claim_a))
+        .expect("expected ClaimChanged on failed page commit");
+    let failed_unreadable_pos = failed_a
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Unreadable {
+                    seq,
+                    resend_asked: false
+                } if *seq == seq_no_resend
+            )
+        })
+        .expect("expected Unreadable { resend_asked: false } on failed page commit");
+    assert!(failed_claim_pos < failed_unreadable_pos, "{failed_a:?}");
+
+    wallet.set_store(StoreHandle::inline(Arc::clone(&backing)));
+    let report_a = wallet.receive(None).await.unwrap();
+    let claim_pos = report_a
+        .events
+        .iter()
+        .position(|e| matches!(e, AppEvent::ClaimChanged { claim_key } if *claim_key == claim_a))
+        .expect("expected ClaimChanged");
+    let unreadable_pos = report_a
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Unreadable {
+                    seq,
+                    resend_asked: false
+                } if *seq == seq_no_resend
+            )
+        })
+        .expect("expected Unreadable { resend_asked: false }");
+    assert!(claim_pos < unreadable_pos, "{:?}", report_a.events);
+
+    // (b) `ClaimChanged` followed by `Unreadable { resend_asked: true }` and a later item whose
+    // commit fails: `ask_resend_if` already flushed `ClaimChanged` and committed the resend call,
+    // so both `ClaimChanged` and `Unreadable { resend_asked: true }` survive the later failure in
+    // exact FIFO order and the resend callback runs only once.
+    let accepted = w.clock.now_ms();
+    w.clock.advance_ms(1_000);
+    phone
+        .leave(LeaveMode::Immediate(UserConfirmed::new()))
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+
+    let claim_b = [0x42; 32];
+    writer
+        .write_claim(
+            ClaimOp::attempt(claim_b, 0, [0x52; 16], 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    let seq_resend = w.dispatch.push_unreadable(w.bob.public(), accepted);
+    let (later_seq, _) = w.note(wallet.app_id(), "after-unreadable-resend");
+
+    let fault_b = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    fault_b.fail_put_once(crate::app::state::key::PENDING_EFFECT.as_bytes());
+    wallet.set_store(StoreHandle::inline(
+        Arc::clone(&fault_b) as Arc<dyn StateStore>
+    ));
+    assert!(matches!(
+        wallet.receive(None).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+    let failed_b = wallet.take_events();
+    let claim_b_pos = failed_b
+        .iter()
+        .position(|e| matches!(e, AppEvent::ClaimChanged { claim_key } if *claim_key == claim_b))
+        .expect("expected ClaimChanged preserved on later failure");
+    let unreadable_b_pos = failed_b
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Unreadable {
+                    seq,
+                    resend_asked: true
+                } if *seq == seq_resend
+            )
+        })
+        .expect("expected Unreadable { resend_asked: true } preserved on later failure");
+    assert!(claim_b_pos < unreadable_b_pos, "{failed_b:?}");
+    assert!(
+        !failed_b
+            .iter()
+            .any(|e| matches!(e, AppEvent::MessageReceived { seq, .. } if *seq == later_seq)),
+        "{failed_b:?}"
+    );
+    assert_eq!(w.protocol.resends.lock().unwrap().len(), 1);
+
+    wallet.set_store(StoreHandle::inline(Arc::clone(&backing)));
+    let recovered = wallet.receive(None).await.unwrap();
+    assert!(
+        recovered
+            .events
+            .iter()
+            .any(|e| matches!(e, AppEvent::MessageReceived { seq, .. } if *seq == later_seq)),
+        "{:?}",
+        recovered.events
+    );
+    assert!(
+        !recovered.events.iter().any(|e| matches!(
+            e,
+            AppEvent::ClaimChanged { claim_key } if *claim_key == claim_b
+        )),
+        "{:?}",
+        recovered.events
+    );
+    assert!(
+        !recovered.events.iter().any(|e| matches!(
+            e,
+            AppEvent::Unreadable {
+                seq,
+                resend_asked: true
+            } if *seq == seq_resend
+        )),
+        "{:?}",
+        recovered.events
+    );
+    assert_eq!(w.protocol.resends.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_mixed_page_reports_preserve_exact_fifo_order_and_single_commit() {
+    use crate::app::{ClaimOp, ObligationDeadline};
+    use crate::store::{StateStore, StoreHandle};
+
+    let w = World::new();
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let wallet_req = w
+        .signer
+        .approve(
+            &app_keys("wallet"),
+            &AppSpec::new(&["sample-a"]).with_permissions(&Permission::ALL),
+        )
+        .unwrap();
+    let mut wallet = App::join(
+        w.env_on(Arc::clone(&backing)),
+        w.protocol.clone(),
+        World::config(),
+        wallet_req,
+    )
+    .await
+    .unwrap();
+    let me = wallet.app_id();
+    wallet.know(&w.bob.public()).await;
+    let mut phone = join_holding(&w, "phone", &Permission::ALL).await;
+
+    // Receive one initial message and warm-up claim so the processed pair exists for the
+    // duplicate check, `phone`'s writer cert is already cached, and `cursor.time_ms` is
+    // anchored at `now` for the no-resend `Unopenable` entry.
+    let (_, orig_msg) = w.note(me, "orig");
+    phone
+        .write_claim(
+            ClaimOp::attempt([0x40; 32], 0, [0x50; 16], 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    wallet.receive(None).await.unwrap();
+    let orig_plaintext = orig_msg.sign(&w.bob_keys).unwrap();
+    let mut conflict_msg = orig_msg.clone();
+    conflict_msg.body.insert("text".into(), json!("conflict"));
+    let conflict_plaintext = conflict_msg.sign(&w.bob_keys).unwrap();
+    let now = w.clock.now_ms();
+
+    // Build a single feed page combining all informational events plus a trailing `Held`
+    // from an unknown sender in exact seq order:
+    // [ClaimChanged, Unreadable(false), Unopenable(false), MessageDropped(check 8),
+    //  Duplicate(false), Duplicate(true), Held].
+    let claim_key = [0x43; 32];
+    phone
+        .write_claim(
+            ClaimOp::attempt(claim_key, 0, [0x53; 16], 3600, None),
+            vec![],
+            ObligationDeadline::NoDeadline,
+        )
+        .await
+        .unwrap();
+    let seq_unreadable = w.dispatch.push_unreadable(w.bob.public(), now);
+    let stranger = ReceiveKey::from_secret(9, [47; 32]);
+    let unopenable_msg = pubky_dispatch_core::message::Message::new(
+        "sample.note",
+        Sender::of_app(w.bob.public(), &w.bob_keys),
+        w.alice.public(),
+        now,
+        vec![],
+        Map::new(),
+    )
+    .unwrap();
+    let sealed_unopenable = unopenable_msg
+        .sign(&w.bob_keys)
+        .unwrap()
+        .seal(&w.alice.public(), &[Recipient::new(stranger.public)], false)
+        .unwrap();
+    w.clock.set_ms(now - 2 * CLOCK_TOLERANCE_MS);
+    let seq_unopenable =
+        w.dispatch
+            .send_envelope(w.bob.public(), &w.bob_cert, sealed_unopenable, &[me]);
+    w.clock.set_ms(now);
+    let (seq_dropped, _) = w
+        .dispatch
+        .send(
+            &w.bob,
+            &w.bob_keys,
+            &w.bob_cert,
+            "sample.unknown",
+            json!({ "text": "x" }),
+            &[me],
+        )
+        .unwrap();
+    let seq_dup = w
+        .dispatch
+        .send_plaintext(w.bob.public(), &w.bob_cert, &orig_plaintext, &[me])
+        .unwrap();
+    let seq_conflict = w
+        .dispatch
+        .send_plaintext(w.bob.public(), &w.bob_cert, &conflict_plaintext, &[me])
+        .unwrap();
+    let carol = IdentityKey::from_secret([71; 32]);
+    let carol_keys = AppKeys::from_secrets([72; 32], [73; 32]);
+    let carol_cert = issue_cert(&carol, &carol_keys, &AppSpec::new(&["sample-a"]), now).unwrap();
+    let (seq_held, _) = w
+        .dispatch
+        .send(
+            &carol,
+            &carol_keys,
+            &carol_cert,
+            "sample.note",
+            json!({ "text": "held" }),
+            &[me],
+        )
+        .unwrap();
+
+    // The entire page commits in exactly one store commit and emits every event in exact FIFO
+    // feed order, with `Held` strictly after every earlier warning (zero overtaking).
+    let counting = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    wallet.set_store(StoreHandle::inline(
+        Arc::clone(&counting) as Arc<dyn StateStore>
+    ));
+    let report = wallet.receive(None).await.unwrap();
+    assert_eq!(counting.commits(), 1);
+    let pos_claim = report
+        .events
+        .iter()
+        .position(|e| matches!(e, AppEvent::ClaimChanged { claim_key: k } if *k == claim_key))
+        .expect("ClaimChanged");
+    let pos_unreadable = report
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Unreadable {
+                    seq,
+                    resend_asked: false
+                } if *seq == seq_unreadable
+            )
+        })
+        .expect("Unreadable");
+    let pos_unopenable = report
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Unopenable {
+                    seq,
+                    resend_asked: false
+                } if *seq == seq_unopenable
+            )
+        })
+        .expect("Unopenable");
+    let pos_dropped = report
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::MessageDropped {
+                    seq,
+                    check: 8,
+                    ..
+                } if *seq == seq_dropped
+            )
+        })
+        .expect("MessageDropped");
+    let pos_dup = report
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Duplicate {
+                    seq,
+                    conflicting: false
+                } if *seq == seq_dup
+            )
+        })
+        .expect("Duplicate(false)");
+    let pos_conflict = report
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Duplicate {
+                    seq,
+                    conflicting: true
+                } if *seq == seq_conflict
+            )
+        })
+        .expect("Duplicate(true)");
+    let pos_held = report
+        .events
+        .iter()
+        .position(|e| matches!(e, AppEvent::Held { seq } if *seq == seq_held))
+        .expect("Held");
+    assert!(
+        pos_claim < pos_unreadable
+            && pos_unreadable < pos_unopenable
+            && pos_unopenable < pos_dropped
+            && pos_dropped < pos_dup
+            && pos_dup < pos_conflict
+            && pos_conflict < pos_held,
+        "{:?}",
+        report.events
+    );
+}
+
+#[tokio::test]
+async fn test_mixed_page_dropped_before_unreadable_preserves_order_and_single_commit() {
+    use crate::store::{StateStore, StoreHandle};
+
+    let w = World::new();
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let wallet_req = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let mut wallet = App::join(
+        w.env_on(Arc::clone(&backing)),
+        w.protocol.clone(),
+        World::config(),
+        wallet_req,
+    )
+    .await
+    .unwrap();
+    let me = wallet.app_id();
+    wallet.know(&w.bob.public()).await;
+    wallet.receive(None).await.unwrap();
+    let now = w.clock.now_ms();
+
+    // Reverse direction: check-8 MessageDropped before no-resend Unreadable and trailing Held.
+    let (seq_dropped, _) = w
+        .dispatch
+        .send(
+            &w.bob,
+            &w.bob_keys,
+            &w.bob_cert,
+            "sample.unknown",
+            json!({ "text": "x" }),
+            &[me],
+        )
+        .unwrap();
+    let seq_unreadable = w.dispatch.push_unreadable(w.bob.public(), now);
+    let carol = IdentityKey::from_secret([74; 32]);
+    let carol_keys = AppKeys::from_secrets([75; 32], [76; 32]);
+    let carol_cert = issue_cert(&carol, &carol_keys, &AppSpec::new(&["sample-a"]), now).unwrap();
+    let (seq_held, _) = w
+        .dispatch
+        .send(
+            &carol,
+            &carol_keys,
+            &carol_cert,
+            "sample.note",
+            json!({ "text": "held" }),
+            &[me],
+        )
+        .unwrap();
+
+    let counting = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    wallet.set_store(StoreHandle::inline(
+        Arc::clone(&counting) as Arc<dyn StateStore>
+    ));
+    let report = wallet.receive(None).await.unwrap();
+    assert_eq!(counting.commits(), 1);
+    let pos_dropped = report
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::MessageDropped {
+                    seq,
+                    check: 8,
+                    ..
+                } if *seq == seq_dropped
+            )
+        })
+        .expect("MessageDropped");
+    let pos_unreadable = report
+        .events
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                AppEvent::Unreadable {
+                    seq,
+                    resend_asked: false
+                } if *seq == seq_unreadable
+            )
+        })
+        .expect("Unreadable");
+    let pos_held = report
+        .events
+        .iter()
+        .position(|e| matches!(e, AppEvent::Held { seq } if *seq == seq_held))
+        .expect("Held");
+    assert!(
+        pos_dropped < pos_unreadable && pos_unreadable < pos_held,
+        "{:?}",
+        report.events
+    );
+}
+
+#[tokio::test]
+async fn test_conflicting_duplicate_survives_unknown_cursor_commit() {
+    use crate::error::StoreError;
+    use crate::store::{StateStore, StoreHandle};
+
+    let w = World::new();
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let wallet_req = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let mut wallet = App::join(
+        w.env_on(Arc::clone(&backing)),
+        w.protocol.clone(),
+        World::config(),
+        wallet_req,
+    )
+    .await
+    .unwrap();
+    let me = wallet.app_id();
+    wallet.know(&w.bob.public()).await;
+    let (_, orig_msg) = w.note(me, "orig");
+    wallet.receive(None).await.unwrap();
+
+    let mut conflict_msg = orig_msg.clone();
+    conflict_msg.body.insert("text".into(), json!("changed"));
+    let conflict_pt = conflict_msg.sign(&w.bob_keys).unwrap();
+    let conflict_seq = w
+        .dispatch
+        .send_plaintext(w.bob.public(), &w.bob_cert, &conflict_pt, &[me])
+        .unwrap();
+
+    let fault = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    fault.apply_put_once_as_unknown(crate::app::state::key::CURSOR.as_bytes());
+    wallet.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+    assert_eq!(
+        wallet.receive(None).await.unwrap_err(),
+        AppError::Store(StoreError::Unknown)
+    );
+    let emitted = wallet.take_events();
+    assert!(
+        emitted.iter().any(|e| matches!(
+            e,
+            AppEvent::Duplicate {
+                seq,
+                conflicting: true
+            } if *seq == conflict_seq
+        )),
+        "{emitted:?}"
+    );
+
+    // On reload with the healthy backing store, the cursor is already past `conflict_seq`
+    // and the conflicting duplicate is neither re-emitted nor blocking.
+    wallet.set_store(StoreHandle::inline(Arc::clone(&backing)));
+    let after = wallet.receive(None).await.unwrap();
+    assert!(wallet.cursor().seq >= conflict_seq);
+    assert!(
+        !after.events.iter().any(|e| matches!(
+            e,
+            AppEvent::Duplicate { seq, .. } if *seq == conflict_seq
+        )),
+        "{:?}",
+        after.events
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_conflicting_duplicate_survives_post_apply_cancellation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::error::StoreError;
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreHandle, StoreOwner, Write,
+        WriteBatch,
+    };
+
+    struct PostApplyGateStore {
+        inner: Arc<dyn StateStore>,
+        target: Vec<u8>,
+        armed: AtomicBool,
+        applied: Arc<tokio::sync::Notify>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl PostApplyGateStore {
+        fn hits_target(&self, batch: &WriteBatch) -> bool {
+            batch.writes().iter().any(
+                |w| matches!(w, Write::Put { key, .. } if key.as_slice() == self.target.as_slice()),
+            )
+        }
+
+        fn wait_after_apply(&self) {
+            if self.armed.swap(false, Ordering::AcqRel) {
+                self.applied.notify_one();
+                let (lock, cvar) = &*self.release;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+            }
+        }
+    }
+
+    impl StateStore for PostApplyGateStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(ns, key)
+        }
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            let hit = self.hits_target(&batch);
+            self.inner.commit(batch)?;
+            if hit {
+                self.wait_after_apply();
+            }
+            Ok(())
+        }
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            let hit = self.hits_target(&batch);
+            let outcome = self.inner.commit_if(ns, owner, batch)?;
+            if hit && matches!(outcome, CommitOutcome::Applied) {
+                self.wait_after_apply();
+            }
+            Ok(outcome)
+        }
+    }
+
+    let w = World::new();
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let wallet_req = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let mut wallet = App::join(
+        w.env_on(Arc::clone(&backing)),
+        w.protocol.clone(),
+        World::config(),
+        wallet_req,
+    )
+    .await
+    .unwrap();
+    let me = wallet.app_id();
+    wallet.know(&w.bob.public()).await;
+    let (_, orig_msg) = w.note(me, "orig");
+    wallet.receive(None).await.unwrap();
+
+    let mut conflict_msg = orig_msg.clone();
+    conflict_msg.body.insert("text".into(), json!("changed"));
+    let conflict_pt = conflict_msg.sign(&w.bob_keys).unwrap();
+    let conflict_seq = w
+        .dispatch
+        .send_plaintext(w.bob.public(), &w.bob_cert, &conflict_pt, &[me])
+        .unwrap();
+
+    let applied = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gated = Arc::new(PostApplyGateStore {
+        inner: Arc::clone(&backing),
+        target: crate::app::state::key::CURSOR.as_bytes().to_vec(),
+        armed: AtomicBool::new(true),
+        applied: Arc::clone(&applied),
+        release: Arc::clone(&release),
+    });
+    wallet.set_store(StoreHandle::blocking(gated as Arc<dyn StateStore>));
+
+    {
+        let fut = wallet.receive(None);
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            () = applied.notified() => {}
+            res = &mut fut => panic!("expected cancellation after CURSOR apply, got {res:?}"),
+        }
+    }
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    let emitted = wallet.take_events();
+    assert!(
+        emitted.iter().any(|e| matches!(
+            e,
+            AppEvent::Duplicate {
+                seq,
+                conflicting: true
+            } if *seq == conflict_seq
+        )),
+        "{emitted:?}"
+    );
+
+    wallet.set_store(StoreHandle::inline(Arc::clone(&backing)));
+    let after = wallet.receive(None).await.unwrap();
+    assert!(wallet.cursor().seq >= conflict_seq);
+    assert!(
+        !after.events.iter().any(|e| matches!(
+            e,
+            AppEvent::Duplicate { seq, .. } if *seq == conflict_seq
+        )),
+        "{:?}",
+        after.events
+    );
+}
+
+#[tokio::test]
 async fn test_app_missed_entries_go_to_the_protocol_from_the_cursor_time() {
     let w = World::new();
     let mut app = w.join("wallet").await;
@@ -1417,19 +2120,19 @@ async fn test_app_restore_in_place_leaves_behind_what_doesnt_read_and_says_so() 
     let mut batch = crate::store::WriteBatch::new();
     batch
         .put(
-            &app.ns,
+            app.session.ns(),
             crate::app::state::key::duty(first).into_bytes(),
             b"not a value".to_vec(),
         )
         .unwrap();
     batch
         .put(
-            &app.ns,
+            app.session.ns(),
             format!("owed/{}", owed[0].0).into_bytes(),
             b"not a value".to_vec(),
         )
         .unwrap();
-    app.env.store.commit(batch).await.unwrap();
+    app.session.store_for_test().commit(batch).await.unwrap();
     drop(app);
     let mut restored = App::restore(w.env(), w.protocol.clone(), World::config(), &backup)
         .await
@@ -2174,13 +2877,13 @@ async fn test_kept_effect_window_holds_with_the_device_clock_ahead_at_the_keep()
         });
         let _ = app.receive_known(None).await;
         w.dispatch.lock().faults.clear();
-        if app.state.pending_effect.is_some() {
+        if app.state.feed.pending_effect().is_some() {
             break;
         }
     }
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     // Kept in service time, whatever the device read.
-    let kept = app.state.pending_effect.as_ref().unwrap().kept_ms;
+    let kept = app.state.feed.pending_effect().unwrap().kept_ms;
     assert!(kept <= w.clock.now_ms(), "{kept}");
     // The clock is set right. 30 days and half an hour after the service applied it, its
     // proofs are gone and a retry would be answered `409 conflict`.
@@ -2614,7 +3317,7 @@ async fn test_parked_retry_effect_is_kept_at_a_fresh_service_time() {
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     let _ = app.receive_known(None).await;
-    let pending = app.state.pending_effect.as_ref().unwrap();
+    let pending = app.state.feed.pending_effect().unwrap();
     assert_eq!(pending.seq, seq);
     let age = w.clock.now_ms() - pending.kept_ms;
     assert!(age < HOUR, "kept {age} ms before now");
@@ -2812,7 +3515,7 @@ async fn test_app_kept_effect_refused_for_an_expired_certificate_waits_for_the_r
         panic!("an expired app is refused");
     };
     assert_eq!(code, ErrorCode::CertExpired);
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     // The signer renews it and lists the renewal.
     let renewed = cert_for(
         &w.alice,
@@ -2860,7 +3563,7 @@ async fn test_app_kept_effect_refused_for_an_expired_certificate_waits_for_the_r
     );
     assert!(received(&events, seq), "{events:?}");
     assert_eq!(w.effects(), 1);
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert_eq!(app.cert().hash(), renewed.hash());
 }
 
@@ -2878,7 +3581,8 @@ fn lifecycle_ops(w: &World, app: &App) -> Vec<OpKind> {
         OpKind::ReceiveKeyPut {
             record: app
                 .state
-                .receive_keys
+                .receive
+                .keys
                 .values()
                 .next()
                 .unwrap()
@@ -3011,7 +3715,7 @@ async fn lifecycle_effect_refused(app: &mut App, report: &crate::app::ReceiveRep
         app.stored_at(seq).map(|p| p.reason),
         Some(ParkReason::LifecycleOperation)
     );
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     let refused =
         |e: &AppEvent| matches!(e, AppEvent::EffectRefused { seq: s, code: None, .. } if *s == seq);
     assert!(has(&report.events, refused), "{:?}", report.events);
@@ -3109,11 +3813,11 @@ async fn test_app_entry_stored_for_good_drops_its_retry_count() {
     let mut tx = app.tx().unwrap();
     tx.put(&crate::app::state::key::retry(seq), &retry).unwrap();
     app.commit(tx).await.unwrap();
-    app.state.retries.insert(seq, retry);
+    app.state.feed.set_retry(seq, retry);
     // Stored for good, its effect carrying a lifecycle operation: the count goes with it.
     let report = app.receive_known(None).await.unwrap();
     lifecycle_effect_refused(&mut app, &report, seq).await;
-    assert!(app.no_retries(), "{:?}", app.state.retries);
+    assert!(app.no_retries(), "{:?}", app.state.feed.retries());
     let loaded = w.load(app.app_id()).await;
     assert!(loaded.no_retries(), "and in the store");
 }
@@ -3909,7 +4613,7 @@ async fn test_app_restore_registration_lost_on_the_network_is_sent_again() {
     });
     assert!(restored.receive(None).await.is_err());
     assert!(restored.restore_key_open());
-    assert!(!restored.state.receive_keys[&2].pending.is_empty());
+    assert!(!restored.state.receive.keys[&2].pending.is_empty());
     // It fails again: the read stops before the feed, and the restore's checks wait.
     w.dispatch.fail_next(Fault::Unreachable {
         path: "/ops".into(),
@@ -3922,7 +4626,7 @@ async fn test_app_restore_registration_lost_on_the_network_is_sent_again() {
         Err(AppError::Refused(Refusal::NotNow(_)))
     ));
     assert!(!restored.receive(None).await.unwrap().more);
-    let held = &restored.state.receive_keys[&2];
+    let held = &restored.state.receive.keys[&2];
     assert!(held.pending.is_empty() && held.reg_seq.is_some());
     assert!(restored.end_reconcile_for("sample").await.unwrap());
     assert_eq!(restored.pause(), None);
@@ -4575,7 +5279,7 @@ async fn test_app_store_of_another_schema_version_fails_to_load_and_stays() {
     let me = app.app_id();
     w.note(me, "one");
     app.receive(None).await.unwrap();
-    let ns = app.ns.clone();
+    let ns = app.session.ns().to_owned();
     // Every value of the app's own, under another version.
     let other = 1;
     let mut batch = crate::store::WriteBatch::new();
@@ -4597,7 +5301,7 @@ async fn test_app_store_of_another_schema_version_fails_to_load_and_stays() {
                 .unwrap();
         }
     }
-    app.env.store.commit(batch).await.unwrap();
+    app.session.store_for_test().commit(batch).await.unwrap();
     let before = app.reader().scan_raw("").await.unwrap();
     let reader = app.reader();
     drop(app);
@@ -6977,6 +7681,10 @@ impl Protocol for KindsProtocol {
         self.sample.accepts(cert)
     }
 
+    fn collections(&self) -> Vec<crate::app::Collection> {
+        self.sample.collections()
+    }
+
     fn check_body(&self, message: &crate::app::ReceivedMessage) -> Result<(), String> {
         self.sample.check_body(message)
     }
@@ -7287,14 +7995,98 @@ async fn test_deny_list_dropped_owed_change_on_a_later_page_replays_once_across_
 }
 
 #[tokio::test]
+async fn test_deny_list_owed_change_mid_retry_renewal_respects_updated_lists_read() {
+    // An app holding `lists.read` has a renewal removing `lists.read` staged in `renewal`,
+    // plus an unverified owed deny change from an uncached manager. When `check_deny_op` calls
+    // `refresh_own_apps` and adopts the renewed certificate mid-retry, `retry_owed` must
+    // re-read `lists.read` from the new certificate and not deliver the change (Dispatch
+    // spec 8.3).
+    let w = World::new();
+    let mut manager = manager_of(&w).await;
+    let protocol = Arc::new(SampleProtocol::default());
+    let store = Arc::new(MemoryStore::new());
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
+    reader.receive(None).await.unwrap();
+
+    w.clock.advance_ms(1);
+    let me = reader.app_id();
+    let old = reader.cert().clone();
+    let renewed = issue_cert(
+        &w.alice,
+        &reader.state.keys,
+        &AppSpec::new(&["sample-a"]).with_permissions(&[]),
+        w.clock.now_ms() + 1000,
+    )
+    .unwrap();
+    w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: me,
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    reader.receive(None).await.unwrap();
+    assert_eq!(reader.cert().hash(), old.hash());
+    assert!(reader.cert().has_permission(Permission::ListsRead));
+
+    // Manager denies X while `reader` holds no cached cert for `manager` and `/directory`
+    // fails with 503, leaving an `OwedCall::DenyUnverified` in `owed/`. Keep `reader` live
+    // (avoiding `App::load` resetting `base_read` while `renewal` is staged): `writer_certs`
+    // reads `ocert/` directly from `store`.
+    let x = [0x42; 32];
+    manager.deny(&x).await.unwrap();
+    let ns = crate::store::client_namespace(&me);
+    let mut batch = crate::store::WriteBatch::new();
+    batch.delete_prefix(&ns, b"ocert/".to_vec()).unwrap();
+    store.commit(batch).unwrap();
+    w.dispatch.fail_next(Fault::Error {
+        path: "/directory".into(),
+        code: ErrorCode::Unavailable,
+        current: serde_json::Value::Null,
+    });
+    reader.receive(None).await.unwrap();
+    assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
+    assert_eq!(reader.cert().hash(), old.hash());
+
+    w.clock.advance_ms(1);
+    w.next_doc(|body| {
+        body.apps.retain(|a| a.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: me,
+            cert: old.hash(),
+            until: None,
+        });
+    });
+    protocol.denies.lock().unwrap().clear();
+    reader.receive(None).await.unwrap();
+    assert_eq!(reader.cert().hash(), renewed.hash());
+    assert!(!reader.cert().has_permission(Permission::ListsRead));
+    assert!(
+        denies(&protocol).is_empty(),
+        "mid-retry renewal removed lists.read but deny change was still delivered"
+    );
+    assert_eq!(reader.owed_protocol_calls().await.unwrap(), 0);
+    assert!(reader.lists_copy().await.unwrap().deny.contains(&x));
+}
+
+#[tokio::test]
 async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny() {
     // Deny X at c1, undeny X at k1 = c1 + 1, deny X again at k_mid = c1 + 2, deny Y at k2.
-    // After an in-place restore from b1_a leaves k1 owed, a checkpoint drops the feed through
-    // k_mid while retaining k2, and an in-place restore from a distinct backup b1_b at c1
-    // installs the checkpointed position: the replaced store's owed undeny at k1 = c1 + 1 must
-    // never be replayed to unblock X, even if /allow or /feed fails once after restore
-    // (Dispatch spec 8.3).
-    for fail_path in [None, Some("/allow"), Some("/feed")] {
+    // After an in-place restore from b1_a leaves k1 owed (both when k2 is ordinary and when
+    // k2 is also owed in the replaced store), a checkpoint drops the feed through k_mid while
+    // retaining k2, and an in-place restore from a distinct backup b1_b at c1 installs the
+    // checkpointed position: the replaced store's owed undeny at k1 = c1 + 1 must never be
+    // replayed to unblock X, even if /allow or /feed fails once after restore (Dispatch
+    // spec 8.3).
+    for (fail_path, k2_owed) in [
+        (None, false),
+        (None, true),
+        (Some("/allow"), false),
+        (Some("/feed"), false),
+    ] {
         let w = World::new();
         let mut manager = manager_of(&w).await;
         let store = Arc::new(MemoryStore::new());
@@ -7307,7 +8099,10 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
         manager.deny(&x).await.unwrap();
         reader.receive(None).await.unwrap();
         let c1 = reader.cursor().seq;
-        assert!(layer_denies(&reader, &x).await, "fail_path={fail_path:?}");
+        assert!(
+            layer_denies(&reader, &x).await,
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
+        );
         let b1_a = reader.backup_layered().await.unwrap();
         // Distinct layered backup bytes at the same cursor c1 so the second restore preserves
         // the protocol's denied state on /allow failure without hitting identical-backup
@@ -7317,7 +8112,7 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
         assert_ne!(
             b1_a.to_bytes().unwrap(),
             b1_b.to_bytes().unwrap(),
-            "fail_path={fail_path:?}"
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
         );
 
         manager.undeny(&x).await.unwrap();
@@ -7331,6 +8126,12 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
 
         manager.deny(&y).await.unwrap();
         let k2 = k_mid + 1;
+        if k2_owed {
+            *protocol.sample.failing_deny.lock().unwrap() = 1;
+            reader.receive(None).await.unwrap();
+            assert_eq!(reader.cursor().seq, k2);
+            assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
+        }
         let id = reader.app_id();
         assert_eq!(w.dispatch.app(&id).cursor, k_mid);
         drop(reader);
@@ -7341,7 +8142,11 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
         *protocol.sample.failing_deny.lock().unwrap() = 1;
         restored1.receive(None).await.unwrap();
         assert_eq!(restored1.cursor().seq, k1);
-        assert_eq!(restored1.owed_protocol_calls().await.unwrap(), 1);
+        assert_eq!(
+            restored1.owed_protocol_calls().await.unwrap(),
+            1,
+            "restore from b1_a drops prior owed deny at k2"
+        );
         manager.receive(None).await.unwrap();
         manager.flush_cursor().await.unwrap();
         drop(restored1);
@@ -7354,7 +8159,11 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
         let mut restored2 = restore_on(&w, protocol.clone(), store.clone(), &b1_b)
             .await
             .unwrap();
-        assert_eq!(restored2.cursor().seq, c1, "fail_path={fail_path:?}");
+        assert_eq!(
+            restored2.cursor().seq,
+            c1,
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
+        );
         protocol.sample.denies.lock().unwrap().clear();
 
         if let Some(path) = fail_path {
@@ -7374,7 +8183,7 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
             }
             assert!(
                 restored2.lists_copy().await.unwrap().deny.contains(&x),
-                "fail_path={fail_path:?}"
+                "fail_path={fail_path:?} k2_owed={k2_owed}"
             );
             assert!(
                 layer_denies(&restored2, &x).await,
@@ -7389,14 +8198,18 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
         // Read 1 tells the restore gap (X and Y denied) and accepts the honest checkpoint at
         // k_mid, dropping k1 and k_mid while retaining k2.
         restored2.receive(None).await.unwrap();
-        assert_eq!(w.dispatch.retained().1, k_mid, "fail_path={fail_path:?}");
+        assert_eq!(
+            w.dispatch.retained().1,
+            k_mid,
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
+        );
         assert!(
             layer_denies(&restored2, &x).await,
-            "fail_path={fail_path:?}"
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
         );
         assert!(
             !denies(&protocol.sample).contains(&(x, false)),
-            "stale undeny at c1 + 1 was delivered (fail_path={fail_path:?})"
+            "stale undeny at c1 + 1 was delivered (fail_path={fail_path:?} k2_owed={k2_owed})"
         );
 
         drop(restored2);
@@ -7408,23 +8221,173 @@ async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny(
         assert_eq!(
             reloaded.owed_protocol_calls().await.unwrap(),
             0,
-            "fail_path={fail_path:?}"
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
         );
-        assert!(reloaded.cursor().seq >= k2, "fail_path={fail_path:?}");
+        assert!(
+            reloaded.cursor().seq >= k2,
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
+        );
         let copy = reloaded.lists_copy().await.unwrap();
         assert!(
             copy.deny.contains(&x) && copy.deny.contains(&y),
-            "fail_path={fail_path:?}"
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
         );
         assert!(
             layer_denies(&reloaded, &x).await,
-            "stale undeny at k1 overwrote checkpoint-dropped deny at k_mid (fail_path={fail_path:?})"
+            "stale undeny at k1 overwrote checkpoint-dropped deny at k_mid (fail_path={fail_path:?} k2_owed={k2_owed})"
         );
-        assert!(layer_denies(&reloaded, &y).await, "fail_path={fail_path:?}");
+        assert!(
+            layer_denies(&reloaded, &y).await,
+            "fail_path={fail_path:?} k2_owed={k2_owed}"
+        );
         assert!(
             !denies(&protocol.sample).contains(&(x, false)),
-            "stale undeny at k1 was delivered after restore (fail_path={fail_path:?})"
+            "stale undeny at k1 was delivered after restore (fail_path={fail_path:?} k2_owed={k2_owed})"
         );
+    }
+}
+
+/// An owed deny-list change held ahead of the cursor behind a held inbox entry (both with a
+/// consecutive and a nonconsecutive later deny change) stops before the later item, survives
+/// reload, and delivers both deny changes in feed order exactly once without a gap; the same
+/// holds when an owed deny at the cursor survives a retention checkpoint and reload (Dispatch
+/// spec 8.3).
+#[tokio::test]
+async fn test_deny_list_owed_deny_replays_once_across_restart_and_checkpoint() {
+    // 1. Owed deny at k1 ahead of cursor behind a held inbox entry, across reload.
+    for nonconsecutive in [false, true] {
+        let w = World::new();
+        let mut manager = manager_of(&w).await;
+        let store = Arc::new(MemoryStore::new());
+        let protocol = Arc::new(SampleProtocol::default());
+        let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
+        reader.receive(None).await.unwrap();
+        let c0 = reader.cursor().seq;
+        let id = reader.app_id();
+
+        let (x, y) = ([1; 32], [2; 32]);
+        w.homeserver.set_down(true);
+        let (held_seq, _) = w.note(id, "held");
+        assert_eq!(held_seq, c0 + 1);
+        manager.deny(&x).await.unwrap();
+        let k1 = held_seq + 1;
+        if nonconsecutive {
+            manager.keep_peer(&[0xbb; 32]).await.unwrap();
+        }
+        manager.deny(&y).await.unwrap();
+        let k2 = if nonconsecutive { k1 + 2 } else { k1 + 1 };
+
+        protocol.denies.lock().unwrap().clear();
+        protocol.deny_gaps.lock().unwrap().clear();
+        *protocol.failing_deny.lock().unwrap() = 1;
+        reader.receive(None).await.unwrap();
+        assert_eq!(reader.cursor().seq, c0, "nonconsecutive={nonconsecutive}");
+        assert_eq!(
+            reader.owed_protocol_calls().await.unwrap(),
+            1,
+            "nonconsecutive={nonconsecutive}"
+        );
+        assert!(
+            denies(&protocol).is_empty(),
+            "later deny at k2 must not run before owed deny at k1 (nonconsecutive={nonconsecutive})"
+        );
+
+        drop(reader);
+        let mut reloaded = App::load(w.env_on(store), protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.cursor().seq, c0, "nonconsecutive={nonconsecutive}");
+        assert_eq!(
+            reloaded.owed_protocol_calls().await.unwrap(),
+            1,
+            "nonconsecutive={nonconsecutive}"
+        );
+
+        w.homeserver.set_down(false);
+        for _ in 0..3 {
+            reloaded.receive_known(None).await.unwrap();
+        }
+        assert_eq!(
+            denies(&protocol),
+            vec![(x, true), (y, true)],
+            "nonconsecutive={nonconsecutive}"
+        );
+        assert!(
+            protocol.deny_gaps.lock().unwrap().is_empty(),
+            "nonconsecutive={nonconsecutive}"
+        );
+        assert_eq!(
+            reloaded.owed_protocol_calls().await.unwrap(),
+            0,
+            "nonconsecutive={nonconsecutive}"
+        );
+        assert!(
+            reloaded.cursor().seq >= k2,
+            "nonconsecutive={nonconsecutive}"
+        );
+        let copy = reloaded.lists_copy().await.unwrap();
+        assert!(
+            copy.deny.contains(&x) && copy.deny.contains(&y),
+            "nonconsecutive={nonconsecutive}"
+        );
+
+        // An extra read delivers nothing again.
+        reloaded.receive_known(None).await.unwrap();
+        assert_eq!(
+            denies(&protocol),
+            vec![(x, true), (y, true)],
+            "nonconsecutive={nonconsecutive}"
+        );
+    }
+
+    // 2. Owed deny at cursor across retention checkpoint and reload.
+    {
+        let w = World::new();
+        let mut manager = manager_of(&w).await;
+        let store = Arc::new(MemoryStore::new());
+        let protocol = Arc::new(SampleProtocol::default());
+        let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
+        reader.receive_known(None).await.unwrap();
+        let id = reader.app_id();
+
+        let (x, y) = ([3; 32], [4; 32]);
+        manager.deny(&x).await.unwrap();
+        *protocol.failing_deny.lock().unwrap() = 1;
+        reader.receive_known(None).await.unwrap();
+        let k1 = reader.cursor().seq;
+        reader.flush_cursor().await.unwrap();
+        assert_eq!(reader.owed_protocol_calls().await.unwrap(), 1);
+
+        manager.keep_peer(&[0xcc; 32]).await.unwrap();
+        manager.deny(&y).await.unwrap();
+        let k2 = k1 + 2;
+        manager.receive_known(None).await.unwrap();
+        manager.flush_cursor().await.unwrap();
+        w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+
+        drop(reader);
+        let mut reloaded = App::load(w.env_on(store), protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        assert_eq!(reloaded.cursor().seq, k1);
+        assert_eq!(reloaded.owed_protocol_calls().await.unwrap(), 1);
+        protocol.denies.lock().unwrap().clear();
+        protocol.deny_gaps.lock().unwrap().clear();
+
+        for _ in 0..3 {
+            reloaded.receive_known(None).await.unwrap();
+        }
+        assert_eq!(denies(&protocol), vec![(x, true), (y, true)]);
+        assert!(protocol.deny_gaps.lock().unwrap().is_empty());
+        assert_eq!(reloaded.owed_protocol_calls().await.unwrap(), 0);
+        assert!(reloaded.cursor().seq >= k2);
+        let copy = reloaded.lists_copy().await.unwrap();
+        assert!(copy.deny.contains(&x) && copy.deny.contains(&y));
+        reloaded.receive_known(None).await.unwrap();
+        assert_eq!(denies(&protocol), vec![(x, true), (y, true)]);
     }
 }
 
@@ -7916,7 +8879,17 @@ async fn test_deny_list_change_by_a_writer_given_lists_manage_by_a_renewal_is_ha
     let mut reader = join_reader(&w, Arc::new(MemoryStore::new()), protocol.clone()).await;
     let mut manager = join_holding(&w, "manager", &[Permission::ListsRead]).await;
     reader.receive_known(None).await.unwrap();
-    let held = reader.writer_certs_held(&manager.app_id()).await.unwrap();
+    let held = crate::app::writer_certs::writer_certs_held_cached(
+        &reader.reader(),
+        &reader.state.meta,
+        &reader.state.cert,
+        reader.kept_renewal(),
+        &reader.state.checked,
+        &manager.app_id(),
+        &mut crate::app::writer_certs::WriterCertCache::default(),
+    )
+    .await
+    .unwrap();
     assert!(!held.is_empty(), "the certificate before the renewal");
     assert!(
         !held
@@ -10716,7 +11689,7 @@ async fn test_alarm_equivocation_survives_failed_commit_without_dirty_time() {
         AppError::Alarm(expected.clone())
     );
     assert_eq!(app.alarm(), Some(&expected));
-    assert!(!app.service_time_dirty);
+    assert!(!app.session.service_time_dirty());
     assert_eq!(app.reader().get::<Alarm>(key::ALARM).await.unwrap(), None);
     Box::pin(crate::app::tests::pending_events(&mut app))
         .await
@@ -10795,7 +11768,7 @@ async fn test_app_effect_commit_tells_the_message_received_once() {
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     assert_eq!(times_told(&app.take_events(), seq), 0);
-    let pending = app.state.pending_effect.clone().unwrap();
+    let pending = app.state.feed.pending_effect().cloned().unwrap();
     let batch = crate::client::Batch::from_body(pending.body.clone()).unwrap();
     // The commit alone, with nothing run after it.
     app.commit_effect(&pending, &batch, &[], None)
@@ -10820,7 +11793,136 @@ async fn test_app_kept_effect_found_applied_tells_the_message_once() {
         events.extend(app.receive_known(None).await.unwrap().events);
         events.extend(app.take_events());
     }
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert_eq!(times_told(&events, seq), 1, "{events:?}");
     assert_eq!(w.effects(), 1);
+}
+
+#[tokio::test]
+async fn test_missed_budget_stop_persists_feed_at_and_reloads_before_owed_deny() {
+    // End-to-end budget stop -> persisted `feed_at` -> `App::load` resume -> `Missed` owed
+    // listing -> owed deny after `Missed` -> retry across reload, verifying collection
+    // listing, strict feed order, zero skips, and `feed_at` cleanup (Dispatch spec 8.2, 8.3).
+    use crate::app::RecordTarget;
+
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let mut manager = manager_of(&w).await;
+    let protocol = Arc::new(KindsProtocol::default());
+    protocol
+        .sample
+        .collections
+        .lock()
+        .unwrap()
+        .push(super::shared_flows::items());
+    let mut reader = join_with(
+        &w,
+        "reader",
+        &Permission::ALL,
+        Arc::clone(&store),
+        Arc::clone(&protocol) as Arc<dyn Protocol>,
+    )
+    .await;
+    reader.receive_known(None).await.unwrap();
+
+    let desk_proto = Arc::new(SampleProtocol::default());
+    desk_proto
+        .collections
+        .lock()
+        .unwrap()
+        .push(super::shared_flows::items());
+    let mut desk = join_with(
+        &w,
+        "desk",
+        &Permission::ALL,
+        Arc::new(MemoryStore::new()),
+        desk_proto as Arc<dyn Protocol>,
+    )
+    .await;
+    desk.receive(None).await.unwrap();
+    reader.receive_known(None).await.unwrap();
+    protocol.log.lock().unwrap().clear();
+
+    // Feed layout after initial sync:
+    //   s_before: ordinary message (processed before budget stop)
+    //   s_missed: Missed item (owes collection listing)
+    //   s_deny:   deny change for `x` (fails once -> owed deny after Missed)
+    //   s_after:  ordinary message after s_deny
+    //   s_rec:    desk writes record in `items()` strictly after s_after so only
+    //             s_missed's listing can fetch it while the walk is stopped at s_deny
+    let (s_before, _) = w.note(reader.app_id(), "before-missed");
+    let now = w.clock.now_ms();
+    let s_missed = w.dispatch.push_missed(1, now, now);
+    let x = [9; 32];
+    manager.deny(&x).await.unwrap();
+    let s_deny = w.dispatch.seq();
+    let (s_after, _) = w.note(reader.app_id(), "after-deny");
+    let target = RecordTarget::new(super::shared_flows::items(), b"after-missed");
+    desk.put_record(&target, &super::shared_flows::value(&["listed"]), vec![])
+        .await
+        .unwrap();
+    let s_rec = w.dispatch.seq();
+    assert!(s_before < s_missed && s_missed < s_deny && s_deny < s_after && s_after < s_rec);
+
+    // Read 1: real budget stop after s_before persists `feed_at` with `after == s_before`.
+    let report1 = reader.receive_known_and_stop().await.unwrap();
+    assert!(report1.more, "{report1:?}");
+    let saved_feed_at: serde_json::Value = reader
+        .reader()
+        .get("feed_at")
+        .await
+        .unwrap()
+        .expect("budget stop must persist feed_at");
+    assert_eq!(saved_feed_at["after"], json!(s_before));
+    assert_eq!(*protocol.log.lock().unwrap(), [("message", s_before)]);
+    assert!(reader.records_of("sample.items").await.unwrap().is_empty());
+
+    // Reload from store: PageProgress::resume picks up persisted `feed_at` without replaying
+    // s_before, runs s_missed's collection listing (fetching `target` even before s_rec), and
+    // stops at the failing owed deny s_deny before s_after.
+    let id = reader.app_id();
+    drop(reader);
+    *protocol.sample.failing_deny.lock().unwrap() = 1;
+    let mut reloaded = App::load(
+        w.env_on(Arc::clone(&store) as Arc<dyn StateStore>),
+        Arc::clone(&protocol) as Arc<dyn Protocol>,
+        World::config(),
+        id,
+    )
+    .await
+    .unwrap();
+    reloaded.receive_known(None).await.unwrap();
+    assert_eq!(
+        *protocol.log.lock().unwrap(),
+        [("message", s_before), ("missed", s_missed)]
+    );
+    assert_eq!(reloaded.owed_protocol_calls().await.unwrap(), 1);
+    assert_eq!(reloaded.cursor().seq, s_deny);
+    assert_eq!(reloaded.records_of("sample.items").await.unwrap().len(), 1);
+
+    // Reload again and retry: owed deny s_deny delivers strictly before s_after, no item is
+    // skipped or duplicated, `feed_at` is cleared on completion, and cursor passes s_rec.
+    drop(reloaded);
+    let mut reloaded2 = App::load(
+        w.env_on(store as Arc<dyn StateStore>),
+        Arc::clone(&protocol) as Arc<dyn Protocol>,
+        World::config(),
+        id,
+    )
+    .await
+    .unwrap();
+    reloaded2.receive_known(None).await.unwrap();
+    assert_eq!(
+        *protocol.log.lock().unwrap(),
+        [
+            ("message", s_before),
+            ("missed", s_missed),
+            ("deny", s_deny),
+            ("message", s_after),
+        ]
+    );
+    assert_eq!(reloaded2.owed_protocol_calls().await.unwrap(), 0);
+    assert!(!reloaded2.reader().exists("feed_at").await.unwrap());
+    assert!(reloaded2.lists_copy().await.unwrap().deny.contains(&x));
+    assert!(reloaded2.cursor().seq >= s_rec);
 }

@@ -114,7 +114,7 @@ pub(in crate::app) struct LeftOut {
 }
 
 impl LeftOut {
-    async fn read(reader: &Reader) -> Result<Self, AppError> {
+    pub(super) async fn read(reader: &Reader) -> Result<Self, AppError> {
         let set = |rows: Vec<(String, Vec<u8>)>| -> Result<BTreeSet<[u8; 32]>, AppError> {
             rows.into_iter()
                 .map(|(id, _)| pubky_key(&id).map_err(|_| corrupt()))
@@ -350,223 +350,338 @@ async fn fallback(reader: &Reader) -> Result<Option<ListInput>, AppError> {
     }
 }
 
-impl App {
-    pub(super) async fn install_loss_lists(
-        &self,
-        input: &ListInput,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let reader = self.reader();
-        let old = reader.get::<StoredList>(INPUT).await?;
-        let bank = old.as_ref().is_none_or(|stored| !stored.bank);
-        let new = StoredList::of(input, bank);
-        let inactive = StoredList::prefix(INPUT, bank);
-        // An interrupted write must leave the active bank readable. Resume
-        // only the exact contribution; the source can change before a retry.
-        if input.kept.len().saturating_add(input.deny.len()) > PART_BYTES {
-            let staging = Staging {
-                source: input.source,
-                target: input.target,
-                bank,
-                kept: pubky_dispatch_core::enc::hash(&input.kept),
-                deny: pubky_dispatch_core::enc::hash(&input.deny),
-            };
-            let resume = reader.get::<Staging>(STAGING).await?.as_ref() == Some(&staging);
-            if !resume {
-                let mut clear = Tx::new(&self.ns);
-                clear.delete_prefix(&inactive)?;
-                clear.put(STAGING, &staging)?;
-                clear.commit(&self.env.store).await?;
-            }
-            for (key, bytes) in new.pages(INPUT, input) {
-                if resume && reader.get_raw(key.as_bytes()).await?.as_deref() == Some(bytes) {
-                    continue;
-                }
-                let mut page = Tx::new(&self.ns);
-                page.put_raw(&key, bytes.to_vec())?;
-                page.commit(&self.env.store).await?;
-            }
-        } else {
-            tx.delete_prefix(&inactive)?;
-            for (key, bytes) in new.pages(INPUT, input) {
-                tx.put_raw(&key, bytes.to_vec())?;
-            }
+/// Stage installing a new loss list contribution into `tx`, writing large contributions
+/// to the inactive bank through `commit_chunk` before flipping the active descriptor in `tx`.
+pub(super) async fn install_loss_lists<F, Fut>(
+    reader: &Reader,
+    mut commit_chunk: F,
+    input: &ListInput,
+    tx: &mut Tx,
+) -> Result<(), AppError>
+where
+    F: FnMut(Tx) -> Fut,
+    Fut: std::future::Future<Output = Result<(), AppError>>,
+{
+    let old = reader.get::<StoredList>(INPUT).await?;
+    let bank = old.as_ref().is_none_or(|stored| !stored.bank);
+    let new = StoredList::of(input, bank);
+    let inactive = StoredList::prefix(INPUT, bank);
+    // An interrupted write must leave the active bank readable. Resume
+    // only the exact contribution; the source can change before a retry.
+    if input.kept.len().saturating_add(input.deny.len()) > PART_BYTES {
+        let staging = Staging {
+            source: input.source,
+            target: input.target,
+            bank,
+            kept: pubky_dispatch_core::enc::hash(&input.kept),
+            deny: pubky_dispatch_core::enc::hash(&input.deny),
+        };
+        let resume = reader.get::<Staging>(STAGING).await?.as_ref() == Some(&staging);
+        if !resume {
+            let mut clear = Tx::new(reader.ns());
+            clear.delete_prefix(&inactive)?;
+            clear.put(STAGING, &staging)?;
+            commit_chunk(clear).await?;
         }
-        tx.put(INPUT, &new)?;
-        tx.delete_prefix(LEFT_OUT)?;
-        tx.delete_prefix(&StoredList::prefix(INPUT, !bank))?;
-        StoredList::clear(REMAINING, tx)?;
-        StoredList::clear(OBSERVED, tx)
-    }
-
-    pub(super) async fn collect_loss_lists(
-        &self,
-        source: u64,
-        target: u64,
-        tx: &Tx,
-    ) -> Result<ListInput, AppError> {
-        let reader = self.reader();
-        let mut current = observed(&reader, tx, source, target).await?;
-        if let Some(previous) = fallback(&reader).await? {
-            if previous.target > target {
-                return Err(corrupt());
-            }
-            current.merge(&with_removals(&reader, tx, previous).await?)?;
-        }
-        Ok(current)
-    }
-
-    /// A subsequent removal narrows what can be contributed to another loss;
-    /// it does not edit the still-owed original POST. Retain a removal only for
-    /// a member of that snapshot, so distinct unrelated removes cannot grow it.
-    pub(in crate::app) async fn note_loss_list_change(
-        &self,
-        key: &str,
-        pubky: &[u8; 32],
-        present: bool,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let removed = format!("{REMOVED}{key}");
-        if present {
-            if self.read_in::<()>(&removed, tx).await?.is_some() {
-                tx.delete(&removed)?;
-            }
-            // Written again, the row is the list's own.
-            tx.delete(&format!("{HELD}{key}"))?;
-        } else {
-            let reader = self.reader();
-            for input in [
-                fallback(&reader).await?,
-                StoredList::read(&reader, OBSERVED).await?,
-            ]
-            .into_iter()
-            .flatten()
-            {
-                let prior = if key.starts_with(KEPT) {
-                    &input.kept
-                } else {
-                    &input.deny
-                };
-                if ids(prior)?.binary_search(pubky).is_ok() {
-                    tx.put(&removed, &())?;
-                    break;
-                }
-            }
-            // A removal the app sees, its own or another app's, of an entry the owed list
-            // upload still carries unsent is left out of it, so the upload never undoes it
-            // (Dispatch spec 12.6 step 3).
-            let list = if key.starts_with(KEPT) {
-                List::Kept
-            } else {
-                List::Deny
-            };
-            if self.upload_still_carries(list, pubky).await? {
-                self.leave_out(tx, list, pubky, true).await?;
-            }
-            // A deny entry removed at the new service may have made room there: a read
-            // sends a waiting upload again.
-            if list == List::Deny {
-                tx.delete(WAITS)?;
-            }
-        }
-        Ok(())
-    }
-
-    pub(in crate::app) async fn list_read_after_upload(&self, tx: &mut Tx) -> Result<(), AppError> {
-        let reader = self.reader();
-        if reader.exists(OBSERVED).await? {
-            StoredList::clear(OBSERVED, tx)?;
-        }
-        if !reader.exists(PENDING).await?
-            && reader.exists(INPUT).await?
-            && self
-                .loss_record()
-                .await?
-                .is_none_or(|loss| loss.step > RecoveryStep::Lists)
-        {
-            StoredList::clear(INPUT, tx)?;
-            StoredList::clear(REMAINING, tx)?;
-            tx.delete(RESTORED_INPUT)?;
-            tx.delete_prefix(HELD)?;
-            tx.delete_prefix(REMOVED)?;
-            tx.delete_prefix(LEFT_OUT)?;
-        }
-        Ok(())
-    }
-
-    /// The kept peers a list upload resumed from a backup carries, when it is done: its
-    /// contribution's kept peers, less those left out of it, those it still denies and those
-    /// a verified row confirms. The host is told of them as of a loss's contribution (Dispatch
-    /// spec 12.4, 12.6 step 2); a later loss doesn't count them again.
-    pub(super) async fn restored_kept_sent(&self, loss: &LossRecord) -> Result<u64, AppError> {
-        let reader = self.reader();
-        if !self.state.cert.has_permission(Permission::ListsManage)
-            || !reader.exists(RESTORED_INPUT).await?
-        {
-            return Ok(0);
-        }
-        let input = self.original_list_input(loss).await?;
-        let left = LeftOut::read(&reader).await?;
-        // A deny entry left out of the upload no longer denies the peer at the new service.
-        let denied: BTreeSet<[u8; 32]> = input
-            .deny_ids()
-            .filter(|who| !left.deny.contains(who))
-            .collect();
-        let mut count = 0u64;
-        for who in input.kept_ids() {
-            if left.kept.contains(&who)
-                || denied.contains(&who)
-                || crate::app::admission::observations::verified_row(&reader, true, &who).await?
-            {
+        for (key, bytes) in new.pages(INPUT, input) {
+            if resume && reader.get_raw(key.as_bytes()).await?.as_deref() == Some(bytes) {
                 continue;
             }
-            count = count.saturating_add(1);
+            let mut page = Tx::new(reader.ns());
+            page.put_raw(&key, bytes.to_vec())?;
+            commit_chunk(page).await?;
         }
-        Ok(count)
+    } else {
+        tx.delete_prefix(&inactive)?;
+        for (key, bytes) in new.pages(INPUT, input) {
+            tx.put_raw(&key, bytes.to_vec())?;
+        }
     }
+    tx.put(INPUT, &new)?;
+    tx.delete_prefix(LEFT_OUT)?;
+    tx.delete_prefix(&StoredList::prefix(INPUT, !bank))?;
+    StoredList::clear(REMAINING, tx)?;
+    StoredList::clear(OBSERVED, tx)
+}
 
-    pub(super) async fn original_list_input(
-        &self,
-        loss: &LossRecord,
-    ) -> Result<ListInput, AppError> {
-        let input: ListInput = StoredList::read(&self.reader(), INPUT)
-            .await?
-            .ok_or_else(corrupt)?;
-        if (input.source, input.target) != (loss.lost_generation, loss.generation) {
+/// Collect the kept peers and denies to contribute to a new loss from `source` to `target`,
+/// combining local observations (overlaying `tx`) with any prior unretired contribution.
+pub(super) async fn collect_loss_lists(
+    reader: &Reader,
+    source: u64,
+    target: u64,
+    tx: &Tx,
+) -> Result<ListInput, AppError> {
+    let mut current = observed(reader, tx, source, target).await?;
+    if let Some(previous) = fallback(reader).await? {
+        if previous.target > target {
             return Err(corrupt());
         }
-        Ok(input)
+        current.merge(&with_removals(reader, tx, previous).await?)?;
     }
+    Ok(current)
+}
 
-    /// The peers left out of the owed upload.
-    pub(super) async fn left_out(&self) -> Result<LeftOut, AppError> {
-        LeftOut::read(&self.reader()).await
+/// The kept peers a list upload resumed from a backup carries, when it is done: its
+/// contribution's kept peers, less those left out of it, those it still denies and those
+/// a verified row confirms. The host is told of them as of a loss's contribution (Dispatch
+/// spec 12.4, 12.6 step 2); a later loss doesn't count them again.
+pub(super) async fn restored_kept_sent(
+    reader: &Reader,
+    manage: bool,
+    loss: &LossRecord,
+) -> Result<u64, AppError> {
+    if !manage || !reader.exists(RESTORED_INPUT).await? {
+        return Ok(0);
     }
-
-    /// Whether the owed list upload still carries `pubky` in `list` in a page no answer has
-    /// confirmed: then a removal the user makes also leaves it out of the upload, so the upload
-    /// doesn't undo it. Once its page is confirmed the upload landed first, and the removal
-    /// at the service stands (Dispatch wire 7.4.14 "Lists").
-    pub(in crate::app) async fn upload_still_carries(
-        &self,
-        list: List,
-        pubky: &[u8; 32],
-    ) -> Result<bool, AppError> {
-        let Some(loss) = self.loss_record().await? else {
-            return Ok(false);
-        };
-        if loss.step != RecoveryStep::Lists {
-            return Ok(false);
+    let input = original_list_input(reader, loss).await?;
+    let left = LeftOut::read(reader).await?;
+    // A deny entry left out of the upload no longer denies the peer at the new service.
+    let denied: BTreeSet<[u8; 32]> = input
+        .deny_ids()
+        .filter(|who| !left.deny.contains(who))
+        .collect();
+    let mut count = 0u64;
+    for who in input.kept_ids() {
+        if left.kept.contains(&who)
+            || denied.contains(&who)
+            || crate::app::admission::observations::verified_row(reader, true, &who).await?
+        {
+            continue;
         }
-        let reader = self.reader();
-        let manage = self.state.cert.has_permission(Permission::ListsManage);
-        let cursor = reader
-            .get::<ListCursor>(PENDING)
-            .await?
-            .unwrap_or_else(|| ListCursor::new(manage));
-        cursor.carries_unsent(&self.original_list_input(&loss).await?, list, pubky)
+        count = count.saturating_add(1);
     }
+    Ok(count)
+}
 
+/// Read the original stored list contribution for `loss`, checking generation alignment.
+pub(super) async fn original_list_input(
+    reader: &Reader,
+    loss: &LossRecord,
+) -> Result<ListInput, AppError> {
+    let input: ListInput = StoredList::read(reader, INPUT).await?.ok_or_else(corrupt)?;
+    if (input.source, input.target) != (loss.lost_generation, loss.generation) {
+        return Err(corrupt());
+    }
+    Ok(input)
+}
+
+/// Read the unsent deny entries of the owed list upload directly from `reader`.
+pub(in crate::app) async fn read_recovery_deny_entries(
+    reader: &Reader,
+    manage: bool,
+) -> Result<Vec<RecoveryDenyEntry>, AppError> {
+    let Some(loss) = LossRecord::load(reader).await? else {
+        return Ok(Vec::new());
+    };
+    if loss.step != RecoveryStep::Lists {
+        return Ok(Vec::new());
+    }
+    let input = original_list_input(reader, &loss).await?;
+    let left = LeftOut::read(reader).await?;
+    let cursor = reader
+        .get::<ListCursor>(PENDING)
+        .await?
+        .unwrap_or_else(|| ListCursor::new(manage));
+    cursor.unsent_deny_entries(&input, &left)
+}
+
+/// The deny entries of the loss's own contribution while its list upload is owed, less
+/// those left out; none once the list step is done, when a list read is owed instead
+/// (Dispatch spec 12.6 step 2).
+pub(in crate::app) async fn read_owed_contributed_denies(
+    reader: &Reader,
+) -> Result<BTreeSet<[u8; 32]>, AppError> {
+    if LossRecord::load(reader)
+        .await?
+        .is_some_and(|loss| loss.step <= RecoveryStep::Lists)
+    {
+        read_contributed_denies(reader).await
+    } else {
+        Ok(BTreeSet::new())
+    }
+}
+
+/// The kept peers of the loss's own contribution while its list upload is owed, sent or
+/// not: the new service may hold them from a page it took, before the copy does (Dispatch
+/// spec 12.6 step 2).
+pub(in crate::app) async fn owed_contributed_kept(
+    reader: &Reader,
+) -> Result<BTreeSet<[u8; 32]>, AppError> {
+    if !LossRecord::load(reader)
+        .await?
+        .is_some_and(|loss| loss.step <= RecoveryStep::Lists)
+    {
+        return Ok(BTreeSet::new());
+    }
+    let Some(input) = StoredList::read(reader, INPUT).await? else {
+        return Ok(BTreeSet::new());
+    };
+    Ok(ids(&input.kept)?.iter().copied().collect())
+}
+
+/// The deny entries of the loss's own contribution, sent or not, less those the user left
+/// out: until a list read after the upload replaces the copy, the copy may lack them
+/// (Dispatch spec 12.6 step 2).
+pub(in crate::app) async fn read_contributed_denies(
+    reader: &Reader,
+) -> Result<BTreeSet<[u8; 32]>, AppError> {
+    let Some(input) = StoredList::read(reader, INPUT).await? else {
+        return Ok(BTreeSet::new());
+    };
+    let left = LeftOut::read(reader).await?;
+    // A removal made after its page was accepted stands too (Dispatch spec 12.6 step 3).
+    let mut removed = BTreeSet::new();
+    for (id, _) in reader.scan_raw(&removed_prefix(DENIES)).await? {
+        removed.insert(pubky_key(&id).map_err(|_| corrupt())?);
+    }
+    Ok(input
+        .denied()?
+        .into_iter()
+        .filter(|peer| !left.deny.contains(peer) && !removed.contains(peer))
+        .collect())
+}
+
+/// A subsequent removal narrows what can be contributed to another loss;
+/// it does not edit the still-owed original POST. Retain a removal only for
+/// a member of that snapshot, so distinct unrelated removes cannot grow it.
+pub(in crate::app) async fn note_loss_list_change(
+    reader: &Reader,
+    lists_manage: bool,
+    key: &str,
+    pubky: &[u8; 32],
+    present: bool,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let removed = format!("{REMOVED}{key}");
+    if present {
+        if reader.get_in_tx::<()>(&removed, tx).await?.is_some() {
+            tx.delete(&removed)?;
+        }
+        // Written again, the row is the list's own.
+        tx.delete(&format!("{HELD}{key}"))?;
+    } else {
+        for input in [
+            fallback(reader).await?,
+            StoredList::read(reader, OBSERVED).await?,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let prior = if key.starts_with(KEPT) {
+                &input.kept
+            } else {
+                &input.deny
+            };
+            if ids(prior)?.binary_search(pubky).is_ok() {
+                tx.put(&removed, &())?;
+                break;
+            }
+        }
+        // A removal the app sees, its own or another app's, of an entry the owed list
+        // upload still carries unsent is left out of it, so the upload never undoes it
+        // (Dispatch spec 12.6 step 3).
+        let list = if key.starts_with(KEPT) {
+            List::Kept
+        } else {
+            List::Deny
+        };
+        if upload_still_carries(reader, lists_manage, list, pubky).await? {
+            if list == List::Deny {
+                let row = crate::app::admission::deny_key(pubky);
+                let held = format!("{HELD}{row}");
+                if reader.get_in_tx::<()>(&held, tx).await?.is_some() {
+                    tx.delete(&held)?;
+                    tx.delete(&row)?;
+                }
+            }
+            leave_out_rows(tx, list, pubky)?;
+        }
+        // A deny entry removed at the new service may have made room there: a read
+        // sends a waiting upload again.
+        if list == List::Deny {
+            tx.delete(WAITS)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether the owed list upload still carries `pubky` in `list` in a page no answer has
+/// confirmed: then a removal the user makes also leaves it out of the upload, so the upload
+/// doesn't undo it. Once its page is confirmed the upload landed first, and the removal
+/// at the service stands (Dispatch wire 7.4.14 "Lists").
+pub(in crate::app) async fn upload_still_carries(
+    reader: &Reader,
+    lists_manage: bool,
+    list: List,
+    pubky: &[u8; 32],
+) -> Result<bool, AppError> {
+    let Some(loss) = LossRecord::load(reader).await? else {
+        return Ok(false);
+    };
+    if loss.step != RecoveryStep::Lists {
+        return Ok(false);
+    }
+    let cursor = reader
+        .get::<ListCursor>(PENDING)
+        .await?
+        .unwrap_or_else(|| ListCursor::new(lists_manage));
+    cursor.carries_unsent(&original_list_input(reader, &loss).await?, list, pubky)
+}
+
+/// Clear retired loss-list snapshots and upload tracking once a full list read completes
+/// after the list upload step finishes.
+pub(in crate::app) async fn list_read_after_upload(
+    reader: &Reader,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    if reader.exists(OBSERVED).await? {
+        StoredList::clear(OBSERVED, tx)?;
+    }
+    if !reader.exists(PENDING).await?
+        && reader.exists(INPUT).await?
+        && LossRecord::load(reader)
+            .await?
+            .is_none_or(|loss| loss.step > RecoveryStep::Lists)
+    {
+        StoredList::clear(INPUT, tx)?;
+        StoredList::clear(REMAINING, tx)?;
+        tx.delete(RESTORED_INPUT)?;
+        tx.delete_prefix(HELD)?;
+        tx.delete_prefix(REMOVED)?;
+        tx.delete_prefix(LEFT_OUT)?;
+    }
+    Ok(())
+}
+
+/// Stage leaving `pubky` out of `list` in the owed list upload without a feed removal (for
+/// `undeny` without `lists.manage`, Dispatch wire 7.4.14 "Lists"). Returns `true` when a
+/// held deny row was cleared and the caller must also note a deny-list gap at its cursor.
+pub(in crate::app) async fn stage_leave_out(
+    reader: &Reader,
+    tx: &mut Tx,
+    list: List,
+    pubky: &[u8; 32],
+) -> Result<bool, AppError> {
+    let mut needs_deny_gap = false;
+    if list == List::Deny {
+        // A row the copy holds only for the upload's sake. Left out with no removal at the
+        // new service, the new service may hold the entry by now, from an upload the app
+        // hasn't read or a page whose answer was lost: the row stays, and the lists are
+        // taken again as at a gap, which keeps or removes it (Dispatch spec 8.3, 12.6
+        // step 2).
+        let row = crate::app::admission::deny_key(pubky);
+        let held = format!("{HELD}{row}");
+        if reader.get_in_tx::<()>(&held, tx).await?.is_some() {
+            tx.delete(&held)?;
+            needs_deny_gap = true;
+        }
+    }
+    leave_out_rows(tx, list, pubky)?;
+    Ok(needs_deny_gap)
+}
+
+impl App {
     /// The deny entries the owed list upload carries, in key order, each with whether the
     /// same upload also keeps the peer: empty when no list upload is owed (Dispatch wire 7.4.14).
     /// Show them when the upload doesn't fit ([`super::Refusal::DenyListFull`]). For an app
@@ -580,97 +695,8 @@ impl App {
     ///
     /// A store failure.
     pub async fn recovery_deny_entries(&self) -> Result<Vec<RecoveryDenyEntry>, AppError> {
-        let Some(loss) = self.loss_record().await? else {
-            return Ok(Vec::new());
-        };
-        if loss.step != RecoveryStep::Lists {
-            return Ok(Vec::new());
-        }
-        let input = self.original_list_input(&loss).await?;
-        let left = self.left_out().await?;
         let manage = self.state.cert.has_permission(Permission::ListsManage);
-        let cursor = self
-            .reader()
-            .get::<ListCursor>(PENDING)
-            .await?
-            .unwrap_or_else(|| ListCursor::new(manage));
-        let keeps = cursor.owes_kept_peers();
-        // Only the entries of pages not yet accepted: one already accepted is at the new
-        // service, and leaving it out frees nothing.
-        let unsent: BTreeSet<[u8; 32]> = input
-            .upload(false)?
-            .deny
-            .into_iter()
-            .skip(cursor.deny_sent)
-            .collect();
-        // The stored input is checked and sorted by key. Only the deny pages need wire order.
-        let (kept, _) = input.kept.as_chunks::<32>();
-        let mut entries = Vec::new();
-        for pubky in input.deny_ids() {
-            if left.deny.contains(&pubky) || !unsent.contains(&pubky) {
-                continue;
-            }
-            let also_kept =
-                keeps && !left.kept.contains(&pubky) && kept.binary_search(&pubky).is_ok();
-            entries.push(RecoveryDenyEntry { pubky, also_kept });
-        }
-        Ok(entries)
-    }
-
-    /// The deny entries of the loss's own contribution while its list upload is owed, less
-    /// those left out; none once the list step is done, when a list read is owed instead
-    /// (Dispatch spec 12.6 step 2).
-    pub(in crate::app) async fn owed_contributed_denies(
-        &self,
-    ) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        if self
-            .loss_record()
-            .await?
-            .is_some_and(|loss| loss.step <= RecoveryStep::Lists)
-        {
-            self.contributed_denies().await
-        } else {
-            Ok(BTreeSet::new())
-        }
-    }
-
-    /// The kept peers of the loss's own contribution while its list upload is owed, sent or
-    /// not: the new service may hold them from a page it took, before the copy does (Dispatch
-    /// spec 12.6 step 2).
-    pub(in crate::app) async fn owed_contributed_kept(
-        &self,
-    ) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        if !self
-            .loss_record()
-            .await?
-            .is_some_and(|loss| loss.step <= RecoveryStep::Lists)
-        {
-            return Ok(BTreeSet::new());
-        }
-        let Some(input) = StoredList::read(&self.reader(), INPUT).await? else {
-            return Ok(BTreeSet::new());
-        };
-        Ok(ids(&input.kept)?.iter().copied().collect())
-    }
-
-    /// The deny entries of the loss's own contribution, sent or not, less those the user left
-    /// out: until a list read after the upload replaces the copy, the copy may lack them
-    /// (Dispatch spec 12.6 step 2).
-    pub(in crate::app) async fn contributed_denies(&self) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        let Some(input) = StoredList::read(&self.reader(), INPUT).await? else {
-            return Ok(BTreeSet::new());
-        };
-        let left = self.left_out().await?;
-        // A removal made after its page was accepted stands too (Dispatch spec 12.6 step 3).
-        let mut removed = BTreeSet::new();
-        for (id, _) in self.reader().scan_raw(&removed_prefix(DENIES)).await? {
-            removed.insert(pubky_key(&id).map_err(|_| corrupt())?);
-        }
-        Ok(input
-            .denied()?
-            .into_iter()
-            .filter(|peer| !left.deny.contains(peer) && !removed.contains(peer))
-            .collect())
+        read_recovery_deny_entries(&self.reader(), manage).await
     }
 }
 
@@ -688,40 +714,6 @@ pub struct RecoveryDenyEntry {
 pub(in crate::app) enum List {
     Kept,
     Deny,
-}
-
-impl App {
-    /// Leave `pubky` out of `list` in the owed list upload, and out of a later loss's
-    /// contribution (Dispatch wire 7.4.14 "Lists"). `in_feed` is a removal the feed showed,
-    /// or this app's own settled at the service, at a place in the feed's order.
-    pub(in crate::app) async fn leave_out(
-        &self,
-        tx: &mut Tx,
-        list: List,
-        pubky: &[u8; 32],
-        in_feed: bool,
-    ) -> Result<(), AppError> {
-        if list == List::Deny {
-            // A row the copy holds only for the upload's sake. Removed at the new service,
-            // in the feed's order, it denies no longer. Left out with no removal there, the
-            // new service may hold the entry by now, from an upload the app hasn't read or
-            // a page whose answer was lost: the row stays, and the lists are taken again as
-            // at a gap, which keeps or removes it (Dispatch spec 8.3, 12.6 step 2).
-            let row = crate::app::admission::deny_key(pubky);
-            let held = format!("{HELD}{row}");
-            if self.read_in::<()>(&held, tx).await?.is_some() {
-                tx.delete(&held)?;
-                if in_feed {
-                    tx.delete(&row)?;
-                } else {
-                    let cursor = self.state.cursor;
-                    self.note_deny_gap(cursor.generation, cursor.seq, tx)
-                        .await?;
-                }
-            }
-        }
-        leave_out_rows(tx, list, pubky)
-    }
 }
 
 fn leave_out_rows(tx: &mut Tx, list: List, pubky: &[u8; 32]) -> Result<(), AppError> {
@@ -841,7 +833,7 @@ impl SavedLists {
             }
             None
         };
-        let tx = Tx::new(&reader.ns);
+        let tx = Tx::new(reader.ns());
         let mut remaining = fallback(reader).await?.ok_or_else(corrupt)?;
         remaining = with_removals(reader, &tx, remaining).await?;
         let observed = observed(reader, &tx, input.source, input.target).await?;
@@ -1030,6 +1022,33 @@ impl ListCursor {
 
     pub(super) fn owes_kept_peers(self) -> bool {
         self.kept
+    }
+
+    /// Deny entries remaining in pages not yet confirmed, in key order, with whether the
+    /// upload also admits each peer as kept (Dispatch wire 7.4.14).
+    pub(super) fn unsent_deny_entries(
+        self,
+        input: &ListInput,
+        left: &LeftOut,
+    ) -> Result<Vec<RecoveryDenyEntry>, AppError> {
+        let keeps = self.owes_kept_peers();
+        let unsent: BTreeSet<[u8; 32]> = input
+            .upload(false)?
+            .deny
+            .into_iter()
+            .skip(self.deny_sent)
+            .collect();
+        let (kept, _) = input.kept.as_chunks::<32>();
+        let mut entries = Vec::new();
+        for pubky in input.deny_ids() {
+            if left.deny.contains(&pubky) || !unsent.contains(&pubky) {
+                continue;
+            }
+            let also_kept =
+                keeps && !left.kept.contains(&pubky) && kept.binary_search(&pubky).is_ok();
+            entries.push(RecoveryDenyEntry { pubky, also_kept });
+        }
+        Ok(entries)
     }
 
     /// Whether a page this cursor hasn't confirmed carries `pubky` in `list`: its place in
@@ -1435,5 +1454,205 @@ mod tests {
         expected.sort();
         sent.sort();
         assert_eq!(sent, expected);
+    }
+
+    #[test]
+    fn test_list_cursor_unsent_deny_entries_tracks_sent_left_out_and_also_kept() {
+        let a = [1; 32];
+        let b = [2; 32];
+        let c = [3; 32];
+        let input = ListInput {
+            source: 1,
+            target: 2,
+            kept: packed([a, b].into_iter().collect()),
+            deny: packed([a, b, c].into_iter().collect()),
+        };
+        let mut left = LeftOut::default();
+        left.kept.insert(b);
+        left.deny.insert(c);
+
+        // With manage (kept = true): a is also_kept, b had kept left out, c was left out of deny.
+        let entries = ListCursor::new(true)
+            .unsent_deny_entries(&input, &left)
+            .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                RecoveryDenyEntry {
+                    pubky: a,
+                    also_kept: true,
+                },
+                RecoveryDenyEntry {
+                    pubky: b,
+                    also_kept: false,
+                },
+            ]
+        );
+
+        // Without manage (kept = false): also_kept is always false.
+        let read_only = ListCursor::new(false)
+            .unsent_deny_entries(&input, &left)
+            .unwrap();
+        assert_eq!(
+            read_only,
+            vec![
+                RecoveryDenyEntry {
+                    pubky: a,
+                    also_kept: false,
+                },
+                RecoveryDenyEntry {
+                    pubky: b,
+                    also_kept: false,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn test_loss_lists_store_roundtrip_removals_restored_count_and_corruption_without_app() {
+        use std::sync::Arc;
+
+        use crate::error::StoreError;
+        use crate::store::{MemoryStore, StoreHandle};
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/loss-lists", store.clone());
+        let a = [1; 32];
+        let b = [2; 32];
+        let c = [3; 32];
+        let d = [4; 32];
+
+        // Seed local list copy rows (a, b kept; b, c denied) plus an in-tx kept addition (d).
+        let mut seed = Tx::new("client/loss-lists");
+        seed.put_raw(&format!("{KEPT}{}", pubky_id(&a)), Vec::new())
+            .unwrap();
+        seed.put_raw(&format!("{KEPT}{}", pubky_id(&b)), Vec::new())
+            .unwrap();
+        seed.put_raw(&format!("{DENIES}{}", pubky_id(&b)), Vec::new())
+            .unwrap();
+        seed.put_raw(&format!("{DENIES}{}", pubky_id(&c)), Vec::new())
+            .unwrap();
+        seed.commit(&store).await.unwrap();
+
+        let mut tx = Tx::new("client/loss-lists");
+        tx.put_raw(
+            &format!("{KEPT}{}", pubky_id(&d)),
+            crate::app::admission::observations::RESTORED_KEPT.to_vec(),
+        )
+        .unwrap();
+        let input = collect_loss_lists(&reader, 1, 2, &tx).await.unwrap();
+        assert_eq!(input.kept_ids().collect::<Vec<_>>(), vec![a, b, d]);
+        assert_eq!(input.deny_ids().collect::<Vec<_>>(), vec![b, c]);
+
+        // Install loss lists and a Lists-step LossRecord, then commit and reload.
+        let loss = LossRecord {
+            lost_generation: 1,
+            generation: 2,
+            step: RecoveryStep::Lists,
+            newest_head: None,
+            cursor_time_ms: 10,
+            declared_at_ms: Some(20),
+            key_n: 1,
+            batch: Vec::new(),
+            reply_peers: Vec::new(),
+            reply_peers_left_out: 0,
+            claim_entries_left_out: 0,
+            unverified: 0,
+            evidence_sent: None,
+            callback_owners: Vec::new(),
+            answered: 0,
+        };
+        install_loss_lists(
+            &reader,
+            |chunk| {
+                let store = store.clone();
+                async move { chunk.commit(&store).await }
+            },
+            &input,
+            &mut tx,
+        )
+        .await
+        .unwrap();
+        tx.put(keys::LOSS, &loss).unwrap();
+        tx.put(RESTORED_INPUT, &()).unwrap();
+        tx.commit(&store).await.unwrap();
+
+        assert_eq!(original_list_input(&reader, &loss).await.unwrap(), input);
+        assert_eq!(
+            owed_contributed_kept(&reader).await.unwrap(),
+            BTreeSet::from([a, b, d])
+        );
+        assert_eq!(
+            read_owed_contributed_denies(&reader).await.unwrap(),
+            BTreeSet::from([b, c])
+        );
+        assert_eq!(
+            read_recovery_deny_entries(&reader, true).await.unwrap(),
+            vec![
+                RecoveryDenyEntry {
+                    pubky: b,
+                    also_kept: true,
+                },
+                RecoveryDenyEntry {
+                    pubky: c,
+                    also_kept: false,
+                },
+            ]
+        );
+        // Verified kept row for `a` excludes `a`; `b` is denied; `d` has no verified row.
+        assert_eq!(restored_kept_sent(&reader, true, &loss).await.unwrap(), 1);
+        assert_eq!(restored_kept_sent(&reader, false, &loss).await.unwrap(), 0);
+
+        // Leaving `c` out excludes it from contributed denies and recovery_deny_entries.
+        let mut remove_tx = Tx::new("client/loss-lists");
+        leave_out_rows(&mut remove_tx, List::Deny, &c).unwrap();
+        remove_tx.commit(&store).await.unwrap();
+        assert_eq!(
+            read_contributed_denies(&reader).await.unwrap(),
+            BTreeSet::from([b])
+        );
+
+        // Generation mismatch fails closed with StoreError::Corrupt.
+        let mismatched = LossRecord {
+            generation: 3,
+            ..loss.clone()
+        };
+        assert!(matches!(
+            original_list_input(&reader, &mismatched).await,
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+
+        // Collecting a loss targeting an older generation than stored fails closed.
+        let empty_tx = Tx::new("client/loss-lists");
+        assert!(matches!(
+            collect_loss_lists(&reader, 0, 1, &empty_tx).await,
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+
+        // Once the loss passes RecoveryStep::Lists, owed queries return empty.
+        let mut done_tx = Tx::new("client/loss-lists");
+        done_tx
+            .put(
+                keys::LOSS,
+                &LossRecord {
+                    step: RecoveryStep::Resend,
+                    ..loss
+                },
+            )
+            .unwrap();
+        done_tx.commit(&store).await.unwrap();
+        assert!(owed_contributed_kept(&reader).await.unwrap().is_empty());
+        assert!(
+            read_owed_contributed_denies(&reader)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            read_recovery_deny_entries(&reader, true)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 }

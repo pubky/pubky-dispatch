@@ -538,6 +538,7 @@ impl ChainView {
                 tx.delete(&super::list_settlement::placement_key(id))?;
             }
         }
+        tx.arm_reload();
         self.saved = state;
         Ok(())
     }
@@ -1241,10 +1242,7 @@ mod tests {
     async fn test_chain_view_persists_by_difference_and_reloads() {
         let (stubs, tips) = chain(5);
         let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
-        let reader = Reader {
-            ns: "client/a".into(),
-            store: store.clone(),
-        };
+        let reader = Reader::new("client/a", store.clone());
         let mut view = ChainView::from_start(1);
         view.feed_page(&page(&stubs[..3], 0, head(&tips[3]), false), 0, false)
             .unwrap();
@@ -1276,5 +1274,47 @@ mod tests {
         let mut bad = head(&tips[4]);
         bad.chain_hash = [1; 32];
         assert!(loaded.observe_head(bad, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_chain_view_double_write_with_pruning_and_uncommitted_reload_guard() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let (stubs, tips) = chain(70);
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/a", store.clone());
+        let reload = Arc::new(AtomicBool::new(false));
+
+        let mut view = ChainView::from_start(1);
+        view.feed_page(&page(&stubs[..64], 0, head(&tips[64]), false), 0, false)
+            .unwrap();
+        let mut tx = Tx::new_with_reload("client/a", Arc::clone(&reload));
+        view.write(&mut tx).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(!reload.load(Ordering::Acquire));
+
+        // Two writes in a single transaction with pruning in between must delete keys
+        // added in the first write and pruned before the second write, leaving no orphan row.
+        let mut tx = Tx::new_with_reload("client/a", Arc::clone(&reload));
+        view.feed_page(&page(&stubs[64..], 64, head(&tips[70]), false), 64, false)
+            .unwrap();
+        view.write(&mut tx).unwrap();
+        assert!(view.forget_behind(67));
+        view.write(&mut tx).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(!reload.load(Ordering::Acquire));
+
+        let loaded = ChainView::load(&reader).await.unwrap().unwrap();
+        assert_eq!(loaded.hash_at(65), None);
+        assert_eq!(loaded.hash_at(66), None);
+        assert_eq!(loaded.hash_at(67), view.hash_at(67));
+        assert_eq!(loaded.hash_at(70), view.hash_at(70));
+
+        // Dropping a transaction after `ChainView::write` arms reload because `saved` advanced.
+        {
+            let mut tx = Tx::new_with_reload("client/a", Arc::clone(&reload));
+            view.write(&mut tx).unwrap();
+        }
+        assert!(reload.load(Ordering::Acquire));
     }
 }

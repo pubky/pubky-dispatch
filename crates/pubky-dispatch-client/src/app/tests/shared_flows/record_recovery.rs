@@ -468,7 +468,7 @@ async fn recovery_after_delete_upload(uploaded: UploadedDelete) {
     s.protocol.observe_deletes.store(true, SeqCst);
     let held = reader.read_record(&target).await.unwrap().unwrap();
     assert_eq!(held.content, RecordContent::Deleted);
-    assert_eq!(reader.state.deletion_receipts.len(), 1);
+    assert_eq!(reader.state.holds.receipt_len(), 1);
     assert_eq!(
         deletion_receipts(&reader).await[0]["original"],
         !without_receipt
@@ -566,7 +566,7 @@ async fn recovery_after_delete_upload(uploaded: UploadedDelete) {
         "only a different signed delete at the held version changes the write base"
     );
     assert_eq!(
-        reader.state.deletion_receipts.is_empty(),
+        reader.state.holds.receipts_is_empty(),
         uploaded == UploadedDelete::Other
     );
     let receipts = deletion_receipts(&reader).await;

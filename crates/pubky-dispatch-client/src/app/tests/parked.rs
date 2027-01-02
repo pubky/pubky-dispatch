@@ -239,7 +239,7 @@ async fn uncertain(w: &World, app: &mut App) -> (ParkedSummary, Message) {
     let entry = listed(app, id).await.unwrap();
     assert_eq!(entry.reason, ParkReason::Uncertain);
     assert!(
-        !app.state.held.contains_key(&seq),
+        !app.state.feed.held().contains_key(&seq),
         "stored, its feed observation goes"
     );
     (entry, message)
@@ -525,13 +525,19 @@ async fn test_parked_forget_of_a_corrupt_entry_removes_it() {
     let (w, protocol, mut app) = fresh_wallet(Mode::Plain).await;
     let (rejected, _) = parked_as(&w, &mut app, &protocol, Mode::Rejected).await;
     // Its stored plaintext no longer reads.
-    let mut stored = app.state.parked.get(&rejected.stored_id).unwrap().clone();
+    let mut stored = app
+        .state
+        .feed
+        .parked()
+        .get(&rejected.stored_id)
+        .unwrap()
+        .clone();
     stored.plaintext = b"not a plaintext".to_vec();
     let mut tx = app.tx().unwrap();
     tx.put(&crate::app::state::key::parked(rejected.stored_id), &stored)
         .unwrap();
     app.commit(tx).await.unwrap();
-    app.state.parked.insert(rejected.stored_id, stored);
+    app.state.feed.insert_parked(rejected.stored_id, stored);
     let entry = listed(&mut app, rejected.stored_id).await.unwrap();
     assert!(!entry.readable);
     assert_eq!(
@@ -988,14 +994,14 @@ async fn test_parked_release_survives_a_backup_of_its_kept_effect() {
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     assert_eq!(
-        app.state.pending_effect.as_ref().and_then(|p| p.stored),
+        app.state.feed.pending_effect().and_then(|p| p.stored),
         Some(entry.stored_id)
     );
     let backup = app.backup_layered().await.unwrap();
     let restored = restore_fresh(&w, ParkingProtocol::new(Mode::Plain), &backup)
         .await
         .unwrap();
-    let copy = restored.state.parked.get(&entry.stored_id).unwrap();
+    let copy = restored.state.feed.parked().get(&entry.stored_id).unwrap();
     assert_eq!(copy.reason, ParkReason::Uncertain);
     assert!(copy.released, "the copy lost its release");
 }
@@ -1013,8 +1019,8 @@ async fn test_parked_backup_of_a_kept_effect_never_hands_its_entry_over_again() 
     assert!(app.receive_known(None).await.is_err());
     assert!(
         app.state
-            .pending_effect
-            .as_ref()
+            .feed
+            .pending_effect()
             .is_some_and(|p| p.seq == seq && p.stored.is_none())
     );
     let backup = app.backup_layered().await.unwrap();
@@ -1064,7 +1070,7 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     assert_eq!(
-        app.state.pending_effect.as_ref().and_then(|p| p.stored),
+        app.state.feed.pending_effect().and_then(|p| p.stored),
         Some(entry.stored_id)
     );
     let effects = w.effects();
@@ -1076,7 +1082,7 @@ async fn test_parked_backup_of_a_released_kept_effect_never_hands_its_entry_over
     let mut restored = restore_fresh(&w, restored_protocol.clone(), &backup)
         .await
         .unwrap();
-    assert!(!restored.state.seen.contains(&entry.seq));
+    assert!(!restored.state.feed.seen().contains(&entry.seq));
     assert!(restored.cursor().seq >= entry.seq, "the entry was passed");
     restored.receive_known(None).await.unwrap();
     restored.receive_known(None).await.unwrap();
@@ -1104,11 +1110,11 @@ async fn test_parked_backup_of_a_kept_effect_leaves_the_live_store_to_settle_it(
     assert!(app.receive_known(None).await.is_err());
     assert!(
         app.state
-            .pending_effect
-            .as_ref()
+            .feed
+            .pending_effect()
             .is_some_and(|p| p.seq == seq && p.stored.is_none())
     );
-    let seen_before = app.state.seen.clone();
+    let seen_before = app.state.feed.seen().clone();
     let stored_before = app.reader().scan_numbers("seen/").await.unwrap();
     let backup = app.backup_layered().await.unwrap();
     assert!(
@@ -1118,15 +1124,18 @@ async fn test_parked_backup_of_a_kept_effect_leaves_the_live_store_to_settle_it(
             .is_some_and(|beyond| beyond.seen.contains(&seq)),
         "the backup's seen lacks the kept effect's seq"
     );
-    assert_eq!(app.state.seen, seen_before);
-    assert!(!app.state.seen.contains(&seq));
+    assert_eq!(app.state.feed.seen(), &seen_before);
+    assert!(!app.state.feed.seen().contains(&seq));
     assert_eq!(
         app.reader().scan_numbers("seen/").await.unwrap(),
         stored_before
     );
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     let report = app.receive_known(None).await.unwrap();
-    assert!(app.state.pending_effect.is_none(), "the kept effect stayed");
+    assert!(
+        app.state.feed.pending_effect().is_none(),
+        "the kept effect stayed"
+    );
     assert!(app.cursor().seq >= seq);
     assert!(has(
         &report.events,
@@ -1137,8 +1146,8 @@ async fn test_parked_backup_of_a_kept_effect_leaves_the_live_store_to_settle_it(
     // A load of the live store reads the same.
     drop(app);
     let app = load_on(&w, &protocol, Arc::clone(&w.store) as Arc<dyn StateStore>).await;
-    assert!(app.state.pending_effect.is_none());
-    assert!(!app.state.seen.contains(&seq));
+    assert!(app.state.feed.pending_effect().is_none());
+    assert!(!app.state.feed.seen().contains(&seq));
 }
 
 async fn stored_copies(w: &World, app: &mut App, protocol: &ParkingProtocol) -> Message {
@@ -1231,7 +1240,7 @@ async fn test_parked_processed_copy_waiting_for_sender_is_dropped() {
         &report.events,
         |e| matches!(e, AppEvent::Duplicate { seq: got, conflicting: false } if *got == seq)
     ));
-    assert!(app.state.held.is_empty());
+    assert!(app.state.feed.held().is_empty());
     assert!(app.parked_entries().await.unwrap().is_empty());
 }
 
@@ -1384,7 +1393,7 @@ async fn test_parked_processed_pair_drops_unchecked_changed_bytes_without_confli
             ..
         }
     )));
-    assert!(app.state.held.is_empty());
+    assert!(app.state.feed.held().is_empty());
     assert!(app.parked_entries().await.unwrap().is_empty());
     assert_eq!(protocol.handed(), 1);
 }
@@ -1747,7 +1756,7 @@ async fn test_parked_move_settlement_retires_prior_copies() {
     app.ready_local().await.unwrap();
     assert_eq!(app.parked_entries().await.unwrap(), stored);
     assert!(!processed(&app, &message).await);
-    let pending = app.state.pending_effect.as_ref().unwrap();
+    let pending = app.state.feed.pending_effect().unwrap();
     assert_eq!(pending.seq, seq);
     assert_eq!(pending.stored, None);
     let effects = w.effects();
@@ -1773,7 +1782,7 @@ async fn test_parked_move_settlement_retires_prior_copies() {
         event,
         AppEvent::MessageReceived { seq: got, .. } if *got == seq
     )));
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert!(processed(&app, &message).await);
     assert_eq!(w.effects(), effects);
     assert_eq!(
@@ -1971,7 +1980,7 @@ impl PendingCompletion {
             .fail_next(Fault::LoseAnswer { path: "ops".into() });
         assert!(self.app.receive_known(None).await.is_err());
         self.app.ready_local().await.unwrap();
-        assert!(self.app.state.pending_effect.is_some());
+        assert!(self.app.state.feed.pending_effect().is_some());
         assert!(!processed(&self.app, &self.message).await);
     }
 
@@ -2046,7 +2055,7 @@ async fn test_provider_completion_preserves_independent_uncertainty() {
     pending.app.receive_known(None).await.unwrap();
     pending.reload(pending.store.clone()).await;
     assert!(processed(&pending.app, &pending.message).await);
-    assert!(pending.app.state.pending_effect.is_none());
+    assert!(pending.app.state.feed.pending_effect().is_none());
     assert_eq!(pending.world.effects(), effects);
     assert_eq!(
         pending.app.parked_entries().await.unwrap(),
@@ -2161,8 +2170,8 @@ async fn test_provider_completion_failure_and_unknown_are_atomic() {
                 let cursor_to = pending
                     .app
                     .state
-                    .pending_effect
-                    .as_ref()
+                    .feed
+                    .pending_effect()
                     .unwrap()
                     .cursor_to
                     .unwrap();
@@ -2218,7 +2227,7 @@ async fn test_provider_completion_failure_and_unknown_are_atomic() {
                     loaded.state.meta.generation,
                     if provider_done { 2 } else { 1 }
                 );
-                assert_eq!(loaded.state.pending_effect.is_none(), effect_done);
+                assert_eq!(loaded.state.feed.pending_effect().is_none(), effect_done);
                 if effect_done {
                     assert!(
                         loaded.state.cursor.at_service >= cursor_to,
@@ -2283,7 +2292,7 @@ async fn test_provider_loss_completion_retires_prior_copies() {
     // transaction committed. A declared loss supersedes the follow (Dispatch spec 12.6).
     pending.reload(pending.store.clone()).await;
     assert_eq!(pending.app.state.meta.generation, 1);
-    assert!(pending.app.state.pending_effect.is_some());
+    assert!(pending.app.state.feed.pending_effect().is_some());
     let key = super::providers::next_key();
     let next = ScriptedDispatch::recovering(
         &pending.world.alice,
@@ -2307,7 +2316,7 @@ async fn test_provider_loss_completion_retires_prior_copies() {
     pending.reload(pending.store.clone()).await;
     assert_eq!(pending.app.state.meta.generation, 3);
     assert!(processed(&pending.app, &pending.message).await);
-    assert!(pending.app.state.pending_effect.is_none());
+    assert!(pending.app.state.feed.pending_effect().is_none());
     assert!(
         pending.app.parked_entries().await.unwrap().is_empty(),
         "ordinary loss settlement retires eligible prior copies"
@@ -2326,7 +2335,7 @@ async fn test_effect_replay_retires_its_observation_before_another_page() {
             w.dispatch
                 .fail_next(Fault::LoseAnswer { path: "ops".into() });
             assert!(app.receive_known(None).await.is_err());
-            assert!(app.state.held.contains_key(&seq));
+            assert!(app.state.feed.held().contains_key(&seq));
             if uncertain {
                 w.clock.advance_ms(31 * DAY_MS);
                 w.dispatch.lock().batches.clear();
@@ -2337,9 +2346,9 @@ async fn test_effect_replay_retires_its_observation_before_another_page() {
             let _ = app.receive_known(None).await;
             drop(app);
             let app = load_on(&w, &protocol, w.store.clone()).await;
-            if app.state.pending_effect.is_none() && app.cursor().seq >= seq {
+            if app.state.feed.pending_effect().is_none() && app.cursor().seq >= seq {
                 assert!(
-                    !app.state.held.contains_key(&seq),
+                    !app.state.feed.held().contains_key(&seq),
                     "retained after cursor passed in commit {cut}, uncertain={uncertain}"
                 );
                 reached = true;
@@ -2614,7 +2623,7 @@ async fn test_commit_refuses_staged_duties_while_save_needs_reload_and_allows_du
         StoreFault::None,
     ));
     let mut app = load_on(&w, &protocol, fault.clone() as Arc<dyn StateStore>).await;
-    app.save_needs_reload = true;
+    app.session.mark_save_needs_reload();
 
     let mut duty_tx = app.tx().unwrap();
     app.keep_duty(
@@ -2635,7 +2644,7 @@ async fn test_commit_refuses_staged_duties_while_save_needs_reload_and_allows_du
         0,
         "guarded staged-duty commit must not touch the store"
     );
-    assert!(app.save_needs_reload);
+    assert!(app.session.save_needs_reload());
 
     // Duty-free observation saves during reload remain permitted and keep `save_needs_reload`.
     let mut obs_tx = app.tx().unwrap();
@@ -2644,7 +2653,7 @@ async fn test_commit_refuses_staged_duties_while_save_needs_reload_and_allows_du
         .unwrap();
     app.commit(obs_tx).await.unwrap();
     assert_eq!(fault.commits(), 1);
-    assert!(app.save_needs_reload);
+    assert!(app.session.save_needs_reload());
 }
 
 #[tokio::test]
@@ -3383,4 +3392,888 @@ async fn test_mid_page_epoch_rise_defers_key_bundle_reopen_until_after_page_comm
         Some(b"local-before-epoch-rise".to_vec())
     );
     assert!(reopened.cursor().seq >= end_seq);
+}
+
+#[tokio::test]
+async fn test_non_page_commit_writing_cursor_or_told_while_page_tx_dirty_fails_closed() {
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+
+    let _page_open = app.enter_page().unwrap();
+    let mut page_tx = app.page_tx().unwrap();
+    page_tx.put("custom/uncommitted", &1u64).unwrap();
+    assert!(app.session.has_dirty_page_tx());
+
+    // A nested non-page commit touching CURSOR or told/ must fail closed while page_tx is dirty.
+    let mut bad_cursor = app.tx().unwrap();
+    bad_cursor
+        .put(crate::app::state::key::CURSOR, &app.state.cursor)
+        .unwrap();
+    assert!(matches!(
+        app.commit(bad_cursor).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+
+    let mut bad_told = app.tx().unwrap();
+    bad_told.put("told/sample", &1u64).unwrap();
+    assert!(matches!(
+        app.commit(bad_told).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+
+    // A nested non-page commit touching unrelated keys still succeeds (e.g., own_doc refresh).
+    let mut ok_nested = app.tx().unwrap();
+    ok_nested.put("custom/nested", &2u64).unwrap();
+    app.commit(ok_nested).await.unwrap();
+
+    // Once the dirty page transaction commits, dirty_page_txs drops to 0 and a non-page CURSOR
+    // commit (such as commit_effect after send_effect flushes read.tx) succeeds while page_open.
+    let committed = app.replace_tx(&mut page_tx);
+    app.commit(committed).await.unwrap();
+    assert!(!app.session.has_dirty_page_tx());
+    assert!(app.session.page_open());
+
+    let mut post_flush = app.tx().unwrap();
+    post_flush
+        .put(crate::app::state::key::CURSOR, &app.state.cursor)
+        .unwrap();
+    app.commit(post_flush).await.unwrap();
+}
+
+#[tokio::test]
+async fn test_commit_effect_after_commit_read_succeeds_while_page_open() {
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Plain);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let me = app.app_id();
+
+    // Two remote-effect entries on one page exercise send_effect flushing read.tx via
+    // replace_tx and commit_effect committing CURSOR + chain while OpenPageGuard stays live.
+    let (s1, m1) = w.note(me, "effect-one");
+    let (s2, m2) = w.note(me, "effect-two");
+    let report = app.receive_known(None).await.unwrap();
+    assert!(!app.session.page_open());
+    assert!(!app.session.has_dirty_page_tx());
+    assert!(!report.stopped);
+    assert!(report.cursor.seq >= s2.max(s1));
+    assert_eq!(
+        app.protocol_get("sample", format!("notes/{}", m1.msg_id).as_bytes())
+            .await
+            .unwrap(),
+        Some(b"effect-one".to_vec())
+    );
+    assert_eq!(
+        app.protocol_get("sample", format!("notes/{}", m2.msg_id).as_bytes())
+            .await
+            .unwrap(),
+        Some(b"effect-two".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn test_ready_local_mid_page_preserves_clean_state_and_fails_when_reload_owed() {
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+
+    let sample = crate::app::ServiceTimeSample {
+        key: app.state.meta.service_key,
+        local: app.clock.sample(),
+        service_ms: 123_456,
+    };
+    app.time_fresh_at = Some(sample);
+
+    let _page_open = app.enter_page().unwrap();
+    // Clean mid-page ready_local returns early Ok(()) without clearing time_fresh_at.
+    app.ready_local().await.unwrap();
+    assert!(app.time_fresh_at.is_some());
+
+    // Once a reload is owed, mid-page ready_local fails closed instead of reloading under the page.
+    app.request_reload();
+    assert!(matches!(
+        app.ready_local().await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+}
+
+#[tokio::test]
+async fn test_service_time_mid_page_sample_persists_after_commit_read() {
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let key = app.state.meta.service_key;
+
+    let _page_open = app.enter_page().unwrap();
+    let mut page_tx = app.page_tx().unwrap();
+    page_tx.put("custom/first", &1u64).unwrap();
+
+    // A fresh service-time sample arrives after `page_tx` was created; replacing and committing
+    // `page_tx` must persist the newer sample and clear `service_time_dirty`.
+    app.state.commit.service_time = Some(crate::app::state::ServiceTime {
+        key,
+        highest_ms: 9_999_001,
+        offset_ms: Some(0),
+    });
+    app.session.mark_service_time_dirty();
+    let flushed = app.replace_tx(&mut page_tx);
+    app.commit(flushed).await.unwrap();
+    assert!(!app.session.service_time_dirty());
+    let stored: crate::app::state::ServiceTime = app
+        .reader()
+        .get(crate::app::state::key::SERVICE_TIME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.highest_ms, 9_999_001);
+
+    // If a subsequent commit fails while a newer sample is dirty, `service_time_dirty` stays set
+    // so the next successful commit persists it.
+    page_tx.put("custom/second", &2u64).unwrap();
+    app.state.commit.service_time = Some(crate::app::state::ServiceTime {
+        key,
+        highest_ms: 9_999_002,
+        offset_ms: Some(0),
+    });
+    app.session.mark_service_time_dirty();
+    let mut rejected = app.tx().unwrap();
+    rejected
+        .put(crate::app::state::key::CURSOR, &app.state.cursor)
+        .unwrap();
+    assert!(matches!(
+        app.commit(rejected).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+    assert!(app.session.service_time_dirty());
+
+    let final_tx = app.replace_tx(&mut page_tx);
+    app.commit(final_tx).await.unwrap();
+    assert!(!app.session.service_time_dirty());
+    let stored2: crate::app::state::ServiceTime = app
+        .reader()
+        .get(crate::app::state::key::SERVICE_TIME)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored2.highest_ms, 9_999_002);
+}
+
+#[tokio::test]
+async fn test_reload_now_mid_page_fails_closed_then_next_receive_progresses() {
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let me = app.app_id();
+
+    let (seq, msg) = w.note(me, "after-mid-page-reload-fail");
+    // Simulate a reload_now() triggered while a feed page is open: it must fail closed with
+    // StoreError::Unavailable without mutating committed cursor or leaving page_open stuck.
+    {
+        let _page_open = app.enter_page().unwrap();
+        assert!(matches!(
+            app.reload_now().await,
+            Err(AppError::Store(StoreError::Unavailable))
+        ));
+        assert!(app.needs_reload());
+    }
+    assert!(!app.session.page_open());
+
+    // The next receive reloads cleanly from the store and makes progress on the feed.
+    let report = app.receive_known(None).await.unwrap();
+    assert!(!report.stopped);
+    assert!(report.cursor.seq >= seq);
+    assert_eq!(
+        app.protocol_get("sample", format!("notes/{}", msg.msg_id).as_bytes())
+            .await
+            .unwrap(),
+        Some(b"after-mid-page-reload-fail".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn test_take_own_copy_mid_page_defers_renewal_and_epoch_without_writing_cursor() {
+    use pubky_dispatch_core::records::{ListedApp, RenewedCert};
+
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let me = app.app_id();
+    let old = app.cert().clone();
+    app.receive_known(None).await.unwrap();
+
+    // Stage a pending renewal `cert.put` so `app.state.renewal` is set.
+    let renewed = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms() + 1_000,
+        &["sample-a"],
+    );
+    w.dispatch
+        .signer_op(OpKind::CertPut {
+            target_app_id: me,
+            cert: renewed.signed().clone(),
+        })
+        .unwrap();
+    let report = app.receive_known(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(e, AppEvent::RenewalSeen)));
+    let initial_at = app.state.renewal.as_ref().unwrap().at;
+    let cursor_before = app
+        .reader()
+        .get::<crate::app::state::Cursor>(crate::app::state::key::CURSOR)
+        .await
+        .unwrap();
+
+    // Build a newer own document listing `renewed` and advancing `data_epoch`.
+    w.clock.advance_ms(1);
+    let newer_doc = w.next_doc(|body| {
+        body.data_epoch += 1;
+        body.apps.retain(|a| a.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: me,
+            cert: old.hash(),
+            until: None,
+        });
+    });
+
+    // While a feed page holds an open dirty page transaction, `take_own_copy_with` must commit
+    // only the identity document without writing `CURSOR`/`told/`, mutating `renewal.at`, or
+    // adopting the renewal mid-page, and must record both deferred follow-ups on `FeedRuntime`.
+    let _page_open = app.enter_page().unwrap();
+    let mut page_tx = app.page_tx().unwrap();
+    page_tx.put("custom/mid-page-defer", &1u64).unwrap();
+    assert!(app.session.has_dirty_page_tx());
+
+    let updated = app
+        .take_own_copy_with(newer_doc, Some((1, 99)), None, |_| Ok(()))
+        .await
+        .unwrap();
+    assert!(updated);
+    assert_eq!(app.cert().hash(), old.hash());
+    assert_eq!(app.state.renewal.as_ref().unwrap().at, initial_at);
+    assert_eq!(
+        app.reader()
+            .get::<crate::app::state::Cursor>(crate::app::state::key::CURSOR)
+            .await
+            .unwrap(),
+        cursor_before
+    );
+    // Re-entrant `enter_page()` must fail closed without clearing `page_open` or resetting
+    // the outer page's deferred follow-up flags.
+    assert!(matches!(app.enter_page(), Err(AppError::InvalidData(_))));
+    assert!(app.session.page_open());
+    assert_eq!(app.feed.take_page_follow_up(), (true, true));
+    // Dropping an aborted page with both follow-up flags still pending must clear both when a
+    // fresh page is entered through `App::enter_page()`.
+    app.feed.note_page_epoch_rose();
+    app.feed.note_page_renewal_due();
+    drop(page_tx);
+    drop(_page_open);
+    let _fresh = app.enter_page().unwrap();
+    assert_eq!(app.feed.take_page_follow_up(), (false, false));
+}
+
+#[tokio::test]
+async fn test_service_time_commit_fails_atomically_without_partial_writes_at_batch_limit() {
+    use crate::app::state::{
+        SERVICE_TIME_VALUE_RESERVE_BYTES, ServiceTime, Tx, encode, service_time_reserve,
+    };
+    use crate::store::{MAX_BATCH_BYTES, MAX_VALUE_BYTES};
+
+    let worst_case = ServiceTime {
+        key: [0xFF; 32],
+        highest_ms: u64::MAX,
+        offset_ms: Some(i64::MIN),
+    };
+    assert!(
+        u64::try_from(encode(&worst_case).unwrap().len()).unwrap()
+            <= SERVICE_TIME_VALUE_RESERVE_BYTES
+    );
+
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let service_key = app.state.meta.service_key;
+    let prior_time = app.state.commit.service_time;
+
+    // An unchunked batch already at exact MAX_BATCH_BYTES cannot fit `SERVICE_TIME`: it must
+    // fail with `TooLarge` before calling the store so zero caller writes persist without the
+    // newer service time (verified from a newly loaded App).
+    let mut full = app.tx().unwrap();
+    let first_val = vec![0xAB; usize::try_from(MAX_VALUE_BYTES).unwrap()];
+    full.put_raw("custom/atomic_full_1", first_val).unwrap();
+    let second_key = "custom/atomic_full_2";
+    let overhead = u64::try_from(app.session.ns().len() + second_key.len()).unwrap();
+    let rem = MAX_BATCH_BYTES - full.size() - overhead;
+    full.put_raw(second_key, vec![0xCD; usize::try_from(rem).unwrap()])
+        .unwrap();
+    assert_eq!(full.size(), MAX_BATCH_BYTES);
+
+    app.state.commit.service_time = Some(ServiceTime {
+        key: service_key,
+        highest_ms: 8_888_001,
+        offset_ms: Some(0),
+    });
+    app.session.mark_service_time_dirty();
+    assert!(matches!(
+        app.commit(full).await,
+        Err(AppError::Store(StoreError::TooLarge {
+            cap: MAX_BATCH_BYTES,
+            ..
+        }))
+    ));
+    assert!(app.session.service_time_dirty());
+    assert!(app.needs_reload());
+
+    let fresh_after_reject = load_on(&w, &protocol, w.store.clone()).await;
+    assert_eq!(
+        fresh_after_reject
+            .reader()
+            .get_raw(b"custom/atomic_full_1")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        fresh_after_reject
+            .reader()
+            .get_raw(b"custom/atomic_full_2")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(fresh_after_reject.state.commit.service_time, prior_time);
+    drop(fresh_after_reject);
+
+    // Chunked listing writes reserve `service_time_reserve`: when combining `tx` and `writes`
+    // would reach exact MAX_BATCH_BYTES, `append_listing_writes` flushes `tx` first with room
+    // for `SERVICE_TIME`, committing both chunks and the newer sample atomically.
+    app.ready_local().await.unwrap();
+    let mut tx = app.tx().unwrap();
+    tx.put_raw(
+        "custom/chunk1",
+        vec![0x11; usize::try_from(MAX_VALUE_BYTES).unwrap()],
+    )
+    .unwrap();
+    let mut writes = Tx::new(app.session.ns());
+    let chunk2_key = "custom/chunk2";
+    let chunk2_overhead = u64::try_from(app.session.ns().len() + chunk2_key.len()).unwrap();
+    let chunk2_len = MAX_BATCH_BYTES - tx.size() - chunk2_overhead;
+    writes
+        .put_raw(chunk2_key, vec![0x22; usize::try_from(chunk2_len).unwrap()])
+        .unwrap();
+    assert_eq!(tx.size() + writes.size(), MAX_BATCH_BYTES);
+    assert!(tx.size() + service_time_reserve(app.session.ns()) <= MAX_BATCH_BYTES);
+
+    app.state.commit.service_time = Some(ServiceTime {
+        key: service_key,
+        highest_ms: 8_888_002,
+        offset_ms: Some(0),
+    });
+    app.session.mark_service_time_dirty();
+    app.append_listing_writes(&mut tx, writes).await.unwrap();
+    assert!(!app.session.service_time_dirty());
+    app.commit(tx).await.unwrap();
+    drop(app);
+
+    let fresh_after_chunk = load_on(&w, &protocol, w.store.clone()).await;
+    assert_eq!(
+        fresh_after_chunk
+            .reader()
+            .get_raw(b"custom/chunk1")
+            .await
+            .unwrap()
+            .map(|b| b.len()),
+        Some(usize::try_from(MAX_VALUE_BYTES).unwrap())
+    );
+    assert_eq!(
+        fresh_after_chunk
+            .reader()
+            .get_raw(b"custom/chunk2")
+            .await
+            .unwrap()
+            .map(|b| b.len()),
+        Some(usize::try_from(chunk2_len).unwrap())
+    );
+    assert_eq!(
+        fresh_after_chunk
+            .state
+            .commit
+            .service_time
+            .map(|time| time.highest_ms),
+        Some(8_888_002)
+    );
+}
+
+#[tokio::test]
+async fn test_service_time_commit_interrupted_outcomes_preserve_atomicity_on_fresh_load() {
+    use crate::app::state::{ServiceTime, key};
+    use crate::store::StoreHandle;
+
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    let service_key = app.state.meta.service_key;
+    let prior_time = app.state.commit.service_time;
+
+    // Commit fails before applying: fresh load sees neither the caller write nor the sample,
+    // while the same instance persists the sample on `ready_local`.
+    app.state.commit.service_time = Some(ServiceTime {
+        key: service_key,
+        highest_ms: 9_100_001,
+        offset_ms: Some(0),
+    });
+    app.session.mark_service_time_dirty();
+    let mut tx1 = app.tx().unwrap();
+    tx1.put("custom/one", &1u64).unwrap();
+    app.set_store(StoreHandle::inline(Arc::new(FaultStore::new(
+        w.store.clone(),
+        StoreFault::FailBefore(1),
+    ))));
+    assert!(matches!(
+        app.commit(tx1).await,
+        Err(AppError::Store(StoreError::Unavailable))
+    ));
+    assert!(app.session.service_time_dirty());
+    assert!(app.needs_reload());
+
+    let fresh_unapplied = load_on(&w, &protocol, w.store.clone()).await;
+    assert_eq!(
+        fresh_unapplied
+            .reader()
+            .get::<u64>("custom/one")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(fresh_unapplied.state.commit.service_time, prior_time);
+    drop(fresh_unapplied);
+
+    app.set_store(StoreHandle::inline(w.store.clone()));
+    app.ready_local().await.unwrap();
+    assert!(!app.session.service_time_dirty());
+    let persisted1: ServiceTime = app.reader().get(key::SERVICE_TIME).await.unwrap().unwrap();
+    assert_eq!(persisted1.highest_ms, 9_100_001);
+
+    // Commit applies on store but acknowledgment is lost (`Unknown`): fresh load observes BOTH
+    // the caller write and the newer service time together, and a subsequent newer sample
+    // commits and survives another restart.
+    app.state.commit.service_time = Some(ServiceTime {
+        key: service_key,
+        highest_ms: 9_100_002,
+        offset_ms: Some(0),
+    });
+    app.session.mark_service_time_dirty();
+    let mut tx2 = app.tx().unwrap();
+    tx2.put("custom/two", &2u64).unwrap();
+    app.set_store(StoreHandle::inline(Arc::new(FaultStore::new(
+        w.store.clone(),
+        StoreFault::FailAfter(1),
+    ))));
+    assert!(matches!(
+        app.commit(tx2).await,
+        Err(AppError::Store(StoreError::Unknown))
+    ));
+    assert!(app.session.service_time_dirty());
+    assert!(app.needs_reload());
+    drop(app);
+
+    let mut restarted = load_on(&w, &protocol, w.store.clone()).await;
+    assert_eq!(
+        restarted.reader().get::<u64>("custom/two").await.unwrap(),
+        Some(2)
+    );
+    assert_eq!(
+        restarted
+            .state
+            .commit
+            .service_time
+            .map(|time| time.highest_ms),
+        Some(9_100_002)
+    );
+    assert!(!restarted.session.service_time_dirty());
+    restarted.state.commit.service_time = Some(ServiceTime {
+        key: service_key,
+        highest_ms: 9_100_003,
+        offset_ms: Some(5),
+    });
+    restarted.session.mark_service_time_dirty();
+    let mut tx3 = restarted.tx().unwrap();
+    tx3.put("custom/three", &3u64).unwrap();
+    restarted.commit(tx3).await.unwrap();
+    assert!(!restarted.session.service_time_dirty());
+    drop(restarted);
+
+    let reloaded = load_on(&w, &protocol, w.store.clone()).await;
+    assert_eq!(
+        reloaded.reader().get::<u64>("custom/three").await.unwrap(),
+        Some(3)
+    );
+    assert_eq!(
+        reloaded.state.commit.service_time,
+        Some(ServiceTime {
+            key: service_key,
+            highest_ms: 9_100_003,
+            offset_ms: Some(5),
+        })
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_service_time_commit_cancelled_before_ack_is_all_or_nothing_on_fresh_load() {
+    use std::sync::mpsc;
+
+    use crate::app::state::{ServiceTime, key};
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StoreHandle, StoreOwner, WriteBatch,
+    };
+
+    struct GatedCommitStore {
+        inner: Arc<MemoryStore>,
+        entered: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+        done: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl StateStore for GatedCommitStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(ns, key)
+        }
+
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            if let Some(tx) = self.entered.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+            let result = self.inner.commit(batch);
+            if let Some(tx) = self.done.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            result
+        }
+
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let backing = Arc::clone(&w.store);
+    let mut app = wallet_on(&w, &protocol, backing.clone()).await;
+    let service_key = app.state.meta.service_key;
+    let prior_time = app.state.commit.service_time;
+
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let gated = Arc::new(GatedCommitStore {
+        inner: Arc::clone(&backing),
+        entered: Mutex::new(Some(entered_tx)),
+        release: Mutex::new(Some(release_rx)),
+        done: Mutex::new(Some(done_tx)),
+    });
+    app.set_store(StoreHandle::blocking(gated));
+    app.state.commit.service_time = Some(ServiceTime {
+        key: service_key,
+        highest_ms: 9_200_001,
+        offset_ms: Some(0),
+    });
+    app.session.mark_service_time_dirty();
+    let mut tx = app.tx().unwrap();
+    tx.put("custom/cancel", &1u64).unwrap();
+
+    // Drop the commit future while the blocking store thread is blocked before applying.
+    {
+        use futures_util::future::{Either, select};
+
+        let commit_fut = std::pin::pin!(app.commit(tx));
+        let entered_fut = std::pin::pin!(entered_rx);
+        match select(commit_fut, entered_fut).await {
+            Either::Left((result, _)) => {
+                panic!("commit returned before gate released: {result:?}")
+            }
+            Either::Right((ready, _)) => ready.unwrap(),
+        }
+    }
+    assert!(app.needs_reload());
+    assert!(app.session.service_time_dirty());
+
+    // Before the store applies: a fresh App::load observes neither caller write nor sample.
+    let before_apply = load_on(&w, &protocol, backing.clone()).await;
+    assert_eq!(
+        before_apply
+            .reader()
+            .get::<u64>("custom/cancel")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(before_apply.state.commit.service_time, prior_time);
+    drop(before_apply);
+
+    // Once the single atomic write completes: a fresh App::load observes BOTH together.
+    release_tx.send(()).unwrap();
+    done_rx.await.unwrap();
+
+    let restarted = load_on(&w, &protocol, backing.clone()).await;
+    assert_eq!(
+        restarted
+            .reader()
+            .get::<u64>("custom/cancel")
+            .await
+            .unwrap(),
+        Some(1)
+    );
+    assert_eq!(
+        restarted
+            .state
+            .commit
+            .service_time
+            .map(|time| time.highest_ms),
+        Some(9_200_001)
+    );
+    drop(restarted);
+
+    // And the original instance persists a newer sample cleanly on reload.
+    app.set_store(StoreHandle::inline(backing.clone()));
+    app.state.commit.service_time = Some(ServiceTime {
+        key: service_key,
+        highest_ms: 9_200_002,
+        offset_ms: Some(1),
+    });
+    app.session.mark_service_time_dirty();
+    app.ready_local().await.unwrap();
+    assert!(!app.session.service_time_dirty());
+    let stored: ServiceTime = app.reader().get(key::SERVICE_TIME).await.unwrap().unwrap();
+    assert_eq!(stored.highest_ms, 9_200_002);
+}
+
+#[tokio::test]
+async fn test_app_commit_rejects_sub_scopes_while_commit_with_scopes_forwards_post_commit() {
+    use crate::app::AppError;
+    use crate::error::StoreError;
+    use crate::store::{Fault, FaultStore, StateStore, StoreHandle};
+
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let mut app = wallet_on(&w, &protocol, w.store.clone()).await;
+    app.history_index.seed_scanned_collection_for_test("sample");
+
+    // 1. `App::commit` fails closed when a transaction carries `sub_scopes`.
+    let mut blocked_tx = app.tx().unwrap();
+    blocked_tx.put("custom/scope-gate", &1u64).unwrap();
+    blocked_tx
+        .sub_scopes
+        .push(("sample".into(), "sample/child".into()));
+    let err = app.commit(blocked_tx).await.unwrap_err();
+    assert_eq!(err, AppError::Store(StoreError::Corrupt));
+    assert!(!app.session.save_needs_reload());
+    assert_eq!(
+        app.reader().get::<u64>("custom/scope-gate").await.unwrap(),
+        None
+    );
+    assert!(
+        !app.history_index
+            .has_sub_scope_for_test("sample", "sample/child")
+    );
+
+    // 2. Failing `App::commit_with_scopes` does not advance `HistoryIndex` before durable commit.
+    let fault = Arc::new(FaultStore::new(
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        Fault::FailBefore(1),
+    ));
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+    let mut fail_tx = app.tx().unwrap();
+    fail_tx.put("custom/scope-gate", &2u64).unwrap();
+    fail_tx
+        .sub_scopes
+        .push(("sample".into(), "sample/child".into()));
+    let err = app.commit_with_scopes(fail_tx).await.unwrap_err();
+    assert_eq!(err, AppError::Store(StoreError::Unavailable));
+    assert!(app.session.save_needs_reload());
+    assert!(
+        !app.history_index
+            .has_sub_scope_for_test("sample", "sample/child")
+    );
+
+    // 3. Reload + retry via `App::commit_with_scopes` commits durably and updates `HistoryIndex`.
+    app.ready_local().await.unwrap();
+    let mut ok_tx = app.tx().unwrap();
+    ok_tx.put("custom/scope-gate", &2u64).unwrap();
+    ok_tx
+        .sub_scopes
+        .push(("sample".into(), "sample/child".into()));
+    app.commit_with_scopes(ok_tx).await.unwrap();
+    assert_eq!(
+        app.reader().get::<u64>("custom/scope-gate").await.unwrap(),
+        Some(2)
+    );
+    assert!(
+        app.history_index
+            .has_sub_scope_for_test("sample", "sample/child")
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scoped_commit_cancelled_after_apply_preserves_history_scope_across_reload() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StoreHandle, StoreOwner, WriteBatch,
+    };
+
+    struct GatedApplyStore {
+        inner: Arc<MemoryStore>,
+        applied: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+        done: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl StateStore for GatedApplyStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(ns, key)
+        }
+
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            let result = self.inner.commit(batch);
+            if let Some(tx) = self.applied.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if let Some(tx) = self.done.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            result
+        }
+
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let backing = Arc::clone(&w.store);
+    let mut app = wallet_on(&w, &protocol, backing.clone()).await;
+    app.history_index.seed_scanned_collection_for_test("sample");
+
+    let (applied_tx, applied_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let gated = Arc::new(GatedApplyStore {
+        inner: Arc::clone(&backing),
+        applied: Mutex::new(Some(applied_tx)),
+        release: Mutex::new(Some(release_rx)),
+        done: Mutex::new(Some(done_tx)),
+    });
+    app.set_store(StoreHandle::blocking(gated));
+
+    let mut tx = app.tx().unwrap();
+    tx.put("custom/scope-cancel", &42u64).unwrap();
+    tx.sub_scopes.push(("sample".into(), "sample/child".into()));
+
+    {
+        let commit = app.commit_with_scopes(tx);
+        tokio::pin!(commit);
+        tokio::select! {
+            biased;
+            applied = tokio::time::timeout(Duration::from_secs(5), applied_rx) => {
+                applied
+                    .expect("timed out waiting for store commit to apply")
+                    .expect("applied channel closed before store commit applied");
+            }
+            res = &mut commit => {
+                panic!("scoped commit finished before release gate: {res:?}");
+            }
+        }
+    }
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("timed out waiting for gated store commit worker to finish")
+        .expect("done channel closed before gated store commit worker finished");
+
+    // Dropping the scoped commit after store application and before reply arms reload,
+    // preserves the applied write on disk, and notes the history sub-scope via SubScopeGuard.
+    assert!(app.session.save_needs_reload());
+    assert!(
+        app.history_index
+            .has_sub_scope_for_test("sample", "sample/child"),
+        "cancelled scoped commit after apply must preserve sub-scope in HistoryIndex"
+    );
+    assert_eq!(
+        app.reader()
+            .get::<u64>("custom/scope-cancel")
+            .await
+            .unwrap(),
+        Some(42)
+    );
+
+    // Reloading local state clears the reload latch while keeping both durable storage and
+    // HistoryIndex sub-scope visibility intact.
+    app.ready_local().await.unwrap();
+    assert!(!app.session.save_needs_reload());
+    assert!(
+        app.history_index
+            .has_sub_scope_for_test("sample", "sample/child"),
+        "HistoryIndex sub-scope visibility must survive reload after post-apply cancellation"
+    );
+    assert_eq!(
+        app.reader()
+            .get::<u64>("custom/scope-cancel")
+            .await
+            .unwrap(),
+        Some(42)
+    );
 }

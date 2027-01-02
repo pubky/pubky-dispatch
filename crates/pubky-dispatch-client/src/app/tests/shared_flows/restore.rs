@@ -254,7 +254,7 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
     for expected_n in 1..=3 {
         s.w.clock.advance_ms(1_000);
         assert!(wallet.rotate().await.unwrap());
-        assert!(wallet.state.receive_keys.contains_key(&expected_n));
+        assert!(wallet.state.receive.keys.contains_key(&expected_n));
     }
 
     // Deliver a scope-removing renewal cutting off n = 3 while the app hasn't updated yet.
@@ -276,9 +276,9 @@ async fn test_restore_from_older_backup_after_scope_reduction_registers_above_th
     assert!(restored.alarm().is_none(), "alarm: {:?}", restored.alarm());
     assert_eq!(restored.cert().hash(), renewed.hash());
     assert!(
-        restored.state.receive_keys.contains_key(&4),
+        restored.state.receive.keys.contains_key(&4),
         "expected n = 4 registered above cutoff n = 3, got {:?}",
-        restored.state.receive_keys.keys().collect::<Vec<_>>()
+        restored.state.receive.keys.keys().collect::<Vec<_>>()
     );
     assert!(
         report
@@ -514,7 +514,7 @@ async fn test_restore_reads_a_reduction_the_homeserver_does_not_show_yet() {
                 .unwrap();
         }
         let report = restored.receive(None).await.unwrap();
-        assert!(restored.state.gone.is_none(), "{loaded}");
+        assert!(!restored.state.provider.is_gone(), "{loaded}");
         assert!(!report.stopped);
         assert_eq!(restored.cert().hash(), renewed.hash());
         assert_eq!(certificates_taken(&report.events), 1);
@@ -589,7 +589,7 @@ async fn test_app_refused_for_a_renewal_not_published_yet_is_not_gone() {
     s.w.homeserver.publish(&published).unwrap();
     // The refusal; then the feed, the record waiting for its certificate; then the renewal.
     assert!(wallet.receive(None).await.is_err());
-    assert!(wallet.state.gone.is_none());
+    assert!(!wallet.state.provider.is_gone());
     for _ in 0..2 {
         assert!(!wallet.receive(None).await.unwrap().stopped);
     }
@@ -646,7 +646,7 @@ async fn test_restore_keeps_its_unanswered_key_when_a_reduction_cut_it_off() {
         s.w.dispatch
             .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
         assert!(restored.receive_and_look_up(None).await.is_err());
-        let own = restored.state.receive_keys[&1].key.kid;
+        let own = restored.state.receive.keys[&1].key.kid;
         s.w.note(me, "to the restore's first key");
         s.w.clock.advance_ms(1_000);
         let earlier = wallet.cert().clone();
@@ -663,7 +663,7 @@ async fn test_restore_keeps_its_unanswered_key_when_a_reduction_cut_it_off() {
 
         let mut more = restored.receive_and_look_up(None).await.unwrap().more;
         assert_eq!(s.w.dispatch.app(&me).receive_n, Some(2), "{batch_dropped}");
-        assert_eq!(restored.state.receive_keys[&1].key.kid, own);
+        assert_eq!(restored.state.receive.keys[&1].key.kid, own);
         while more {
             let report = restored.receive_and_look_up(None).await.unwrap();
             let unopened = |event: &AppEvent| matches!(event, AppEvent::Unopenable { .. });

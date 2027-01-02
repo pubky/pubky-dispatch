@@ -416,8 +416,8 @@ async fn test_forget_processed_refused_while_an_entry_stored_locally_holds_it() 
     let mut app = App::load(s.w.env(), s.protocol.clone(), World::config(), me)
         .await
         .unwrap();
-    let pending = app.state.pending_effect.clone().unwrap();
-    let (id, stored) = crate::app::uncertain_copy(&app.state, &pending, Some(99)).unwrap();
+    let pending = app.state.feed.pending_effect().cloned().unwrap();
+    let (id, stored) = crate::app::uncertain_copy(&app.state.feed, &pending, Some(99)).unwrap();
     let mut tx = app.tx().unwrap();
     tx.put(&crate::app::state::key::parked(id), &stored)
         .unwrap();
@@ -426,7 +426,7 @@ async fn test_forget_processed_refused_while_an_entry_stored_locally_holds_it() 
     let mut app = App::load(s.w.env(), s.protocol.clone(), World::config(), me)
         .await
         .unwrap();
-    assert!(app.state.pending_effect.is_none() && app.state.parked.contains_key(&id));
+    assert!(app.state.feed.pending_effect().is_none() && app.state.feed.parked().contains_key(&id));
     let error = app
         .forget_processed("sample", s.w.bob.public(), &note.msg_id, &[])
         .await
@@ -550,7 +550,7 @@ async fn test_forget_processed_settled_at_a_move_forgets_the_pair() {
         None,
     );
     app.receive_known(None).await.unwrap();
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert!(s.w.store.get(&ns, pair.as_bytes()).unwrap().is_none());
     assert!(!note_kept(&app, &kept.msg_id).await);
 }

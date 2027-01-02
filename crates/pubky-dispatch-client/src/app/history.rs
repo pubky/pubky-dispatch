@@ -16,6 +16,7 @@ mod copies;
 mod filed;
 mod files;
 mod index;
+mod index_sync;
 mod join;
 mod look_up;
 mod lost;
@@ -28,7 +29,7 @@ pub(super) use absences::Absences;
 use copies::ComparedCopies;
 pub(super) use filed::FileRow;
 pub use filed::FiledCopy;
-pub(super) use index::{KEPT_IN_PLACE, clear_on_leave, judge};
+pub(super) use index::{HistoryIndexReader, KEPT_IN_PLACE, clear_on_leave, judge};
 use index::{OpenIndexes, WithheldIndexes};
 pub use look_up::{Found, LookUp, LookUpRead, Wanted};
 pub use moving::{FileFill, Finished, Movable, ToJudge};
@@ -36,21 +37,22 @@ pub(super) use repair::unreadable_rows;
 pub use run::{HistoryAnswer, HistoryRun, HistoryTask};
 pub(super) use stubs::Stubs;
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Weak;
 
 use pubky_dispatch_core::history::Binding;
-use pubky_dispatch_core::ident::Policy;
+use pubky_dispatch_core::ident::{NamingKey, Policy};
 
 use super::protocols::is_permanent_in_every_generation;
 use super::{
-    AppError, AppState, Collection, HomeserverReader, HomeserverWriter, ProtocolSet, RecordTarget,
-    Refusal,
+    AppError, Collection, FeedPosition, HomeserverReader, HomeserverWriter, ProtocolSet,
+    RecordTarget, Refusal,
 };
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
-/// In-memory history caches bound to the loaded [`AppState`], reset on reload or key
+/// In-memory history caches bound to the loaded `AppState`, reset on reload or key
 /// destruction. Its fields stay private to the `history` module.
 #[derive(Clone, Debug, Default)]
 pub(super) struct HistoryCache {
@@ -88,31 +90,41 @@ impl HistoryCache {
         self.compared_copies = ComparedCopies::default();
         self.stubs = Stubs::default();
     }
+
+    /// Note that the feed showed the operation at `at` as a stub, on a page with head `head`.
+    pub(super) fn note_stub(
+        &mut self,
+        at: FeedPosition,
+        head: FeedPosition,
+        order: impl Fn(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) {
+        self.stubs = self.stubs.with_stub(at, head, order);
+    }
+
+    /// Forget the stub span once every protocol's `told` position has passed its end.
+    pub(super) fn end_stubs(
+        &mut self,
+        told: impl Iterator<Item = FeedPosition>,
+        order: impl Fn(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) {
+        self.stubs = self.stubs.cleared_if_past(told, order);
+    }
 }
 
-/// History work shared by runs on this app instance (Dispatch spec 10.4).
-/// These observations survive a reload after an interrupted call. A newly
-/// loaded app starts without them.
+/// History index metadata shared with commits, records, and key destruction
+/// (Dispatch spec 10.4). Survives reloads after interrupted calls; cleared on key destruction.
 #[derive(Default)]
-pub(super) struct Histories {
-    /// The background run, while the host still has it. Index reads may run beside it.
-    background: Weak<()>,
+pub(super) struct HistoryIndex {
     /// What reads ahead of the feed didn't find.
     absences: Absences,
-    wanted: run::WantedHistories,
     /// Read scopes of the collections already scanned for histories.
     sub_scopes: BTreeMap<String, BTreeSet<String>>,
-    joined_roots: join::JoinedRoots,
 }
 
-impl Histories {
-    /// Destroying the app's keys forgets every observation. It doesn't release
-    /// the host's run: outstanding answers still belong to that run alone.
-    pub(super) fn forget_records(&mut self) {
-        *self = Self {
-            background: std::mem::take(&mut self.background),
-            ..Self::default()
-        };
+impl HistoryIndex {
+    /// Destroying the app's keys forgets every recorded absence and scanned sub-scope.
+    pub(super) fn forget(&mut self) {
+        *self = Self::default();
     }
 
     /// Add writes only to collections already scanned. An extra scope from a
@@ -123,6 +135,59 @@ impl Histories {
                 scopes.insert(scope);
             }
         }
+    }
+
+    /// Note that the Dispatch had no record at `key` at `at`.
+    pub(super) fn note_absence(
+        &mut self,
+        key: [u8; 32],
+        at: FeedPosition,
+        order: impl FnOnce(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) {
+        self.absences.note_record(key, at, order);
+    }
+
+    /// Note that a page of a listing of `collection` is current at `at`.
+    pub(super) fn note_listing(
+        &mut self,
+        collection: &str,
+        at: FeedPosition,
+        order: impl FnOnce(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) {
+        self.absences.note_listing(collection, at, order);
+    }
+
+    /// Forget every recorded absence and listing that all `told` positions have reached.
+    pub(super) fn forget_told_absences(
+        &mut self,
+        told: &[FeedPosition],
+        order: impl Fn(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) {
+        self.absences.forget_told(told, order);
+    }
+}
+
+/// Private background history runner state (Dispatch spec 10.4). Survives reloads after
+/// interrupted calls; reset on completed leave without releasing an active run lease.
+///
+/// Its fields are private to `app::history`, so commits, records, feed, outbox, and provider
+/// recovery cannot read or mutate run leases, wanted histories, or joined roots.
+#[derive(Default)]
+pub(super) struct HistoryRunnerState {
+    /// The background run, while the host still has it. Index reads may run beside it.
+    background: Weak<()>,
+    /// Histories somebody waits for whose indexes have to be joined first.
+    wanted: run::WantedHistories,
+    /// Joined roots written by this app instance, keyed by history and base revision.
+    joined_roots: join::JoinedRoots,
+}
+
+impl HistoryRunnerState {
+    /// Reset runner observations when leave finishes destroying the app's keys. It does not
+    /// release the host's run lease: outstanding answers still belong to that run alone.
+    pub(super) fn forget_on_leave(&mut self) {
+        self.wanted = run::WantedHistories::default();
+        self.joined_roots = join::JoinedRoots::default();
     }
 }
 
@@ -217,7 +282,8 @@ impl Place {
     /// [`Refusal::Usage`] for a history record or a folder the protocol can't have.
     fn of(
         protocols: &ProtocolSet,
-        state: &AppState,
+        identity: &[u8; 32],
+        naming: &NamingKey,
         collection: &str,
         policy: &Policy,
     ) -> Result<Option<Self>, AppError> {
@@ -254,7 +320,7 @@ impl Place {
             )
             .into());
         }
-        let key = record.key_with(&state.meta.identity, &state.naming)?;
+        let key = record.key_with(identity, naming)?;
         Ok(Some(Self {
             target: record,
             key,
@@ -271,6 +337,96 @@ impl Place {
             identity,
             record_key: &self.key,
             read_scope: self.read_scope(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn test_place(key_byte: u8) -> Place {
+        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+        Place {
+            target: RecordTarget::new(Collection::new("sample.history", policy), b"h"),
+            key: [key_byte; 32],
+            folder: "/priv/sample/history/".into(),
+        }
+    }
+
+    #[test]
+    fn test_history_index_and_runner_state_isolate_forget_and_leave_resets() {
+        let mut index = HistoryIndex::default();
+        let mut runner = HistoryRunnerState::default();
+        let place = test_place(0x11);
+
+        // `note_scopes` ignores unscanned collections and adds only to already-scanned ones.
+        index.note_scopes(vec![("unscanned".into(), "scope-x".into())]);
+        assert!(!index.sub_scopes.contains_key("unscanned"));
+        index
+            .sub_scopes
+            .insert("tasks".into(), BTreeSet::from(["scope-a".into()]));
+        index.note_scopes(vec![("tasks".into(), "scope-b".into())]);
+        assert_eq!(
+            index.sub_scopes.get("tasks"),
+            Some(&BTreeSet::from(["scope-a".into(), "scope-b".into()]))
+        );
+
+        // Seed runner lease, wanted history, and joined root independently of `HistoryIndex`.
+        let lease = Arc::new(());
+        runner.background = Arc::downgrade(&lease);
+        runner.wanted.want(&place);
+        runner.joined_roots.note(&place, &None, [0x22; 32]);
+        assert!(runner.wanted.is_asked(&place));
+        assert_eq!(runner.joined_roots.get(&place, &None), Some([0x22; 32]));
+
+        // `HistoryIndex::forget` clears scanned scopes without touching `HistoryRunnerState`.
+        index.forget();
+        assert!(!index.sub_scopes.contains_key("tasks"));
+        assert!(runner.wanted.is_asked(&place));
+        assert_eq!(runner.joined_roots.get(&place, &None), Some([0x22; 32]));
+        assert!(runner.background.upgrade().is_some());
+
+        // `HistoryRunnerState::forget_on_leave` clears wanted + joined roots while keeping
+        // the active run lease bound to its run.
+        runner.forget_on_leave();
+        assert!(!runner.wanted.is_asked(&place));
+        assert_eq!(runner.wanted.iter().count(), 0);
+        assert_eq!(runner.joined_roots.get(&place, &None), None);
+        assert!(runner.background.upgrade().is_some());
+    }
+
+    impl HistoryIndex {
+        pub(in crate::app) fn seed_scanned_collection_for_test(&mut self, collection: &str) {
+            self.sub_scopes.entry(collection.to_owned()).or_default();
+        }
+
+        pub(in crate::app) fn has_sub_scope_for_test(&self, collection: &str, scope: &str) -> bool {
+            self.sub_scopes
+                .get(collection)
+                .is_some_and(|scopes| scopes.contains(scope))
+        }
+    }
+
+    impl HistoryRunnerState {
+        pub(in crate::app) fn seed_observations_for_test(
+            &mut self,
+            target: RecordTarget,
+            key: [u8; 32],
+        ) {
+            let place = Place {
+                target,
+                key,
+                folder: "/priv/test/history/".into(),
+            };
+            self.wanted.want(&place);
+            self.joined_roots.note(&place, &None, [0xAB; 32]);
+        }
+
+        pub(in crate::app) fn observation_counts(&self) -> (usize, usize) {
+            (self.wanted.len(), self.joined_roots.len())
         }
     }
 }

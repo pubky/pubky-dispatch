@@ -79,6 +79,7 @@ async fn test_service_time_of_another_key_or_none_is_read_before_a_first_send() 
     for held in [
         None,
         app.state
+            .commit
             .service_time
             .map(|time| crate::app::state::ServiceTime {
                 key: [9; 32],
@@ -87,13 +88,16 @@ async fn test_service_time_of_another_key_or_none_is_read_before_a_first_send() 
     ] {
         // A later call, so no answer of this one brought a time.
         w.clock.advance_ms(FRESH_SERVICE_TIME_MS + 1);
-        app.state.service_time = held;
+        app.state.commit.service_time = held;
         let from = router.log().len();
         app.submit_batch(reply_grant([7; 32])).await.unwrap();
         let reads = feed_reads(&router, from);
         assert_eq!(reads.len(), 1, "{held:?}: {reads:?}");
         assert!(reads[0].ends_with("limit=0"), "{reads:?}");
-        assert_eq!(app.state.service_time.map(|time| time.key), Some(key));
+        assert_eq!(
+            app.state.commit.service_time.map(|time| time.key),
+            Some(key)
+        );
     }
 }
 
@@ -383,7 +387,7 @@ async fn test_service_time_first_headless_refusal_survives_load_without_clock_sa
         "the first refusal is durable"
     );
     assert_eq!(
-        loaded.state.service_time.unwrap().offset_ms,
+        loaded.state.commit.service_time.unwrap().offset_ms,
         None,
         "no stamped clock sample"
     );
@@ -500,7 +504,7 @@ async fn test_service_time_retry_uncompared_answer_preserves_first_watermark() {
     .await
     .unwrap();
     assert_eq!(loaded.highest_service_time(), Some(high));
-    assert_eq!(loaded.state.service_time.unwrap().offset_ms, None);
+    assert_eq!(loaded.state.commit.service_time.unwrap().offset_ms, None);
     assert_eq!(loaded.clock_skew_ms(), Some(high - START));
     assert!(
         loaded.alarm().is_none(),
@@ -595,7 +599,7 @@ async fn test_service_time_first_headless_watermark_bounds_automatic_attempts() 
     Box::pin(app.close_reconcile()).await.unwrap();
     assert!(app.may_attempt(false).is_ok());
     assert!(app.may_attempt(true).is_ok());
-    assert!(app.state.service_time.is_none());
+    assert!(app.state.commit.service_time.is_none());
     let ahead = CLOCK_TOLERANCE_MS + 1;
     let high = START + ahead;
     let transport = refuse_at(&w, &router, [(high, ErrorCode::BadSignature)]);
@@ -603,7 +607,7 @@ async fn test_service_time_first_headless_watermark_bounds_automatic_attempts() 
     assert_eq!(transport.requests().len(), 1);
     assert_eq!(app.highest_service_time(), Some(high));
     assert_eq!(app.client.latest_server_time(), None);
-    assert_eq!(app.state.service_time.unwrap().offset_ms, None);
+    assert_eq!(app.state.commit.service_time.unwrap().offset_ms, None);
     assert!(
         app.may_attempt(false).is_ok(),
         "the verified lower bound does not forbid manual attempts"
@@ -633,7 +637,7 @@ async fn test_service_time_first_headless_watermark_bounds_automatic_attempts() 
     .await
     .unwrap();
     assert_eq!(loaded.clock_skew_ms(), Some(ahead));
-    assert_eq!(loaded.state.service_time.unwrap().offset_ms, None);
+    assert_eq!(loaded.state.commit.service_time.unwrap().offset_ms, None);
     w.clock.advance_ms(ahead);
     assert!(loaded.may_attempt(true).is_ok());
     assert_eq!(
@@ -659,7 +663,7 @@ async fn first_headless_clock(
     Box::pin(app.close_reconcile()).await.unwrap();
     assert!(app.may_attempt(false).is_ok());
     assert!(app.may_attempt(true).is_ok());
-    assert!(app.state.service_time.is_none());
+    assert!(app.state.commit.service_time.is_none());
     let transport = refuse_at(w, router, [(at, ErrorCode::BadSignature)]);
     let error = Box::pin(app.receive(None)).await.unwrap_err();
     assert!(
@@ -675,7 +679,7 @@ async fn first_headless_clock(
     assert_eq!(transport.requests().len(), 1);
     assert_eq!(app.highest_service_time(), Some(at));
     assert_eq!(app.client.latest_server_time(), None);
-    assert_eq!(app.state.service_time.unwrap().offset_ms, None);
+    assert_eq!(app.state.commit.service_time.unwrap().offset_ms, None);
     (app, transport)
 }
 
@@ -723,7 +727,7 @@ async fn test_service_time_first_headless_bound_warns_beyond_a_day() {
     );
     assert!(app.may_attempt(true).is_err());
     assert!(app.may_attempt(false).is_ok());
-    assert_eq!(app.state.service_time.unwrap().offset_ms, None);
+    assert_eq!(app.state.commit.service_time.unwrap().offset_ms, None);
 }
 
 #[tokio::test]
@@ -753,7 +757,11 @@ async fn test_service_time_headless_stale_near_and_exact_tolerance_are_healthy()
                 .any(|event| matches!(event, AppEvent::ClockSkew { .. })),
             "{at}"
         );
-        assert_eq!(app.state.service_time.unwrap().offset_ms, None, "{at}");
+        assert_eq!(
+            app.state.commit.service_time.unwrap().offset_ms,
+            None,
+            "{at}"
+        );
     }
 }
 
@@ -777,7 +785,7 @@ async fn test_service_time_headless_forward_bound_is_applied_after_load() {
     .await
     .unwrap();
     assert_eq!(loaded.highest_service_time(), Some(high));
-    assert_eq!(loaded.state.service_time.unwrap().offset_ms, None);
+    assert_eq!(loaded.state.commit.service_time.unwrap().offset_ms, None);
     assert!(loaded.may_attempt(false).is_ok());
     assert_eq!(transport.requests().len(), 1);
     assert!(
@@ -811,7 +819,7 @@ async fn test_service_time_headless_bound_allows_device_catch_up() {
     );
     assert!(app.may_attempt(false).is_ok());
     assert_eq!(app.highest_service_time(), Some(high));
-    assert_eq!(app.state.service_time.unwrap().offset_ms, None);
+    assert_eq!(app.state.commit.service_time.unwrap().offset_ms, None);
     assert_eq!(
         transport.requests().len(),
         1,
@@ -967,7 +975,7 @@ async fn assert_alarm_survives_reload(
         .unwrap();
     assert_eq!(time.highest_ms, START + 2_000);
     assert_eq!(time.offset_ms, None);
-    let env = app.env.clone();
+    let env = app.env_for_test();
     let protocol = app.protocols.clone();
     let config = app.config.clone();
     let id = app.app_id();

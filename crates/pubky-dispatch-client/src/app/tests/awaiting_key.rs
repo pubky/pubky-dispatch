@@ -492,7 +492,7 @@ async fn test_awaiting_key_keeps_first_observation_through_a_failed_fetch() {
     let mut app = App::load(w.env(), protocol.clone(), World::config(), me)
         .await
         .unwrap();
-    let held = app.state.held[&seq];
+    let held = app.state.feed.held()[&seq];
     assert!(app.cursor().seq < seq);
     w.clock.advance_ms(1);
     app.receive_known(None).await.unwrap();
@@ -501,7 +501,7 @@ async fn test_awaiting_key_keeps_first_observation_through_a_failed_fetch() {
     assert_eq!(stored.accepted_at_ms, held.accepted_at_ms);
     assert_eq!(Some(stored.reason), awaiting(2));
     assert!(app.cursor().seq >= seq);
-    assert!(!app.state.held.contains_key(&seq));
+    assert!(!app.state.feed.held().contains_key(&seq));
 }
 
 /// An entry that waits for a key raises no [`AppEvent::StoreFailing`] however long it
@@ -567,12 +567,13 @@ async fn test_awaiting_key_many_senders_bounded_and_reads_stay_flat() {
         seqs.push(notes_from(&w, peer, app.app_id(), over));
     }
     let mut events = app.receive_and_look_up(None).await.unwrap().events;
-    assert!(app.state.parked.len() <= MAX_UNVERIFIED_TOTAL);
+    assert!(app.state.feed.parked().len() <= MAX_UNVERIFIED_TOTAL);
     // The input-inclusive bounds already hold; another read does not admit a larger pool.
     events.extend(app.receive_and_look_up(None).await.unwrap().events);
     let waiting: Vec<_> = app
         .state
-        .parked
+        .feed
+        .parked()
         .values()
         .filter(|stored| stored.reason == ParkReason::AwaitingKey { data_epoch: 2 })
         .collect();
@@ -1509,6 +1510,99 @@ async fn test_join_judges_every_part_of_the_first_answer() {
         let asked = key_requests(&sent, "POST");
         assert_eq!(asked, usize::from(!takes), "{case}: {sent:?}");
     }
+}
+
+#[tokio::test]
+async fn test_bundle_part_skipped_alert_delivered_even_when_bundle_save_fails() {
+    use pubky_dispatch_core::ident::NamingKey;
+    use pubky_dispatch_core::records::{KeyBundle, KeyBundleContents};
+
+    use crate::app::AppError;
+    use crate::app::state::key;
+    use crate::store::{Fault as StoreFault, FaultStore, StateStore, StoreHandle};
+
+    let w = World::new();
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let transport = w.dispatch.transport();
+    let env = w.signer.env_with(
+        Arc::clone(&backing),
+        Arc::clone(&transport) as Arc<dyn crate::transport::Transport>,
+    );
+    let request = w.approve(&app_keys("wallet"), &["sample-a"]);
+    let cert = approved_cert(&request);
+    let me = cert.app_id();
+    for epoch in [2, 3] {
+        store_parts(&w, me, &cert, epoch, epoch);
+        w.next_doc(|body| body.data_epoch = epoch);
+    }
+    let protocol: ProtocolSet = Arc::new(SampleProtocol::default()).into();
+    let mut app = App::join(env, protocol, World::config(), request)
+        .await
+        .unwrap();
+
+    // Inject a naming-key mismatch on a renewal part beside a valid own part, and fail the
+    // `key::BUNDLE` commit so the durable save does not persist.
+    let now = w.clock.now_ms() + 1_000;
+    let renewed = cert_for(&w.alice, &app_keys("wallet"), now, &["sample-a"]);
+    let has_keys = |scope: &str| SampleProtocol::default().has_keys(scope);
+    let mut bad_contents = KeyBundleContents::derive(&w.alice, &renewed, 1, 1, &has_keys).unwrap();
+    bad_contents.naming_key = NamingKey::from_bytes([9; 32]);
+    let bad_bundle = KeyBundle::seal(&w.alice, &renewed, &bad_contents).unwrap();
+    let good_contents = KeyBundleContents::derive(&w.alice, &cert, 2, 3, &has_keys).unwrap();
+    let good_bundle = KeyBundle::seal(&w.alice, &cert, &good_contents).unwrap();
+    w.dispatch.fail_next(Fault::Replace {
+        path: "/keys".into(),
+        member: "bundles".into(),
+        value: serde_json::json!([
+            { "bundle": bad_bundle, "seq": 1, "first_epoch": 1, "last_epoch": 1 },
+            { "bundle": good_bundle, "seq": 1, "first_epoch": 2, "last_epoch": 3 },
+        ]),
+    });
+
+    let fault_store = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    fault_store.fail_put_once(key::BUNDLE.as_bytes());
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&fault_store) as Arc<dyn StateStore>
+    ));
+
+    let err = app.receive_known(None).await.unwrap_err();
+    assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+
+    // Exactly one alert `BundlePartSkipped` is delivered despite the failed commit, and zero
+    // false `KeysThrough` progress events are emitted.
+    let failed_events = app.take_events();
+    let alerts: Vec<_> = failed_events
+        .iter()
+        .filter(|e| matches!(e, AppEvent::BundlePartSkipped { alert: true, .. }))
+        .collect();
+    assert_eq!(alerts.len(), 1, "{failed_events:?}");
+    assert!(
+        !failed_events
+            .iter()
+            .any(|e| matches!(e, AppEvent::KeysThrough { .. })),
+        "{failed_events:?}"
+    );
+    assert!(
+        app.reader()
+            .get::<crate::app::state::BundleState>(key::BUNDLE)
+            .await
+            .unwrap()
+            .is_none_or(|b| b.keys_through < 3)
+    );
+
+    // Retry cleanly against the healthy store and normal clean `/keys` response: coverage
+    // completes with `KeysThrough { epoch: 3 }` and zero duplicate alerts.
+    app.set_store(StoreHandle::inline(Arc::clone(&backing)));
+    let report = app.receive_known(None).await.unwrap();
+    assert!(app.scope_key(3, "sample-a").is_some());
+    assert!(has(&report.events, |e| matches!(
+        e,
+        AppEvent::KeysThrough { epoch: 3 }
+    )));
+    assert!(!has(&report.events, |e| matches!(
+        e,
+        AppEvent::BundlePartSkipped { alert: true, .. }
+    )));
 }
 
 #[tokio::test]

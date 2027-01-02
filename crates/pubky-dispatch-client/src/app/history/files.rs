@@ -5,7 +5,6 @@ use pubky_dispatch_core::Error;
 use pubky_dispatch_core::history::{StoredKind, Unsealed};
 use pubky_dispatch_core::keys::ScopeKeys;
 
-use super::super::{App, AppState};
 use super::{HistoryHomeserver, Place};
 use crate::error::TransportError;
 
@@ -58,6 +57,7 @@ pub(super) struct Unusable {
 }
 
 /// The current authority to read one history (Dispatch spec 10.4).
+#[derive(Clone, Copy)]
 pub(super) struct FileAccess<'a> {
     pub(super) certificate: [u8; 32],
     pub(super) keys: &'a ScopeKeys,
@@ -65,10 +65,11 @@ pub(super) struct FileAccess<'a> {
 }
 
 impl<'a> FileAccess<'a> {
-    pub(super) fn new(state: &'a AppState, place: &'a Place) -> Self {
+    /// Read authority for `place` under `certificate` and `keys`.
+    pub(super) fn for_place(certificate: [u8; 32], keys: &'a ScopeKeys, place: &'a Place) -> Self {
         Self {
-            certificate: state.cert.hash(),
-            keys: &state.scope_keys,
+            certificate,
+            keys,
             scope: place.read_scope(),
         }
     }
@@ -89,11 +90,6 @@ impl Unusable {
             certificate,
             closed,
         }
-    }
-
-    /// Whether it still is what the app would get at `place`.
-    pub(super) fn lasts(&self, state: &AppState, place: &Place) -> bool {
-        FileAccess::new(state, place).still_unusable(self)
     }
 }
 
@@ -133,34 +129,29 @@ pub(super) async fn current(
     }
 }
 
-impl App {
-    /// What this app got now.
-    pub(super) fn unusable(&self, closed: Option<Closed>) -> Unusable {
-        Unusable::new(self.state.cert.hash(), closed)
-    }
-
-    /// What the Homeserver gave for the file `name` of `place`, read with `read`.
-    pub(super) fn open_stored<T>(
-        &self,
-        place: &Place,
-        kind: StoredKind,
-        name: &[u8; 32],
-        bytes: Option<&[u8]>,
-        read: impl FnOnce(&[u8]) -> Result<T, Error>,
-    ) -> Opened<T> {
-        let Some(bytes) = bytes else {
-            return Opened::Gone;
-        };
-        let binding = place.binding(&self.state.meta.identity);
-        let file = match binding.open(kind, &self.state.scope_keys, name, bytes) {
-            Ok(Unsealed::Json(json)) => read(&json),
-            Ok(Unsealed::KeyNotHeld(epoch)) => return Opened::Closed(Closed::Key(epoch)),
-            Err(error) => Err(error),
-        };
-        match file {
-            Ok(file) => Opened::File(file),
-            Err(Error::LaterVersion(_)) => Opened::Closed(Closed::Version),
-            Err(_) => Opened::Gone,
-        }
+/// What the Homeserver gave for the file `name` of `place`, opened under `identity` and `keys`
+/// and parsed with `read`.
+pub(super) fn open_stored<T>(
+    place: &Place,
+    identity: &[u8; 32],
+    keys: &ScopeKeys,
+    kind: StoredKind,
+    name: &[u8; 32],
+    bytes: Option<&[u8]>,
+    read: impl FnOnce(&[u8]) -> Result<T, Error>,
+) -> Opened<T> {
+    let Some(bytes) = bytes else {
+        return Opened::Gone;
+    };
+    let binding = place.binding(identity);
+    let file = match binding.open(kind, keys, name, bytes) {
+        Ok(Unsealed::Json(json)) => read(&json),
+        Ok(Unsealed::KeyNotHeld(epoch)) => return Opened::Closed(Closed::Key(epoch)),
+        Err(error) => Err(error),
+    };
+    match file {
+        Ok(file) => Opened::File(file),
+        Err(Error::LaterVersion(_)) => Opened::Closed(Closed::Version),
+        Err(_) => Opened::Gone,
     }
 }

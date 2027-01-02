@@ -12,7 +12,7 @@
 //!   (`lane.rs`).
 //!
 //! At most one read of a kind is under way for a counterparty: whoever wants the same
-//! meanwhile gets the same one ([`App::share_ask`]). The app knows a request only for as long
+//! meanwhile gets the same one ([`PeerRequests::share_ask`]). The app knows a request only for as long
 //! as somebody holds the ask or its answer, so a host that drops one never keeps the
 //! counterparty from being asked again. Nothing of a request is stored.
 //!
@@ -46,16 +46,19 @@ use pubky_dispatch_core::records::IdentityDoc;
 
 use super::admission::observations::verified_row;
 use super::chain::PageCheck;
-use super::directory::{AskedDirectory, DispatchAnswer, HomeserverCopy};
-use super::events::ParkReason;
-use super::feed::{ReadCoverage, SENDER_REREAD_MS};
-use super::lane::{Lane, LaneAnswer, LaneRequest};
-use super::turns::{Mark, READ_LIMIT_MS, TURN_MS, Turn, Waiting, Work};
+use super::directory::{
+    AskedDirectory, CallReads, DispatchAnswer, FailedReads, HomeserverCopy, read_has_equivocated,
+};
+use super::feed::{ReadCoverage, SENDER_REREAD_MS, WaitingSenders};
+use super::lane::{Brought, Lane, LaneAnswer, LaneRequest, Lanes};
+use super::state::{HeldEntry, ParkedEntry, Reader};
+use super::turns::{Mark, READ_LIMIT_MS, TURN_MS, Turn, Waiting};
 use super::{
-    App, AppError, AppEvent, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal, ServiceTimeSample,
-    identity,
+    App, AppError, AppEvent, HomeserverReader, PARKED_RETRIES_PER_READ, ReceiveReport, Refusal,
+    ServiceTimeSample, identity,
 };
 use crate::client::answers::FeedPage;
+use crate::clock::Clock;
 use crate::error::TransportError;
 use crate::transport::BoxFuture;
 
@@ -167,9 +170,9 @@ impl PeerAnswer {
     /// # Errors
     ///
     /// [`Refusal::Usage`] for the answer to another ask.
-    pub(super) fn directory(&self) -> Result<&AskedDirectory, AppError> {
-        match &self.read {
-            PeerRead::Directory(asked) => Ok(asked),
+    pub(super) fn into_directory(self) -> Result<AskedDirectory, AppError> {
+        match self.read {
+            PeerRead::Directory(asked) => Ok(*asked),
             _ => Err(another_ask()),
         }
     }
@@ -348,6 +351,18 @@ impl std::fmt::Debug for PeerWork {
 }
 
 impl PeerWork {
+    pub(super) fn new(kind: WorkKind, contact: [u8; 32], unreached: bool) -> Self {
+        Self {
+            kind,
+            contact,
+            unreached,
+        }
+    }
+
+    pub(super) fn kind(&self) -> WorkKind {
+        self.kind
+    }
+
     /// Whose server is to be asked.
     #[must_use]
     pub fn contact(&self) -> [u8; 32] {
@@ -373,7 +388,7 @@ impl PeerWork {
 pub(super) struct PeerRequests {
     /// How many reads were asked for. An entry is met at this count, so a read asked for since
     /// has a higher number, whatever the clock shows at either.
-    pub(super) reads: u64,
+    reads: u64,
     /// The count at which this app value first met each entry held on the feed, by `seq`.
     met: BTreeMap<u64, u64>,
     /// The last request of each kind made of each counterparty.
@@ -382,7 +397,7 @@ pub(super) struct PeerRequests {
     /// as the app learnt nothing else of that directory.
     directory_reads: Vec<OpenDirectory>,
     /// Marks the requests this app value made.
-    pub(super) load: Arc<()>,
+    load: Arc<()>,
     /// How each counterparty's last read ended, for as long as its copy counts, or a sender
     /// asked in vain is awaited.
     ended: HashMap<[u8; 32], EndedRead>,
@@ -402,7 +417,12 @@ pub(super) struct PeerRequests {
     /// The waits for the feed handed out ([`super::FeedWait`]).
     waits: Mutex<Vec<Weak<WaitEnd>>>,
     /// What the last read left of its page, for the next one.
-    pub(super) page: Option<KeptPage>,
+    page: Option<KeptPage>,
+    /// Identities whose `identity.json` the current public call couldn't read.
+    failed_reads: FailedReads,
+    /// When an unverified, not-hosted, or stale-identity answer last triggered a reread of
+    /// each identity's `identity.json` (device clock, bounded by [`SENDER_REREAD_MS`]).
+    peer_rereads: HashMap<[u8; 32], u64>,
 }
 
 /// A page of the feed that the next read takes in place of a new request: the only page of a
@@ -438,6 +458,18 @@ pub(super) struct PageSource {
     contradictions: u64,
     /// The service time the page brought.
     pub(super) time: Option<ServiceTimeSample>,
+}
+
+#[cfg(test)]
+impl PageSource {
+    pub(super) fn test_source() -> Self {
+        Self {
+            identity: 1,
+            cert: [0; 32],
+            contradictions: 0,
+            time: None,
+        }
+    }
 }
 
 /// What a read of a counterparty's `identity.json` brought.
@@ -691,8 +723,505 @@ impl PeerRequests {
     }
 
     /// Whether a copy came that no read has judged every entry by yet.
-    fn answers_count(&self) -> bool {
+    pub(super) fn answers_count(&self) -> bool {
         self.to_judge || self.walk_judges
+    }
+
+    pub(super) fn read_count(&self) -> u64 {
+        self.reads
+    }
+
+    pub(super) fn load_token(&self) -> Weak<()> {
+        Arc::downgrade(&self.load)
+    }
+
+    pub(super) fn asked_here(&self, load: &Weak<()>) -> bool {
+        std::ptr::eq(load.as_ptr(), Arc::as_ptr(&self.load))
+    }
+
+    /// Forget all peer-request state when keys are permanently destroyed on leave, preserving
+    /// `load` identity and `reads` monotonicity.
+    pub(super) fn clear_on_leave(&mut self) {
+        self.met.clear();
+        self.open.clear();
+        self.directory_reads.clear();
+        self.ended.clear();
+        self.awaited.clear();
+        self.stored.clear();
+        self.stored_noted = [0; 32];
+        self.to_judge = false;
+        self.walk_judges = false;
+        self.page = None;
+        self.failed_reads = FailedReads::default();
+        self.peer_rereads.clear();
+    }
+
+    /// Begin a public call that tracks failed Homeserver reads until the returned guard drops.
+    pub(super) fn begin_reads(&mut self) -> CallReads {
+        self.failed_reads.begin()
+    }
+
+    /// Record that an `identity.json` read brought no copy, marking the read failed for both
+    /// sender tracking and the active public call.
+    pub(super) fn note_read_brought_none(
+        &mut self,
+        read: &IdentityRead,
+        now: impl FnOnce() -> u64,
+        reconcile_mode: bool,
+    ) {
+        self.peer_read_ended(
+            &read.pubky,
+            read.began.clone(),
+            ReadEnd::Failed,
+            now,
+            reconcile_mode,
+        );
+        self.failed_reads.record(read.pubky);
+    }
+
+    /// Whether the active call couldn't read `pubky`'s `identity.json`, or its open lane read
+    /// it recently (`Some(true)` failed, `Some(false)` brought a copy, `None` not recently read).
+    pub(super) fn just_looked_up(&self, lanes: &Lanes, pubky: &[u8; 32], now: u64) -> Option<bool> {
+        if self.failed_reads.contains(pubky) {
+            return Some(true);
+        }
+        match lanes.just_read(pubky, now)? {
+            Brought::Copy(..) => Some(false),
+            Brought::Nothing => Some(true),
+            Brought::Cut => None,
+        }
+    }
+
+    /// Whether a counterparty Dispatch answer may trigger rereading `pubky`'s
+    /// `identity.json` at `now` (bounded by [`SENDER_REREAD_MS`]).
+    pub(super) fn may_reread(&mut self, pubky: &[u8; 32], now: u64) -> bool {
+        self.peer_rereads
+            .retain(|_, at| *at <= now && now - *at < SENDER_REREAD_MS);
+        !self.peer_rereads.contains_key(pubky)
+    }
+
+    /// Record that `pubky`'s `identity.json` was reread at `now`.
+    pub(super) fn note_peer_reread(&mut self, pubky: [u8; 32], now: u64) {
+        self.peer_rereads.insert(pubky, now);
+    }
+
+    /// Mark a parked entry as waiting for its sender's document.
+    pub(super) fn mark_stored_waiting(&mut self, id: u64) {
+        self.stored_met(id);
+        self.set_turn(id, StoredTurn::Waits);
+    }
+
+    /// Whether a read of `sender`'s document initiated after the entry was first met has
+    /// answered.
+    pub(super) fn sender_answered_since_met(
+        &mut self,
+        sender: &[u8; 32],
+        stored: Option<u64>,
+        seq: u64,
+    ) -> bool {
+        let met = match stored {
+            Some(id) => self.stored_met(id),
+            None => self.met(seq),
+        };
+        self.answered_since(sender, met)
+    }
+
+    /// Transfer the feed-met read count of `seq` to newly parked entry `id` and mark it waiting.
+    pub(super) fn park_entry_waiting(&mut self, seq: u64, id: u64) {
+        let met = self.met(seq);
+        self.store_met(id, met);
+        self.set_turn(id, StoredTurn::Waits);
+    }
+
+    pub(super) fn keep_page_if_awaited(
+        &mut self,
+        page: FeedPage,
+        source: PageSource,
+        cursor: Position,
+        read: u64,
+    ) {
+        if self.awaited.is_empty() {
+            return;
+        }
+        self.keep_past(page, source, None, cursor.seq, cursor, read);
+    }
+
+    pub(super) fn keep_page_rest(
+        &mut self,
+        mut page: FeedPage,
+        source: PageSource,
+        checked: PageCheck,
+        after: u64,
+        cursor: Position,
+        read: u64,
+    ) {
+        page.more = true;
+        // The gap was told, and what it owes noted, when the page came.
+        let checked = PageCheck {
+            gap: None,
+            ..checked
+        };
+        self.keep_past(page, source, Some(checked), after, cursor, read);
+    }
+
+    fn keep_past(
+        &mut self,
+        mut page: FeedPage,
+        source: PageSource,
+        rest: Option<PageCheck>,
+        after: u64,
+        cursor: Position,
+        read: u64,
+    ) {
+        page.items.retain(|item| item.seq() > after);
+        self.page = Some(KeptPage {
+            page,
+            source,
+            rest,
+            after,
+            cursor,
+            read,
+            coverage: None,
+        });
+    }
+
+    pub(super) fn take_page(&mut self) -> Option<KeptPage> {
+        self.page.take()
+    }
+
+    #[cfg(test)]
+    pub(super) fn kept_page(&self) -> Option<&KeptPage> {
+        self.page.as_ref()
+    }
+
+    /// The request for `asked` of `pubky` under way, with when it was made: now for one that
+    /// nobody polled yet. One that has its answer, or was given out over 10 minutes ago, isn't
+    /// under way: what it brings may be too old (Dispatch spec 4.3).
+    pub(super) fn open_ask(
+        &self,
+        pubky: &[u8; 32],
+        asked: &Asked,
+        mut now: impl FnMut() -> u64,
+    ) -> Option<(PeerAsk, u64)> {
+        let open = self.open.get(&(*pubky, asked.clone()))?;
+        let read = open.read.upgrade()?;
+        let age = now().checked_sub(open.began_ms)?;
+        let under_way = read.peek().is_none() && age < identity::DOC_CACHE_MS;
+        let made_ms = open.polled_ms.get().copied();
+        under_way.then(|| (PeerAsk::new(read), made_ms.unwrap_or_else(now)))
+    }
+
+    /// Share no request for `pubky`'s `identity.json` that began before now, at its Homeserver
+    /// or its Dispatch, with a later ask. Those who hold one still get its answer. The
+    /// request for another file stays shared, and so does the one for the directory, which is
+    /// asked for under the version of the document held.
+    pub(super) fn ask_identity_anew(&mut self, pubky: &[u8; 32]) {
+        let other = |asked: &Asked| matches!(asked, Asked::File(_) | Asked::Directory(..));
+        self.open
+            .retain(|(of, asked), _| of != pubky || other(asked));
+    }
+
+    /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one, which
+    /// ends with a first turn if it `is_short`.
+    pub(super) fn share_ask(
+        &mut self,
+        pubky: &[u8; 32],
+        asked: Asked,
+        request: BoxFuture<'static, PeerRead>,
+        is_short: bool,
+        clock: &Arc<dyn Clock>,
+    ) -> PeerAsk {
+        if let Some((ask, _)) = self.open_ask(pubky, &asked, || clock.now_ms()) {
+            return ask;
+        }
+        let began_ms = clock.now_ms();
+        let polled_ms = Arc::new(OnceLock::new());
+        let (clock, polled) = (Arc::clone(clock), Arc::clone(&polled_ms));
+        let request: BoxFuture<'static, PeerRead> = Box::pin(async move {
+            polled.get_or_init(|| clock.now_ms());
+            request.await
+        });
+        let read = request.shared();
+        self.open.retain(|_, ask| ask.read.upgrade().is_some());
+        if let Some(weak) = read.downgrade() {
+            let ask = OpenAsk {
+                read: weak,
+                began_ms,
+                polled_ms,
+                is_short,
+            };
+            self.open.insert((*pubky, asked), ask);
+        }
+        PeerAsk::new(read)
+    }
+
+    /// The read of `pubky`'s `identity.json` from its Homeserver, which ends after `limit_ms`.
+    pub(super) fn ask_identity(
+        &mut self,
+        pubky: &[u8; 32],
+        limit_ms: Option<u64>,
+        homeserver: &Arc<dyn HomeserverReader>,
+        clock: &Arc<dyn Clock>,
+    ) -> PeerAsk {
+        let homeserver = Arc::clone(homeserver);
+        let read_clock = Arc::clone(clock);
+        let load = Arc::downgrade(&self.load);
+        self.reads += 1;
+        let number = self.reads;
+        let of = *pubky;
+        let is_short = limit_ms.is_some_and(|limit_ms| limit_ms < READ_LIMIT_MS);
+        let request = async move {
+            let at_ms = read_clock.now_ms();
+            let read = identity::read_homeserver(homeserver.as_ref(), &of, limit_ms).await;
+            let timed_out = matches!(read, Err(AppError::Transport(TransportError::Timeout)));
+            PeerRead::Identity(Box::new(IdentityRead {
+                pubky: of,
+                began: ReadBegan {
+                    number,
+                    load,
+                    at_ms,
+                },
+                copy: read.ok().flatten(),
+                cut: is_short && timed_out,
+            }))
+        };
+        // A whole read shares none that ends with a turn.
+        if !is_short {
+            self.open.retain(|(of, asked), ask| {
+                of != pubky || *asked != Asked::Identity || !ask.is_short
+            });
+        }
+        self.share_ask(pubky, Asked::Identity, Box::pin(request), is_short, clock)
+    }
+
+    pub(super) fn put_off_sender(&mut self, pubky: &[u8; 32]) {
+        if let Some(sender) = self.awaited.get_mut(pubky)
+            && sender.due == Due::Now
+        {
+            sender.due = Due::AfterRead;
+        }
+    }
+
+    pub(super) fn awaits_first_answers(&self) -> bool {
+        self.answers_count() || self.tries_again() || self.asks_first()
+    }
+
+    pub(super) fn senders_awaited(&self) -> usize {
+        self.awaited
+            .values()
+            .filter(|sender| sender.due != Due::No)
+            .count()
+    }
+
+    pub(super) fn peer_read_ended(
+        &mut self,
+        pubky: &[u8; 32],
+        began: ReadBegan,
+        end: ReadEnd,
+        now: impl FnOnce() -> u64,
+        reconcile_mode: bool,
+    ) {
+        if !self.asked_here(&began.load) {
+            return;
+        }
+        let waited = self.asks_first();
+        self.note_ended(pubky, began, end, now());
+        if waited && !self.asks_first() && reconcile_mode {
+            self.to_judge = true;
+            self.end_waits();
+        }
+    }
+
+    pub(super) fn forget_unawaited(
+        &mut self,
+        held: &BTreeMap<u64, HeldEntry>,
+        seen: &BTreeSet<u64>,
+        parked: &BTreeMap<u64, ParkedEntry>,
+        now: u64,
+    ) {
+        self.met.retain(|seq, _| held.contains_key(seq));
+        self.keep_stored(|id| parked.contains_key(&id));
+        let held_senders = held
+            .iter()
+            .filter(|(seq, _)| !seen.contains(seq))
+            .map(|(_, entry)| entry.sender);
+        let stored_senders = self
+            .stored
+            .iter()
+            .filter(|(_, entry)| entry.turn == StoredTurn::Waits)
+            .filter_map(|(id, _)| Some(parked.get(id)?.sender));
+        let senders: BTreeSet<[u8; 32]> = held_senders.chain(stored_senders).collect();
+        self.awaited.retain(|pubky, _| senders.contains(pubky));
+        self.forget_ended(now);
+        let judged = self.awaited.is_empty() && !self.to_judge;
+        if judged && self.page.as_ref().is_some_and(|p| p.rest.is_none()) {
+            self.forget_page();
+        }
+    }
+
+    pub(super) fn due_sender_turn(&self, pubky: &[u8; 32]) -> Option<Turn> {
+        let sender = self
+            .awaited
+            .get(pubky)
+            .filter(|sender| sender.due == Due::Now)?;
+        Some(self.look_up_turn(pubky, sender))
+    }
+
+    pub(super) fn sender_helped_by(&self, pubky: &[u8; 32], version: u64) -> bool {
+        self.awaited
+            .get(pubky)
+            .is_some_and(|sender| self.helps(pubky, sender, version))
+    }
+
+    pub(super) fn begin_sender_turn(&mut self, pubky: &[u8; 32]) {
+        if let Some(sender) = self.awaited.get_mut(pubky) {
+            sender.is_long = false;
+        }
+    }
+
+    pub(super) fn clear_sender_due(&mut self, pubky: &[u8; 32]) {
+        if let Some(sender) = self.awaited.get_mut(pubky) {
+            sender.due = Due::No;
+        }
+    }
+
+    pub(super) fn sender_gave_way(&mut self, pubky: &[u8; 32], came: u64) {
+        if let Some(sender) = self.awaited.get_mut(pubky) {
+            (sender.came, sender.is_long) = (came, true);
+        }
+    }
+
+    pub(super) fn next_stored_senders_to_await(
+        &self,
+        ids: &[u64],
+        parked: &BTreeMap<u64, ParkedEntry>,
+    ) -> Vec<[u8; 32]> {
+        let stored = ids.iter().filter_map(|id| parked.get(id));
+        let senders: BTreeSet<[u8; 32]> = stored
+            .map(|entry| entry.sender)
+            .filter(|sender| !self.is_due(sender))
+            .collect();
+        let last = self.stored_noted;
+        senders
+            .range((Bound::Excluded(last), Bound::Unbounded))
+            .chain(senders.range(..=last))
+            .take(PARKED_RETRIES_PER_READ)
+            .copied()
+            .collect()
+    }
+
+    pub(super) fn note_stored_sender_and_unlisted(&mut self, sender: [u8; 32]) -> Option<u64> {
+        self.stored_noted = sender;
+        self.awaited
+            .get(&sender)
+            .and_then(|awaited| Some(awaited.unlisted?.version))
+    }
+
+    pub(super) fn is_sender_awaited(&self, pubky: &[u8; 32]) -> bool {
+        self.awaited.contains_key(pubky)
+    }
+
+    pub(super) fn remove_awaited_sender(&mut self, pubky: &[u8; 32]) {
+        self.awaited.remove(pubky);
+    }
+
+    pub(super) fn record_awaited_sender(
+        &mut self,
+        pubky: &[u8; 32],
+        unlisted: Option<u64>,
+        now: u64,
+        just_looked_up_failed: bool,
+        is_stranger: Option<bool>,
+        came: u64,
+    ) {
+        let lately = |read: &EndedRead| {
+            read.again_ms
+                .and_then(|began| now.checked_sub(began))
+                .is_some_and(|age| age < SENDER_REREAD_MS)
+        };
+        let due = if unlisted.is_some() {
+            !self.ended.get(pubky).is_some_and(lately)
+        } else {
+            !just_looked_up_failed
+        };
+        let asked = self.reads;
+        let unlisted = unlisted.map(|version| Unlisted { version, asked });
+        if let Some(is_stranger) = is_stranger {
+            self.awaited.entry(*pubky).or_insert(AwaitedSender {
+                unlisted,
+                due: Due::No,
+                came: 0,
+                is_stranger,
+                is_long: false,
+            });
+        }
+        let Some(sender) = self.awaited.get_mut(pubky) else {
+            return;
+        };
+        if due && sender.due != Due::Now {
+            (sender.due, sender.came) = (Due::Now, came);
+        }
+        // Another entry may still wait for any fresh copy, as after a load.
+        sender.unlisted = unlisted.and(sender.unlisted);
+    }
+
+    /// Register every held sequence number and unverifiable parked ID from `waiting` in
+    /// peer-request tracking without inspecting [`super::feed::FeedState`] collections.
+    pub(super) fn apply_waiting_senders(&mut self, waiting: &WaitingSenders) {
+        for &seq in &waiting.held_seqs {
+            self.entry_met(seq);
+        }
+        for &id in &waiting.unverifiable_parked_ids {
+            self.stored_met(id);
+            self.set_turn(id, StoredTurn::Waits);
+        }
+    }
+
+    pub(super) fn insert_initial_awaited_sender(
+        &mut self,
+        pubky: [u8; 32],
+        is_stranger: bool,
+        came: u64,
+    ) {
+        let sender = AwaitedSender {
+            unlisted: None,
+            due: Due::Now,
+            came,
+            is_stranger,
+            is_long: false,
+        };
+        self.awaited.insert(pubky, sender);
+    }
+
+    pub(super) fn sender_read(
+        &mut self,
+        pubky: &[u8; 32],
+        fresh: Option<u64>,
+        equivocated: bool,
+        held: &BTreeMap<u64, HeldEntry>,
+        seen: &BTreeSet<u64>,
+        parked: &BTreeMap<u64, ParkedEntry>,
+    ) {
+        let Some(version) = fresh else { return };
+        let waiting = self.awaited.get(pubky);
+        if waiting.is_some_and(|sender| !self.helps(pubky, sender, version)) {
+            return;
+        }
+        let mut judges = (self.awaited.remove(pubky).is_some() || equivocated)
+            && held
+                .iter()
+                .any(|(seq, entry)| entry.sender == *pubky && !seen.contains(seq));
+        for (id, entry) in &mut self.stored {
+            let stored = parked.get(id);
+            if entry.turn == StoredTurn::Waits && stored.is_some_and(|e| e.sender == *pubky) {
+                entry.turn = StoredTurn::First;
+                judges = true;
+            }
+        }
+        if judges {
+            self.to_judge = true;
+            self.end_waits();
+        }
     }
 
     /// What ends one wait for the feed.
@@ -792,7 +1321,7 @@ impl PeerRequests {
     }
 
     /// Whether the last read of `pubky`'s document failed.
-    fn failed_last(&self, pubky: &[u8; 32]) -> bool {
+    pub(super) fn failed_last(&self, pubky: &[u8; 32]) -> bool {
         let last = self.ended.get(pubky);
         last.is_some_and(|read| read.end == ReadEnd::Failed)
     }
@@ -916,14 +1445,24 @@ where
     }
 }
 
+/// Combined iterator over waiting lane and sender turns without merging ownership of
+/// [`super::lane::Lanes`] and [`PeerRequests`].
+pub(super) fn waiting_work<'a>(
+    lanes: &'a super::lane::Lanes,
+    peers: &'a PeerRequests,
+    own: &'a [u8; 32],
+) -> impl Iterator<Item = Waiting> + 'a {
+    lanes.waiting(own).chain(peers.waiting())
+}
+
 impl App {
     /// Keep the only page the read under way got, if a sender is awaited: what lies past the
     /// cursor, as a new request would show it now.
     pub(super) fn keep_page(&mut self, page: FeedPage, source: PageSource) {
-        if self.peer_requests.awaited.is_empty() {
-            return;
-        }
-        self.keep_past(page, source, None, self.cursor().seq);
+        let cursor = self.cursor();
+        let read = self.feed.reads_begun();
+        self.peer_requests
+            .keep_page_if_awaited(page, source, cursor, read);
     }
 
     /// What a page asked for now is asked for under, its service time aside.
@@ -946,37 +1485,15 @@ impl App {
     /// whatever the page said (Dispatch wire 7.4.4).
     pub(super) fn keep_rest(
         &mut self,
-        mut page: FeedPage,
+        page: FeedPage,
         source: PageSource,
         checked: PageCheck,
         after: u64,
     ) {
-        page.more = true;
-        // The gap was told, and what it owes noted, when the page came.
-        let checked = PageCheck {
-            gap: None,
-            ..checked
-        };
-        self.keep_past(page, source, Some(checked), after);
-    }
-
-    fn keep_past(
-        &mut self,
-        mut page: FeedPage,
-        source: PageSource,
-        rest: Option<PageCheck>,
-        after: u64,
-    ) {
-        page.items.retain(|item| item.seq() > after);
-        self.peer_requests.page = Some(KeptPage {
-            page,
-            source,
-            rest,
-            after,
-            cursor: self.cursor(),
-            read: self.feed.reads_begun(),
-            coverage: None,
-        });
+        let cursor = self.cursor();
+        let read = self.feed.reads_begun();
+        self.peer_requests
+            .keep_page_rest(page, source, checked, after, cursor, read);
     }
 
     /// The page the read before this one kept, for this read alone, whose walk goes on after
@@ -1002,7 +1519,7 @@ impl App {
     /// end after a cursor move (Dispatch wire 7.4.4), and an app whose devices share its cursor
     /// always ask. A page to judge again isn't taken by a restored app at all.
     pub(super) async fn take_page(&mut self, after: u64) -> Result<Option<KeptPage>, AppError> {
-        let Some(kept) = self.peer_requests.page.take() else {
+        let Some(kept) = self.peer_requests.take_page() else {
             return Ok(None);
         };
         let Some(chain) = self.state.chain.as_ref() else {
@@ -1030,7 +1547,7 @@ impl App {
             && kept.after == after
             && kept.cursor == self.cursor()
             && chain.restore.is_none()
-            && !self.state.restore_page_owed
+            && !self.state.feed.restore_page_owed()
             && !self.state.device.multi_device;
         if !usable {
             return Ok(None);
@@ -1039,99 +1556,14 @@ impl App {
             .time_fresh_at
             .take()
             .or_else(|| kept.source.time.clone());
-        self.last_collection_read.clone_from(&kept.coverage);
+        self.feed.set_last_collection_read(kept.coverage.clone());
         Ok(Some(kept))
     }
 
-    /// The request for `asked` of `pubky` under way, with when it was made: now for one that
-    /// nobody polled yet. One that has its answer, or was given out over 10 minutes ago, isn't
-    /// under way: what it brings may be too old (Dispatch spec 4.3).
-    pub(super) fn open_ask(&self, pubky: &[u8; 32], asked: &Asked) -> Option<(PeerAsk, u64)> {
-        let open = self.peer_requests.open.get(&(*pubky, asked.clone()))?;
-        let read = open.read.upgrade()?;
-        let age = self.now().checked_sub(open.began_ms)?;
-        let under_way = read.peek().is_none() && age < identity::DOC_CACHE_MS;
-        let made_ms = open.polled_ms.get().copied();
-        under_way.then(|| (PeerAsk::new(read), made_ms.unwrap_or_else(|| self.now())))
-    }
-
-    /// Share no request for `pubky`'s `identity.json` that began before now, at its Homeserver
-    /// or its Dispatch, with a later ask. Those who hold one still get its answer. The
-    /// request for another file stays shared, and so does the one for the directory, which is
-    /// asked for under the version of the document held.
-    pub(super) fn ask_identity_anew(&mut self, pubky: &[u8; 32]) {
-        let open = &mut self.peer_requests.open;
-        let other = |asked: &Asked| matches!(asked, Asked::File(_) | Asked::Directory(..));
-        open.retain(|(of, asked), _| of != pubky || other(asked));
-    }
-
-    /// The request for `asked` of `pubky`: the one under way, or else `request`, a new one, which
-    /// ends with a first turn if it `is_short`. The app asks a counterparty's Homeserver or
-    /// Dispatch for a document nowhere else.
-    pub(super) fn share_ask(
-        &mut self,
-        pubky: &[u8; 32],
-        asked: Asked,
-        request: BoxFuture<'static, PeerRead>,
-        is_short: bool,
-    ) -> PeerAsk {
-        if let Some((ask, _)) = self.open_ask(pubky, &asked) {
-            return ask;
-        }
-        let began_ms = self.now();
-        let polled_ms = Arc::new(OnceLock::new());
-        let (clock, polled) = (Arc::clone(&self.env.clock), Arc::clone(&polled_ms));
-        let request: BoxFuture<'static, PeerRead> = Box::pin(async move {
-            polled.get_or_init(|| clock.now_ms());
-            request.await
-        });
-        let read = request.shared();
-        let open = &mut self.peer_requests.open;
-        open.retain(|_, ask| ask.read.upgrade().is_some());
-        if let Some(weak) = read.downgrade() {
-            let ask = OpenAsk {
-                read: weak,
-                began_ms,
-                polled_ms,
-                is_short,
-            };
-            open.insert((*pubky, asked), ask);
-        }
-        PeerAsk::new(read)
-    }
-
-    /// The read of `pubky`'s `identity.json` from its Homeserver, which ends after `limit_ms`.
+    #[cfg(test)]
     pub(super) fn ask_identity(&mut self, pubky: &[u8; 32], limit_ms: Option<u64>) -> PeerAsk {
-        let homeserver = Arc::clone(&self.env.homeserver);
-        let clock = Arc::clone(&self.env.clock);
-        let load = Arc::downgrade(&self.peer_requests.load);
-        self.peer_requests.reads += 1;
-        let number = self.peer_requests.reads;
-        let of = *pubky;
-        let is_short = limit_ms.is_some_and(|limit_ms| limit_ms < READ_LIMIT_MS);
-        let request = async move {
-            let at_ms = clock.now_ms();
-            let read = identity::read_homeserver(homeserver.as_ref(), &of, limit_ms).await;
-            let timed_out = matches!(read, Err(AppError::Transport(TransportError::Timeout)));
-            PeerRead::Identity(Box::new(IdentityRead {
-                pubky: of,
-                began: ReadBegan {
-                    number,
-                    load,
-                    at_ms,
-                },
-                copy: read.ok().flatten(),
-                cut: is_short && timed_out,
-            }))
-        };
-        // A whole read shares none that ends with a turn.
-        if !is_short {
-            let open = &mut self.peer_requests.open;
-            open.retain(|(of, asked), ask| {
-                of != pubky || *asked != Asked::Identity || !ask.is_short
-            });
-        }
-        self.share_ask(pubky, Asked::Identity, Box::pin(request), is_short)
+        self.peer_requests
+            .ask_identity(pubky, limit_ms, &self.env.homeserver, &self.env.clock)
     }
 
     /// The read of the file at `path` on `pubky`'s Homeserver, such as an app record (Dispatch
@@ -1150,7 +1582,8 @@ impl App {
                 bytes,
             })
         };
-        self.share_ask(pubky, asked, Box::pin(request), false)
+        self.peer_requests
+            .share_ask(pubky, asked, Box::pin(request), false, &self.env.clock)
     }
 
     /// The counterparties whose servers are to be asked for something now, from memory alone:
@@ -1179,15 +1612,19 @@ impl App {
         if self.refuse_when_stopped().is_err() {
             return Vec::new();
         }
-        let work = |(kind, contact): Work| PeerWork {
-            kind,
-            contact,
-            unreached: match kind {
-                WorkKind::Sender => self.peer_requests.failed_last(&contact),
-                WorkKind::Lane => self.lanes.unreached(&contact),
-            },
-        };
-        self.next_turns().into_iter().map(work).collect()
+        let own = &self.state.meta.identity;
+        let due = waiting_work(&self.lanes, &self.peer_requests, own);
+        self.places
+            .next_turns(due, self.now())
+            .into_iter()
+            .map(|(kind, contact)| {
+                let unreached = match kind {
+                    WorkKind::Sender => self.peer_requests.failed_last(&contact),
+                    WorkKind::Lane => self.lanes.unreached(&contact),
+                };
+                PeerWork::new(kind, contact, unreached)
+            })
+            .collect()
     }
 
     /// One step of `work`: with no `answer`, what to ask for it, and with the answer to that,
@@ -1226,7 +1663,8 @@ impl App {
             Some(Stepped::Sender(answer, _mark)) => {
                 let read = answer.identity()?;
                 if read.cut {
-                    self.sender_gave_way(&work.contact);
+                    let came = self.lanes.comes();
+                    self.peer_requests.sender_gave_way(&work.contact, came);
                 }
                 self.take_identity(read).await?;
                 Ok(None)
@@ -1247,16 +1685,12 @@ impl App {
     /// under way for its lane counts for nothing any more. For a host that can't go on with it
     /// now, or doesn't take it up, since [`App::work_due`] would list it again at once.
     pub fn put_off(&mut self, work: &PeerWork) {
-        self.places.leave((work.kind, work.contact));
-        match work.kind {
-            WorkKind::Lane => self.lanes.close(&work.contact),
-            WorkKind::Sender => {
-                if let Some(sender) = self.peer_requests.awaited.get_mut(&work.contact)
-                    && sender.due == Due::Now
-                {
-                    sender.due = Due::AfterRead;
-                }
-            }
+        let kind = work.kind();
+        let contact = work.contact();
+        self.places.leave((kind, contact));
+        match kind {
+            WorkKind::Lane => self.lanes.close(&contact),
+            WorkKind::Sender => self.peer_requests.put_off_sender(&contact),
         }
     }
 
@@ -1267,7 +1701,7 @@ impl App {
         if self.refuse_when_stopped().is_err() {
             return BTreeSet::new();
         }
-        self.lanes.messages().map(str::to_owned).collect()
+        self.lanes.messages_to_send()
     }
 
     /// [`App::receive`] for a host that makes no request to others itself: it asks for the
@@ -1335,7 +1769,7 @@ impl App {
             return Ok(());
         }
         let mut answer = None;
-        while self.lanes.messages().any(|id| id == msg_id) {
+        while self.lanes.has_queued_message(msg_id) {
             let begins = answer.is_none();
             answer = match self.peer_step(&work, answer).await? {
                 Some(ask) => Some(ask.ask().await),
@@ -1363,27 +1797,7 @@ impl App {
     /// From memory alone.
     #[must_use]
     pub fn awaits_first_answers(&self) -> bool {
-        let requests = &self.peer_requests;
-        self.refuse_when_stopped().is_ok()
-            && (requests.answers_count() || requests.tries_again() || requests.asks_first())
-    }
-
-    /// [`PeerRequests::note_ended`]. The last of those a restored app waits for has the next
-    /// read come at once, also without an answer. The end of a read another app value asked for is
-    /// never noted: its number says nothing of what this one met, so it judges no entry, nor
-    /// does it stand for asking the sender once.
-    pub(super) fn peer_read_ended(&mut self, pubky: &[u8; 32], began: ReadBegan, end: ReadEnd) {
-        if !self.asked_here(&began.load) {
-            return;
-        }
-        let waited = self.peer_requests.asks_first();
-        let now = self.now();
-        let requests = &mut self.peer_requests;
-        requests.note_ended(pubky, began, end, now);
-        if waited && !requests.asks_first() && self.reconcile_mode() {
-            self.peer_requests.to_judge = true;
-            self.peer_requests.end_waits();
-        }
+        self.refuse_when_stopped().is_ok() && self.peer_requests.awaits_first_answers()
     }
 
     /// How many senders are to be asked, or being asked: none for an app that is stopped
@@ -1392,8 +1806,7 @@ impl App {
         if self.refuse_when_stopped().is_err() {
             return 0;
         }
-        let awaited = self.peer_requests.awaited.values();
-        awaited.filter(|sender| sender.due != Due::No).count()
+        self.peer_requests.senders_awaited()
     }
 
     /// Forget what no entry waits for any more, however the entries left: an awaited sender
@@ -1404,24 +1817,12 @@ impl App {
             return;
         }
         let now = self.now();
-        let state = &self.state;
-        let requests = &mut self.peer_requests;
-        requests.met.retain(|seq, _| state.held.contains_key(seq));
-        requests.keep_stored(|id| state.parked.contains_key(&id));
-        let held = state.held.iter();
-        let held = held.filter(|(seq, _)| !state.seen.contains(seq));
-        let stored = requests.stored.iter();
-        let stored = stored.filter(|(_, entry)| entry.turn == StoredTurn::Waits);
-        let senders: BTreeSet<[u8; 32]> = held
-            .map(|(_, held)| held.sender)
-            .chain(stored.filter_map(|(id, _)| Some(state.parked.get(id)?.sender)))
-            .collect();
-        requests.awaited.retain(|pubky, _| senders.contains(pubky));
-        requests.forget_ended(now);
-        let judged = requests.awaited.is_empty() && !requests.to_judge;
-        if judged && requests.page.as_ref().is_some_and(|p| p.rest.is_none()) {
-            requests.forget_page();
-        }
+        self.peer_requests.forget_unawaited(
+            self.state.feed.held(),
+            self.state.feed.seen(),
+            self.state.feed.parked(),
+            now,
+        );
     }
 
     /// [`drive_peers`] for one kind of work with this app held, so no other call goes on
@@ -1431,11 +1832,11 @@ impl App {
         struct Held<'a>(&'a mut App);
         impl Drop for Held<'_> {
             fn drop(&mut self) {
-                self.0.places.only = None;
+                self.0.places.set_only(None);
             }
         }
         Box::pin(async move {
-            self.places.only = Some(only);
+            self.places.set_only(Some(only));
             let app = &TurnLock::new(Held(self));
             drive_peers(|turn| async move { turn.run(&mut *app.lock().await.0).await }).await
         })
@@ -1444,43 +1845,70 @@ impl App {
     /// The ask for the sender `pubky`, whose entries wait. None for one there is no copy to
     /// take of, one just looked up, and one a copy came of since.
     async fn ask_sender(&mut self, pubky: &[u8; 32]) -> Result<Option<StepAsk>, AppError> {
-        let requests = &self.peer_requests;
-        let sender = requests.awaited.get(pubky);
-        let Some(sender) = sender.filter(|sender| sender.due == Due::Now) else {
+        let Some(turn) = self.peer_requests.due_sender_turn(pubky) else {
             return Ok(None);
         };
-        let turn = requests.look_up_turn(pubky, sender);
-        if !self.stays_unchecked(pubky).await? {
-            let fresh = self.fresh_sender_doc(pubky).await?;
+        let reader = self.reader();
+        if !sender_stays_unchecked(
+            &reader,
+            self.state.meta.identity,
+            pubky,
+            self.env.clock.as_ref(),
+        )
+        .await?
+        {
+            let fresh = super::peek::fresh_sender_doc_in(
+                &reader,
+                &self.state.meta.identity,
+                &self.state.own_doc,
+                self.env.clock.as_ref(),
+                pubky,
+            )
+            .await?;
             let fresh = fresh.map(|doc| doc.version());
-            let helped = fresh.is_some_and(|version| requests.helps(pubky, sender, version));
-            if !helped && self.just_looked_up(pubky, self.now()) != Some(true) {
-                if !self.may_start(turn.work) {
+            let helped =
+                fresh.is_some_and(|version| self.peer_requests.sender_helped_by(pubky, version));
+            if !helped
+                && self
+                    .peer_requests
+                    .just_looked_up(&self.lanes, pubky, self.now())
+                    != Some(true)
+            {
+                let own = self.state.meta.identity;
+                let may_start = {
+                    let due = waiting_work(&self.lanes, &self.peer_requests, &own);
+                    self.places.may_start(turn.work, due, self.now())
+                };
+                if !may_start {
                     return Ok(None);
                 }
-                if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
-                    sender.is_long = false;
-                }
-                let mark = self.places.take(turn, self.now());
-                let limit_ms = self.read_limit_ms(&mark);
-                let kind = StepKind::Sender(self.ask_identity(pubky, Some(limit_ms)), mark);
+                self.peer_requests.begin_sender_turn(pubky);
+                let mark = self.places.take(turn, self.env.clock.now_ms());
+                let limit_ms = {
+                    let due = waiting_work(&self.lanes, &self.peer_requests, &own);
+                    self.places
+                        .read_limit_ms(&mark, due, || self.env.clock.now_ms())
+                };
+                let ask = self.peer_requests.ask_identity(
+                    pubky,
+                    Some(limit_ms),
+                    &self.env.homeserver,
+                    &self.env.clock,
+                );
+                let kind = StepKind::Sender(ask, mark);
                 return Ok(Some(StepAsk { kind }));
             }
-            self.sender_read(pubky, fresh, false);
+            self.peer_requests.sender_read(
+                pubky,
+                fresh,
+                false,
+                self.state.feed.held(),
+                self.state.feed.seen(),
+                self.state.feed.parked(),
+            );
         }
-        if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
-            sender.due = Due::No;
-        }
+        self.peer_requests.clear_sender_due(pubky);
         Ok(None)
-    }
-
-    /// The look-up of `pubky` had to end with its turn. A sender still awaited is due again, behind
-    /// those that wait and for a whole read.
-    fn sender_gave_way(&mut self, pubky: &[u8; 32]) {
-        let came = self.lanes.comes();
-        if let Some(sender) = self.peer_requests.awaited.get_mut(pubky) {
-            (sender.came, sender.is_long) = (came, true);
-        }
     }
 
     /// The entries stored locally at `ids` still wait for their senders: note those senders for
@@ -1488,24 +1916,23 @@ impl App {
     /// read goes on after the last one and round again, so senders who don't answer aren't all
     /// asked again at every read.
     pub(super) async fn await_stored_senders(&mut self, ids: &[u64]) -> Result<(), AppError> {
-        let requests = &self.peer_requests;
-        let stored = ids.iter().filter_map(|id| self.state.parked.get(id));
-        let senders: BTreeSet<[u8; 32]> = stored
-            .map(|entry| entry.sender)
-            .filter(|sender| !requests.is_due(sender))
-            .collect();
-        let last = requests.stored_noted;
-        let turn: Vec<[u8; 32]> = senders
-            .range((Bound::Excluded(last), Bound::Unbounded))
-            .chain(senders.range(..=last))
-            .take(PARKED_RETRIES_PER_READ)
-            .copied()
-            .collect();
+        let reader = self.reader();
+        let own = self.state.meta.identity;
+        let turn = self
+            .peer_requests
+            .next_stored_senders_to_await(ids, self.state.feed.parked());
         for sender in turn {
-            self.peer_requests.stored_noted = sender;
-            let awaited = self.peer_requests.awaited.get(&sender);
-            let unlisted = awaited.and_then(|sender| Some(sender.unlisted?.version));
-            self.await_sender(&sender, unlisted).await?;
+            let unlisted = self.peer_requests.note_stored_sender_and_unlisted(sender);
+            await_sender_in(
+                &reader,
+                &mut self.peer_requests,
+                &mut self.lanes,
+                own,
+                &sender,
+                unlisted,
+                self.env.clock.as_ref(),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1513,17 +1940,7 @@ impl App {
     /// Whether the app keeps `pubky` as a peer, or gave them a reply grant (Dispatch spec 7). A
     /// restored row nothing verified since doesn't count (Dispatch spec 12.4).
     pub(super) async fn knows(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
-        let reader = self.reader();
-        Ok(
-            verified_row(&reader, false, pubky).await?
-                || verified_row(&reader, true, pubky).await?,
-        )
-    }
-
-    /// Whether no look-up is due for the entries of `pubky`: it was seen equivocating, and was
-    /// looked up as lately as any copy is used without another read (Dispatch spec 11).
-    async fn stays_unchecked(&self, pubky: &[u8; 32]) -> Result<bool, AppError> {
-        Ok(self.has_equivocated(pubky).await? && !self.read_is_due(pubky).await?)
+        knows_peer(&self.reader(), pubky).await
     }
 
     /// Note that an entry waits for `pubky`'s document (Dispatch spec 8.2): one with no fresh
@@ -1534,43 +1951,18 @@ impl App {
         pubky: &[u8; 32],
         unlisted: Option<u64>,
     ) -> Result<(), AppError> {
-        if self.stays_unchecked(pubky).await? {
-            self.peer_requests.awaited.remove(pubky);
-            return Ok(());
-        }
-        let now = self.now();
-        let lately = |read: &EndedRead| {
-            read.again_ms
-                .and_then(|began| now.checked_sub(began))
-                .is_some_and(|age| age < SENDER_REREAD_MS)
-        };
-        let due = if unlisted.is_some() {
-            !self.peer_requests.ended.get(pubky).is_some_and(lately)
-        } else {
-            self.just_looked_up(pubky, now) != Some(true)
-        };
-        let asked = self.peer_requests.reads;
-        let unlisted = unlisted.map(|version| Unlisted { version, asked });
-        if !self.peer_requests.awaited.contains_key(pubky) {
-            let new = AwaitedSender {
-                unlisted,
-                due: Due::No,
-                came: 0,
-                is_stranger: !self.knows(pubky).await?,
-                is_long: false,
-            };
-            self.peer_requests.awaited.insert(*pubky, new);
-        }
-        let came = self.lanes.comes();
-        let Some(sender) = self.peer_requests.awaited.get_mut(pubky) else {
-            return Ok(());
-        };
-        if due && sender.due != Due::Now {
-            (sender.due, sender.came) = (Due::Now, came);
-        }
-        // Another entry may still wait for any fresh copy, as after a load.
-        sender.unlisted = unlisted.and(sender.unlisted);
-        Ok(())
+        let reader = self.reader();
+        let own = self.state.meta.identity;
+        await_sender_in(
+            &reader,
+            &mut self.peer_requests,
+            &mut self.lanes,
+            own,
+            pubky,
+            unlisted,
+            self.env.clock.as_ref(),
+        )
+        .await
     }
 
     /// Note the senders of the entries an earlier run left waiting, once the app is loaded or
@@ -1580,64 +1972,561 @@ impl App {
     ///
     /// A store failure.
     pub(super) async fn await_waiting_senders(&mut self) -> Result<(), AppError> {
-        let requests = &mut self.peer_requests;
-        let mut senders: BTreeSet<[u8; 32]> = BTreeSet::new();
-        for (seq, held) in &self.state.held {
-            requests.entry_met(*seq);
-            if !self.state.seen.contains(seq) {
-                senders.insert(held.sender);
-            }
+        let reader = self.reader();
+        let own = self.state.meta.identity;
+        let waiting = self.state.feed.waiting_senders(&own);
+        await_waiting_senders_in(
+            &reader,
+            &mut self.peer_requests,
+            &mut self.lanes,
+            waiting,
+            own,
+            self.env.clock.as_ref(),
+        )
+        .await
+    }
+}
+
+/// Whether the app keeps `pubky` as a verified peer or holds a verified reply grant for them
+/// (Dispatch spec 7, 12.4).
+async fn knows_peer(reader: &Reader, pubky: &[u8; 32]) -> Result<bool, AppError> {
+    Ok(verified_row(reader, false, pubky).await? || verified_row(reader, true, pubky).await?)
+}
+
+/// Whether no look-up is due for `pubky`: it was seen equivocating, and was looked up freshly
+/// enough that another read is not yet due (Dispatch spec 11).
+async fn sender_stays_unchecked(
+    reader: &Reader,
+    own_identity: [u8; 32],
+    pubky: &[u8; 32],
+    clock: &dyn Clock,
+) -> Result<bool, AppError> {
+    if !read_has_equivocated(reader, pubky).await? {
+        return Ok(false);
+    }
+    if *pubky == own_identity {
+        return Ok(true);
+    }
+    let read_due = !identity::held_copy(reader, pubky)
+        .await?
+        .is_some_and(|(_, reads)| reads.is_fresh(clock.now_ms()));
+    Ok(!read_due)
+}
+
+/// Record that an entry waits for `pubky`'s document in `peer_requests`, dropping equivocated
+/// senders whose lookup is not yet due and classifying new senders as known vs stranger.
+async fn await_sender_in(
+    reader: &Reader,
+    peer_requests: &mut PeerRequests,
+    lanes: &mut Lanes,
+    own_identity: [u8; 32],
+    pubky: &[u8; 32],
+    unlisted: Option<u64>,
+    clock: &dyn Clock,
+) -> Result<(), AppError> {
+    if sender_stays_unchecked(reader, own_identity, pubky, clock).await? {
+        peer_requests.remove_awaited_sender(pubky);
+        return Ok(());
+    }
+    let is_stranger = if peer_requests.is_sender_awaited(pubky) {
+        None
+    } else {
+        Some(!knows_peer(reader, pubky).await?)
+    };
+    let now = clock.now_ms();
+    let just_looked_up_failed = peer_requests.just_looked_up(lanes, pubky, now) == Some(true);
+    let came = lanes.comes();
+    peer_requests.record_awaited_sender(
+        pubky,
+        unlisted,
+        now,
+        just_looked_up_failed,
+        is_stranger,
+        came,
+    );
+    Ok(())
+}
+
+/// Seed `peer_requests` with all senders currently waiting across held and parked entries after load.
+async fn await_waiting_senders_in(
+    reader: &Reader,
+    peer_requests: &mut PeerRequests,
+    lanes: &mut Lanes,
+    waiting: WaitingSenders,
+    own_identity: [u8; 32],
+    clock: &dyn Clock,
+) -> Result<(), AppError> {
+    peer_requests.apply_waiting_senders(&waiting);
+    for pubky in waiting.senders {
+        if !sender_stays_unchecked(reader, own_identity, &pubky, clock).await? {
+            let is_stranger = !knows_peer(reader, &pubky).await?;
+            let came = lanes.comes();
+            peer_requests.insert_initial_awaited_sender(pubky, is_stranger, came);
         }
-        for (id, entry) in &self.state.parked {
-            if entry.reason == ParkReason::Unverifiable {
-                senders.insert(entry.sender);
-                requests.stored_met(*id);
-                requests.set_turn(*id, StoredTurn::Waits);
-            }
-        }
-        senders.remove(&self.state.meta.identity);
-        for pubky in senders {
-            if !self.stays_unchecked(&pubky).await? {
-                let sender = AwaitedSender {
-                    unlisted: None,
-                    due: Due::Now,
-                    came: self.lanes.comes(),
-                    is_stranger: !self.knows(&pubky).await?,
-                    is_long: false,
-                };
-                self.peer_requests.awaited.insert(pubky, sender);
-            }
-        }
-        Ok(())
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::events::ParkReason;
+    use std::task::{Context, Poll};
+
+    use futures_util::task::noop_waker_ref;
+    use pubky_dispatch_core::admission::PeerReason;
+    use pubky_dispatch_core::chain::SignedHead;
+    use pubky_dispatch_core::keys::IdentityKey;
+    use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
+    use pubky_dispatch_core::sig::SignedDoc;
+
+    use super::*;
+    use crate::app::admission::allow_key;
+    use crate::app::protocol::EntryReceipt;
+    use crate::app::state::{SourceReads, Tx};
+    use crate::store::{MemoryStore, StoreHandle};
+
+    fn signed_peer(secret: u8) -> ([u8; 32], IdentityDoc) {
+        let key = IdentityKey::from_secret([secret; 32]);
+        let body = IdentityBody::first(
+            key.public(),
+            [0; 16],
+            Inbox::new("https://peer.example", [9; 32]),
+            IdentityPolicy::default(),
+        );
+        (key.public(), IdentityDoc::sign(&key, body).unwrap())
     }
 
-    /// `pubky`'s document was read, or is fresh all the same, of the version `fresh`: if its
-    /// waiting entries can be tried by it, the next read does, and the waits for the feed end.
-    /// `equivocated` until this document: such a sender's entries wait though the sender isn't
-    /// awaited ([`App::stays_unchecked`]).
-    pub(super) fn sender_read(&mut self, pubky: &[u8; 32], fresh: Option<u64>, equivocated: bool) {
-        let requests = &mut self.peer_requests;
-        let Some(version) = fresh else { return };
-        let waiting = requests.awaited.get(pubky);
-        if waiting.is_some_and(|sender| !requests.helps(pubky, sender, version)) {
-            return;
+    fn sample_page(seq: u64) -> FeedPage {
+        FeedPage {
+            server_time_ms: 1_000,
+            service_key: [1; 32],
+            items: Vec::new(),
+            next: Position { generation: 1, seq },
+            scanned_through: seq,
+            more: false,
+            cursor: 0,
+            head: SignedHead {
+                chain_version: 1,
+                generation: 1,
+                seq,
+                chain_hash: [0; 32],
+                sig: [0; 64],
+            },
+            checkpoint: None,
+            freeze: None,
         }
-        let mut judges = (requests.awaited.remove(pubky).is_some() || equivocated)
-            && self
-                .state
-                .held
-                .iter()
-                .any(|(seq, held)| held.sender == *pubky && !self.state.seen.contains(seq));
-        for (id, entry) in &mut requests.stored {
-            let stored = self.state.parked.get(id);
-            if entry.turn == StoredTurn::Waits && stored.is_some_and(|e| e.sender == *pubky) {
-                entry.turn = StoredTurn::First;
-                judges = true;
+    }
+
+    fn sample_held_entry(sender: [u8; 32]) -> HeldEntry {
+        HeldEntry {
+            since_ms: 100,
+            receipt: EntryReceipt {
+                entry_id: [1; 16],
+                invite_code_hash: None,
+                service_key: [2; 32],
+                read_at_ms: 100,
+            },
+            accepted_at_ms: 90,
+            sender,
+        }
+    }
+
+    fn sample_parked_entry(sender: [u8; 32], seq: u64) -> ParkedEntry {
+        ParkedEntry {
+            receipt: EntryReceipt {
+                entry_id: [2; 16],
+                invite_code_hash: None,
+                service_key: [2; 32],
+                read_at_ms: 100,
+            },
+            seq,
+            generation: 1,
+            sender,
+            cert: SignedDoc {
+                body: String::new(),
+                sig: String::new(),
+            },
+            accepted_at_ms: 90,
+            plaintext: Vec::new(),
+            reason: ParkReason::Unverifiable,
+            round: 0,
+            released: false,
+            keys_at: None,
+        }
+    }
+
+    #[test]
+    fn test_peer_requests_and_lanes_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<PeerRequests>();
+        assert_send_sync::<Lanes>();
+    }
+
+    #[tokio::test]
+    async fn test_await_sender_in_respects_equivocation_freshness_and_known_peer_status() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/peer-test", store.clone());
+        let own = [1; 32];
+        let (peer, doc) = signed_peer(20);
+        let stranger = [21; 32];
+
+        // Mark `peer` as a verified kept peer.
+        let mut tx = Tx::new("client/peer-test");
+        tx.put_raw(&allow_key(PeerReason::Kept, &peer), Vec::new())
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(knows_peer(&reader, &peer).await.unwrap());
+        assert!(!knows_peer(&reader, &stranger).await.unwrap());
+
+        let mut peers = PeerRequests::default();
+        let mut lanes = Lanes::default();
+        let clock = crate::clock::TestClock::new(1_000);
+        await_sender_in(&reader, &mut peers, &mut lanes, own, &peer, None, &clock)
+            .await
+            .unwrap();
+        assert!(peers.is_sender_awaited(&peer));
+
+        // Marking `peer` equivocated with a fresh held copy removes it from awaited senders.
+        let mut tx = Tx::new("client/peer-test");
+        identity::take_peer_read(
+            &mut tx,
+            doc,
+            None,
+            false,
+            SourceReads::of_homeserver(1_000),
+            1_000,
+        )
+        .unwrap();
+        tx.put(&super::super::state::key::ident_equivocated(&peer), &())
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        clock.advance_ms(500);
+        await_sender_in(&reader, &mut peers, &mut lanes, own, &peer, None, &clock)
+            .await
+            .unwrap();
+        assert!(!peers.is_sender_awaited(&peer));
+
+        // Once the held copy ages past DOC_CACHE_MS, the equivocated sender may be awaited again.
+        clock.advance_ms(super::super::DOC_CACHE_MS);
+        await_sender_in(&reader, &mut peers, &mut lanes, own, &peer, None, &clock)
+            .await
+            .unwrap();
+        assert!(peers.is_sender_awaited(&peer));
+    }
+
+    #[tokio::test]
+    async fn test_sender_stays_unchecked_and_await_sender_sample_clock_after_held_copy() {
+        use crate::clock::TestClock;
+        use crate::error::StoreError;
+        use crate::store::{
+            AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreOwner, WriteBatch,
+        };
+
+        struct AdvanceOnGetStore {
+            inner: Arc<MemoryStore>,
+            target: Vec<u8>,
+            clock: Arc<TestClock>,
+            advance_ms: u64,
+        }
+
+        impl StateStore for AdvanceOnGetStore {
+            fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+                let value = self.inner.get(ns, key)?;
+                if key == self.target.as_slice() {
+                    self.clock.advance_ms(self.advance_ms);
+                }
+                Ok(value)
+            }
+            fn scan(
+                &self,
+                ns: &str,
+                prefix: &[u8],
+                after: Option<&[u8]>,
+                limit: u32,
+            ) -> Result<Vec<KeyValue>, StoreError> {
+                self.inner.scan(ns, prefix, after, limit)
+            }
+            fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+                self.inner.commit(batch)
+            }
+            fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+                self.inner.acquire(ns, owner)
+            }
+            fn commit_if(
+                &self,
+                ns: &str,
+                owner: StoreOwner,
+                batch: WriteBatch,
+            ) -> Result<CommitOutcome, StoreError> {
+                self.inner.commit_if(ns, owner, batch)
             }
         }
-        if judges {
-            requests.to_judge = true;
-            requests.end_waits();
-        }
+
+        let backing = Arc::new(MemoryStore::new());
+        let ns = "client/peer-clock";
+        let own = [1; 32];
+        let (peer, doc) = signed_peer(22);
+        let mut tx = Tx::new(ns);
+        identity::take_peer_read(
+            &mut tx,
+            doc,
+            None,
+            false,
+            SourceReads::of_homeserver(1_000),
+            1_000,
+        )
+        .unwrap();
+        tx.put(&super::super::state::key::ident_equivocated(&peer), &())
+            .unwrap();
+        tx.commit(&StoreHandle::inline(
+            Arc::clone(&backing) as Arc<dyn StateStore>
+        ))
+        .await
+        .unwrap();
+
+        let edge = 1_000 + super::super::DOC_CACHE_MS - 1;
+        let clock = Arc::new(TestClock::new(edge));
+        let wrapped = Arc::new(AdvanceOnGetStore {
+            inner: Arc::clone(&backing),
+            target: super::super::state::key::ident_doc(&peer).into_bytes(),
+            clock: Arc::clone(&clock),
+            advance_ms: 2,
+        });
+        let reader = Reader::new(ns, StoreHandle::inline(wrapped as Arc<dyn StateStore>));
+
+        // Before `ident_doc` read the copy was still fresh; advancing across the read makes it due.
+        assert!(
+            !sender_stays_unchecked(&reader, own, &peer, clock.as_ref())
+                .await
+                .unwrap()
+        );
+
+        let clock2 = Arc::new(TestClock::new(edge));
+        let wrapped2 = Arc::new(AdvanceOnGetStore {
+            inner: backing,
+            target: super::super::state::key::ident_doc(&peer).into_bytes(),
+            clock: Arc::clone(&clock2),
+            advance_ms: 2,
+        });
+        let reader2 = Reader::new(ns, StoreHandle::inline(wrapped2 as Arc<dyn StateStore>));
+        let mut peers = PeerRequests::default();
+        let mut lanes = Lanes::default();
+        await_sender_in(
+            &reader2,
+            &mut peers,
+            &mut lanes,
+            own,
+            &peer,
+            None,
+            clock2.as_ref(),
+        )
+        .await
+        .unwrap();
+        assert!(peers.is_sender_awaited(&peer));
+    }
+
+    #[test]
+    fn test_peer_requests_reload_and_leave_lifecycle() {
+        let mut peers = PeerRequests::default();
+        let peer = [7; 32];
+        let pos = Position {
+            generation: 1,
+            seq: 5,
+        };
+        let load = peers.load_token();
+
+        peers.keep_page_rest(
+            sample_page(5),
+            PageSource::test_source(),
+            PageCheck {
+                envelopes: BTreeMap::new(),
+                gap: None,
+            },
+            2,
+            pos,
+            1,
+        );
+        peers.note_peer_reread(peer, 1_000);
+        peers.forget_rest();
+        assert!(peers.kept_page().is_none());
+        assert!(!peers.may_reread(&peer, 1_000 + SENDER_REREAD_MS - 1));
+
+        // Whole page kept for awaited senders survives `forget_rest`, cleared by `clear_on_leave`.
+        peers.insert_initial_awaited_sender(peer, false, 1);
+        peers.keep_page_if_awaited(sample_page(6), PageSource::test_source(), pos, 2);
+        assert!(peers.kept_page().is_some());
+        peers.forget_rest();
+        assert!(peers.kept_page().is_some());
+
+        let dir_mark = peers.directory_read(&peer);
+        assert!(peers.shows_newest(&dir_mark, 1));
+        let _reads = peers.begin_reads();
+        peers.note_read_brought_none(
+            &IdentityRead {
+                pubky: peer,
+                began: ReadBegan {
+                    number: 1,
+                    load: load.clone(),
+                    at_ms: 500,
+                },
+                copy: None,
+                cut: false,
+            },
+            || 500,
+            false,
+        );
+        let lanes = Lanes::default();
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 500), Some(true));
+
+        peers.clear_on_leave();
+        assert!(peers.asked_here(&load));
+        assert!(peers.may_reread(&peer, 500));
+        assert!(!peers.shows_newest(&dir_mark, 1));
+        assert_eq!(peers.sizes(), [0; 4]);
+        assert!(peers.kept_page().is_none());
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 500), None);
+    }
+
+    #[test]
+    fn test_peer_reread_rate_limit_and_clock_rollback() {
+        let mut peers = PeerRequests::default();
+        let bob = [4; 32];
+        let carol = [5; 32];
+
+        assert!(peers.may_reread(&bob, 1_000));
+        peers.note_peer_reread(bob, 1_000);
+        assert!(!peers.may_reread(&bob, 1_000));
+        assert!(!peers.may_reread(&bob, 1_000 + SENDER_REREAD_MS - 1));
+        assert!(peers.may_reread(&carol, 1_000));
+
+        // Backward clock jump drops future-dated timestamps so rereads are not stuck.
+        assert!(peers.may_reread(&bob, 999));
+
+        // After the full reread interval, bob may reread again.
+        peers.note_peer_reread(bob, 2_000);
+        assert!(peers.may_reread(&bob, 2_000 + SENDER_REREAD_MS));
+    }
+
+    #[test]
+    fn test_failed_reads_scoped_to_outer_call_and_just_looked_up() {
+        let mut peers = PeerRequests::default();
+        let mut lanes = Lanes::default();
+        let peer = [6; 32];
+        let load = peers.load_token();
+
+        let outer = peers.begin_reads();
+        let inner = peers.begin_reads();
+        peers.note_read_brought_none(
+            &IdentityRead {
+                pubky: peer,
+                began: ReadBegan {
+                    number: 1,
+                    load,
+                    at_ms: 1_000,
+                },
+                copy: None,
+                cut: false,
+            },
+            || 1_000,
+            false,
+        );
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 1_000), Some(true));
+        drop(inner);
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 1_000), Some(true));
+        drop(outer);
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 1_000), None);
+
+        lanes.send_now(peer, "m1", false, false);
+        let read = SourceReads::of_homeserver(1_000);
+        lanes.note_identity_read(&peer, read, Brought::Copy(2, [9; 32]));
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 1_500), Some(false));
+        lanes.note_identity_read(&peer, read, Brought::Nothing);
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 1_500), Some(true));
+        lanes.note_read_cut(&peer, 1_000, true);
+        assert_eq!(peers.just_looked_up(&lanes, &peer, 1_500), None);
+    }
+
+    #[test]
+    fn test_directory_read_supersession_and_clear_directory() {
+        let mut peers = PeerRequests::default();
+        let peer = [8; 32];
+        let m1 = peers.directory_read(&peer);
+        let m2 = peers.directory_read(&peer);
+
+        assert!(peers.shows_newest(&m1, 3));
+        peers.directory_shown(&peer, 4);
+        assert!(!peers.shows_newest(&m1, 3));
+        assert!(peers.shows_newest(&m1, 4));
+        assert!(peers.shows_newest(&m2, 5));
+
+        peers.directory_learnt(&peer);
+        assert!(!peers.shows_newest(&m1, 99));
+        assert!(!peers.shows_newest(&m2, 99));
+    }
+
+    #[test]
+    fn test_awaited_sender_reconcile_wake_and_forget_unawaited() {
+        let mut peers = PeerRequests::default();
+        let alice = [10; 32];
+        let foreign_load = Arc::new(());
+        let own_load = peers.load_token();
+
+        let mut held = BTreeMap::from([(10, sample_held_entry(alice))]);
+        let seen = BTreeSet::new();
+        let mut parked = BTreeMap::from([(1, sample_parked_entry(alice, 10))]);
+        let waiting = WaitingSenders {
+            held_seqs: vec![10],
+            unverifiable_parked_ids: vec![1],
+            senders: BTreeSet::from([alice]),
+        };
+
+        peers.apply_waiting_senders(&waiting);
+        assert_eq!(waiting.senders, BTreeSet::from([alice]));
+        peers.insert_initial_awaited_sender(alice, false, 1);
+        assert_eq!(peers.senders_awaited(), 1);
+        assert!(peers.awaits_first_answers());
+        assert!(matches!(peers.turn_of(1), StoredTurn::Waits));
+
+        let wait = peers.new_wait();
+        let mut cx = Context::from_waker(noop_waker_ref());
+        let mut wait_fut = Box::pin(wait.ended());
+        assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        peers.peer_read_ended(
+            &alice,
+            ReadBegan {
+                number: 1,
+                load: Arc::downgrade(&foreign_load),
+                at_ms: 1_000,
+            },
+            ReadEnd::Failed,
+            || 1_000,
+            true,
+        );
+        assert_eq!(peers.senders_awaited(), 1);
+        assert!(!peers.to_judge());
+
+        peers.peer_read_ended(
+            &alice,
+            ReadBegan {
+                number: 1,
+                load: own_load,
+                at_ms: 1_000,
+            },
+            ReadEnd::Failed,
+            || 1_000,
+            true,
+        );
+        assert!(peers.to_judge());
+        assert!(matches!(wait_fut.as_mut().poll(&mut cx), Poll::Ready(())));
+
+        peers.sender_read(&alice, Some(2), false, &held, &seen, &parked);
+        assert!(matches!(peers.turn_of(1), StoredTurn::First));
+
+        held.clear();
+        parked.clear();
+        peers.forget_unawaited(&held, &seen, &parked, 1_000 + super::super::DOC_CACHE_MS);
+        assert_eq!(peers.sizes(), [0; 4]);
     }
 }

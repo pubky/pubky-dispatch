@@ -37,7 +37,9 @@
 //! Unlike inspection, `unacknowledged_events` hands over the kept duties and removes them
 //! from the next report. Neither operation acknowledges them or adds a stored queue.
 //!
-//! Every other event is informational: kept in memory only, and shown once.
+//! Every other event is informational: kept in memory only, and shown once. A notice that belongs
+//! to a save whose outcome is unknown (`StoreError::Unknown`) may never be shown, so a host reads
+//! durable state again instead of waiting for it.
 //!
 //! Nothing in the app bounds the stored duty events: only the host's acknowledgements
 //! remove them, apart from an [`AppEvent::AccountGone`] the account's return no longer

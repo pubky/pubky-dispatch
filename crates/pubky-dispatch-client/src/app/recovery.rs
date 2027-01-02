@@ -53,13 +53,16 @@ use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::batch::settle_list_op;
 use super::chain::ChainView;
 use super::context::LocalView;
 use super::error::{AppError, Refusal};
 use super::events::{AppEvent, Duty, KeptRefusal};
 use super::identity::REVALIDATION_MS;
+use super::list_settlement::outstanding_list_batches_in;
+use super::order::FeedEpoch;
 use super::protocol::{LocalWrite, MAX_LOSS_REPLY_PEERS, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
-use super::state::{Cursor, HeldKey, KnownKid, RestoreState, key};
+use super::state::{Cursor, DutyEpoch, Reader, RestoreState, Tx, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, KeptOp, SharedEvidence};
 use crate::client::Batch;
@@ -67,7 +70,7 @@ use crate::client::answers::{
     EntryPart, FeedItem, FeedPage, FeedQuery, RecoveryUpload, UploadedOp,
 };
 use crate::error::{ClientError, StoreError};
-use plan::{ListCursorSelection, ListPagePlan, UploadErrorDisposition};
+use plan::{ListCursorSelection, ListPagePlan, UploadErrorDisposition, ValidatedEvidence};
 
 /// How long after a declared loss an attempt at the old service may be dated, by that
 /// service's own time: 35 minutes from the declaration (Dispatch spec 12.6, "Residual
@@ -261,7 +264,146 @@ pub(crate) enum ListUpload {
     AfterFeed,
 }
 
+/// Narrow inputs for staging one protocol's `provider_lost` resend callback answer.
+struct ResendAnswerInput<'a> {
+    protocol: &'a str,
+    identity: [u8; 32],
+    may_add_reply: bool,
+    denied: &'a BTreeSet<[u8; 32]>,
+    actions: LossActions,
+    next_duty: u64,
+    duty_epoch: DutyEpoch,
+}
+
+/// Narrow inputs for staging the durable commit at the end of a loss step.
+struct LossStepCommit<'a> {
+    list_step: lists::ListStep,
+    restored_sent: u64,
+    recovered: bool,
+    next_duty: u64,
+    duty_epoch: DutyEpoch,
+    protocol_names: &'a [String],
+}
+
 impl LossRecord {
+    /// Load the stored provider loss record from `reader`, if any.
+    pub(crate) async fn load(reader: &Reader) -> Result<Option<Self>, AppError> {
+        reader.get(keys::LOSS).await
+    }
+
+    /// Whether a stored provider loss is unfinished and may take its next step now.
+    pub(crate) async fn runs_now_in(reader: &Reader, lists: ListUpload) -> Result<bool, AppError> {
+        Ok(Self::load(reader)
+            .await?
+            .is_some_and(|loss| loss.runs_now(lists)))
+    }
+
+    /// Stage one protocol's `provider_lost` answer into `tx` and return the next `LossRecord`
+    /// state to adopt once `tx` commits, leaving `self` untouched if staging fails.
+    fn stage_resend_answer(
+        &self,
+        input: ResendAnswerInput<'_>,
+        tx: &mut Tx,
+    ) -> Result<Self, AppError> {
+        let mut next = self.clone();
+        next.add_reply_peers(
+            input
+                .actions
+                .reply_peers
+                .iter()
+                .filter(|who| {
+                    input.may_add_reply && **who != input.identity && !input.denied.contains(*who)
+                })
+                .map(pubky_id)
+                .collect(),
+        );
+        next.answered = next.answered.checked_add(1).ok_or_else(corrupt)?;
+        if next.answered == next.callback_owners.len() {
+            next.step = RecoveryStep::ReplyPeers;
+            next.callback_owners.clear();
+            next.answered = 0;
+        }
+        if local_writes_bytes(&input.actions.local) > MAX_STEP_LOCAL_BYTES {
+            // Over the bound: not committed, and not asked again, since the same
+            // answer would come and the recovery would never go on; the protocol
+            // is told, and the loss goes on.
+            let view = next.view();
+            tx.stage_duty(
+                input.next_duty,
+                input.duty_epoch,
+                vec![input.protocol.to_owned()],
+                Duty::LocalWritesRefused {
+                    call: KeptRefusal::Loss {
+                        lost_generation: view.lost_generation,
+                        generation: view.generation,
+                        declared_at_ms: view.declared_at_ms,
+                        unverified: view.unverified,
+                        accepted_from_ms: view.accepted_from_ms,
+                        uncertain_until_ms: view.uncertain_until_ms,
+                    },
+                },
+            )?;
+        } else {
+            tx.local(&super::protocols::qualify(
+                input.protocol,
+                input.actions.local,
+            ))?;
+        }
+        tx.put(keys::LOSS, &next)?;
+        Ok(next)
+    }
+
+    /// Stage the end-of-step loss record, list-step markers, unverified-list duty, and
+    /// post-recovery listing obligation into `tx`.
+    async fn stage_step_commit(
+        &self,
+        reader: &Reader,
+        input: LossStepCommit<'_>,
+        tx: &mut Tx,
+    ) -> Result<Option<super::records::ListDue>, AppError> {
+        if input.restored_sent > 0 {
+            tx.stage_duty(
+                input.next_duty,
+                input.duty_epoch,
+                input.protocol_names.to_vec(),
+                Duty::ListsUnverified {
+                    kept: input.restored_sent,
+                    replies: 0,
+                    contributed: true,
+                    left_out: super::ListsLeftOut::Nothing,
+                },
+            )?;
+        }
+        match input.list_step {
+            lists::ListStep::Submitted => {
+                tx.delete(lists::RESTORED_INPUT)?;
+                tx.delete(lists::WAITS)?;
+                // The copy read before the upload lacks what it merged: a list read is owed.
+                tx.delete(super::admission::LISTS_AT)?;
+                lists::submitted(tx, self.generation)?;
+            }
+            lists::ListStep::More(cursor) => {
+                // An accepted page: what stood against the upload may have changed.
+                tx.delete(lists::WAITS)?;
+                cursor.save(tx)?;
+            }
+            lists::ListStep::Nothing => {}
+        }
+        tx.put(keys::LOSS, self)?;
+        if !input.recovered {
+            return Ok(None);
+        }
+        // What was listed before the loss is of the lost generation: every protocol is
+        // owed the listing again, in the commit that ends the steps (Dispatch spec 12.6
+        // step 4, 8.3).
+        let mut due = super::records::list_due_in(reader, tx).await?;
+        for name in input.protocol_names {
+            due.owe(name.clone(), None);
+        }
+        super::records::put_list_due(tx, &due)?;
+        Ok(Some(due))
+    }
+
     pub(crate) fn done(&self) -> bool {
         self.step == RecoveryStep::Done
     }
@@ -287,6 +429,16 @@ impl LossRecord {
         self.reply_peers_left_out = self
             .reply_peers_left_out
             .saturating_add(u64::try_from(left_out).unwrap_or(u64::MAX));
+    }
+
+    fn info(&self) -> RecoveryInfo {
+        RecoveryInfo {
+            loss: self.view(),
+            step: self.step,
+            steps_done: self.done(),
+            reply_peers_left_out: self.reply_peers_left_out,
+            claim_entries_left_out: self.claim_entries_left_out,
+        }
     }
 
     fn view(&self) -> ProviderLoss {
@@ -334,38 +486,10 @@ impl App {
             let identity = self.state.meta.identity;
             let mut tx = self.tx()?;
             for item in items {
-                match item {
-                    Evidence::Op { op, cert, proof } => {
-                        let usage = |why: &str| AppError::Refused(Refusal::Usage(why.into()));
-                        let signed = SignedOp::peek(&op)
-                            .map_err(|_| usage("evidence: the operation doesn't read"))?;
-                        let body = signed.body();
-                        if !matches!(body.kind, OpKind::RecordPut(_) | OpKind::Claim(_))
-                            || body.identity != identity
-                        {
-                            return Err(usage(
-                                "evidence: only this identity's record.put and claim entries",
-                            ));
-                        }
-                        let writer = AppCert::verify(&cert, &identity)
-                            .map_err(|_| usage("evidence: the certificate doesn't verify"))?;
-                        if body.app_id != Some(writer.app_id()) {
-                            return Err(usage("evidence: the certificate isn't the writer's"));
-                        }
-                        if let Some(proof) = &proof {
-                            TransitionProof::peek(proof)
-                                .map_err(|_| usage("evidence: the proof doesn't read"))?;
-                        }
-                        let hash = op.doc_hash()?;
-                        tx.put(&keys::op(&hash), &KeptOp { op, cert, proof })?;
-                    }
-                    Evidence::Proof(proof) => {
-                        TransitionProof::peek(&proof).map_err(|_| {
-                            AppError::Refused(Refusal::Usage(
-                                "evidence: the proof doesn't read".into(),
-                            ))
-                        })?;
-                        tx.put(&keys::proof(&proof.doc_hash()?), &proof)?;
+                match plan::validate_evidence_item(&identity, item)? {
+                    ValidatedEvidence::Op { hash, kept } => tx.put(&keys::op(&hash), &kept)?,
+                    ValidatedEvidence::Proof { hash, proof } => {
+                        tx.put(&keys::proof(&hash), &proof)?
                     }
                 }
             }
@@ -403,20 +527,39 @@ impl App {
         cache: &mut WriterCertCache,
     ) -> Result<Option<SignedDoc>, AppError> {
         let identity = self.state.meta.identity;
-        if let Some(cert) = self.verify_writer_cert(presented, cache)
-            && claim_cert_qualifies(op, &cert, &identity)
+        if let Some(cert) = super::writer_certs::verify_writer_cert(
+            &self.state.meta.identity,
+            &self.state.checked,
+            presented,
+            cache,
+        ) && claim_cert_qualifies(op, &cert, &identity)
         {
             return Ok(Some(cert.signed().clone()));
         }
         let Some(writer) = SignedOp::peek(op).ok().and_then(|op| op.body().app_id) else {
             return Ok(None);
         };
-        for cert in self.current_writer_certs(&writer) {
+        for cert in super::writer_certs::current_writer_certs(
+            &self.state.meta.app_id,
+            &self.state.cert,
+            self.kept_renewal(),
+            &writer,
+        ) {
             if claim_cert_qualifies(op, &cert, &identity) {
                 return Ok(Some(cert.signed().clone()));
             }
         }
-        for cert in self.writer_certs_held_cached(&writer, cache).await? {
+        for cert in super::writer_certs::writer_certs_held_cached(
+            &self.reader(),
+            &self.state.meta,
+            &self.state.cert,
+            self.kept_renewal(),
+            &self.state.checked,
+            &writer,
+            cache,
+        )
+        .await?
+        {
             if claim_cert_qualifies(op, &cert, &identity) {
                 return Ok(Some(cert.signed().clone()));
             }
@@ -433,9 +576,14 @@ impl App {
         cache: &mut WriterCertCache,
     ) -> Result<SharedEvidence, AppError> {
         let reader = self.reader();
-        let shared = self
-            .shared_evidence_with_details(collect_records, true, details)
-            .await?;
+        let shared = super::records::shared_evidence_with_details(
+            &self.records(),
+            self.kept_renewal(),
+            collect_records,
+            true,
+            details,
+        )
+        .await?;
         let mut ops: Vec<_> = reader
             .scan::<KeptOp>("ev/op/")
             .await?
@@ -464,9 +612,13 @@ impl App {
                 let claim = SignedOp::peek(&item.op)
                     .is_ok_and(|op| matches!(op.body().kind, OpKind::Claim(_)));
                 let qualifying_claim = claim
-                    && self
-                        .verify_writer_cert(&kept.cert, cache)
-                        .is_none_or(|cert| !claim_cert_qualifies(&kept.op, &cert, &identity))
+                    && super::writer_certs::verify_writer_cert(
+                        &self.state.meta.identity,
+                        &self.state.checked,
+                        &kept.cert,
+                        cache,
+                    )
+                    .is_none_or(|cert| !claim_cert_qualifies(&kept.op, &cert, &identity))
                     && self
                         .loss_claim_cert(&item.op, &item.cert, cache)
                         .await?
@@ -509,7 +661,7 @@ impl App {
     // Following a loss
 
     pub(crate) async fn loss_record(&self) -> Result<Option<LossRecord>, AppError> {
-        self.reader().get(keys::LOSS).await
+        LossRecord::load(&self.reader()).await
     }
 
     /// The provider loss the app follows or followed last, if any.
@@ -518,17 +670,12 @@ impl App {
     ///
     /// A store failure.
     pub async fn recovery_info(&self) -> Result<Option<RecoveryInfo>, AppError> {
-        Ok(self.loss_record().await?.map(|loss| RecoveryInfo {
-            loss: loss.view(),
-            step: loss.step,
-            steps_done: loss.done(),
-            reply_peers_left_out: loss.reply_peers_left_out,
-            claim_entries_left_out: loss.claim_entries_left_out,
-        }))
+        Ok(self.loss_record().await?.map(|loss| loss.info()))
     }
 
     /// Start following the loss `doc` declares, in one commit before any call.
     pub(crate) async fn start_loss(&mut self, doc: &IdentityDoc) -> Result<(), AppError> {
+        let guard = self.guard_step();
         let lists = self.old_list_writes().await?;
         self.complete_applied_effect(&lists).await?;
         let lost = self.state.meta.generation;
@@ -551,7 +698,7 @@ impl App {
         )?;
         let mut tx = self.tx()?;
         // The last copy of the lost generation, for the upload, if the feed didn't keep it.
-        let held_doc = self.generation_doc(lost).await?;
+        let held_doc = super::provider::generation_doc(&self.reader(), lost).await?;
         if held_doc.is_none() {
             tx.put(
                 &super::provider::keys::generation(lost),
@@ -572,15 +719,14 @@ impl App {
         let events = self
             .carry_kept_writes(&mut tx, super::provider::Carry::AfterLoss, &lists)
             .await?;
-        let list_input = self.collect_loss_lists(lost, generation, &tx).await?;
+        let list_input = lists::collect_loss_lists(&self.reader(), lost, generation, &tx).await?;
         // The kept peers the upload carries that nothing verified, a restored row's or a
         // restored loss list's, go with the app's copy: the host is told how many (Dispatch
         // spec 12.6 step 2). A row this commit wrote, as a kept write settled above, is
         // verified; a peer the input also denies isn't admitted by it.
         let contributed = if self.state.cert.has_permission(Permission::ListsManage) {
-            let denied: std::collections::BTreeSet<[u8; 32]> = list_input.deny_ids().collect();
-            self.unverified_contributed(list_input.kept_ids(), &denied, &tx)
-                .await?
+            let denied: BTreeSet<[u8; 32]> = list_input.deny_ids().collect();
+            unverified_contributed(&self.reader(), list_input.kept_ids(), &denied, &tx).await?
         } else {
             0
         };
@@ -621,35 +767,15 @@ impl App {
         // answered, any other key the new service shows is another copy's, so the app looks
         // at its entry there before its first write (Dispatch spec 3.6).
         self.uncheck_own_key();
-        for (old_n, held) in self.state.receive_keys.iter_mut() {
-            held.reg_seq = None;
-            held.reg_time_ms = None;
-            held.registered = false;
-            held.pending.clear();
-            tx.put(&key::receive_key(*old_n), held)?;
-        }
-        let held = HeldKey {
-            key: fresh.clone(),
-            record: record.signed().clone(),
-            reg_seq: None,
-            reg_time_ms: None,
-            registered: false,
-            pending: Vec::new(),
-        };
-        tx.put(&key::receive_key(n), &held)?;
-        tx.put(&key::kid(&fresh.kid), &KnownKid { n })?;
-        self.state.receive_keys.insert(n, held);
-        self.state.known_kids.insert(fresh.kid, n);
-        self.state.registrations.clear();
-        self.state.held.clear();
+        self.state
+            .receive
+            .stage_reset_for_loss(n, &fresh, record.signed(), &mut tx)?;
         // Every hold below the generation followed ends: those of the lost sequence as
         // lost, any of an earlier generation of the new one as left by a move or key change.
         // An in-place restore can have kept a later installation's hold of the new
         // generation, which stays.
         self.end_earlier_put_backs(&mut tx).await?;
-        self.state.seen.clear();
-        self.state.asked.clear();
-        self.state.retries.clear();
+        self.state.feed.clear_lost_sequence();
         for prefix in ["reg/", "held/", "seen/", "asked/", "retry/"] {
             tx.delete_prefix(prefix)?;
         }
@@ -680,7 +806,13 @@ impl App {
         // Every protocol reconciles again, whichever ended an earlier reconcile mode.
         tx.delete(key::RECONCILED)?;
         tx.delete_prefix("loss/")?;
-        self.install_loss_lists(&list_input, &mut tx).await?;
+        lists::install_loss_lists(
+            &self.reader(),
+            |chunk| self.session.commit_inactive_chunk(chunk),
+            &list_input,
+            &mut tx,
+        )
+        .await?;
         if self.state.cert.has_permission(Permission::ListsManage)
             || (self.state.cert.has_permission(Permission::ListsRead) && list_input.has_denies())
         {
@@ -730,6 +862,7 @@ impl App {
             )?;
         }
         self.commit_followed_generation(tx).await?;
+        guard.done();
         self.events.extend(events);
         self.events.push(AppEvent::ProviderLost {
             lost_generation: lost,
@@ -774,7 +907,9 @@ impl App {
                 }
             }
         }
-        self.push_after_provider_change().await?;
+        let service_key = self.state.meta.service_key;
+        super::push::clear_push_after_provider_change(service_key, &mut self.commit_writer())
+            .await?;
         Ok(true)
     }
 
@@ -817,7 +952,11 @@ impl App {
                             Err(error) if error.code() == Some(ErrorCode::BadRequest) => {}
                             answered => answered?,
                         }
-                        evidence.insert(self.loss_evidence(loss).await?)
+                        let (pages, empty_frame) = self.loss_evidence(loss).await?;
+                        if let (Some(frame), Some(details)) = (&empty_frame, &pages.details) {
+                            Box::pin(self.keep_loss_inputs(loss, frame, details, false)).await?;
+                        }
+                        evidence.insert(pages)
                     }
                 };
                 self.loss_upload(loss, pages).await?;
@@ -836,7 +975,7 @@ impl App {
             RecoveryStep::Resend => {
                 // A successful answer advances the original roster in the same commit
                 // as its writes. On any failure the next call starts at that recipient.
-                let store = std::sync::Arc::clone(self.env.store.store());
+                let store = self.session.owned_read_only();
                 let me = self.state.meta.identity;
                 let may_add = self.state.cert.has_permission(Permission::ReplyAdd);
                 while loss.step == RecoveryStep::Resend {
@@ -850,8 +989,8 @@ impl App {
                         let view = LocalView::new(
                             me,
                             self.state.meta.app_id,
-                            store.as_ref(),
-                            &self.ns,
+                            store.as_read_only(),
+                            self.session.ns(),
                             &name,
                         );
                         // The step stays `Resend` in the record: the next call asks again.
@@ -860,46 +999,22 @@ impl App {
                             .map_err(AppError::Protocol)?
                     };
                     // A peer denied gets no reply grant, nor takes a place among those owed one.
-                    let denied = self.loss_denied().await?;
-                    loss.add_reply_peers(
-                        actions
-                            .reply_peers
-                            .iter()
-                            .filter(|who| may_add && **who != me && !denied.contains(*who))
-                            .map(pubky_id)
-                            .collect(),
-                    );
-                    loss.answered += 1;
-                    if loss.answered == loss.callback_owners.len() {
-                        loss.step = RecoveryStep::ReplyPeers;
-                        loss.callback_owners.clear();
-                        loss.answered = 0;
-                    }
+                    let denied = read_loss_denied(&self.reader()).await?;
                     let mut tx = self.tx()?;
-                    if local_writes_bytes(&actions.local) > MAX_STEP_LOCAL_BYTES {
-                        // Over the bound: not committed, and not asked again, since the same
-                        // answer would come and the recovery would never go on; the protocol
-                        // is told, and the loss goes on.
-                        let view = loss.view();
-                        self.keep_duty_for(
-                            &mut tx,
-                            vec![name],
-                            Duty::LocalWritesRefused {
-                                call: KeptRefusal::Loss {
-                                    lost_generation: view.lost_generation,
-                                    generation: view.generation,
-                                    declared_at_ms: view.declared_at_ms,
-                                    unverified: view.unverified,
-                                    accepted_from_ms: view.accepted_from_ms,
-                                    uncertain_until_ms: view.uncertain_until_ms,
-                                },
-                            },
-                        )?;
-                    } else {
-                        tx.local(&super::protocols::qualify(&name, actions.local))?;
-                    }
-                    tx.put(keys::LOSS, &*loss)?;
+                    let next = loss.stage_resend_answer(
+                        ResendAnswerInput {
+                            protocol: &name,
+                            identity: me,
+                            may_add_reply: may_add,
+                            denied: &denied,
+                            actions,
+                            next_duty: self.state.commit.next_duty,
+                            duty_epoch: self.state.commit.duty_epoch,
+                        },
+                        &mut tx,
+                    )?;
                     self.commit(tx).await?;
+                    *loss = next;
                 }
                 return Ok(());
             }
@@ -916,50 +1031,31 @@ impl App {
         // A resumed upload from a backup is done: the host is told of the kept peers it
         // sent, once (Dispatch spec 12.6 step 2).
         let restored_sent = if matches!(list_step, lists::ListStep::Submitted) {
-            self.restored_kept_sent(loss).await?
+            lists::restored_kept_sent(
+                &self.reader(),
+                self.state.cert.has_permission(Permission::ListsManage),
+                loss,
+            )
+            .await?
         } else {
             0
         };
+        let protocol_names = self.protocols.names();
         let mut tx = self.tx()?;
-        if restored_sent > 0 {
-            self.keep_duty(
-                &mut tx,
-                super::events::Duty::ListsUnverified {
-                    kept: restored_sent,
-                    replies: 0,
-                    contributed: true,
-                    left_out: super::ListsLeftOut::Nothing,
+        let listing = loss
+            .stage_step_commit(
+                &self.reader(),
+                LossStepCommit {
+                    list_step,
+                    restored_sent,
+                    recovered,
+                    next_duty: self.state.commit.next_duty,
+                    duty_epoch: self.state.commit.duty_epoch,
+                    protocol_names: &protocol_names,
                 },
-            )?;
-        }
-        match list_step {
-            lists::ListStep::Submitted => {
-                tx.delete(lists::RESTORED_INPUT)?;
-                tx.delete(lists::WAITS)?;
-                // The copy read before the upload lacks what it merged: a list read is owed.
-                tx.delete(super::admission::LISTS_AT)?;
-                lists::submitted(&mut tx, loss.generation)?;
-            }
-            lists::ListStep::More(cursor) => {
-                // An accepted page: what stood against the upload may have changed.
-                tx.delete(lists::WAITS)?;
-                cursor.save(&mut tx)?;
-            }
-            lists::ListStep::Nothing => {}
-        }
-        tx.put(keys::LOSS, &*loss)?;
-        let mut listing = None;
-        if recovered {
-            // What was listed before the loss is of the lost generation: every protocol is
-            // owed the listing again, in the commit that ends the steps (Dispatch spec 12.6
-            // step 4, 8.3).
-            let mut due = super::records::list_due_in(&self.reader(), &tx).await?;
-            for name in self.protocols.names() {
-                due.owe(name, None);
-            }
-            super::records::put_list_due(&mut tx, &due)?;
-            listing = Some(due);
-        }
+                &mut tx,
+            )
+            .await?;
         if let Some(chain) = self.state.chain.as_mut() {
             chain.write(&mut tx)?;
         }
@@ -1018,7 +1114,7 @@ impl App {
                 }
                 // As another device's key: the record goes alone.
                 EntryPart::Unreadable => self.end_registration(loss.key_n).await?,
-                EntryPart::Missing => return Err(Self::no_key_named()),
+                EntryPart::Missing => return Err(super::rotation::no_key_named()),
             }
             let record = self.sign_ops(
                 vec![(
@@ -1046,13 +1142,14 @@ impl App {
                 .map(|proof| (proof.envelope().seq, proof.envelope().server_time));
             self.note_registered(loss.key_n, at, &mut tx)?;
             // The one any rotation was due for.
-            self.rotation_done(&mut tx)?;
+            let now = self.now();
+            super::rotation::mark_rotation_done(&mut self.state.receive.rotation, now, &mut tx)?;
         }
         guard.done();
         loss.batch.clear();
         self.commit(tx).await?;
         if let Some(accepted) = accepted {
-            accepted.apply(&mut self.state);
+            accepted.apply(&mut self.state.pending_record, &mut self.state.publication);
         }
         Ok(())
     }
@@ -1165,7 +1262,16 @@ impl App {
                     if let Some(second) = next.items.first() {
                         match roster::opening(first, second, &self.state.own_doc, loss, pinned) {
                             Ok(Some((doc, at))) => {
-                                self.keep_recovery_opening(&doc, tx).await?;
+                                if let Err(alarm) = roster::stage_recovery_opening(
+                                    &self.reader(),
+                                    &doc,
+                                    &self.state.own_doc,
+                                    tx,
+                                )
+                                .await?
+                                {
+                                    return Err(self.raise(alarm).await);
+                                }
                                 return dated(at);
                             }
                             Ok(None) => {}
@@ -1195,10 +1301,13 @@ impl App {
 
     /// Read what the app holds for step 3, in the pages still to send. Counts the claim
     /// entries that lack a certificate.
-    async fn loss_evidence(&mut self, loss: &mut LossRecord) -> Result<evidence::Pages, AppError> {
+    async fn loss_evidence(
+        &self,
+        loss: &mut LossRecord,
+    ) -> Result<(evidence::Pages, Option<Vec<u8>>), AppError> {
         let retain = self.reader().get::<bool>("retain-loss-uploads").await? == Some(true);
         let mut checkpoints = if retain {
-            self.loss_checkpoints().await?
+            inventory::read_loss_checkpoints(&self.reader(), &self.protocols).await?
         } else {
             Vec::new()
         };
@@ -1208,7 +1317,13 @@ impl App {
             .retained_evidence(Some(&mut details), retain, &mut cache)
             .await?;
         for item in &mut checkpoints {
-            item.after = self.checkpoint_hash(&item.protocol, &item.key).await?;
+            item.after = inventory::read_checkpoint_hash(
+                &self.reader(),
+                &self.protocols,
+                &item.protocol,
+                &item.key,
+            )
+            .await?;
         }
         details.checkpoints = checkpoints;
         let SharedEvidence {
@@ -1287,7 +1402,7 @@ impl App {
         let send = !(held.is_empty() && heads.is_empty());
         let first = RecoveryUpload {
             lost_identity: if send {
-                self.generation_doc(loss.lost_generation).await?
+                super::provider::generation_doc(&self.reader(), loss.lost_generation).await?
             } else {
                 None
             },
@@ -1295,9 +1410,6 @@ impl App {
             ..RecoveryUpload::default()
         };
         let frame = first.to_json();
-        if !send && let Some(details) = &details {
-            Box::pin(self.keep_loss_inputs(loss, &frame, details, false)).await?;
-        }
         // All requests of one reading share the kept details, which a new reading may change.
         let start = [
             hash(&frame),
@@ -1313,7 +1425,7 @@ impl App {
         if !pages.resumed {
             loss.unverified = 0;
         }
-        Ok(pages)
+        Ok((pages, (!send).then_some(frame)))
     }
 
     /// Step 3: upload the next page of what the app holds, before its first record write at
@@ -1334,7 +1446,7 @@ impl App {
             }
             None => None,
         };
-        let sent = self.recovery_generation(loss)?;
+        let sent = plan::recovery_generation(self.state.meta.generation, loss.generation)?;
         let answer = Box::pin(self.upload_here(body)).await?;
         if let inventory::UploadReply::Answered(reply) = &answer
             && inventory::checked_upload(reply, self.app_id(), sent).is_some()
@@ -1342,8 +1454,12 @@ impl App {
         {
             loss.unverified = loss.unverified.saturating_add(result.unverified);
         }
-        if let Some(entry) = entry {
-            Box::pin(self.keep_loss_answer(entry, answer)).await?;
+        if let Some(mut entry) = entry
+            && entry.apply_reply(answer)
+        {
+            let mut tx = self.tx()?;
+            tx.put(&entry.key(), &entry)?;
+            self.commit(tx).await?;
         }
         evidence.pages.pop_front();
         loss.evidence_sent = Some(place);
@@ -1357,7 +1473,9 @@ impl App {
         // settlement leaves the entry out of the upload, which may not go before it (Dispatch
         // spec 12.6 step 3). A kept batch or a receive's effect alike; a read sends both before
         // its list step.
-        let outstanding = self.outstanding_list_batches(None).await?;
+        let outstanding =
+            outstanding_list_batches_in(&self.reader(), None, self.state.feed.pending_effect())
+                .await?;
         if plan::has_blocking_list_removal(&outstanding) {
             return Err(Refusal::NotNow(
                 "a removal of a kept peer or deny entry is answered first".into(),
@@ -1370,7 +1488,7 @@ impl App {
             .reader()
             .get::<lists::ListCursor>(lists::PENDING)
             .await?;
-        let input = self.original_list_input(loss).await?;
+        let input = lists::original_list_input(&self.reader(), loss).await?;
         let cursor = match plan::select_list_cursor(manage, read, pending, input.has_denies()) {
             ListCursorSelection::Nothing => return Ok(lists::ListStep::Nothing),
             ListCursorSelection::NotNow(reason) => {
@@ -1381,7 +1499,7 @@ impl App {
         // An upload carrying more deny entries than any list holds can only be refused: the
         // user leaves some out first ([`App::undeny`]), with no call to the service
         // (Dispatch wire 7.4.14 "Lists").
-        let left = self.left_out().await?;
+        let left = lists::LeftOut::read(&self.reader()).await?;
         let (body, step, cap) = match plan::plan_list_page(&cursor, &input, &left, upload_cap)? {
             ListPagePlan::DenyListFull { over } => {
                 self.events.push(AppEvent::RecoveryDenyListFull {
@@ -1393,7 +1511,7 @@ impl App {
             }
             ListPagePlan::Page { body, step, cap } => (body, step, cap),
         };
-        let sent = self.recovery_generation(loss)?;
+        let sent = plan::recovery_generation(self.state.meta.generation, loss.generation)?;
         match self.upload_here(body).await? {
             inventory::UploadReply::Answered(answer)
                 if inventory::checked_upload(&answer, self.state.meta.app_id, sent).is_some() =>
@@ -1429,19 +1547,6 @@ impl App {
                 Err(ClientError::BodyOverCap { cap }.into())
             }
         }
-    }
-
-    /// The generation a recovery request goes under, and its answer is checked against: the
-    /// one the app follows. That is the loss's own generation or, after a key change in
-    /// place, a later generation of the sequence the loss began, which the recovery goes on
-    /// through (Dispatch spec 12.5; wire 7.4.14); the key the app pinned for it verifies the
-    /// answer. The loss's own generation still names the loss and keys what the app keeps of it.
-    fn recovery_generation(&self, loss: &LossRecord) -> Result<u64, AppError> {
-        let generation = self.state.meta.generation;
-        if generation < loss.generation {
-            return Err(corrupt());
-        }
-        Ok(generation)
     }
 
     /// `POST /recovery/upload` at the service followed; its head goes to the chain view. A
@@ -1501,40 +1606,6 @@ impl App {
         }
     }
 
-    /// How many of the kept peers `kept` a loss contributes aren't verified: neither a
-    /// row `tx` writes, which is verified, nor a verified stored row. A peer `denied` isn't
-    /// counted, since the upload doesn't admit it.
-    pub(super) async fn unverified_contributed(
-        &self,
-        kept: impl Iterator<Item = [u8; 32]>,
-        denied: &std::collections::BTreeSet<[u8; 32]>,
-        tx: &super::state::Tx,
-    ) -> Result<u64, AppError> {
-        let reader = self.reader();
-        // A peer of the contribution with no row comes from an earlier loss's own copy,
-        // unverified only if that copy came from a backup.
-        let restored_input = reader.exists(lists::RESTORED_INPUT).await?;
-        let mut count = 0u64;
-        for who in kept {
-            if denied.contains(&who) {
-                continue;
-            }
-            let row = super::admission::allow_key(PeerReason::Kept, &who);
-            let unverified = match tx.pending_state(&row) {
-                Some(true) => false,
-                Some(false) => restored_input,
-                None => match reader.get_raw(row.as_bytes()).await? {
-                    Some(value) => super::admission::observations::kept_row_restored(&value),
-                    None => restored_input,
-                },
-            };
-            if unverified {
-                count = count.saturating_add(1);
-            }
-        }
-        Ok(count)
-    }
-
     /// A provider loss's list step, run after a read's feed so a removal the read saw is
     /// left out of the upload first. A step that can't finish now doesn't fail the read: a
     /// deny list without room is told by its event and waits, without being sent again by
@@ -1560,11 +1631,10 @@ impl App {
             Ok(ended) => return Ok(ended),
             Err(error) => error,
         };
-        match error.unkept() {
-            // The list step itself keeps the upload waiting (`App::list_upload_waits`).
-            AppError::Refused(Refusal::DenyListFull { .. } | Refusal::NotNow(_)) => Ok(false),
-            failure if failure.refused_or_failed() => Ok(false),
-            _ => Err(error),
+        if plan::should_defer_list_step_error(&error) {
+            Ok(false)
+        } else {
+            Err(error)
         }
     }
 
@@ -1577,15 +1647,6 @@ impl App {
         self.commit(tx).await
     }
 
-    /// The peers a loss's reply grants leave out: the app's copy of the deny list, and the
-    /// loss's own deny entries, which the copy can lack when a full read replaced it before
-    /// the upload merged them.
-    async fn loss_denied(&self) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        let mut denied = self.contributed_denies().await?;
-        denied.extend(self.lists_copy().await?.deny);
-        Ok(denied)
-    }
-
     /// Step 2: the reply grants added back, in batches signed once and kept until answered.
     async fn loss_reply_peers(&mut self, loss: &mut LossRecord) -> Result<(), AppError> {
         loop {
@@ -1594,8 +1655,11 @@ impl App {
                 // loss's own deny entries are read again before each batch is signed, and the
                 // record without that peer is committed with the batch. A batch already
                 // signed is sent as it is, and the deny entry wins over its grant.
-                let denied: BTreeSet<String> =
-                    self.loss_denied().await?.iter().map(pubky_id).collect();
+                let denied: BTreeSet<String> = read_loss_denied(&self.reader())
+                    .await?
+                    .iter()
+                    .map(pubky_id)
+                    .collect();
                 let ops = plan::plan_reply_peer_chunk(&mut loss.reply_peers, &denied)?;
                 if ops.is_empty() {
                     return Ok(());
@@ -1609,9 +1673,12 @@ impl App {
             let batch = Batch::from_body(loss.batch.clone())?;
             let sent = reply_batch_size(batch.ops().len(), loss.reply_peers.len())?;
             let submitted = self.submit(&batch).await?;
+            let reader = self.reader();
+            let epoch = FeedEpoch::from_doc(&self.state.own_doc);
+            let manage = self.state.cert.has_permission(Permission::ListsManage);
             let mut tx = self.tx()?;
             for (op, proof) in batch.ops().iter().zip(&submitted.proofs) {
-                self.settle_list_op(op, Some(proof), &mut tx).await?;
+                settle_list_op(&reader, epoch, manage, op, Some(proof), &mut tx).await?;
             }
             if let Some(chain) = self.state.chain.as_mut() {
                 chain.write(&mut tx)?;
@@ -1622,6 +1689,48 @@ impl App {
             self.commit(tx).await?;
         }
     }
+}
+
+/// How many of the kept peers `kept` a loss contributes aren't verified: neither a
+/// row `tx` writes, which is verified, nor a verified stored row. A peer `denied` isn't
+/// counted, since the upload doesn't admit it.
+pub(super) async fn unverified_contributed(
+    reader: &Reader,
+    kept: impl Iterator<Item = [u8; 32]>,
+    denied: &BTreeSet<[u8; 32]>,
+    tx: &Tx,
+) -> Result<u64, AppError> {
+    // A peer of the contribution with no row comes from an earlier loss's own copy,
+    // unverified only if that copy came from a backup.
+    let restored_input = reader.exists(lists::RESTORED_INPUT).await?;
+    let mut count = 0u64;
+    for who in kept {
+        if denied.contains(&who) {
+            continue;
+        }
+        let row = super::admission::allow_key(PeerReason::Kept, &who);
+        let unverified = match tx.pending_state(&row) {
+            Some(true) => false,
+            Some(false) => restored_input,
+            None => match reader.get_raw(row.as_bytes()).await? {
+                Some(value) => super::admission::observations::kept_row_restored(&value),
+                None => restored_input,
+            },
+        };
+        if unverified {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
+}
+
+/// The peers a loss's reply grants leave out: the app's copy of the deny list, and the
+/// loss's own deny entries, which the copy can lack when a full read replaced it before
+/// the upload merged them.
+async fn read_loss_denied(reader: &Reader) -> Result<BTreeSet<[u8; 32]>, AppError> {
+    let mut denied = lists::read_contributed_denies(reader).await?;
+    denied.extend(super::provider::read_lists_copy(reader).await?.deny);
+    Ok(denied)
 }
 
 /// How many of the `owed` reply grants a stored batch of `ops` grants: at least one, and no
@@ -1847,5 +1956,303 @@ mod tests {
         assert_eq!(reply_batch_size(5, 5).unwrap(), 5);
         assert!(reply_batch_size(0, 5).is_err());
         assert!(reply_batch_size(6, 5).is_err());
+    }
+
+    #[tokio::test]
+    async fn test_loss_record_load_runs_now_unverified_and_denied_without_app() {
+        use std::sync::Arc;
+
+        use crate::app::admission::observations::RESTORED_KEPT;
+        use crate::store::{MemoryStore, StoreHandle};
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/recovery", store.clone());
+
+        assert_eq!(LossRecord::load(&reader).await.unwrap(), None);
+        assert!(
+            !LossRecord::runs_now_in(&reader, ListUpload::Now)
+                .await
+                .unwrap()
+        );
+
+        let lists_loss = LossRecord {
+            step: RecoveryStep::Lists,
+            ..loss()
+        };
+        let mut tx = Tx::new("client/recovery");
+        tx.put(keys::LOSS, &lists_loss).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert_eq!(LossRecord::load(&reader).await.unwrap(), Some(lists_loss));
+        assert!(
+            LossRecord::runs_now_in(&reader, ListUpload::Now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !LossRecord::runs_now_in(&reader, ListUpload::AfterFeed)
+                .await
+                .unwrap()
+        );
+
+        let done_loss = LossRecord {
+            step: RecoveryStep::Done,
+            ..loss()
+        };
+        let mut tx = Tx::new("client/recovery");
+        tx.put(keys::LOSS, &done_loss).unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(
+            !LossRecord::runs_now_in(&reader, ListUpload::Now)
+                .await
+                .unwrap()
+        );
+
+        // unverified_contributed: verified stored row, restored stored row, pending Put override,
+        // pending Delete fallback, denied exclusion, and RESTORED_INPUT toggle.
+        let erin = [1; 32];
+        let frank = [2; 32];
+        let gina = [3; 32];
+        let hank = [4; 32];
+        let ivan = [5; 32];
+        let mut seed = Tx::new("client/recovery");
+        for who in [erin, frank, gina, ivan] {
+            seed.put_raw(
+                &crate::app::admission::allow_key(PeerReason::Kept, &who),
+                RESTORED_KEPT.to_vec(),
+            )
+            .unwrap();
+        }
+        seed.put_raw(&format!("lc/deny/{}", pubky_id(&gina)), Vec::new())
+            .unwrap();
+        seed.commit(&store).await.unwrap();
+
+        let mut pending = Tx::new("client/recovery");
+        // erin settled verified in tx; ivan deleted in tx.
+        pending
+            .put_raw(
+                &crate::app::admission::allow_key(PeerReason::Kept, &erin),
+                Vec::new(),
+            )
+            .unwrap();
+        pending
+            .delete(&crate::app::admission::allow_key(PeerReason::Kept, &ivan))
+            .unwrap();
+        let denied = BTreeSet::from([gina]);
+        assert_eq!(
+            unverified_contributed(
+                &reader,
+                [erin, frank, gina, hank, ivan].into_iter(),
+                &denied,
+                &pending,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        let mut mark_restored = Tx::new("client/recovery");
+        mark_restored.put(lists::RESTORED_INPUT, &()).unwrap();
+        mark_restored.commit(&store).await.unwrap();
+        assert_eq!(
+            unverified_contributed(
+                &reader,
+                [erin, frank, gina, hank, ivan].into_iter(),
+                &denied,
+                &pending,
+            )
+            .await
+            .unwrap(),
+            3
+        );
+
+        // read_loss_denied reads lc/deny/ and fails closed on corrupt keys.
+        assert_eq!(
+            read_loss_denied(&reader).await.unwrap(),
+            BTreeSet::from([gina])
+        );
+        let mut bad = Tx::new("client/recovery");
+        bad.put_raw("lc/deny/not-a-pubky", Vec::new()).unwrap();
+        bad.commit(&store).await.unwrap();
+        assert!(matches!(
+            read_loss_denied(&reader).await,
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_loss_record_stage_resend_answer_and_step_commit_without_app() {
+        use std::sync::Arc;
+
+        use crate::app::events::KeptDuty;
+        use crate::app::state::PROTOCOL_PREFIX;
+        use crate::store::{MemoryStore, StoreHandle};
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/recovery-stage", store.clone());
+        let epoch = DutyEpoch { epoch: [7; 16] };
+        let me = [1; 32];
+        let peer_ok = [2; 32];
+        let peer_denied = [3; 32];
+        let denied = BTreeSet::from([peer_denied]);
+        let protocols = vec!["chat".to_owned(), "tasks".to_owned()];
+
+        let mut record = LossRecord {
+            step: RecoveryStep::Resend,
+            callback_owners: protocols.clone(),
+            answered: 0,
+            ..loss()
+        };
+
+        // First protocol answer filters out self and denied peers, qualifies local writes,
+        // and advances answered from 0 to 1 while staying in Resend.
+        let mut tx = Tx::new("client/recovery-stage");
+        let next = record
+            .stage_resend_answer(
+                ResendAnswerInput {
+                    protocol: "chat",
+                    identity: me,
+                    may_add_reply: true,
+                    denied: &denied,
+                    actions: LossActions {
+                        reply_peers: vec![me, peer_denied, peer_ok],
+                        local: vec![LocalWrite::Put {
+                            key: b"resend".to_vec(),
+                            value: b"ok".to_vec(),
+                        }],
+                    },
+                    next_duty: 1,
+                    duty_epoch: epoch,
+                },
+                &mut tx,
+            )
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+        record = next;
+        assert_eq!(record.step, RecoveryStep::Resend);
+        assert_eq!(record.answered, 1);
+        assert_eq!(record.reply_peers, vec![pubky_id(&peer_ok)]);
+        let local_key = [
+            PROTOCOL_PREFIX,
+            &crate::app::protocols::qualified_key("chat", b"resend"),
+        ]
+        .concat();
+        assert_eq!(
+            reader.get_raw(&local_key).await.unwrap().as_deref(),
+            Some(b"ok".as_slice())
+        );
+
+        // Second protocol answer exceeding MAX_STEP_LOCAL_BYTES fails closed on overflow
+        // without mutating `record`, then succeeds by staging LocalWritesRefused and advancing
+        // to ReplyPeers with cleared callback_owners.
+        let oversized = LossActions {
+            reply_peers: Vec::new(),
+            local: vec![LocalWrite::Put {
+                key: b"big".to_vec(),
+                value: vec![0u8; MAX_STEP_LOCAL_BYTES + 1],
+            }],
+        };
+        let mut overflow_tx = Tx::new("client/recovery-stage");
+        assert!(matches!(
+            record.stage_resend_answer(
+                ResendAnswerInput {
+                    protocol: "tasks",
+                    identity: me,
+                    may_add_reply: true,
+                    denied: &denied,
+                    actions: oversized.clone(),
+                    next_duty: u64::MAX,
+                    duty_epoch: epoch,
+                },
+                &mut overflow_tx,
+            ),
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+        assert_eq!(record.step, RecoveryStep::Resend);
+        assert_eq!(record.answered, 1);
+
+        let mut tx = Tx::new("client/recovery-stage");
+        let next = record
+            .stage_resend_answer(
+                ResendAnswerInput {
+                    protocol: "tasks",
+                    identity: me,
+                    may_add_reply: true,
+                    denied: &denied,
+                    actions: oversized,
+                    next_duty: 1,
+                    duty_epoch: epoch,
+                },
+                &mut tx,
+            )
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+        record = next;
+        assert_eq!(record.step, RecoveryStep::ReplyPeers);
+        assert!(record.callback_owners.is_empty());
+        assert_eq!(record.answered, 0);
+        assert!(matches!(
+            reader.get::<KeptDuty>(&key::duty(1)).await.unwrap(),
+            Some(KeptDuty {
+                to,
+                duty: Duty::LocalWritesRefused {
+                    call: KeptRefusal::Loss { generation: 2, .. }
+                }
+            }) if to == vec!["tasks".to_owned()]
+        ));
+
+        // stage_step_commit for Submitted clears RESTORED_INPUT/WAITS/LISTS_AT, writes FINISHED,
+        // and stages ListsUnverified; recovered=true owes listings for every protocol.
+        let mut seed = Tx::new("client/recovery-stage");
+        seed.put(lists::RESTORED_INPUT, &()).unwrap();
+        seed.put(lists::WAITS, &99u64).unwrap();
+        seed.put_raw(crate::app::admission::LISTS_AT, b"1".to_vec())
+            .unwrap();
+        seed.commit(&store).await.unwrap();
+
+        let done_record = LossRecord {
+            step: RecoveryStep::Done,
+            ..record
+        };
+        let mut tx = Tx::new("client/recovery-stage");
+        let due = done_record
+            .stage_step_commit(
+                &reader,
+                LossStepCommit {
+                    list_step: lists::ListStep::Submitted,
+                    restored_sent: 2,
+                    recovered: true,
+                    next_duty: 2,
+                    duty_epoch: epoch,
+                    protocol_names: &protocols,
+                },
+                &mut tx,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(!reader.exists(lists::RESTORED_INPUT).await.unwrap());
+        assert!(!reader.exists(lists::WAITS).await.unwrap());
+        assert!(
+            !reader
+                .exists(crate::app::admission::LISTS_AT)
+                .await
+                .unwrap()
+        );
+        assert_eq!(reader.get::<u64>(lists::FINISHED).await.unwrap(), Some(2));
+        assert_eq!(
+            reader.get::<KeptDuty>(&key::duty(2)).await.unwrap(),
+            Some(KeptDuty {
+                to: protocols,
+                duty: Duty::ListsUnverified {
+                    kept: 2,
+                    replies: 0,
+                    contributed: true,
+                    left_out: crate::app::ListsLeftOut::Nothing,
+                },
+            })
+        );
+        assert_eq!(due.at("chat"), Some(None));
+        assert_eq!(due.at("tasks"), Some(None));
     }
 }

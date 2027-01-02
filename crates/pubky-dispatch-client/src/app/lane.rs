@@ -35,7 +35,7 @@
 //! Dispatches owed the own `identity.json`. After a load nothing is due until the host
 //! flushes the outbox.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -43,11 +43,15 @@ use std::sync::{Arc, Mutex, PoisonError};
 use futures_util::future::{Either, select};
 use pubky_dispatch_core::records::IdentityDoc;
 
-use super::directory::{Address, DirectoryRead, HandedOver};
+use super::directory::{
+    Address, DirectoryRead, HandedOver, read_has_equivocated, read_is_at, refuse_equivocated,
+};
 use super::identity;
-use super::peer::{IdentityRead, PeerAnswer, StepAsk, WorkKind};
-use super::send::{Place, Trying, diagnostic, is_local};
-use super::state::SourceReads;
+use super::peer::{IdentityRead, PeerAnswer, StepAsk, WorkKind, waiting_work};
+use super::send::{
+    Place, Trying, UNDELIVERABLE_QUICK_MS, UNDELIVERABLE_RETRY_MS, diagnostic, is_local, is_within,
+};
+use super::state::{Reader, SourceReads};
 use super::turns::{Ended, Mark, OutSince, TURN_MS, Turn, Waiting};
 use super::{App, AppError, Refusal, ServiceTimeSample};
 use crate::client::StartedCall;
@@ -67,7 +71,7 @@ pub(super) struct LaneRequest {
 
 impl LaneRequest {
     /// Nothing is asked of a Dispatch. A read by the host's reader may go on once it is dropped,
-    /// so it isn't given up, and has a limit instead ([`App::read_limit_ms`]).
+    /// so it isn't given up, and has a limit instead ([`super::turns::Places::read_limit_ms`]).
     fn apart(call: impl Future<Output = LaneAnswer> + Send + 'static) -> Self {
         Self {
             call: Box::pin(call),
@@ -215,6 +219,21 @@ pub(super) struct Lane {
     pub(super) reread: bool,
 }
 
+impl Lane {
+    pub(super) fn new(to: [u8; 32], mark: Arc<Mark>, trying: Option<Trying>, reread: bool) -> Self {
+        Self {
+            to,
+            mark,
+            trying,
+            failed: None,
+            appended: None,
+            corrected: None,
+            silent: None,
+            reread,
+        }
+    }
+}
+
 /// What is to be sent. In memory only.
 #[derive(Default)]
 pub(super) struct Lanes {
@@ -231,10 +250,13 @@ pub(super) struct Lanes {
     own_entry: Option<(u64, Option<String>)>,
     /// Why the own Dispatch couldn't be asked what a message needs, since a call last asked to
     /// send: no other message asks it, as the app would be held for each.
-    pub(super) own_silent: Option<String>,
+    own_silent: Option<String>,
     /// The last message a call sent by itself whose try ended, and whether it went at once, for
     /// [`App::flush_message_first`].
     ended: Option<(String, bool)>,
+    /// Messages whose last try was refused as not admitted or not current, mapped to
+    /// `(recipient, refused_at_ms)` on the app clock for [`UNDELIVERABLE_RETRY_MS`].
+    refused: HashMap<String, ([u8; 32], u64)>,
 }
 
 /// The wait a counterparty's Dispatch asked for with a refusal ([`AppError::asked_wait`]). Whatever
@@ -440,7 +462,13 @@ impl Lanes {
     /// `lane` gives its place to others. It goes on with the message it was at, once its next
     /// turn comes, and if it gave the place back by itself (`gives_back`) with the same try: what
     /// that learnt would else be asked for again in each turn that ends like this one.
-    fn gave_way(&mut self, lane: Lane, gives_back: bool, last: Ended, limit_ms: Option<u64>) {
+    pub(super) fn gave_way(
+        &mut self,
+        lane: Lane,
+        gives_back: bool,
+        last: Ended,
+        limit_ms: Option<u64>,
+    ) {
         let came = self.comes();
         if let Some(due) = self.due.get_mut(&lane.to) {
             due.first = lane.trying.as_ref().map(|trying| trying.msg_id.clone());
@@ -475,7 +503,7 @@ impl Lanes {
         Some(brought)
     }
 
-    fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
+    pub(super) fn next_message(&self, to: &[u8; 32]) -> Option<&str> {
         let due = self.due.get(to)?;
         let flushed = due.messages.first().map(|place| &place.msg_id);
         let now = due.now.first().map(|(id, _)| id);
@@ -485,7 +513,7 @@ impl Lanes {
 
     /// `trying`, the try of a message to `to`, ended. Returns whether a call sent it by itself
     /// and something else is due there.
-    fn message_tried(&mut self, to: &[u8; 32], trying: &Trying) -> bool {
+    pub(super) fn message_tried(&mut self, to: &[u8; 32], trying: &Trying) -> bool {
         let Some(due) = self.due.get_mut(to) else {
             return false;
         };
@@ -500,16 +528,198 @@ impl Lanes {
     }
 
     /// Whether `to`'s Dispatch is owed the own `identity.json`.
-    fn owes_identity(&self, to: &[u8; 32]) -> bool {
+    pub(super) fn owes_identity(&self, to: &[u8; 32]) -> bool {
         self.due.get(to).is_some_and(|due| due.identity)
     }
 
     /// `to`'s Dispatch answered to the own `identity.json`, or the request failed: it is asked
     /// once.
-    fn identity_answered(&mut self, to: &[u8; 32]) {
+    pub(super) fn identity_answered(&mut self, to: &[u8; 32]) {
         if let Some(due) = self.due.get_mut(to) {
             due.identity = false;
         }
+    }
+
+    /// Prepare opening a lane to `to`, clearing dropped-lane residue and returning the turn
+    /// description along with any resumed `Trying` and `reread` flag.
+    pub(super) fn prepare_open(
+        &mut self,
+        to: &[u8; 32],
+        own: &[u8; 32],
+    ) -> Option<(Turn, Option<Trying>, bool)> {
+        let due = self.due.get_mut(to)?;
+        // One the host dropped leaves nothing behind.
+        if !std::mem::take(&mut due.goes_on) {
+            (due.read, due.reread) = (None, false);
+        }
+        let turn = due.turn(to, own);
+        due.is_long = false;
+        Some((turn, due.trying.take(), due.reread))
+    }
+
+    pub(super) fn take_time(&mut self) -> Option<ServiceTimeSample> {
+        self.time.take()
+    }
+
+    pub(super) fn set_time(&mut self, time: Option<ServiceTimeSample>) {
+        self.time = time;
+    }
+
+    pub(super) fn limited_at(&self, now: u64) -> Vec<([u8; 32], Address)> {
+        self.limited
+            .iter()
+            .filter(|(_, limited)| limited.wait.contains(&now))
+            .map(|(to, limited)| (*to, limited.at.clone()))
+            .collect()
+    }
+
+    pub(super) fn limited_address_if_waiting(
+        &self,
+        to: &[u8; 32],
+        msg_id: Option<&str>,
+    ) -> Option<&Address> {
+        let at_once = |due: &Due| {
+            let mut now = due.now.iter();
+            now.any(|(id, at_once)| *at_once && Some(id.as_str()) == msg_id)
+        };
+        self.limited
+            .get(to)
+            .filter(|_| !self.due.get(to).is_some_and(at_once))
+            .map(|limited| &limited.at)
+    }
+
+    pub(super) fn cached_own_entry(&self, generation: u64) -> Option<Option<String>> {
+        self.own_entry
+            .as_ref()
+            .filter(|(under, _)| *under == generation)
+            .map(|(_, failed)| failed.clone())
+    }
+
+    pub(super) fn note_own_entry(&mut self, generation: u64, failed: Option<String>) {
+        self.own_entry = Some((generation, failed));
+    }
+
+    pub(super) fn note_read_cut(&mut self, to: &[u8; 32], began_at_ms: u64, goes_on: bool) {
+        if let Some(due) = self.due.get_mut(to) {
+            due.is_long = !goes_on;
+            if goes_on {
+                let reads = SourceReads::of_homeserver(began_at_ms);
+                due.read = Some((reads, Brought::Cut));
+            }
+        }
+    }
+
+    pub(super) fn note_identity_read(
+        &mut self,
+        to: &[u8; 32],
+        read: SourceReads,
+        brought: Brought,
+    ) {
+        if let Some(due) = self.due.get_mut(to) {
+            due.read = Some((read, brought));
+        }
+    }
+
+    pub(super) fn note_rate_limit(&mut self, to: [u8; 32], wait: Range<u64>, at: Address) {
+        self.limited.insert(to, Limited { wait, at });
+        // What a flush noted waits in the outbox.
+        if let Some(due) = self.due.get_mut(&to) {
+            due.messages.clear();
+        }
+    }
+
+    pub(super) fn set_server(&mut self, to: &[u8; 32], server: Arc<str>) {
+        if let Some(due) = self.due.get_mut(to) {
+            due.server = Some(server);
+        }
+    }
+
+    pub(super) fn set_is_long(&mut self, to: &[u8; 32], is_long: bool) {
+        if let Some(due) = self.due.get_mut(to) {
+            due.is_long = is_long;
+        }
+    }
+
+    pub(super) fn own_silent(&self) -> Option<&str> {
+        self.own_silent.as_deref()
+    }
+
+    pub(super) fn note_own_silent(&mut self, error: &AppError) {
+        if no_answer(error) {
+            self.own_silent = Some(diagnostic(error));
+        }
+    }
+
+    /// Clear all in-memory outbound lane and refusal state when keys are destroyed on leave.
+    pub(super) fn clear_on_leave(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Clear all per-message refusal rest windows (for example after adopting a renewed
+    /// certificate).
+    pub(super) fn clear_refused(&mut self) {
+        self.refused.clear();
+    }
+
+    /// Whether flushes leave a message out for now while its refusal rest window runs.
+    /// Evaluates `is_too_old` lazily before checking the rest window.
+    pub(super) fn is_refusal_resting(
+        &self,
+        msg_id: &str,
+        undeliverable_ms: Option<u64>,
+        now: u64,
+        is_too_old: impl FnOnce() -> bool,
+    ) -> bool {
+        let last = self.refused.get(msg_id).map(|(_, at)| *at);
+        !is_too_old()
+            && last.is_some_and(|last| is_within(now, last, UNDELIVERABLE_RETRY_MS))
+            && undeliverable_ms.is_some_and(|since| !is_within(now, since, UNDELIVERABLE_QUICK_MS))
+    }
+
+    /// Note that `msg_id` to `to` was refused at `now` in a way that may lift, pruning
+    /// expired entries.
+    pub(super) fn note_refused(&mut self, msg_id: &str, to: [u8; 32], now: u64) {
+        self.refused
+            .retain(|_, (_, at)| is_within(now, *at, UNDELIVERABLE_RETRY_MS));
+        self.refused.insert(msg_id.to_owned(), (to, now));
+    }
+
+    /// Clear refusal rest windows for `peer` so the next flush tries its messages again.
+    pub(super) fn retry_refused_by(&mut self, peer: &[u8; 32]) {
+        self.refused.retain(|_, (to, _)| to != peer);
+    }
+
+    /// Message IDs currently resting after refusal by `peer`.
+    pub(super) fn refused_for_peer(&self, peer: &[u8; 32]) -> Vec<String> {
+        self.refused
+            .iter()
+            .filter(|(_, (to, _))| to == peer)
+            .map(|(msg_id, _)| msg_id.clone())
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(super) fn refused_at(&self, msg_id: &str) -> Option<u64> {
+        self.refused.get(msg_id).map(|(_, at)| *at)
+    }
+
+    /// Record the outcome of an `IdentityRead` received on `to`'s lane.
+    pub(super) fn record_identity_answer(&mut self, to: &[u8; 32], read: &IdentityRead) {
+        let source = SourceReads::of_homeserver(read.began.at_ms);
+        let brought = read.copy.as_ref().map_or(Brought::Nothing, |copy| {
+            Brought::Copy(read.began.number, copy.hash())
+        });
+        self.note_identity_read(to, source, brought);
+    }
+
+    /// Whether `msg_id` is still queued in any lane.
+    pub(super) fn has_queued_message(&self, msg_id: &str) -> bool {
+        self.messages().any(|id| id == msg_id)
+    }
+
+    /// All message IDs currently queued in outbound lanes.
+    pub(super) fn messages_to_send(&self) -> BTreeSet<String> {
+        self.messages().map(str::to_owned).collect()
     }
 }
 
@@ -529,35 +739,198 @@ pub(super) enum Step {
     Over,
 }
 
+/// Who is sent nothing at `now` yet, as their Dispatch asked for it.
+pub(super) async fn limited_recipients(
+    reader: &Reader,
+    lanes: &Lanes,
+    now: u64,
+) -> Result<BTreeSet<[u8; 32]>, AppError> {
+    let mut limited = BTreeSet::new();
+    for (to, at) in lanes.limited_at(now) {
+        if read_is_at(reader, &to, &at).await? {
+            limited.insert(to);
+        }
+    }
+    Ok(limited)
+}
+
+/// Whether the message `msg_id` to `to` waits, or without one the own `identity.json` owed
+/// there, as `to`'s Dispatch asked for it. A message a call sends at once doesn't.
+pub(super) async fn is_recipient_limited(
+    reader: &Reader,
+    lanes: &Lanes,
+    to: &[u8; 32],
+    msg_id: Option<&str>,
+) -> Result<bool, AppError> {
+    let Some(at) = lanes.limited_address_if_waiting(to, msg_id) else {
+        return Ok(false);
+    };
+    read_is_at(reader, to, at).await
+}
+
+/// The read of the `identity.json` for a lane had to end with its turn. With a copy held that
+/// counts the next turn goes on by that, as after a read that failed. Without one, also for a
+/// counterparty seen equivocating, it makes a whole read.
+async fn note_lane_read_cut(
+    reader: &Reader,
+    lanes: &mut Lanes,
+    read: &IdentityRead,
+) -> Result<(), AppError> {
+    let to = &read.pubky;
+    let held = identity::held_copy(reader, to).await?;
+    let goes_on = held.is_some() && !read_has_equivocated(reader, to).await?;
+    lanes.note_read_cut(to, read.began.at_ms, goes_on);
+    Ok(())
+}
+
+/// Whether what a request to `to`'s Dispatch was made under still stands: `to`'s document
+/// names that Dispatch, `to` wasn't seen equivocating (Dispatch spec 4.3), and the app acts
+/// by the same document and certificate.
+pub(super) async fn still_stands(
+    reader: &Reader,
+    current_authority: [[u8; 32]; 2],
+    to: &[u8; 32],
+    at: &Address,
+    authority: &[[u8; 32]; 2],
+) -> Result<bool, AppError> {
+    Ok(*authority == current_authority
+        && read_is_at(reader, to, at).await?
+        && !read_has_equivocated(reader, to).await?)
+}
+
+/// Extract a Dispatch `retry_after` wait range from a failed lane call or append answer.
+fn rate_limit_wait(
+    taken: &Result<(), AppError>,
+    appended: &Option<Result<AppendAnswer, AppError>>,
+    now: u64,
+) -> Option<Range<u64>> {
+    match (taken, appended) {
+        (Err(error), _) | (_, Some(Err(error))) => error.asked_wait(now),
+        (Ok(()), Some(Ok(_)) | None) => None,
+    }
+}
+
+/// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or
+/// once the lane read it, whatever that gave. `None` when it is to be read first
+/// ([`App::ask_lane_doc`]).
+///
+/// # Errors
+///
+/// As [`App::peer_identity`].
+pub(super) async fn lane_doc(
+    reader: &Reader,
+    lanes: &Lanes,
+    own_identity: [u8; 32],
+    own_doc: &IdentityDoc,
+    now: u64,
+    to: &[u8; 32],
+) -> Result<Option<IdentityDoc>, AppError> {
+    if *to == own_identity {
+        return Ok(Some(own_doc.clone()));
+    }
+    let was_read = lanes.just_read(to, now).is_some();
+    match identity::held_copy(reader, to).await? {
+        Some((doc, reads)) if was_read || reads.is_fresh(now) => {
+            refuse_equivocated(reader, to).await?;
+            Ok(Some(doc))
+        }
+        None if was_read => Err(Refusal::NotNow(
+            "Dispatch spec 4.3: no identity.json of the counterparty can be read".into(),
+        )
+        .into()),
+        Some(_) | None => Ok(None),
+    }
+}
+
+/// Build a [`LaneRequest`] wrapping `start` and `finish` with the transport's bulk timeout
+/// and the app's current `authority`, surfacing timestamp-corrected retries as [`Came::Corrected`].
+pub(super) fn lane_request<F>(
+    transport: &dyn crate::transport::Transport,
+    authority: [[u8; 32]; 2],
+    at: Address,
+    appends: bool,
+    redeems: bool,
+    start: impl Future<Output = Result<StartedCall, ClientError>> + Send + 'static,
+    finish: impl FnOnce(Result<StartedCall, ClientError>) -> F + Send + 'static,
+) -> LaneRequest
+where
+    F: Future<Output = Came> + Send + 'static,
+{
+    let limit_ms = transport.limit_ms(TimeoutClass::Bulk);
+    let request = move |call| LaneRequest {
+        call,
+        limit_ms,
+        can_go: !redeems,
+    };
+    let called = move |came| {
+        LaneAnswer::Called(Box::new(Called {
+            at,
+            authority,
+            came,
+        }))
+    };
+    let call = Box::pin(async move {
+        let started = start.await;
+        let corrected = started.as_ref().is_ok_and(StartedCall::needs_retry);
+        let finish = finish(started);
+        if !corrected {
+            return called(finish.await);
+        }
+        let again = called.clone();
+        called(Came::Corrected(Corrected {
+            appends,
+            request: request(Box::pin(async move { again(finish.await) })),
+        }))
+    });
+    request(call)
+}
+
 impl App {
+    /// Whether `lane`'s place is still allowed to run before its next request.
+    pub(super) fn lane_turn_is_over(&self, mark: &Arc<Mark>) -> bool {
+        let own = self.state.meta.identity;
+        let due = waiting_work(&self.lanes, &self.peer_requests, &own);
+        self.places.turn_is_over(
+            mark,
+            due,
+            |to| self.lanes.is_at_once(to, &own),
+            || self.env.clock.now_ms(),
+        )
+    }
+
+    /// Record `lane`'s target server origin and return whether that server has a place at `now`.
+    pub(super) fn lane_fits_at(&mut self, lane: &Lane, server: &str) -> bool {
+        let origin: Arc<str> = server.into();
+        self.lanes.set_server(&lane.to, Arc::clone(&origin));
+        self.places
+            .fits_at(&lane.mark, &origin, self.env.clock.now_ms())
+    }
+
+    /// Return whether `lane` may hold a place for a request that ends only by itself.
+    pub(super) fn lane_may_stay(&mut self, lane: &Lane) -> bool {
+        let own = self.state.meta.identity;
+        let due = waiting_work(&self.lanes, &self.peer_requests, &own);
+        let may_stay = self
+            .places
+            .may_stay(&lane.mark, due, self.env.clock.now_ms());
+        self.lanes.set_is_long(&lane.to, !may_stay);
+        may_stay
+    }
+
     /// The first request of a new lane to `to`; `None` when nothing is left to ask, its lane is
     /// open already, or its turn hasn't come.
     pub(super) async fn open_lane(&mut self, to: &[u8; 32]) -> Result<Option<StepAsk>, AppError> {
+        let own = self.state.meta.identity;
         let work = (WorkKind::Lane, *to);
-        if !self.may_start(work) {
+        let due = waiting_work(&self.lanes, &self.peer_requests, &own);
+        if !self.places.may_start(work, due, self.env.clock.now_ms()) {
             return Ok(None);
         }
-        let Some(due) = self.lanes.due.get_mut(to) else {
+        let Some((turn, trying, reread)) = self.lanes.prepare_open(to, &own) else {
             return Ok(None);
         };
-        // One the host dropped leaves nothing behind.
-        if !std::mem::take(&mut due.goes_on) {
-            (due.read, due.reread) = (None, false);
-        }
-        let turn = due.turn(to, &self.state.meta.identity);
-        due.is_long = false;
-        let (trying, reread) = (due.trying.take(), due.reread);
-        let mark = self.places.take(turn, self.now());
-        let lane = Lane {
-            to: *to,
-            mark,
-            trying,
-            failed: None,
-            appended: None,
-            corrected: None,
-            silent: None,
-            reread,
-        };
+        let mark = self.places.take(turn, self.env.clock.now_ms());
+        let lane = Lane::new(*to, mark, trying, reread);
         self.lane_turn(Box::new(lane), LaneAnswer::Nothing).await
     }
 
@@ -576,12 +949,12 @@ impl App {
         let step = if matches!(answer, LaneAnswer::GaveWay) {
             Ok(Step::GivesWay)
         } else {
-            let time = self.lanes.time.take();
+            let time = self.lanes.take_time();
             let time = time.filter(|time| self.is_fresh(Some(time)));
             self.time_fresh_at.clone_from(&time);
             let step = Box::pin(self.lane_step(&mut lane, answer)).await;
             // A call the step made may have dropped it, and what is out was judged by it.
-            self.lanes.time = self.time_fresh_at.clone().or(time);
+            self.lanes.set_time(self.time_fresh_at.clone().or(time));
             step
         };
         match step {
@@ -594,8 +967,9 @@ impl App {
             }
             Ok(step @ (Step::GivesWay | Step::GivesBack)) => {
                 let gives_back = matches!(step, Step::GivesBack);
-                let last = self.places.ended(&lane.mark, self.now(), gives_back);
+                let now = self.now();
                 let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
+                let last = self.places.ended(&lane.mark, now, gives_back);
                 self.lanes.gave_way(*lane, gives_back, last, limit_ms);
             }
             Ok(Step::Again | Step::Over) => self.lanes.close(&lane.to),
@@ -620,7 +994,8 @@ impl App {
             && read.cut
         {
             let read = read.clone();
-            self.lane_read_cut(&read).await?;
+            let reader = self.reader();
+            note_lane_read_cut(&reader, &mut self.lanes, &read).await?;
             return Ok(Step::GivesWay);
         }
         lane.failed = self.take_lane_answer(lane, answer).await?;
@@ -645,49 +1020,21 @@ impl App {
                     return Ok(step);
                 }
             }
+            // A message to the own apps goes within a turn: the app is free for its other calls
+            // between two of them.
             if lane.silent.is_none() && !trying.unreached {
                 self.places.is_served(&lane.mark);
             }
             let call_waits = self.lanes.message_tried(&lane.to, &trying);
-            // A message to the own apps goes within a turn: the app is free for its other calls
-            // between two of them.
-            let own = lane.to == self.state.meta.identity;
-            if call_waits || own && self.lanes.next_message(&lane.to).is_some() {
+            if call_waits
+                || (lane.to == self.state.meta.identity
+                    && self.lanes.next_message(&lane.to).is_some())
+            {
                 let nothing = LaneRequest::apart(async { LaneAnswer::Nothing });
                 return Ok(Step::Ask(nothing));
             }
         }
         self.hand_over_owed(lane).await
-    }
-
-    /// Who is sent nothing at `now` yet, as their Dispatch asked for it.
-    pub(super) async fn limited(&self, now: u64) -> Result<BTreeSet<[u8; 32]>, AppError> {
-        let mut limited = BTreeSet::new();
-        for (to, Limited { wait, at }) in &self.lanes.limited {
-            if wait.contains(&now) && self.is_at(to, at).await? {
-                limited.insert(*to);
-            }
-        }
-        Ok(limited)
-    }
-
-    /// Whether the message `msg_id` to `to` waits, or without one the own `identity.json` owed
-    /// there, as `to`'s Dispatch asked for it. A message a call sends at once doesn't.
-    pub(super) async fn is_limited(
-        &self,
-        to: &[u8; 32],
-        msg_id: Option<&str>,
-    ) -> Result<bool, AppError> {
-        let at_once = |due: &Due| {
-            let mut now = due.now.iter();
-            now.any(|(id, at_once)| *at_once && Some(id.as_str()) == msg_id)
-        };
-        match self.lanes.limited.get(to) {
-            Some(limited) if !self.lanes.due.get(to).is_some_and(at_once) => {
-                self.is_at(to, &limited.at).await
-            }
-            _ => Ok(false),
-        }
     }
 
     /// Whether the app looked at its own entry, as it does before the first write after a load
@@ -706,34 +1053,16 @@ impl App {
             ));
         }
         let generation = self.state.own_doc.generation();
-        let looked = self.lanes.own_entry.clone();
-        let failed = match looked.filter(|(under, _)| *under == generation) {
-            Some((_, failed)) => failed,
+        let failed = match self.lanes.cached_own_entry(generation) {
+            Some(failed) => failed,
             None => match self.check_own_key().await {
                 Ok(_) => None,
                 Err(error) if is_local(&error) => return Err(error),
                 Err(error) => Some(diagnostic(&error)),
             },
         };
-        self.lanes.own_entry = Some((generation, failed.clone()));
+        self.lanes.note_own_entry(generation, failed.clone());
         Ok(failed.map_or(Ok(()), Err))
-    }
-
-    /// The read of the `identity.json` for `lane` had to end with its turn. With a copy held that
-    /// counts the next turn goes on by that, as after a read that failed. Without one, also for a
-    /// counterparty seen equivocating, it makes a whole read.
-    async fn lane_read_cut(&mut self, read: &IdentityRead) -> Result<(), AppError> {
-        let to = &read.pubky;
-        let held = identity::held_copy(&self.reader(), to).await?;
-        let goes_on = held.is_some() && !self.has_equivocated(to).await?;
-        if let Some(due) = self.lanes.due.get_mut(to) {
-            due.is_long = !goes_on;
-            if goes_on {
-                let reads = SourceReads::of_homeserver(read.began.at_ms);
-                due.read = Some((reads, Brought::Cut));
-            }
-        }
-        Ok(())
     }
 
     /// Take the answer to the last request of `lane`. Returns how the request failed, if it did.
@@ -746,29 +1075,15 @@ impl App {
             LaneAnswer::Nothing | LaneAnswer::GaveWay => return Ok(None),
             LaneAnswer::Identity(answer) => {
                 let answer = answer.identity()?;
-                let read = SourceReads::of_homeserver(answer.began.at_ms);
-                if let Some(due) = self.lanes.due.get_mut(&lane.to) {
-                    let brought = answer.copy.as_ref().map_or(Brought::Nothing, |copy| {
-                        Brought::Copy(answer.began.number, copy.hash())
-                    });
-                    due.read = Some((read, brought));
-                }
+                self.lanes.record_identity_answer(&lane.to, answer);
                 self.take_identity(answer).await
             }
             LaneAnswer::Called(called) => {
                 let at = called.at.clone();
                 let taken = self.take_called(lane, *called).await;
                 // Noted whatever became of the message meanwhile.
-                let wait = match (&taken, &lane.appended) {
-                    (Err(error), _) | (_, Some(Err(error))) => error.asked_wait(self.now()),
-                    _ => None,
-                };
-                if let Some(wait) = wait {
-                    self.lanes.limited.insert(lane.to, Limited { wait, at });
-                    // What a flush noted waits in the outbox.
-                    if let Some(due) = self.lanes.due.get_mut(&lane.to) {
-                        due.messages.clear();
-                    }
+                if let Some(wait) = rate_limit_wait(&taken, &lane.appended, self.now()) {
+                    self.lanes.note_rate_limit(lane.to, wait, at);
                 }
                 taken
             }
@@ -809,10 +1124,11 @@ impl App {
             authority,
             came,
         } = called;
+        let reader = self.reader();
         let counts = if came.shows_by_itself() {
-            self.is_at(&lane.to, &at).await?
+            read_is_at(&reader, &lane.to, &at).await?
         } else {
-            self.still_stands(&lane.to, &at, &authority).await?
+            still_stands(&reader, self.authority(), &lane.to, &at, &authority).await?
         };
         if !counts {
             if let (Came::Appended(_), Some(trying)) = (&came, &mut lane.trying) {
@@ -848,127 +1164,59 @@ impl App {
         Ok(())
     }
 
-    /// Whether what a request to `to`'s Dispatch was made under still stands: `to`'s document
-    /// names that Dispatch, `to` wasn't seen equivocating (Dispatch spec 4.3), and the app acts
-    /// by the same document and certificate.
-    pub(super) async fn still_stands(
-        &self,
-        to: &[u8; 32],
-        at: &Address,
-        authority: &[[u8; 32]; 2],
-    ) -> Result<bool, AppError> {
-        Ok(*authority == self.authority()
-            && self.is_at(to, at).await?
-            && !self.has_equivocated(to).await?)
-    }
-
-    /// The copy of `to`'s `identity.json` its lane goes by: the one held while it is fresh, or
-    /// once the lane read it, whatever that gave. `None` when it is to be read first
-    /// ([`App::ask_lane_doc`]).
-    ///
-    /// # Errors
-    ///
-    /// As [`App::peer_identity`].
-    pub(super) async fn lane_doc(&self, to: &[u8; 32]) -> Result<Option<IdentityDoc>, AppError> {
-        if *to == self.state.meta.identity {
-            return Ok(Some(self.state.own_doc.clone()));
-        }
-        let now = self.now();
-        let was_read = self.lanes.just_read(to, now).is_some();
-        match identity::held_copy(&self.reader(), to).await? {
-            Some((doc, reads)) if was_read || reads.is_fresh(now) => {
-                self.refuse_equivocated(to).await?;
-                Ok(Some(doc))
-            }
-            None if was_read => Err(Refusal::NotNow(
-                "Dispatch spec 4.3: no identity.json of the counterparty can be read".into(),
-            )
-            .into()),
-            _ => Ok(None),
-        }
-    }
-
     /// The read of the counterparty's `identity.json`, for `lane`. `None` if its turn has no time
     /// left for it.
     pub(super) fn ask_lane_doc(&mut self, lane: &Lane) -> Option<LaneRequest> {
-        let limit_ms = self.read_limit_ms(&lane.mark);
+        let own = self.state.meta.identity;
+        let limit_ms = {
+            let due = waiting_work(&self.lanes, &self.peer_requests, &own);
+            self.places
+                .read_limit_ms(&lane.mark, due, || self.env.clock.now_ms())
+        };
         if limit_ms == 0 {
             return None;
         }
-        let read = self.ask_identity(&lane.to, Some(limit_ms));
+        let read = self.peer_requests.ask_identity(
+            &lane.to,
+            Some(limit_ms),
+            &self.env.homeserver,
+            &self.env.clock,
+        );
         let read = async move { LaneAnswer::Identity(Box::new(read.ask().await)) };
         Some(LaneRequest::apart(read))
-    }
-
-    /// A request of a lane to its counterparty's Dispatch `at`: `start` makes the call, and
-    /// `finish` takes its answer. After a refusal for its timestamp `finish` makes the second
-    /// call, which is another request ([`Came::Corrected`]). One that uses up an invite code
-    /// (`redeems`) isn't given up for others: a second try might find the code used.
-    pub(super) fn lane_request<F>(
-        &self,
-        at: Address,
-        appends: bool,
-        redeems: bool,
-        start: impl Future<Output = Result<StartedCall, ClientError>> + Send + 'static,
-        finish: impl FnOnce(Result<StartedCall, ClientError>) -> F + Send + 'static,
-    ) -> LaneRequest
-    where
-        F: Future<Output = Came> + Send + 'static,
-    {
-        let limit_ms = self.env.transport.limit_ms(TimeoutClass::Bulk);
-        let request = move |call| LaneRequest {
-            call,
-            limit_ms,
-            can_go: !redeems,
-        };
-        let authority = self.authority();
-        let called = move |came| {
-            LaneAnswer::Called(Box::new(Called {
-                at,
-                authority,
-                came,
-            }))
-        };
-        let call = Box::pin(async move {
-            let started = start.await;
-            let corrected = started.as_ref().is_ok_and(StartedCall::needs_retry);
-            let finish = finish(started);
-            if !corrected {
-                return called(finish.await);
-            }
-            let again = called.clone();
-            called(Came::Corrected(Corrected {
-                appends,
-                request: request(Box::pin(async move { again(finish.await) })),
-            }))
-        });
-        request(call)
     }
 
     /// The delivery of the own `identity.json` that `lane` still owes once its messages went. It
     /// is due until its answer is taken, so a request the host drops is made again. When there is
     /// none to make the lane ends, and the next message to the counterparty brings it. It waits as
-    /// the messages do ([`App::is_limited`]).
+    /// the messages do ([`is_recipient_limited`]).
     async fn hand_over_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {
-        if !self.lanes.owes_identity(&lane.to)
+        let to = &lane.to;
+        if !self.lanes.owes_identity(to)
             || lane.silent.is_some()
-            || self.is_limited(&lane.to, None).await?
+            || is_recipient_limited(&self.reader(), &self.lanes, to, None).await?
+            || !self.owes_identity(to).await?
+            || self.may_ask_others().await?.is_err()
         {
             return Ok(Step::Over);
         }
-        self.ask_owed(lane).await
-    }
-
-    async fn ask_owed(&mut self, lane: &mut Lane) -> Result<Step, AppError> {
-        let to = &lane.to;
-        if !self.owes_identity(to).await? || self.may_ask_others().await?.is_err() {
-            return Ok(Step::Over);
-        }
-        if self.turn_is_over(&lane.mark) {
+        if self.lane_turn_is_over(&lane.mark) {
             return Ok(Step::GivesWay);
         }
-        let request = match self.lane_doc(to).await {
-            Ok(Some(doc)) if !self.lane_fits_at(lane, &doc) => return Ok(Step::GivesBack),
+        let own = self.state.meta.identity;
+        let doc_result = lane_doc(
+            &self.reader(),
+            &self.lanes,
+            own,
+            &self.state.own_doc,
+            self.now(),
+            to,
+        )
+        .await;
+        let request = match doc_result {
+            Ok(Some(doc)) if !self.lane_fits_at(lane, &doc.inbox().url) => {
+                return Ok(Step::GivesBack);
+            }
             Ok(Some(doc)) => self.ask_hand_over(to, &doc, None),
             Ok(None) => match self.ask_lane_doc(lane) {
                 Some(request) => Ok(request),
@@ -981,26 +1229,6 @@ impl App {
             Err(error) if is_local(&error) => Err(error),
             Err(_) => Ok(Step::Over),
         }
-    }
-
-    /// `lane` is about to ask the Dispatch `doc` names. Returns whether that one has a place left
-    /// for it.
-    pub(super) fn lane_fits_at(&mut self, lane: &Lane, doc: &IdentityDoc) -> bool {
-        let origin: Arc<str> = doc.inbox().url.as_str().into();
-        if let Some(due) = self.lanes.due.get_mut(&lane.to) {
-            due.server = Some(Arc::clone(&origin));
-        }
-        self.places.fits_at(&lane.mark, &origin, self.now())
-    }
-
-    /// `lane` is about to ask for something that ends only by itself. Returns whether its place is
-    /// one for that ([`App::may_stay`]). If not it waits for such a place.
-    pub(super) fn lane_may_stay(&mut self, lane: &Lane) -> bool {
-        let may_stay = self.may_stay(&lane.mark);
-        if let Some(due) = self.lanes.due.get_mut(&lane.to) {
-            due.is_long = !may_stay;
-        }
-        may_stay
     }
 }
 
@@ -1054,5 +1282,400 @@ mod tests {
         assert_eq!(next(&due), (9, false, TURN_MS));
         due.waits_again(Ended::Unserved, 10, limit_ms);
         assert_eq!(next(&due), (10, true, 2 * TURN_MS));
+    }
+
+    fn peer_doc(
+        key: &pubky_dispatch_core::keys::IdentityKey,
+        version: u64,
+        origin: &str,
+    ) -> IdentityDoc {
+        use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
+        let mut body = IdentityBody::first(
+            key.public(),
+            [0; 16],
+            Inbox::new(origin, [9; 32]),
+            IdentityPolicy::default(),
+        );
+        body.version = version;
+        IdentityDoc::sign(key, body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_lane_doc_and_still_stands_enforce_freshness_equivocation_and_authority() {
+        use crate::app::state::Tx;
+        use crate::store::{MemoryStore, StoreHandle};
+        use pubky_dispatch_core::keys::IdentityKey;
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/lane-test", store.clone());
+        let own_key = IdentityKey::from_secret([61; 32]);
+        let peer_key = IdentityKey::from_secret([62; 32]);
+        let own_doc = peer_doc(&own_key, 1, "https://own.example");
+        let peer = peer_doc(&peer_key, 1, "https://peer.example");
+        let peer_id = peer_key.public();
+        let auth = [own_doc.hash(), [4; 32]];
+
+        // Store a fresh copy of `peer` read at t = 1_000.
+        let mut tx = Tx::new("client/lane-test");
+        identity::take_peer_read(
+            &mut tx,
+            peer.clone(),
+            None,
+            false,
+            SourceReads::of_homeserver(1_000),
+            1_000,
+        )
+        .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        let mut lanes = Lanes::default();
+        // Own identity returns own_doc immediately without touching store.
+        let own_resolved = lane_doc(
+            &reader,
+            &lanes,
+            own_key.public(),
+            &own_doc,
+            1_500,
+            &own_key.public(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(own_resolved.unwrap().hash(), own_doc.hash());
+
+        // Fresh copy of peer is returned; stale copy without lane read returns None.
+        let fresh = lane_doc(&reader, &lanes, own_key.public(), &own_doc, 1_500, &peer_id)
+            .await
+            .unwrap();
+        assert_eq!(fresh.unwrap().hash(), peer.hash());
+        let stale_now = 1_000 + identity::DOC_CACHE_MS + 1;
+        assert!(
+            lane_doc(
+                &reader,
+                &lanes,
+                own_key.public(),
+                &own_doc,
+                stale_now,
+                &peer_id
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+
+        // A recent lane read with no held copy for an unknown peer returns NotNow.
+        let missing_peer = [63; 32];
+        lanes.identity_due(missing_peer);
+        lanes.record_identity_answer(
+            &missing_peer,
+            &IdentityRead {
+                pubky: missing_peer,
+                began: crate::app::peer::ReadBegan {
+                    number: 1,
+                    load: std::sync::Weak::new(),
+                    at_ms: 1_500,
+                },
+                copy: None,
+                cut: false,
+            },
+        );
+        assert!(matches!(
+            lane_doc(
+                &reader,
+                &lanes,
+                own_key.public(),
+                &own_doc,
+                1_600,
+                &missing_peer
+            )
+            .await,
+            Err(AppError::Refused(Refusal::NotNow(_)))
+        ));
+
+        // still_stands checks authority, address, and absence of equivocation mark.
+        let addr = Address::of(&peer);
+        assert!(
+            still_stands(&reader, auth, &peer_id, &addr, &auth)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !still_stands(&reader, auth, &peer_id, &addr, &[[0; 32]; 2])
+                .await
+                .unwrap()
+        );
+
+        let mut tx = Tx::new("client/lane-test");
+        tx.put(&super::super::state::key::ident_equivocated(&peer_id), &())
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(
+            !still_stands(&reader, auth, &peer_id, &addr, &auth)
+                .await
+                .unwrap()
+        );
+        assert!(matches!(
+            lane_doc(&reader, &lanes, own_key.public(), &own_doc, 1_500, &peer_id).await,
+            Err(AppError::Refused(Refusal::NotNow(_)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_limited_recipients_and_read_cut_coordinate_store_and_lanes() {
+        use crate::app::peer::ReadBegan;
+        use crate::app::state::Tx;
+        use crate::store::{MemoryStore, StoreHandle};
+        use pubky_dispatch_core::keys::IdentityKey;
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/lane-test2", store.clone());
+        let peer_key = IdentityKey::from_secret([64; 32]);
+        let peer = peer_doc(&peer_key, 1, "https://peer-a.example");
+        let moved = peer_doc(&peer_key, 2, "https://peer-b.example");
+        let peer_id = peer_key.public();
+
+        let mut tx = Tx::new("client/lane-test2");
+        identity::take_peer_read(
+            &mut tx,
+            peer.clone(),
+            None,
+            false,
+            SourceReads::of_homeserver(1_000),
+            1_000,
+        )
+        .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        let mut lanes = Lanes::default();
+        lanes.note_rate_limit(peer_id, 1_000..5_000, Address::of(&peer));
+
+        assert!(
+            limited_recipients(&reader, &lanes, 2_000)
+                .await
+                .unwrap()
+                .contains(&peer_id)
+        );
+        assert!(
+            is_recipient_limited(&reader, &lanes, &peer_id, Some("m1"))
+                .await
+                .unwrap()
+        );
+
+        // Once the peer moves to another Dispatch address, the old address limit no longer applies.
+        let held = identity::held_copy(&reader, &peer_id).await.unwrap();
+        let mut tx = Tx::new("client/lane-test2");
+        identity::take_peer_read(
+            &mut tx,
+            moved,
+            held,
+            false,
+            SourceReads::of_homeserver(2_500),
+            2_500,
+        )
+        .unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(
+            !limited_recipients(&reader, &lanes, 3_000)
+                .await
+                .unwrap()
+                .contains(&peer_id)
+        );
+        assert!(
+            !is_recipient_limited(&reader, &lanes, &peer_id, Some("m1"))
+                .await
+                .unwrap()
+        );
+
+        // note_lane_read_cut records Brought::Cut when a non-equivocated copy is held.
+        lanes.identity_due(peer_id);
+        let cut_read = IdentityRead {
+            pubky: peer_id,
+            began: ReadBegan {
+                number: 1,
+                load: std::sync::Weak::new(),
+                at_ms: 3_000,
+            },
+            copy: None,
+            cut: true,
+        };
+        note_lane_read_cut(&reader, &mut lanes, &cut_read)
+            .await
+            .unwrap();
+        assert!(matches!(
+            lanes.just_read(&peer_id, 3_001),
+            Some(Brought::Cut)
+        ));
+    }
+
+    #[test]
+    fn test_rate_limit_wait_and_record_lane_identity_answer_without_app() {
+        use crate::app::peer::ReadBegan;
+        use pubky_dispatch_core::http::ErrorCode;
+        use pubky_dispatch_core::keys::IdentityKey;
+
+        let limited_err = AppError::Dispatch(ClientError::Dispatch {
+            status: 429,
+            code: ErrorCode::RateLimited,
+            message: "slow".into(),
+            current: serde_json::Value::Null,
+            known_version: None,
+            retry_after: Some(5),
+            head_present: false,
+        });
+        assert_eq!(rate_limit_wait(&Ok(()), &None, 1_000), None);
+        assert_eq!(
+            rate_limit_wait(&Err(limited_err), &None, 1_000),
+            Some(1_000..6_000)
+        );
+        let append_limited = AppError::Dispatch(ClientError::Dispatch {
+            status: 429,
+            code: ErrorCode::RateLimited,
+            message: "slow".into(),
+            current: serde_json::Value::Null,
+            known_version: None,
+            retry_after: Some(3),
+            head_present: false,
+        });
+        assert_eq!(
+            rate_limit_wait(&Ok(()), &Some(Err(append_limited)), 2_000),
+            Some(2_000..5_000)
+        );
+
+        let peer_key = IdentityKey::from_secret([65; 32]);
+        let doc = peer_doc(&peer_key, 1, "https://peer-c.example");
+        let peer_id = peer_key.public();
+        let mut lanes = Lanes::default();
+        lanes.identity_due(peer_id);
+        let read_none = IdentityRead {
+            pubky: peer_id,
+            began: ReadBegan {
+                number: 1,
+                load: std::sync::Weak::new(),
+                at_ms: 1_000,
+            },
+            copy: None,
+            cut: false,
+        };
+        lanes.record_identity_answer(&peer_id, &read_none);
+        assert!(matches!(
+            lanes.just_read(&peer_id, 1_005),
+            Some(Brought::Nothing)
+        ));
+        let read_copy = IdentityRead {
+            copy: Some(doc.clone()),
+            ..read_none
+        };
+        lanes.record_identity_answer(&peer_id, &read_copy);
+        assert!(matches!(
+            lanes.just_read(&peer_id, 1_005),
+            Some(Brought::Copy(1, h)) if h == doc.hash()
+        ));
+    }
+
+    #[test]
+    fn test_lanes_refusal_rest_window_and_peer_clearance() {
+        let mut lanes = Lanes::default();
+        let bob = [2; 32];
+        let carol = [3; 32];
+        let first_refusal = 10_000;
+        let past_quick = first_refusal + UNDELIVERABLE_QUICK_MS;
+
+        lanes.note_refused("m1", bob, past_quick);
+        lanes.note_refused("m2", carol, past_quick);
+
+        assert!(!lanes.is_refusal_resting(
+            "m1",
+            Some(first_refusal),
+            first_refusal + UNDELIVERABLE_QUICK_MS - 1,
+            || false,
+        ));
+        assert!(lanes.is_refusal_resting("m1", Some(first_refusal), past_quick, || false));
+        assert!(lanes.is_refusal_resting(
+            "m1",
+            Some(first_refusal),
+            past_quick + UNDELIVERABLE_RETRY_MS - 1,
+            || false,
+        ));
+        assert!(!lanes.is_refusal_resting(
+            "m1",
+            Some(first_refusal),
+            past_quick + UNDELIVERABLE_RETRY_MS,
+            || false,
+        ));
+        assert!(!lanes.is_refusal_resting("m1", Some(first_refusal), past_quick, || true));
+
+        assert_eq!(lanes.refused_for_peer(&bob), vec!["m1".to_owned()]);
+        lanes.retry_refused_by(&bob);
+        assert!(lanes.refused_for_peer(&bob).is_empty());
+        assert_eq!(lanes.refused_for_peer(&carol), vec!["m2".to_owned()]);
+
+        lanes.note_refused("m3", bob, past_quick + UNDELIVERABLE_RETRY_MS);
+        assert!(lanes.refused_at("m2").is_none());
+        assert!(lanes.refused_at("m3").is_some());
+
+        lanes.clear_refused();
+        assert!(lanes.refused_at("m3").is_none());
+    }
+
+    #[test]
+    fn test_lanes_place_rate_limit_and_put_off_lifecycle() {
+        use crate::app::turns::Places;
+
+        let mut lanes = Lanes::default();
+        let mut places = Places::default();
+        let own = [1; 32];
+        let bob = [9; 32];
+        let address = Address {
+            origin: "https://bob.example".into(),
+            generation: 1,
+        };
+
+        lanes.message_due(bob, Place::new(false, 200, "flushed"), false);
+        lanes.send_now(bob, "second", false, false);
+        lanes.send_now(bob, "first", false, true);
+        lanes.put_first(&bob, "first");
+        assert_eq!(
+            lanes.messages_to_send(),
+            BTreeSet::from([
+                "first".to_owned(),
+                "second".to_owned(),
+                "flushed".to_owned()
+            ])
+        );
+
+        let started = places.next_turns(lanes.waiting(&own), 1_000);
+        assert_eq!(started, vec![(WorkKind::Lane, bob)]);
+
+        let (turn, trying, reread) = lanes.prepare_open(&bob, &own).unwrap();
+        let mark = places.take(turn, 1_000);
+        let lane = Lane::new(bob, mark, trying, reread);
+        assert!(places.is_open((WorkKind::Lane, bob), 1_000));
+        let origin: Arc<str> = "https://bob.example".into();
+        lanes.set_server(&lane.to, Arc::clone(&origin));
+        assert!(places.fits_at(&lane.mark, &origin, 1_000));
+        assert!(places.may_stay(&lane.mark, lanes.waiting(&own), 1_000));
+
+        let first = Trying::of(lanes.next_message(&bob).unwrap());
+        assert_eq!(first.msg_id, "first");
+        places.is_served(&lane.mark);
+        assert!(lanes.message_tried(&lane.to, &first));
+        assert!(lanes.went_at_once("first"));
+
+        lanes.note_rate_limit(bob, 1_000..6_000, address.clone());
+        assert_eq!(lanes.limited_at(2_000), vec![(bob, address.clone())]);
+        assert_eq!(
+            lanes.limited_address_if_waiting(&bob, Some("second")),
+            Some(&address)
+        );
+        lanes.send_now(bob, "urgent", false, true);
+        assert_eq!(lanes.limited_address_if_waiting(&bob, Some("urgent")), None);
+        assert!(lanes.waits_over(5_999).is_empty());
+        assert!(!lanes.waits_over(6_000).is_empty());
+        lanes.end_waits(6_000);
+        assert!(lanes.limited_at(6_000).is_empty());
+
+        places.leave((WorkKind::Lane, bob));
+        lanes.close(&bob);
+        assert!(!places.is_open((WorkKind::Lane, bob), 6_000));
+        assert!(lanes.messages_to_send().is_empty());
     }
 }

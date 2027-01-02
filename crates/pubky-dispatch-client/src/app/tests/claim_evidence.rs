@@ -784,9 +784,16 @@ fn settle(
 async fn meet(app: &mut App, entries: &[Entry]) {
     let mut tx = app.tx().unwrap();
     for (op, proof) in entries {
-        app.keep_claim_proof(op, proof, None, &mut tx)
-            .await
-            .unwrap();
+        crate::app::claims::keep_claim_proof(
+            &app.records(),
+            app.kept_renewal(),
+            op,
+            proof,
+            None,
+            &mut tx,
+        )
+        .await
+        .unwrap();
     }
     app.commit(tx).await.unwrap();
 }
@@ -1632,9 +1639,16 @@ async fn test_claim_evidence_of_two_entries_in_one_commit_builds_up() {
     for (item, deadline) in entries.iter().zip([Some(own), None]) {
         let op = SignedOp::peek(&item.op).unwrap();
         let proof = TransitionProof::peek(&item.proof).unwrap();
-        app.keep_claim_proof(&op, &proof, deadline, &mut tx)
-            .await
-            .unwrap();
+        crate::app::claims::keep_claim_proof(
+            &app.records(),
+            app.kept_renewal(),
+            &op,
+            &proof,
+            deadline,
+            &mut tx,
+        )
+        .await
+        .unwrap();
     }
     app.commit(tx).await.unwrap();
     let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();
@@ -1713,5 +1727,162 @@ async fn test_claim_evidence_moved_after_a_loss_is_judged_by_the_loss() {
             let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
             assert!(matches!(lookup, ClaimLookup::DeletedAfterFinish(_)));
         }
+    }
+}
+
+#[tokio::test]
+async fn test_claim_404_absent_and_unreadable_view_preserve_base_lookup_behavior() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::error::StoreError;
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StateStore, StoreHandle, StoreOwner, WriteBatch,
+    };
+
+    struct CountKeyGetsStore {
+        inner: Arc<dyn StateStore>,
+        target: Vec<u8>,
+        hits: Arc<AtomicUsize>,
+    }
+
+    impl StateStore for CountKeyGetsStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            if key == self.target.as_slice() {
+                self.hits.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(ns, key)
+        }
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.inner.commit(batch)
+        }
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    // Part 1: 404 on an absent claim reads `claim/<key>` exactly once (no duplicate lookup),
+    // clears any `clread/<key>` mark, and returns `ClaimLookup::Absent`.
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join_on(
+        &w,
+        &router,
+        Arc::clone(&w.store) as Arc<dyn StateStore>,
+        w.protocol.clone(),
+        &Permission::ALL,
+    )
+    .await;
+    let ns = client_namespace(&app.app_id());
+    let claim_k = format!("claim/{}", pubky_dispatch_core::enc::b64(&CLAIM));
+    let reread_k = format!("clread/{}", pubky_dispatch_core::enc::b64(&CLAIM));
+    let mut seed = WriteBatch::new();
+    seed.put(&ns, reread_k.as_bytes(), serde_json::to_vec(&1u64).unwrap())
+        .unwrap();
+    w.store.commit(seed).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counting = Arc::new(CountKeyGetsStore {
+        inner: Arc::clone(&w.store) as Arc<dyn StateStore>,
+        target: claim_k.as_bytes().to_vec(),
+        hits: Arc::clone(&hits),
+    });
+    app.set_store(StoreHandle::inline(counting as Arc<dyn StateStore>));
+
+    let lookup = app.read_claim_with_evidence(&CLAIM).await.unwrap();
+    assert_eq!(lookup, ClaimLookup::Absent);
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "absent claim 404 must not re-read claim/<key>"
+    );
+    assert!(w.store.get(&ns, reread_k.as_bytes()).unwrap().is_none());
+
+    // Part 2: preserve base `check_missing_claim` semantics when a stored view cannot be
+    // parsed (both normal and after provider loss): returns `ClaimLookup::Absent` in a single
+    // read without re-reading `claim/<key>`.
+    for after_loss in [false, true] {
+        let (w2, router2, mut app2, phone2) = seen(Wrote::Done).await;
+        if after_loss {
+            let next = lose(&w2, &router2, &phone2);
+            follow(&mut app2).await;
+            write(&w2, &next, &phone2, ANOTHER, Wrote::Open);
+            app2.read_claim(&CLAIM).await.unwrap().unwrap();
+            forget(&next);
+        } else {
+            forget(&w2.dispatch);
+        }
+        let ns2 = client_namespace(&app2.app_id());
+        let raw = w2.store.get(&ns2, claim_k.as_bytes()).unwrap().unwrap();
+        let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+        let data = json
+            .get_mut("d")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("schema envelope data object");
+        assert!(data.contains_key("view"), "stored claim must hold view");
+        data.insert("view".into(), serde_json::json!({ "corrupt": true }));
+        let mut corrupt = WriteBatch::new();
+        corrupt
+            .put(&ns2, claim_k.as_bytes(), serde_json::to_vec(&json).unwrap())
+            .unwrap();
+        w2.store.commit(corrupt).unwrap();
+        if after_loss {
+            let seen_k = format!("clseen/{}", pubky_dispatch_core::enc::b64(&CLAIM));
+            let seen_raw = w2
+                .store
+                .get(&ns2, seen_k.as_bytes())
+                .unwrap()
+                .expect("clseen/<key> after provider loss");
+            let mut seen_json: serde_json::Value = serde_json::from_slice(&seen_raw).unwrap();
+            let beside = seen_json
+                .get_mut("d")
+                .and_then(|d| d.get_mut("beside"))
+                .and_then(serde_json::Value::as_object_mut)
+                .expect("beside view after post-loss read");
+            assert!(
+                beside.contains_key("view"),
+                "stored beside entry must hold view"
+            );
+            beside.insert("view".into(), serde_json::json!({ "corrupt": true }));
+            let mut seen_corrupt = WriteBatch::new();
+            seen_corrupt
+                .put(
+                    &ns2,
+                    seen_k.as_bytes(),
+                    serde_json::to_vec(&seen_json).unwrap(),
+                )
+                .unwrap();
+            w2.store.commit(seen_corrupt).unwrap();
+        }
+        let hits2 = Arc::new(AtomicUsize::new(0));
+        let counting2 = Arc::new(CountKeyGetsStore {
+            inner: Arc::clone(&w2.store) as Arc<dyn StateStore>,
+            target: claim_k.as_bytes().to_vec(),
+            hits: Arc::clone(&hits2),
+        });
+        app2.set_store(StoreHandle::inline(counting2 as Arc<dyn StateStore>));
+        let lookup2 = app2.read_claim_with_evidence(&CLAIM).await.unwrap();
+        assert_eq!(lookup2, ClaimLookup::Absent, "after_loss={after_loss}");
+        assert_eq!(
+            hits2.load(Ordering::SeqCst),
+            1,
+            "unreadable view must not re-read claim/<key> (after_loss={after_loss})"
+        );
     }
 }

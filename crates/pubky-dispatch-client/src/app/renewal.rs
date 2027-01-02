@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::ops::{Condition, OpKind};
 use pubky_dispatch_core::records::{
     AppCert, AppRecord, AppRecordBody, IdentityDoc, RecordOrder, is_renewal,
@@ -24,15 +25,66 @@ use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use super::batch::KeptDropContext;
+use super::deletion;
+use super::duty_delivery::EventDelivery;
 use super::events::{AppEvent, Duty, RecordBaseCause};
 use super::next_body::{CertBody, NextBody};
-use super::own_record::{RecordExpiries, RecordExpiry, RenewalBase};
-use super::record_members::{HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers};
-use super::state::{PendingRecord, Tx, UnreadEntry, key};
+use super::own_record::{
+    RecordExpiries, RecordExpiry, RecordPublication, RenewalBase, read_record_expiries,
+};
+use super::protocols::ProtocolSet;
+use super::put_back::{DisplacementCtx, stage_put_backs_after_renewal};
+use super::record_members::{
+    HeldEdits, HeldRecordEdit, RecordEdits, RecordMembers, read_record_members,
+    stage_held_record_edits_duty,
+};
+use super::records::DeletionHolds;
+use super::records::store::DutyCursor;
+use super::state::{
+    BundleState, Cursor, Meta, PendingRecord, Reader, Rotation, Tx, UnreadEntry, key,
+};
 use super::{App, AppError, CallBudget, Publication};
 use crate::client::Batch;
 use crate::client::answers::{Directory, OwnDirectory, OwnEntry};
+use crate::clock::Clock;
 use crate::error::ClientError;
+
+/// Permission and put-back changes staged with a renewed certificate and applied to memory
+/// only after the commit succeeds.
+#[derive(Debug, Default)]
+pub(in crate::app) struct RenewalChanges {
+    removed: Vec<deletion::Id>,
+    receipts: deletion::Receipts,
+    cursor: Cursor,
+}
+
+impl RenewalChanges {
+    pub(in crate::app) fn new(cursor: Cursor) -> Self {
+        Self {
+            removed: Vec::new(),
+            receipts: deletion::Receipts::default(),
+            cursor,
+        }
+    }
+
+    pub(in crate::app) fn cursor_mut(&mut self) -> &mut Cursor {
+        &mut self.cursor
+    }
+
+    pub(in crate::app) fn insert_receipt(&mut self, key: deletion::Id, receipt: deletion::Receipt) {
+        self.receipts.insert(key, receipt);
+    }
+
+    pub(in crate::app) fn remove_put_back(&mut self, key: deletion::Id) {
+        self.removed.push(key);
+    }
+
+    pub(in crate::app) fn apply(self, cursor: &mut Cursor, holds: &mut DeletionHolds) {
+        *cursor = self.cursor;
+        holds.apply_renewal_changes(self.removed, self.receipts);
+    }
+}
 
 /// The signed renewal and the feed position at which its widening belongs. Its
 /// listing can come later than the certificate itself (Dispatch spec 3.2, 8.3).
@@ -52,54 +104,462 @@ impl KeptRenewal<AppCert> {
             },
         )
     }
+
+    /// Verify a `cert.put` from the feed and return it if it renews `current` and is newer than
+    /// any `kept` renewal.
+    pub(crate) fn from_feed(
+        identity: &[u8; 32],
+        current: &AppCert,
+        kept: Option<&AppCert>,
+        signed: &SignedDoc,
+    ) -> Option<AppCert> {
+        let cert = AppCert::verify(signed, identity).ok()?;
+        let newer_than_kept = kept.is_none_or(|held| cert.issued_at() > held.issued_at());
+        (is_renewal(current, &cert) && newer_than_kept).then_some(cert)
+    }
+
+    /// Record a `cert.put` for this app from the feed into `slot` and `tx` when it renews
+    /// `current` and is newer than any held renewal, arming reload and deferring
+    /// [`AppEvent::RenewalSeen`] until commit.
+    pub(super) fn note_from_feed(
+        slot: &mut Option<Self>,
+        identity: &[u8; 32],
+        current: &AppCert,
+        signed: &SignedDoc,
+        at: (u64, u64),
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let kept = slot.as_ref().map(|r| &r.cert);
+        if let Some(cert) = Self::from_feed(identity, current, kept, signed) {
+            let renewal = KeptRenewal { cert, at };
+            renewal.keep(tx)?;
+            tx.arm_reload();
+            *slot = Some(renewal);
+            tx.report(AppEvent::RenewalSeen);
+        }
+        Ok(())
+    }
 }
 
-impl super::AppState {
-    /// A different listed certificate makes record work wait (Dispatch spec 4.2).
-    /// An absent listing is not a renewal. A different hash alone does not prove one.
-    pub(super) fn other_listed_cert(&self) -> Option<[u8; 32]> {
-        self.own_doc
-            .listed_cert(&self.meta.app_id)
-            .filter(|listed| *listed != self.cert.hash())
-    }
+/// A different listed certificate makes record work wait (Dispatch spec 4.2).
+/// An absent listing is not a renewal. A different hash alone does not prove one.
+pub(super) fn other_listed_cert(
+    own_doc: &IdentityDoc,
+    app_id: &[u8; 16],
+    cert: &AppCert,
+) -> Option<[u8; 32]> {
+    own_doc
+        .listed_cert(app_id)
+        .filter(|listed| *listed != cert.hash())
+}
 
-    /// A record from another device must renew the certificate presented here
-    /// and match the keys this installation actually holds (Dispatch wire 3.8).
-    fn renews_own_cert(&self, cert: &AppCert) -> bool {
-        cert.signing_key() == self.keys.signing_public()
-            && cert.bundle_key() == self.keys.bundle_public()
-            && is_renewal(&self.cert, cert)
+/// A record from another device must renew the certificate presented here
+/// and match the keys this installation actually holds (Dispatch wire 3.8).
+fn renews_own_cert(keys: &AppKeys, current: &AppCert, cert: &AppCert) -> bool {
+    cert.signing_key() == keys.signing_public()
+        && cert.bundle_key() == keys.bundle_public()
+        && is_renewal(current, cert)
+}
+
+/// Registered protocols whose member is new, changed, or gone between `held` and `taken`.
+fn changed_protocols(
+    protocols: &ProtocolSet,
+    held: &AppRecordBody,
+    taken: &AppRecordBody,
+) -> Vec<String> {
+    protocols
+        .names()
+        .into_iter()
+        .filter(|name| held.protocols.get(name) != taken.protocols.get(name))
+        .collect()
+}
+
+/// Stage [`Duty::MemberChanged`] for each protocol in `changed` into `tx`.
+pub(super) fn stage_member_changed(
+    duty: DutyCursor,
+    changed: Vec<String>,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    for name in changed {
+        let event = Duty::MemberChanged {
+            protocol: name.clone(),
+        };
+        tx.stage_duty(duty.next, duty.epoch, vec![name], event)?;
     }
+    Ok(())
+}
+
+/// Read the member changes the read after a load took and owes (`mchgo`), filtered to
+/// currently registered protocols without duplicates.
+pub(crate) async fn read_owed_member_changes(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+) -> Result<Option<OwedMemberChanges>, AppError> {
+    let Some(owed) = reader
+        .get::<OwedMemberChanges>(key::MEMBER_CHANGES_OWED)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let registered = protocols.names();
+    let mut names: Vec<String> = Vec::new();
+    for name in owed.names {
+        if registered.contains(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    Ok(Some(OwedMemberChanges {
+        record: owed.record,
+        names,
+    }))
+}
+
+/// Stage the expiry-policy pruning and member-change notifications (immediate or owed in
+/// `key::MEMBER_CHANGES_OWED`) when adopting a record `signed` put by another device.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn stage_record_taken_elsewhere(
+    reader: &Reader,
+    identity: &[u8; 32],
+    held_record: &SignedDoc,
+    protocols: &ProtocolSet,
+    duty: DutyCursor,
+    mut asks: RecordExpiries,
+    edits: &RecordEdits,
+    signed: &SignedDoc,
+    hold: bool,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let held = AppRecord::verify(held_record, identity)?;
+    let taken = AppRecord::verify(signed, identity)?;
+    if keep_asks(&mut asks, held.body(), taken.body(), &edits.members) {
+        tx.put(key::RECORD_EXPIRIES, &asks)?;
+    }
+    let changed = changed_protocols(protocols, held.body(), taken.body());
+    if !hold {
+        return stage_member_changed(duty, changed, tx);
+    }
+    // One name a protocol, at the record now taken: a name owed from an earlier take
+    // stays owed, told with this record (Dispatch spec 4.2, "The base after a load").
+    let mut names = match read_owed_member_changes(reader, protocols).await? {
+        Some(owed) => owed.names,
+        None => Vec::new(),
+    };
+    for name in changed {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if !names.is_empty() {
+        let owed = OwedMemberChanges {
+            record: signed.clone(),
+            names,
+        };
+        tx.put(key::MEMBER_CHANGES_OWED, &owed)?;
+    }
+    Ok(())
+}
+
+/// Tell owed member changes for `record` at its feed item in `tx` once every affected
+/// protocol can receive them; returns `true` when the feed item must wait.
+pub(crate) async fn stage_owed_member_changes_at(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+    may_tell: impl Fn(&str) -> bool,
+    duty: DutyCursor,
+    record: &SignedDoc,
+    tx: &mut Tx,
+) -> Result<bool, AppError> {
+    let Some(owed) = read_owed_member_changes(reader, protocols).await? else {
+        return Ok(false);
+    };
+    if &owed.record != record {
+        return Ok(false);
+    }
+    if !owed.names.iter().all(|name| may_tell(name)) {
+        return Ok(true);
+    }
+    stage_member_changed(duty, owed.names, tx)?;
+    tx.delete(key::MEMBER_CHANGES_OWED)?;
+    Ok(false)
+}
+
+/// Pure side-effect flags derived from adopting a renewed certificate `next` over `current`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct RenewalPlan {
+    keep_renewal: bool,
+    widened: bool,
+    scope_reduced: bool,
+    lists_read_added: bool,
+}
+
+impl RenewalPlan {
+    fn compute(
+        current: &AppCert,
+        next: &AppCert,
+        kept_renewal: Option<&AppCert>,
+        protocols: &ProtocolSet,
+    ) -> Self {
+        let keep_renewal = kept_renewal.is_some_and(|held| is_renewal(next, held));
+        let widened = protocols
+            .collections()
+            .iter()
+            .any(|collection| collection.any_read_scope(next, |scope| !current.holds_scope(scope)));
+        let scope_reduced =
+            pubky_dispatch_core::records::reduction_cuts_receive_keys(current, next);
+        let lists_read_added = next.has_permission(Permission::ListsRead)
+            && !current.has_permission(Permission::ListsRead);
+        Self {
+            keep_renewal,
+            widened,
+            scope_reduced,
+            lists_read_added,
+        }
+    }
+}
+
+/// Pure next `(base_unread, unread_entry)` state after observing directory entry `shown`.
+fn next_base_state(
+    current_cert: &AppCert,
+    shown: &OwnEntry,
+    current_kid: Option<[u8; 8]>,
+    prior_unread_entry: Option<UnreadEntry>,
+    refused_cert: impl Fn(&AppCert) -> bool,
+) -> (Option<RecordBaseCause>, Option<UnreadEntry>) {
+    let cause = base_cause(current_cert, shown, refused_cert);
+    let entry = match prior_unread_entry {
+        None if !shown.verifies() => Some(UnreadEntry {
+            kid: current_kid,
+            went_on: false,
+        }),
+        kept => kept.filter(|kept| {
+            !shown.verifies() || (kept.went_on && shown.record.verified().is_none())
+        }),
+    };
+    (cause, entry)
+}
+
+/// Narrow read-only snapshot needed by [`stage_take_cert`] without borrowing [`App`].
+struct TakeCertInput<'a> {
+    meta: &'a Meta,
+    current_cert: &'a AppCert,
+    kept_renewal: Option<&'a AppCert>,
+    current_record: &'a SignedDoc,
+    cursor: Cursor,
+    recovery_from: Option<u64>,
+    holds: &'a DeletionHolds,
+    publication: &'a RecordPublication,
+    bundle: &'a BundleState,
+    rotation: Rotation,
+    protocols: &'a ProtocolSet,
+    clock: &'a dyn Clock,
+    verified_service_ms: u64,
+    duty: DutyCursor,
+}
+
+/// Certificate and record update passed into [`stage_take_cert`].
+struct TakeCertUpdate {
+    cert: AppCert,
+    taken: Taken,
+    accepted: Option<SignedDoc>,
+    at: Option<(u64, u64)>,
+}
+
+/// Post-commit state updates and events staged by [`stage_take_cert`].
+struct StagedCertTake {
+    cert: AppCert,
+    issued_at: u64,
+    record: SignedDoc,
+    keep_renewal: bool,
+    renewal_changes: RenewalChanges,
+    bundle: BundleState,
+    next_rotation: Rotation,
+    pending: Option<PendingRecord>,
+    publication: Option<RecordPublication>,
+    dropped: Vec<String>,
+}
+
+/// Target state fields updated strictly after [`stage_take_cert`]'s commit succeeds.
+struct CertTakeTarget<'a> {
+    cursor: &'a mut Cursor,
+    holds: &'a mut DeletionHolds,
+    cert: &'a mut AppCert,
+    bundle: &'a mut BundleState,
+    rotation: &'a mut Rotation,
+    cert_refused: &'a mut Option<String>,
+    pending_record: &'a mut Option<PendingRecord>,
+    record: &'a mut SignedDoc,
+    renewal: &'a mut Option<KeptRenewal<AppCert>>,
+    publication: &'a mut RecordPublication,
+    events: &'a mut EventDelivery,
+}
+
+impl StagedCertTake {
+    fn apply(self, target: CertTakeTarget<'_>) {
+        self.renewal_changes.apply(target.cursor, target.holds);
+        *target.cert = self.cert;
+        *target.bundle = self.bundle;
+        *target.rotation = self.next_rotation;
+        *target.cert_refused = None;
+        if let Some(pending) = self.pending {
+            *target.pending_record = Some(pending);
+        }
+        *target.record = self.record;
+        if !self.keep_renewal {
+            *target.renewal = None;
+        }
+        if let Some(publication) = self.publication {
+            *target.publication = publication;
+        }
+        target.events.push(AppEvent::CertificateTaken {
+            issued_at: self.issued_at,
+        });
+        for protocol in self.dropped {
+            target.events.push(AppEvent::MemberDropped {
+                issued_at: self.issued_at,
+                protocol,
+            });
+        }
+    }
+}
+
+/// Stage adopting a renewed certificate and its record into `tx` over narrow borrowed inputs
+/// without mutating in-memory state or borrowing [`App`].
+async fn stage_take_cert(
+    reader: &Reader,
+    input: TakeCertInput<'_>,
+    update: TakeCertUpdate,
+    may_tell: impl Fn(&str) -> bool,
+    tx: &mut Tx,
+) -> Result<StagedCertTake, AppError> {
+    let TakeCertUpdate {
+        cert,
+        taken,
+        accepted,
+        at,
+    } = update;
+    let issued_at = cert.issued_at();
+    let plan = RenewalPlan::compute(
+        input.current_cert,
+        &cert,
+        input.kept_renewal,
+        input.protocols,
+    );
+    if plan.widened {
+        // Every protocol is owed the listing: outside the feed, made before the next
+        // read hands anything, but for a protocol behind the feed item that lists the
+        // certificate, which is owed it at that item, after what it is told first
+        // (Dispatch spec 8.3, `order` module).
+        let mut due = super::records::list_due_in(reader, tx).await?;
+        for name in input.protocols.names() {
+            let place = at.filter(|_| !may_tell(&name));
+            due.owe(name, place);
+        }
+        super::records::put_list_due(tx, &due)?;
+    }
+    if plan.lists_read_added {
+        tx.delete(super::admission::LISTS_AT)?;
+        tx.delete(super::admission::LISTS_TOO_LARGE)?;
+    }
+    // A renewal may give a permission the owed list upload was refused for.
+    tx.delete(super::recovery::lists::WAITS)?;
+    let (record, judged) = match taken {
+        Taken::Judged(judged) => (judged.record.clone(), Some(judged)),
+        Taken::AsIs(record) => (record, None),
+    };
+    super::writer_certs::retain_replaced_own_cert(
+        reader,
+        &input.meta.identity,
+        input.current_cert,
+        tx,
+    )
+    .await?;
+    tx.put(key::CERT, cert.signed())?;
+    let mut renewal_changes = RenewalChanges::new(input.cursor);
+    let displacement_ctx = DisplacementCtx {
+        drop: KeptDropContext {
+            meta: input.meta,
+            cert: input.current_cert,
+            protocols: input.protocols,
+            recovery_from: input.recovery_from,
+            clock: input.clock,
+        },
+        verified_service_ms: input.verified_service_ms,
+        duty: input.duty,
+    };
+    Box::pin(stage_put_backs_after_renewal(
+        reader,
+        displacement_ctx,
+        input.holds,
+        &cert,
+        &mut renewal_changes,
+        tx,
+    ))
+    .await?;
+    tx.put(key::RECORD, &record)?;
+    tx.delete(key::CERT_REFUSED)?;
+    if !plan.keep_renewal {
+        tx.delete(key::CERT_RENEWAL)?;
+    }
+    let publication = accepted
+        .map(|record| input.publication.adopt(record, tx))
+        .transpose()?;
+    // A full bundle asked for under the earlier certificate: the parts made for this one
+    // are fetched first (`keys.rs`).
+    let mut bundle = input.bundle.clone();
+    if bundle.full_requested_ms.take().is_some() {
+        tx.put(key::BUNDLE, &bundle)?;
+    }
+    let mut next_rotation = input.rotation;
+    if plan.scope_reduced {
+        next_rotation.due_now = true;
+        tx.put(key::ROTATION, &next_rotation)?;
+    }
+    let (pending, dropped) = match judged {
+        Some(judged) => {
+            tx.put(key::PENDING_RECORD, &judged.pending)?;
+            tx.put(key::RECORD_EXPIRIES, &judged.asks)?;
+            tx.delete(key::RECORD_MEMBERS)?;
+            stage_member_changed(input.duty, judged.changed, tx)?;
+            judged.held_edits.put(tx)?;
+            stage_held_record_edits_duty(input.duty, input.protocols, tx, &judged.held_edits)?;
+            (Some(judged.pending), judged.dropped)
+        }
+        None => {
+            let asks = Box::pin(read_record_expiries(reader, input.protocols)).await?;
+            let edits = Box::pin(read_record_members(reader, input.protocols)).await?;
+            Box::pin(stage_record_taken_elsewhere(
+                reader,
+                &input.meta.identity,
+                input.current_record,
+                input.protocols,
+                input.duty,
+                asks,
+                &edits,
+                &record,
+                false,
+                tx,
+            ))
+            .await?;
+            (None, Vec::new())
+        }
+    };
+    Ok(StagedCertTake {
+        cert,
+        issued_at,
+        record,
+        keep_renewal: plan.keep_renewal,
+        renewal_changes,
+        bundle,
+        next_rotation,
+        pending,
+        publication,
+        dropped,
+    })
 }
 
 impl App {
     pub(super) fn kept_renewal(&self) -> Option<&AppCert> {
         self.state.renewal.as_ref().map(|kept| &kept.cert)
-    }
-
-    /// A `cert.put` for this app seen in the feed: kept if it renews the certificate the
-    /// app presents (the same App ID, signing key and bundle key, a later `issued_at`).
-    pub(crate) fn note_renewal(
-        &mut self,
-        signed: &SignedDoc,
-        at: (u64, u64),
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        if let Some(cert) = self.renewal_from_feed(signed) {
-            let renewal = KeptRenewal { cert, at };
-            renewal.keep(tx)?;
-            self.state.renewal = Some(renewal);
-            self.events.push(AppEvent::RenewalSeen);
-        }
-        Ok(())
-    }
-
-    pub(super) fn renewal_from_feed(&self, signed: &SignedDoc) -> Option<AppCert> {
-        let cert = AppCert::verify(signed, &self.state.meta.identity).ok()?;
-        let newer_than_kept = self
-            .kept_renewal()
-            .is_none_or(|kept| cert.issued_at() > kept.issued_at());
-        (is_renewal(&self.state.cert, &cert) && newer_than_kept).then_some(cert)
     }
 
     /// Take the kept renewal once the own `identity.json` lists it, and deliver the record
@@ -109,15 +569,13 @@ impl App {
         at: Option<(u64, u64)>,
     ) -> crate::transport::BoxFuture<'_, Result<bool, AppError>> {
         // Boxed, as `App::receive_inner` says: every read awaits it.
-        Box::pin(self.adopt_renewal_body(at))
-    }
-
-    async fn adopt_renewal_body(&mut self, at: Option<(u64, u64)>) -> Result<bool, AppError> {
-        let Some(renewal) = self.state.renewal.clone() else {
-            return Ok(false);
-        };
-        self.take_listed_renewal(renewal.cert, at.unwrap_or(renewal.at))
-            .await
+        Box::pin(async move {
+            let Some(renewal) = self.state.renewal.clone() else {
+                return Ok(false);
+            };
+            self.take_listed_renewal(renewal.cert, at.unwrap_or(renewal.at))
+                .await
+        })
     }
 
     /// [`App::take_if_listed`], then deliver the record built for the renewal.
@@ -162,7 +620,12 @@ impl App {
             // no longer listed. This renewal's record is built over it.
             RenewalBase::CheckShown => {
                 // Boxed, as in `App::take_directory_cert`.
-                match Box::pin(self.shown_record()).await? {
+                match Box::pin(self.read_own_directory())
+                    .await?
+                    .entry
+                    .record
+                    .into_verified()
+                {
                     Some(shown) if builds_over(&self.state.cert, &shown, &renewal) => {
                         Some(Box::new(shown))
                     }
@@ -197,22 +660,20 @@ impl App {
 
     /// The own record the Dispatch's directory holds when it carries `cert`.
     async fn later_under(&mut self, cert: &AppCert) -> Result<Option<AppRecord>, AppError> {
-        match self.shown_record().await {
-            Ok(shown) => Ok(shown.filter(|record| record.cert().hash() == cert.hash())),
+        match self.read_own_directory().await {
+            Ok(own) => Ok(own
+                .entry
+                .record
+                .into_verified()
+                .filter(|record| record.cert().hash() == cert.hash())),
             // Before the registration at a new service.
             Err(error) if self.holds_no_record(&error) => Ok(None),
             Err(error) => Err(error),
         }
     }
 
-    /// The own record the Dispatch's directory holds, when it verifies.
-    async fn shown_record(&mut self) -> Result<Option<AppRecord>, AppError> {
-        let own = self.read_own_directory().await?;
-        Ok(own.entry.record.into_verified())
-    }
-
     /// Take `cert` with `later`, the record of the app the Dispatch holds under it, another
-    /// device's: as it is ([`App::took_elsewhere`]), or, with a record change kept here,
+    /// device's: as it is ([`stage_record_taken_elsewhere`]), or, with a record change kept here,
     /// signed anew over it, later than both ([`NextBody::over`]). `accepted` is false for one
     /// read on the Homeserver: the service followed may never have seen it.
     async fn take_later(
@@ -227,14 +688,17 @@ impl App {
             return Ok(false);
         }
         let taken = later.signed().clone();
-        let record =
-            if self.state.pending_record.is_some() || !self.record_members().await?.is_empty() {
-                let old = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
-                let previous = old.updated_at().max(later.updated_at());
-                Taken::Judged(self.judge_for_cert(&cert, previous, Some(&later)).await?)
-            } else {
-                Taken::AsIs(taken.clone())
-            };
+        let record = if self.state.pending_record.is_some()
+            || !read_record_members(&self.reader(), &self.protocols)
+                .await?
+                .is_empty()
+        {
+            let old = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
+            let previous = old.updated_at().max(later.updated_at());
+            Taken::Judged(self.judge_for_cert(&cert, previous, Some(&later)).await?)
+        } else {
+            Taken::AsIs(taken.clone())
+        };
         self.take_cert(cert, record, accepted.then_some(taken), at)
             .await
     }
@@ -257,11 +721,14 @@ impl App {
             self.record_base().for_signature()?;
         }
         let asks = self.record_expiries().await?;
-        let edits = self.record_members().await?;
+        let edits = read_record_members(&self.reader(), &self.protocols).await?;
         let updated_at = self.next_record_time(previous).await?;
         let max_age = self.state.own_doc.record_max_age_ms();
-        let held = NextBody::held(&self.state)?;
-        let accepted = self.state.verified_accepted_record()?;
+        let held = NextBody::held(&self.state.record, &self.state.meta.identity)?;
+        let accepted = self
+            .state
+            .publication
+            .verified_accepted(&self.state.meta.identity)?;
         let asks_before = asks.clone();
         let mut asks = asks;
         let (mut held, changed, held_edits) = match over {
@@ -281,11 +748,12 @@ impl App {
         let judging = CertBody::judged(held, cert, &self.protocols, &asks, |ask| {
             ask.at(updated_at, max_age).is_some()
         });
-        let expires_at = self.resolve_record_expiries(&judging.asks, updated_at)?;
+        let expires_at =
+            super::own_record::resolve_record_expiries(&judging.asks, updated_at, max_age)?;
         let record = judging
             .body
             .sign(&self.state.keys, updated_at, expires_at)?;
-        let record = self.read_back(&record)?;
+        let record = super::own_record::read_back(&self.state.meta.identity, &record)?;
         let batch = self.record_batch(record.signed())?;
         Ok(Judged {
             record: record.signed().clone(),
@@ -299,109 +767,11 @@ impl App {
         })
     }
 
-    /// `taken`, a record of the app another device signed, replaces the one held, in `tx`:
-    /// each registered protocol whose member changed, is gone or is new is told
-    /// ([`AppEvent::MemberChanged`]); an ask goes with its member, and one whose member was
-    /// absent already stays ([`keep_asks`]).
-    async fn took_elsewhere(&mut self, tx: &mut Tx, taken: &SignedDoc) -> Result<(), AppError> {
-        self.took_elsewhere_holding(tx, taken, false).await
-    }
-
-    /// [`App::took_elsewhere`]; with `hold`, the member changes aren't told now but owed,
-    /// each told in feed order once its protocol can take it
-    /// ([`App::tell_owed_member_changes`]): the read after a load takes the record out of
-    /// the feed's order (Dispatch spec 4.2, "The base after a load"; 8.3).
-    async fn took_elsewhere_holding(
-        &mut self,
-        tx: &mut Tx,
-        signed: &SignedDoc,
-        hold: bool,
-    ) -> Result<(), AppError> {
-        let identity = self.state.meta.identity;
-        let held = AppRecord::verify(&self.state.record, &identity)?;
-        let taken = AppRecord::verify(signed, &identity)?;
-        let mut asks = self.record_expiries().await?;
-        let edits = self.record_members().await?;
-        if keep_asks(&mut asks, held.body(), taken.body(), &edits.members) {
-            tx.put(key::RECORD_EXPIRIES, &asks)?;
-        }
-        let changed = self.changed_from(held.body(), taken.body());
-        if !hold {
-            return self.tell_changed(tx, changed);
-        }
-        // One name a protocol, at the record now taken: a name owed from an earlier take
-        // stays owed, told with this record (Dispatch spec 4.2, "The base after a load").
-        let mut names = match self.owed_member_changes().await? {
-            Some(owed) => owed.names,
-            None => Vec::new(),
-        };
-        for name in changed {
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        if !names.is_empty() {
-            let owed = OwedMemberChanges {
-                record: signed.clone(),
-                names,
-            };
-            tx.put(key::MEMBER_CHANGES_OWED, &owed)?;
-        }
-        Ok(())
-    }
-
-    /// The member changes the read after a load took and owes (`mchgo`), as only registered
-    /// protocols can be told them, each once.
-    pub(crate) async fn owed_member_changes(&self) -> Result<Option<OwedMemberChanges>, AppError> {
-        let Some(owed) = self
-            .reader()
-            .get::<OwedMemberChanges>(key::MEMBER_CHANGES_OWED)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let registered = self.protocols.names();
-        let mut names: Vec<String> = Vec::new();
-        for name in owed.names {
-            if registered.contains(&name) && !names.contains(&name) {
-                names.push(name);
-            }
-        }
-        Ok(Some(OwedMemberChanges {
-            record: owed.record,
-            names,
-        }))
-    }
-
-    /// At the feed item that delivered `record`, the record the read after a load took, which
-    /// the app holds or signed a record over since: tell the member changes owed for it, in
-    /// `tx`, when every protocol they are for can take them now;
-    /// otherwise the item waits, as for a record taken here (`order` module). Returns
-    /// whether it waits.
-    pub(crate) async fn tell_owed_member_changes_at(
-        &mut self,
-        record: &SignedDoc,
-        tx: &mut Tx,
-    ) -> Result<bool, AppError> {
-        let Some(owed) = self.owed_member_changes().await? else {
-            return Ok(false);
-        };
-        if &owed.record != record {
-            return Ok(false);
-        }
-        if !owed.names.iter().all(|name| self.may_tell(name)) {
-            return Ok(true);
-        }
-        self.tell_changed(tx, owed.names)?;
-        tx.delete(key::MEMBER_CHANGES_OWED)?;
-        Ok(false)
-    }
-
     /// After a restore, take `published`, the record the Dispatch holds for the app, as the
     /// base the next record builds on when it is newer than the one held (the later
     /// `updated_at` wins, Dispatch spec 4.2), or another body at the same time, and verifies
-    /// under the certificate the app presents, each protocol whose member it changes told
-    /// ([`App::took_elsewhere`]). One under another certificate is the renewal checks' to
+    /// under the certificate the app presents, each protocol whose member it changes told.
+    /// One under another certificate is the renewal checks' to
     /// take; an older one changes nothing.
     ///
     /// With `aside`, as after a load, the answer came out of the feed's order: a kept record
@@ -435,8 +805,22 @@ impl App {
             return Ok(());
         }
         let later = published.signed().clone();
+        let asks = self.record_expiries().await?;
+        let edits = read_record_members(&self.reader(), &self.protocols).await?;
         let mut tx = self.tx()?;
-        self.took_elsewhere_holding(&mut tx, &later, aside).await?;
+        stage_record_taken_elsewhere(
+            &self.reader(),
+            &self.state.meta.identity,
+            &self.state.record,
+            &self.protocols,
+            self.duty_cursor(),
+            asks,
+            &edits,
+            &later,
+            aside,
+            &mut tx,
+        )
+        .await?;
         self.commit_base(tx, later, accepted).await
     }
 
@@ -457,7 +841,7 @@ impl App {
             self.state.publication = publication;
         }
         self.state.record = later;
-        self.published_check = None;
+        self.state.publication.clear_published_check();
         Ok(())
     }
 
@@ -468,7 +852,7 @@ impl App {
             let mut tx = self.tx()?;
             let accepted = self.note_accepted(record, &mut tx)?;
             self.commit(tx).await?;
-            accepted.apply(&mut self.state);
+            accepted.apply(&mut self.state.pending_record, &mut self.state.publication);
         }
         Ok(())
     }
@@ -500,7 +884,7 @@ impl App {
         if published.signed() == &self.state.record {
             return self.held_is_accepted(noted).await;
         }
-        let accepted = self.state.verified_accepted_record()?;
+        let accepted = self.state.publication.verified_accepted(&identity)?;
         if accepted
             .as_ref()
             .is_some_and(|accepted| accepted.signed() == published.signed())
@@ -527,7 +911,8 @@ impl App {
             }
         }
         let asks = Box::pin(self.record_expiries()).await?;
-        let edits = Box::pin(self.record_members()).await?;
+        let reader = self.reader();
+        let edits = Box::pin(read_record_members(&reader, &self.protocols)).await?;
         let base_accepts = match &accepted {
             Some(accepted) => &accepted.body().accepts,
             None => &published.body().accepts,
@@ -537,25 +922,28 @@ impl App {
         let later = published.signed().clone();
         let mut tx = self.tx()?;
         tx.delete(key::PENDING_RECORD)?;
-        self.took_elsewhere_holding(&mut tx, &later, true).await?;
+        stage_record_taken_elsewhere(
+            &reader,
+            &identity,
+            &self.state.record,
+            &self.protocols,
+            self.duty_cursor(),
+            asks,
+            &edits,
+            &later,
+            true,
+            &mut tx,
+        )
+        .await?;
         held.put(&mut tx)?;
-        self.tell_held_record_edits(&mut tx, &held)?;
+        stage_held_record_edits_duty(self.duty_cursor(), &self.protocols, &mut tx, &held)?;
         self.commit_base(tx, later, noted).await?;
         self.state.pending_record = None;
         Ok(())
     }
 
-    /// The registered protocols whose member is new, changed or gone from `held` to `taken`.
-    fn changed_from(&self, held: &AppRecordBody, taken: &AppRecordBody) -> Vec<String> {
-        self.protocols
-            .names()
-            .into_iter()
-            .filter(|name| held.protocols.get(name) != taken.protocols.get(name))
-            .collect()
-    }
-
     /// Take `later`, a record of the app another device signed under the certificate the
-    /// app presents and later than the one it holds, as it is ([`App::took_elsewhere`]),
+    /// app presents and later than the one it holds, as it is,
     /// in `tx`, as the feed or the published copy shows it. Not while a change is kept
     /// here: its delivery meets `later` and goes over it. Returns whether it waits for a
     /// protocol it changes that the read can't tell yet (`order` module).
@@ -569,24 +957,40 @@ impl App {
         let Ok(record) = AppRecord::verify(later, &identity) else {
             return Ok(false);
         };
-        if self.state.pending_record.is_some()
-            || !self.record_members().await?.is_empty()
+        if self.state.pending_record.is_some() {
+            return Ok(false);
+        }
+        let edits = read_record_members(&self.reader(), &self.protocols).await?;
+        if !edits.is_empty()
             || record.cert().hash() != self.state.cert.hash()
             || record.is_ahead(self.now())
             || record.updated_at() <= held.updated_at()
         {
             return Ok(false);
         }
-        let changed = self.changed_from(held.body(), record.body());
+        let changed = changed_protocols(&self.protocols, held.body(), record.body());
         if !changed.iter().all(|name| self.may_tell(name)) {
             return Ok(true);
         }
-        self.took_elsewhere(tx, later).await?;
+        let asks = self.record_expiries().await?;
+        stage_record_taken_elsewhere(
+            &self.reader(),
+            &identity,
+            &self.state.record,
+            &self.protocols,
+            self.duty_cursor(),
+            asks,
+            &edits,
+            later,
+            false,
+            tx,
+        )
+        .await?;
         tx.put(key::RECORD, later)?;
         let publication = self.state.publication.adopt(later.clone(), tx)?;
+        tx.arm_reload();
         self.state.record = later.clone();
         self.state.publication = publication;
-        self.published_check = None;
         Ok(false)
     }
 
@@ -595,13 +999,13 @@ impl App {
     /// meeting the item that delivered their record; the others stay owed (Dispatch spec
     /// 4.2, "The base after a load"; 8.3).
     pub(crate) async fn tell_owed_member_changes(&mut self) -> Result<(), AppError> {
-        let Some(owed) = self.owed_member_changes().await? else {
+        let Some(owed) = read_owed_member_changes(&self.reader(), &self.protocols).await? else {
             return Ok(());
         };
         let (now, later): (Vec<String>, Vec<String>) =
             owed.names.into_iter().partition(|name| self.may_tell(name));
         let mut tx = self.tx()?;
-        self.tell_changed(&mut tx, now)?;
+        stage_member_changed(self.duty_cursor(), now, &mut tx)?;
         if later.is_empty() {
             tx.delete(key::MEMBER_CHANGES_OWED)?;
         } else {
@@ -612,18 +1016,6 @@ impl App {
             tx.put(key::MEMBER_CHANGES_OWED, &owed)?;
         }
         self.commit(tx).await
-    }
-
-    /// Tell each protocol of `changed` its member is new, changed or gone, in `tx`
-    /// ([`AppEvent::MemberChanged`]).
-    fn tell_changed(&mut self, tx: &mut Tx, changed: Vec<String>) -> Result<(), AppError> {
-        for name in changed {
-            let duty = Duty::MemberChanged {
-                protocol: name.clone(),
-            };
-            self.keep_duty_for(tx, vec![name], duty)?;
-        }
-        Ok(())
     }
 
     /// Present `cert` from now on, with the record `taken`: one signed here is kept with its
@@ -651,121 +1043,57 @@ impl App {
             self.refuse_cert(&cert, refusal).await?;
             return Ok(false);
         }
-        let issued_at = cert.issued_at();
-        // A later renewal the app holds, of the certificate taken, stays held: it is taken
-        // in turn once its listing comes (`adopt_renewal`).
-        let keep_renewal = self
-            .kept_renewal()
-            .is_some_and(|held| is_renewal(&cert, held));
-        // Only newly accessible collection members need the renewal listing
-        // (Dispatch spec 3.3, 8.3).
-        let widened = self.protocols.collections().iter().any(|collection| {
-            collection.any_read_scope(&cert, |scope| !self.state.cert.holds_scope(scope))
-        });
-        // A renewal that removes any scope cuts off earlier receive keys and requires an
-        // immediate rotation once the updated app record is delivered (Dispatch spec 3.2, 3.6;
-        // wire 3.8).
-        let scope_reduced =
-            pubky_dispatch_core::records::reduction_cuts_receive_keys(&self.state.cert, &cert);
-        // A certificate that adds `lists.read`: the feed showed the deny list's changes
-        // before it as stubs, so neither the copy of the lists nor the protocol follows
-        // from them. The copy is marked not complete, in the same commit, and the next
-        // read tells the protocol a deny list gap with the list it takes the copy from
-        // (`App::refresh_lists_if_owed`, Dispatch spec 8.3). A refusal of lists too large is
-        // removed with it, so that read doesn't wait out its day for the baseline.
-        let lists_read_added = cert.has_permission(Permission::ListsRead)
-            && !self.state.cert.has_permission(Permission::ListsRead);
         let client = self.own_read_client_for(&cert)?;
+        let reader = self.reader();
         let mut tx = self.tx()?;
-        if widened {
-            // Every protocol is owed the listing: outside the feed, made before the next
-            // read hands anything, but for a protocol behind the feed item that lists the
-            // certificate, which is owed it at that item, after what it is told first
-            // (Dispatch spec 8.3, `order` module).
-            let mut due = super::records::list_due_in(&self.reader(), &tx).await?;
-            for name in self.protocols.names() {
-                let place = at.filter(|_| !self.may_tell(&name));
-                due.owe(name, place);
-            }
-            super::records::put_list_due(&mut tx, &due)?;
-        }
-        if lists_read_added {
-            tx.delete(super::admission::LISTS_AT)?;
-            tx.delete(super::admission::LISTS_TOO_LARGE)?;
-        }
-        // A renewal may give a permission the owed list upload was refused for.
-        tx.delete(super::recovery::lists::WAITS)?;
-        let (record, judged) = match taken {
-            Taken::Judged(judged) => (judged.record.clone(), Some(judged)),
-            Taken::AsIs(record) => (record, None),
-        };
-        self.retain_replaced_own_cert(&mut tx).await?;
-        tx.put(key::CERT, cert.signed())?;
-        tx.renewal = Some(Box::new(super::RenewalChanges::from_state(&self.state)));
-        // Keep put-back cleanup off the receive stack while the new client waits for the save.
-        Box::pin(self.put_backs_after_renewal(&cert, &mut tx)).await?;
-        tx.put(key::RECORD, &record)?;
-        tx.delete(key::CERT_REFUSED)?;
-        if !keep_renewal {
-            tx.delete(key::CERT_RENEWAL)?;
-        }
-        let publication = accepted
-            .map(|record| self.state.publication.adopt(record, &mut tx))
-            .transpose()?;
-        // A full bundle asked for under the earlier certificate: the parts made for this one
-        // are fetched first (`keys.rs`).
-        let mut bundle = self.state.bundle.clone();
-        if bundle.full_requested_ms.take().is_some() {
-            tx.put(key::BUNDLE, &bundle)?;
-        }
-        let mut next_rotation = self.state.rotation;
-        if scope_reduced {
-            next_rotation.due_now = true;
-            tx.put(key::ROTATION, &next_rotation)?;
-        }
-        let (pending, dropped) = match judged {
-            Some(judged) => {
-                tx.put(key::PENDING_RECORD, &judged.pending)?;
-                tx.put(key::RECORD_EXPIRIES, &judged.asks)?;
-                tx.delete(key::RECORD_MEMBERS)?;
-                self.tell_changed(&mut tx, judged.changed)?;
-                judged.held_edits.put(&mut tx)?;
-                self.tell_held_record_edits(&mut tx, &judged.held_edits)?;
-                (Some(judged.pending), judged.dropped)
-            }
-            None => {
-                Box::pin(self.took_elsewhere(&mut tx, &record)).await?;
-                (None, Vec::new())
-            }
-        };
+        let staged = Box::pin(stage_take_cert(
+            &reader,
+            TakeCertInput {
+                meta: &self.state.meta,
+                current_cert: &self.state.cert,
+                kept_renewal: self.kept_renewal(),
+                current_record: &self.state.record,
+                cursor: self.state.cursor,
+                recovery_from: self.state.own_doc.body().recovery_from,
+                holds: &self.state.holds,
+                publication: &self.state.publication,
+                bundle: &self.state.bundle,
+                rotation: self.state.receive.rotation,
+                protocols: &self.protocols,
+                clock: self.env.clock.as_ref(),
+                verified_service_ms: self.state.commit.highest_service_ms(),
+                duty: self.duty_cursor(),
+            },
+            TakeCertUpdate {
+                cert,
+                taken,
+                accepted,
+                at,
+            },
+            |name| self.may_tell(name),
+            &mut tx,
+        ))
+        .await?;
         self.commit(tx).await?;
-        self.state.cert = cert;
+        let state = &mut *self.state;
+        staged.apply(CertTakeTarget {
+            cursor: &mut state.cursor,
+            holds: &mut state.holds,
+            cert: &mut state.cert,
+            bundle: &mut state.bundle,
+            rotation: &mut state.receive.rotation,
+            cert_refused: &mut state.cert_refused,
+            pending_record: &mut state.pending_record,
+            record: &mut state.record,
+            renewal: &mut state.renewal,
+            publication: &mut state.publication,
+            events: &mut self.events,
+        });
         self.renewed_since_base = true;
         // What a Dispatch refused under the earlier certificate goes again in the next flush.
-        self.refused.clear();
-        self.state.bundle = bundle;
-        self.state.rotation = next_rotation;
-        self.state.cert_refused = None;
+        self.lanes.clear_refused();
         self.time_fresh_at = None;
         self.install_client(client);
-        if let Some(pending) = pending {
-            self.state.pending_record = Some(pending);
-        }
-        self.state.record = record;
-        if !keep_renewal {
-            self.state.renewal = None;
-        }
-        if let Some(publication) = publication {
-            self.state.publication = publication;
-            self.published_check = None;
-        }
-        self.events.push(AppEvent::CertificateTaken { issued_at });
-        for protocol in dropped {
-            self.events.push(AppEvent::MemberDropped {
-                issued_at,
-                protocol,
-            });
-        }
         Ok(true)
     }
 
@@ -860,7 +1188,13 @@ impl App {
         // app presents, which a kept record carries too, since a renewal taken signs it
         // anew: the Dispatch refuses it, and the renewal builds it anew (Dispatch spec 4.2,
         // "A kept record waits for its certificate").
-        if self.state.other_listed_cert().is_some() {
+        if other_listed_cert(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            &self.state.cert,
+        )
+        .is_some()
+        {
             return Ok(false);
         }
         Box::pin(self.prepare_pending_members()).await?;
@@ -915,11 +1249,14 @@ impl App {
                 ));
             }
             // Another device's record under this certificate: its members are built on.
-            let mut body = NextBody::held(&self.state)?;
+            let mut body = NextBody::held(&self.state.record, &self.state.meta.identity)?;
             let mut changed = Vec::new();
             let mut displaced = BTreeMap::new();
             if held.cert().hash() == self.state.cert.hash() {
-                let accepted = self.state.verified_accepted_record()?;
+                let accepted = self
+                    .state
+                    .publication
+                    .verified_accepted(&self.state.meta.identity)?;
                 let accepted = accepted.as_ref().map(AppRecord::body);
                 let built = body.over(accepted, &held, &self.protocols);
                 body = built.body;
@@ -928,7 +1265,8 @@ impl App {
             }
             // The asks of members gone from it go before it is signed.
             let mut asks = Box::pin(self.record_expiries()).await?;
-            let edits = Box::pin(self.record_members()).await?;
+            let reader = self.reader();
+            let edits = Box::pin(read_record_members(&reader, &self.protocols)).await?;
             let held_edits = Box::pin(self.hold_displaced(&displaced, None, &asks, &edits)).await?;
             let cleared = keep_asks(&mut asks, mine.body(), body.body(), &edits.members);
             edits.apply(&mut body);
@@ -940,18 +1278,23 @@ impl App {
             if cleared {
                 tx.put(key::RECORD_EXPIRIES, &asks)?;
             }
-            self.tell_changed(&mut tx, changed)?;
+            stage_member_changed(self.duty_cursor(), changed, &mut tx)?;
             held_edits.put(&mut tx)?;
-            self.tell_held_record_edits(&mut tx, &held_edits)?;
+            stage_held_record_edits_duty(
+                self.duty_cursor(),
+                &self.protocols,
+                &mut tx,
+                &held_edits,
+            )?;
             tx.delete(key::RECORD_MEMBERS)?;
             tx.put(key::RECORD, record.signed())?;
             let pending = PendingRecord {
                 body: batch.body().to_vec(),
             };
             tx.put(key::PENDING_RECORD, &pending)?;
+            self.commit(tx).await?;
             self.state.record = record.signed().clone();
             self.state.pending_record = Some(pending);
-            self.commit(tx).await?;
             self.submit(&batch).await?;
         }
         let delivered = delivered_record(&batch)?;
@@ -959,7 +1302,7 @@ impl App {
         tx.put(key::CURSOR, &self.state.cursor)?;
         let accepted = self.note_accepted(delivered, &mut tx)?;
         self.commit(tx).await?;
-        accepted.apply(&mut self.state);
+        accepted.apply(&mut self.state.pending_record, &mut self.state.publication);
         Ok(true)
     }
 
@@ -994,9 +1337,12 @@ impl App {
         let cert = later.cert();
         if cert.hash() != self.state.cert.hash()
             && listed == Some(cert.hash())
-            && self.state.renews_own_cert(cert)
+            && renews_own_cert(&self.state.keys, &self.state.cert, cert)
         {
-            if !self.record_members().await?.is_empty() {
+            if !read_record_members(&self.reader(), &self.protocols)
+                .await?
+                .is_empty()
+            {
                 // Unsigned edits still belong to the certificate they were given for.
                 // Judge them for this renewal before any signature can carry them.
                 self.take_later(cert.clone(), later, None, true).await?;
@@ -1022,10 +1368,30 @@ impl App {
         }
         let taken = later.cert().hash() == self.state.cert.hash();
         let signed = later.signed().clone();
+        let (asks, edits) = if taken {
+            (
+                Some(self.record_expiries().await?),
+                Some(read_record_members(&self.reader(), &self.protocols).await?),
+            )
+        } else {
+            (None, None)
+        };
         let mut tx = self.tx()?;
         tx.delete(key::PENDING_RECORD)?;
-        let publication = if taken {
-            self.took_elsewhere(&mut tx, &signed).await?;
+        let publication = if let (Some(asks), Some(edits)) = (asks, edits) {
+            stage_record_taken_elsewhere(
+                &self.reader(),
+                &self.state.meta.identity,
+                &self.state.record,
+                &self.protocols,
+                self.duty_cursor(),
+                asks,
+                &edits,
+                &signed,
+                false,
+                &mut tx,
+            )
+            .await?;
             let publication = self.state.publication.adopt(signed.clone(), &mut tx)?;
             tx.put(key::RECORD, &signed)?;
             Some(publication)
@@ -1037,7 +1403,6 @@ impl App {
         if let Some(publication) = publication {
             self.state.record = signed;
             self.state.publication = publication;
-            self.published_check = None;
         }
         Ok(())
     }
@@ -1055,7 +1420,11 @@ impl App {
     pub(crate) async fn take_renewal_listed_elsewhere(
         &mut self,
     ) -> Result<Option<Listed>, AppError> {
-        let Some(listed) = self.state.other_listed_cert() else {
+        let Some(listed) = other_listed_cert(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            &self.state.cert,
+        ) else {
             return Ok(None);
         };
         let held = self.kept_renewal().is_some_and(|r| r.hash() == listed);
@@ -1089,7 +1458,12 @@ impl App {
             Err(error) => return Err(error),
         };
         // Taking the directory can change both the listing and the certificate.
-        self.renewal_looked_ms = self.state.other_listed_cert().map(|_| now);
+        self.renewal_looked_ms = other_listed_cert(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            &self.state.cert,
+        )
+        .map(|_| now);
         Ok(Some(found))
     }
 
@@ -1145,7 +1519,13 @@ impl App {
         budget: &CallBudget,
     ) -> Result<Look, AppError> {
         let now = self.now();
-        if self.state.other_listed_cert().is_none() {
+        if other_listed_cert(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            &self.state.cert,
+        )
+        .is_none()
+        {
             let looked = self
                 .renewal_looked_ms
                 .is_some_and(|at| now >= at && now - at < super::DOC_CACHE_MS);
@@ -1314,7 +1694,9 @@ impl App {
                 self.check_key_after_restore(entry.receive_key.verified())
                     .await?;
             }
-            Box::pin(self.base_after_load_taken()).await?;
+            if self.base_after_load_taken().renewal_due {
+                Box::pin(self.adopt_renewal(None)).await?;
+            }
         }
         Ok(listed)
     }
@@ -1387,11 +1769,16 @@ impl App {
         at: Option<(u64, u64)>,
         accepted: bool,
     ) -> Result<(), AppError> {
-        let Some(listed) = self.state.other_listed_cert() else {
+        let Some(listed) = other_listed_cert(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            &self.state.cert,
+        ) else {
             return Ok(());
         };
         let cert = shown.cert();
-        let shown_carries_it = self.state.renews_own_cert(cert) && cert.hash() == listed;
+        let shown_carries_it =
+            renews_own_cert(&self.state.keys, &self.state.cert, cert) && cert.hash() == listed;
         // A kept renewal not taken, as on a base left unread, may still be the one the
         // Dispatch's record carries; that record, when the answer shows it, goes first.
         if !shown_carries_it
@@ -1423,7 +1810,7 @@ impl App {
         let confirmed = |read: &super::identity::Confirmed| {
             read.version == self.state.own_doc.version() && self.holds_listed_cert()
         };
-        self.restore_read_due() && !self.identity_confirmed.as_ref().is_some_and(confirmed)
+        self.restore_read_due() && !self.identity.confirmed.as_ref().is_some_and(confirmed)
     }
 
     /// After a restore, settle from a directory answer whether the record the Dispatch holds
@@ -1443,19 +1830,14 @@ impl App {
     /// ([`App::base_unsettled`]).
     pub(super) async fn settle_base(&mut self, shown: &OwnEntry) -> Result<(), AppError> {
         let protocols = &self.protocols;
-        let cause = base_cause(&self.state.cert, shown, |cert| {
-            protocols.certificate_refusal(cert).is_some()
-        });
+        let (cause, entry) = next_base_state(
+            &self.state.cert,
+            shown,
+            self.current_kid(),
+            self.state.unread_entry,
+            |cert| protocols.certificate_refusal(cert).is_some(),
+        );
         self.renewed_since_base = false;
-        let entry = match self.state.unread_entry {
-            None if !shown.verifies() => Some(UnreadEntry {
-                kid: self.current_kid(),
-                went_on: false,
-            }),
-            kept => kept.filter(|kept| {
-                !shown.verifies() || (kept.went_on && shown.record.verified().is_none())
-            }),
-        };
         if cause == self.state.base_unread && entry == self.state.unread_entry {
             return Ok(());
         }
@@ -1566,7 +1948,7 @@ enum Taken {
     /// The record held, signed here under that certificate ([`App::judge_for_cert`]).
     Judged(Judged),
     /// One another device signed, presented as it is: that device's protocols gave its
-    /// members ([`App::took_elsewhere`]).
+    /// members ([`stage_record_taken_elsewhere`]).
     AsIs(SignedDoc),
 }
 
@@ -1609,4 +1991,763 @@ pub(crate) struct OwedMemberChanges {
     pub(crate) record: SignedDoc,
     /// The protocols owed its change, each once.
     pub(crate) names: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::ident::Policy;
+    use pubky_dispatch_core::keys::IdentityKey;
+    use pubky_dispatch_core::message::Message;
+    use pubky_dispatch_core::records::AppCertBody;
+
+    use super::*;
+    use crate::app::events::EPOCH_LEN;
+    use crate::app::order::FeedEpoch;
+    use crate::app::protocol::{
+        LocalWrite, MissedEntries, Protocol, ReceivedMessage, ResendNeeded, StoreFailure,
+    };
+    use crate::app::records::Collection;
+    use crate::app::session::StoreSession;
+    use crate::app::state::DutyEpoch;
+    use crate::client::answers::EntryPart;
+    use crate::clock::TestClock;
+    use crate::error::StoreError;
+    use crate::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+
+    struct RenewProto(Collection);
+    impl Protocol for RenewProto {
+        fn name(&self) -> String {
+            "sample".into()
+        }
+        fn has_keys(&self, _: &str) -> bool {
+            true
+        }
+        fn sent_between_own_apps(&self, _: &str) -> bool {
+            false
+        }
+        fn check_scopes(&self, _: &Message, _: &AppCert, _: &AppCert) -> Result<(), String> {
+            Ok(())
+        }
+        fn accepts(&self, _: &AppCert) -> Vec<String> {
+            Vec::new()
+        }
+        fn check_body(&self, _: &ReceivedMessage) -> Result<(), String> {
+            Ok(())
+        }
+        fn resend_needed(&self, _: &ResendNeeded) -> Result<Vec<LocalWrite>, StoreFailure> {
+            Ok(Vec::new())
+        }
+        fn missed(&self, _: &MissedEntries) -> Result<Vec<LocalWrite>, StoreFailure> {
+            Ok(Vec::new())
+        }
+        fn collections(&self) -> Vec<Collection> {
+            vec![self.0.clone()]
+        }
+    }
+
+    #[tokio::test]
+    async fn test_renewal_note_from_feed_plan_and_settle_base_decision() {
+        let id_key = IdentityKey::from_secret([61; 32]);
+        let app_keys = AppKeys::from_secrets([62; 32], [63; 32]);
+        let c1 = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample-a".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let c2 = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample-b".into()],
+                &[Permission::ListsRead],
+                200,
+                20_000,
+            ),
+        )
+        .unwrap();
+        let c3 = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample-b".into()],
+                &[Permission::ListsRead],
+                300,
+                30_000,
+            ),
+        )
+        .unwrap();
+
+        // 1. `KeptRenewal::note_from_feed`: ignores non-renewal c1, arms reload and defers
+        // `RenewalSeen` via `tx.report` so dropped or failed commits emit nothing and force
+        // reload, then keeps c2, ignores duplicate c2, and upgrades to c3 on commit.
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::FailBefore(1),
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            "client/rn".to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [6; EPOCH_LEN],
+        };
+        let mut slot = None;
+
+        // Non-renewal leaves slot, tx, reload, and events untouched.
+        let mut tx = session.tx();
+        KeptRenewal::note_from_feed(
+            &mut slot,
+            &id_key.public(),
+            &c1,
+            c1.signed(),
+            (1, 1),
+            &mut tx,
+        )
+        .unwrap();
+        assert!(slot.is_none());
+        assert!(tx.is_empty());
+        assert!(tx.reports_is_empty());
+        drop(tx);
+        assert!(!session.needs_reload());
+        assert!(events.pending().is_empty());
+
+        // Dropped uncommitted tx arms reload and emits no `RenewalSeen`.
+        let mut dropped_tx = session.tx();
+        KeptRenewal::note_from_feed(
+            &mut slot,
+            &id_key.public(),
+            &c1,
+            c2.signed(),
+            (1, 2),
+            &mut dropped_tx,
+        )
+        .unwrap();
+        assert_eq!(slot.as_ref().unwrap().cert.hash(), c2.hash());
+        drop(dropped_tx);
+        assert!(session.needs_reload());
+        assert!(events.pending().is_empty());
+        assert!(!session.reader().exists(key::CERT_RENEWAL).await.unwrap());
+
+        // Failed commit also leaves reload armed, store clean, and emits no `RenewalSeen`.
+        slot = None;
+        session.clear_reloaded();
+        let mut fail_tx = session.tx();
+        KeptRenewal::note_from_feed(
+            &mut slot,
+            &id_key.public(),
+            &c1,
+            c2.signed(),
+            (1, 2),
+            &mut fail_tx,
+        )
+        .unwrap();
+        let err = session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(fail_tx)
+            .await
+            .unwrap_err();
+        assert_eq!(err, AppError::Store(StoreError::Unavailable));
+        assert!(session.needs_reload());
+        assert!(events.pending().is_empty());
+        assert!(!session.reader().exists(key::CERT_RENEWAL).await.unwrap());
+
+        // Reload + healthy commit persists `CERT_RENEWAL` and delivers `RenewalSeen` once.
+        slot = None;
+        session.clear_reloaded();
+        let mut ok_tx = session.tx();
+        KeptRenewal::note_from_feed(
+            &mut slot,
+            &id_key.public(),
+            &c1,
+            c2.signed(),
+            (1, 2),
+            &mut ok_tx,
+        )
+        .unwrap();
+        session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(ok_tx)
+            .await
+            .unwrap();
+        assert!(!session.needs_reload());
+        assert_eq!(slot.as_ref().unwrap().cert.hash(), c2.hash());
+        assert!(session.reader().exists(key::CERT_RENEWAL).await.unwrap());
+        assert_eq!(events.take_report(), vec![AppEvent::RenewalSeen]);
+
+        // Duplicate c2 is ignored; newer c3 upgrades and reports once committed.
+        let mut tx_dup = session.tx();
+        KeptRenewal::note_from_feed(
+            &mut slot,
+            &id_key.public(),
+            &c1,
+            c2.signed(),
+            (1, 3),
+            &mut tx_dup,
+        )
+        .unwrap();
+        assert!(tx_dup.is_empty());
+        assert!(tx_dup.reports_is_empty());
+        KeptRenewal::note_from_feed(
+            &mut slot,
+            &id_key.public(),
+            &c1,
+            c3.signed(),
+            (1, 4),
+            &mut tx_dup,
+        )
+        .unwrap();
+        assert_eq!(slot.as_ref().unwrap().cert.hash(), c3.hash());
+        session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(tx_dup)
+            .await
+            .unwrap();
+        assert_eq!(events.take_report(), vec![AppEvent::RenewalSeen]);
+
+        // 2. `RenewalPlan::compute`: c1 -> c2 widens `sample-b`, reduces `sample-a`, adds ListsRead, keeps c3.
+        let coll = Collection::new("sample", Policy::new("sample-b", &["sample-b"]));
+        let protocols = ProtocolSet::new(vec![Arc::new(RenewProto(coll))]).unwrap();
+        let plan = RenewalPlan::compute(&c1, &c2, Some(&c3), &protocols);
+        assert!(plan.widened);
+        assert!(plan.scope_reduced);
+        assert!(plan.lists_read_added);
+        assert!(plan.keep_renewal);
+
+        // 3. `stage_record_taken_elsewhere` (hold=true) + `stage_owed_member_changes_at` wait/release.
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/rn", store.clone());
+        let duty = DutyCursor::new(
+            1,
+            DutyEpoch {
+                epoch: [6; EPOCH_LEN],
+            },
+        );
+        let mut r1_body = AppRecordBody::new(&c1, Vec::new(), 1_000);
+        r1_body.protocols.insert("sample".into(), Map::new());
+        let r1 = AppRecord::sign(&app_keys, r1_body).unwrap();
+        let r2 = AppRecord::sign(&app_keys, AppRecordBody::new(&c1, Vec::new(), 2_000)).unwrap();
+        let mut asks = RecordExpiries::new();
+        asks.insert("sample".into(), RecordExpiry::At(9_000));
+        let mut tx = Tx::new("client/rn");
+        stage_record_taken_elsewhere(
+            &reader,
+            &id_key.public(),
+            r1.signed(),
+            &protocols,
+            duty,
+            asks,
+            &RecordEdits::default(),
+            r2.signed(),
+            true,
+            &mut tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(tx.pending_state(key::RECORD_EXPIRIES), Some(true));
+        assert_eq!(tx.pending_state(key::MEMBER_CHANGES_OWED), Some(true));
+        tx.commit(&store).await.unwrap();
+
+        let mut tx = Tx::new("client/rn");
+        assert!(
+            stage_owed_member_changes_at(
+                &reader,
+                &protocols,
+                |_| false,
+                duty,
+                r2.signed(),
+                &mut tx
+            )
+            .await
+            .unwrap()
+        );
+        assert!(tx.is_empty());
+        assert!(
+            !stage_owed_member_changes_at(
+                &reader,
+                &protocols,
+                |_| true,
+                duty,
+                r2.signed(),
+                &mut tx
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(tx.pending_state(key::MEMBER_CHANGES_OWED), Some(false));
+        assert!(tx.staged_next_duty().is_some());
+
+        // 4. `next_base_state`: unverified entry records UnreadEntry, verified clears both.
+        let unverified = OwnEntry {
+            record: EntryPart::Unreadable,
+            record_ms: None,
+            receive_key: EntryPart::Missing,
+            key_n: None,
+        };
+        let (cause, entry) = next_base_state(&c1, &unverified, Some([1; 8]), None, |_| false);
+        assert_eq!(cause, Some(RecordBaseCause::EntryUnverified));
+        assert_eq!(
+            entry,
+            Some(UnreadEntry {
+                kid: Some([1; 8]),
+                went_on: false
+            })
+        );
+        let verified = OwnEntry {
+            record: EntryPart::Verified(r1),
+            record_ms: Some(1_000),
+            receive_key: EntryPart::Missing,
+            key_n: None,
+        };
+        let (cause2, entry2) = next_base_state(&c1, &verified, Some([1; 8]), entry, |_| false);
+        assert_eq!(cause2, None);
+        assert_eq!(entry2, None);
+    }
+
+    #[tokio::test]
+    async fn test_stage_take_cert_failed_commit_and_apply_without_app() {
+        let id_key = IdentityKey::from_secret([81; 32]);
+        let app_keys = AppKeys::from_secrets([82; 32], [83; 32]);
+        let c1 = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample-a".into()],
+                &[Permission::ClaimsWrite],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let c2 = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["sample-b".into()],
+                &[Permission::ListsRead],
+                200,
+                20_000,
+            ),
+        )
+        .unwrap();
+        let coll = Collection::new("sample", Policy::new("sample-b", &["sample-b"]));
+        let protocols = ProtocolSet::new(vec![Arc::new(RenewProto(coll))]).unwrap();
+        let meta = Meta {
+            identity: id_key.public(),
+            app_id: c1.app_id(),
+            origin: "https://own.example".into(),
+            service_key: [84; 32],
+            generation: 1,
+        };
+        let r1 = AppRecord::sign(&app_keys, AppRecordBody::new(&c1, Vec::new(), 1_000)).unwrap();
+        let r2 = AppRecord::sign(&app_keys, AppRecordBody::new(&c2, Vec::new(), 2_000)).unwrap();
+
+        let mut cursor = Cursor {
+            generation: 1,
+            seq: 4,
+            ..Cursor::default()
+        };
+        let mut holds = DeletionHolds::default();
+        let mut cert = c1.clone();
+        let mut bundle = BundleState {
+            full_requested_ms: Some(1_500),
+            ..BundleState::default()
+        };
+        let mut rotation = Rotation::default();
+        let mut cert_refused = Some("old-refused".to_owned());
+        let mut pending_record = None;
+        let mut record = r1.signed().clone();
+        let mut renewal = Some(KeptRenewal {
+            cert: c2.clone(),
+            at: (1, 9),
+        });
+        let mut publication = RecordPublication::default();
+
+        let ns = "client/take-cert";
+        let seed_backing = || {
+            let mut seed = Tx::new(ns);
+            seed.put(key::CERT, c1.signed()).unwrap();
+            seed.put(key::RECORD, r1.signed()).unwrap();
+            seed.put(key::BUNDLE, &bundle).unwrap();
+            seed.put(key::ROTATION, &rotation).unwrap();
+            seed.put(key::CERT_REFUSED, &"old-refused").unwrap();
+            renewal.as_ref().unwrap().keep(&mut seed).unwrap();
+            seed.put(super::super::admission::LISTS_AT, &10u64).unwrap();
+            seed.put(super::super::recovery::lists::WAITS, &10u64)
+                .unwrap();
+            seed
+        };
+        let backing = Arc::new(MemoryStore::new());
+        seed_backing()
+            .commit(&StoreHandle::inline(
+                Arc::clone(&backing) as Arc<dyn StateStore>
+            ))
+            .await
+            .unwrap();
+
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::FailBefore(1),
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [18; EPOCH_LEN],
+        };
+        let clock = TestClock::new(5_000);
+
+        let make_judged = || {
+            Taken::Judged(Judged {
+                record: r2.signed().clone(),
+                pending: PendingRecord {
+                    body: b"app-put".to_vec(),
+                },
+                asks: RecordExpiries::new(),
+                dropped: vec!["sample".into()],
+                changed: vec!["sample".into()],
+                held_edits: HeldEdits::default(),
+            })
+        };
+
+        // 1. Failed commit (`FailBefore`) arms reload and leaves memory, events, and backing
+        // store unchanged.
+        let mut fail_tx = session.tx();
+        let _staged = stage_take_cert(
+            &session.reader(),
+            TakeCertInput {
+                meta: &meta,
+                current_cert: &cert,
+                kept_renewal: renewal.as_ref().map(|r| &r.cert),
+                current_record: &record,
+                cursor,
+                recovery_from: None,
+                holds: &holds,
+                publication: &publication,
+                bundle: &bundle,
+                rotation,
+                protocols: &protocols,
+                clock: &clock,
+                verified_service_ms: 4_000,
+                duty: DutyCursor::new(next_duty, duty_epoch),
+            },
+            TakeCertUpdate {
+                cert: c2.clone(),
+                taken: make_judged(),
+                accepted: Some(r2.signed().clone()),
+                at: Some((1, 9)),
+            },
+            |_| false,
+            &mut fail_tx,
+        )
+        .await
+        .unwrap();
+        let err = session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(fail_tx)
+            .await
+            .unwrap_err();
+        assert_eq!(err, AppError::Store(StoreError::Unavailable));
+        assert!(session.needs_reload());
+        assert_eq!(cert.hash(), c1.hash());
+        assert_eq!(bundle.full_requested_ms, Some(1_500));
+        assert!(!rotation.due_now);
+        assert!(cert_refused.is_some());
+        assert!(pending_record.is_none());
+        assert!(renewal.is_some());
+        assert!(events.pending().is_empty());
+        assert_eq!(
+            session
+                .reader()
+                .get::<SignedDoc>(key::CERT)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(c1.signed())
+        );
+        assert!(session.reader().exists(key::CERT_REFUSED).await.unwrap());
+        assert!(
+            !session
+                .reader()
+                .exists(super::super::writer_certs::REPLACED_CERT)
+                .await
+                .unwrap()
+        );
+
+        // 2. Lost-ack commit (`FailAfter(1)` -> `StoreError::Unknown`) on an independent seeded
+        // FaultStore arms reload without mutating memory or delivering events, while persisting
+        // every staged update atomically for a fresh durable reload.
+        let lost_backing = Arc::new(MemoryStore::new());
+        seed_backing()
+            .commit(&StoreHandle::inline(
+                Arc::clone(&lost_backing) as Arc<dyn StateStore>
+            ))
+            .await
+            .unwrap();
+        let lost_fault = Arc::new(FaultStore::new(
+            Arc::clone(&lost_backing) as Arc<dyn StateStore>,
+            Fault::FailAfter(1),
+        ));
+        let mut lost_session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&lost_fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut lost_events = EventDelivery::default();
+        let mut lost_next_duty = 1u64;
+        let mut lost_tx = lost_session.tx();
+        let _staged = stage_take_cert(
+            &lost_session.reader(),
+            TakeCertInput {
+                meta: &meta,
+                current_cert: &cert,
+                kept_renewal: renewal.as_ref().map(|r| &r.cert),
+                current_record: &record,
+                cursor,
+                recovery_from: None,
+                holds: &holds,
+                publication: &publication,
+                bundle: &bundle,
+                rotation,
+                protocols: &protocols,
+                clock: &clock,
+                verified_service_ms: 4_000,
+                duty: DutyCursor::new(lost_next_duty, duty_epoch),
+            },
+            TakeCertUpdate {
+                cert: c2.clone(),
+                taken: make_judged(),
+                accepted: Some(r2.signed().clone()),
+                at: Some((1, 9)),
+            },
+            |_| false,
+            &mut lost_tx,
+        )
+        .await
+        .unwrap();
+        let err = lost_session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut lost_next_duty,
+                duty_epoch,
+                &mut lost_events,
+            )
+            .commit(lost_tx)
+            .await
+            .unwrap_err();
+        assert_eq!(err, AppError::Store(StoreError::Unknown));
+        assert!(lost_session.needs_reload());
+        assert_eq!(cert.hash(), c1.hash());
+        assert!(pending_record.is_none());
+        assert!(lost_events.pending().is_empty());
+        assert_eq!(
+            lost_session
+                .reader()
+                .get::<SignedDoc>(key::CERT)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(c2.signed())
+        );
+        assert_eq!(
+            lost_session
+                .reader()
+                .get::<SignedDoc>(key::RECORD)
+                .await
+                .unwrap()
+                .as_ref(),
+            Some(r2.signed())
+        );
+        assert_eq!(
+            lost_session
+                .reader()
+                .get::<BundleState>(key::BUNDLE)
+                .await
+                .unwrap()
+                .unwrap()
+                .full_requested_ms,
+            None
+        );
+        assert!(
+            lost_session
+                .reader()
+                .get::<Rotation>(key::ROTATION)
+                .await
+                .unwrap()
+                .unwrap()
+                .due_now
+        );
+        assert!(
+            lost_session
+                .reader()
+                .get::<PendingRecord>(key::PENDING_RECORD)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            lost_session
+                .reader()
+                .get::<u64>(key::DUTY_NEXT)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+        assert!(
+            !lost_session
+                .reader()
+                .exists(key::CERT_RENEWAL)
+                .await
+                .unwrap()
+        );
+
+        // 3. Healthy retry on the untouched `FailBefore` backing store commits once with
+        // `next_duty = 1`, updates memory via `apply`, and emits `MemberChanged` followed by
+        // `CertificateTaken` and `MemberDropped`.
+        session.clear_reloaded();
+        let mut ok_tx = session.tx();
+        let staged = stage_take_cert(
+            &session.reader(),
+            TakeCertInput {
+                meta: &meta,
+                current_cert: &cert,
+                kept_renewal: renewal.as_ref().map(|r| &r.cert),
+                current_record: &record,
+                cursor,
+                recovery_from: None,
+                holds: &holds,
+                publication: &publication,
+                bundle: &bundle,
+                rotation,
+                protocols: &protocols,
+                clock: &clock,
+                verified_service_ms: 4_000,
+                duty: DutyCursor::new(next_duty, duty_epoch),
+            },
+            TakeCertUpdate {
+                cert: c2.clone(),
+                taken: make_judged(),
+                accepted: Some(r2.signed().clone()),
+                at: Some((1, 9)),
+            },
+            |_| false,
+            &mut ok_tx,
+        )
+        .await
+        .unwrap();
+        session
+            .test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            )
+            .commit(ok_tx)
+            .await
+            .unwrap();
+        staged.apply(CertTakeTarget {
+            cursor: &mut cursor,
+            holds: &mut holds,
+            cert: &mut cert,
+            bundle: &mut bundle,
+            rotation: &mut rotation,
+            cert_refused: &mut cert_refused,
+            pending_record: &mut pending_record,
+            record: &mut record,
+            renewal: &mut renewal,
+            publication: &mut publication,
+            events: &mut events,
+        });
+
+        assert_eq!(cert.hash(), c2.hash());
+        assert_eq!(record, *r2.signed());
+        assert_eq!(bundle.full_requested_ms, None);
+        assert!(rotation.due_now);
+        assert_eq!(cert_refused, None);
+        assert!(pending_record.is_some());
+        assert!(renewal.is_none());
+        assert_eq!(publication.accepted(), Some(r2.signed()));
+        assert!(!session.reader().exists(key::CERT_REFUSED).await.unwrap());
+        assert!(
+            !session
+                .reader()
+                .exists(super::super::admission::LISTS_AT)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !session
+                .reader()
+                .exists(super::super::recovery::lists::WAITS)
+                .await
+                .unwrap()
+        );
+        assert!(
+            session
+                .reader()
+                .exists(super::super::writer_certs::REPLACED_CERT)
+                .await
+                .unwrap()
+        );
+        let due = super::super::records::list_due_in(&session.reader(), &Tx::new(ns))
+            .await
+            .unwrap();
+        assert_eq!(due.at("sample"), Some(Some((1, 9))));
+        let delivered = events.take_report();
+        assert_eq!(delivered.len(), 3);
+        assert!(matches!(
+            &delivered[0],
+            AppEvent::MemberChanged { protocol, .. } if protocol == "sample"
+        ));
+        assert_eq!(delivered[1], AppEvent::CertificateTaken { issued_at: 200 });
+        assert_eq!(
+            delivered[2],
+            AppEvent::MemberDropped {
+                issued_at: 200,
+                protocol: "sample".into(),
+            }
+        );
+    }
 }

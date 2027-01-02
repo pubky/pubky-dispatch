@@ -375,7 +375,10 @@ async fn test_call_that_waits_already_keeps_the_next_request_from_being_sent() {
             assert!(!posted, "{sent:?}");
             let kept = app.kept_in_order().await.unwrap();
             assert!(kept[0].1.kept_ms.is_none(), "{comes_with}");
-            assert!(!app.service_time_dirty, "the time it read is kept");
+            assert!(
+                !app.session.service_time_dirty(),
+                "the time it read is kept"
+            );
         }
         drop(waits);
         send_all(&mut app).await;
@@ -834,7 +837,9 @@ async fn test_unsent_batch_of_a_request_that_gave_way_is_forgotten() {
         batch_id: app.kept_in_order().await.unwrap()[0].0,
         error: Box::new(TransportError::GaveWay.into()),
     };
-    let told = app.forget_unapplied(ended).await.unwrap();
+    let told = crate::app::batch::forget_unapplied(ended, &mut app.commit_writer())
+        .await
+        .unwrap();
     assert_eq!(told, AppError::from(TransportError::GaveWay));
     assert!(app.kept_in_order().await.unwrap().is_empty());
 }
@@ -1254,7 +1259,7 @@ async fn test_read_ends_with_an_ended_look_for_the_newest_document() {
         current: json!({}),
     });
     read_ended_at(&mut app, "/identity").await;
-    assert!(app.state.gone.is_none());
+    assert!(!app.state.provider.is_gone());
     assert!(!app.receive(None).await.unwrap().stopped);
 }
 
@@ -1309,11 +1314,11 @@ async fn test_read_ends_with_an_ended_put_back() {
     let (w, mut app, _target) = phone_owing_a_put_back().await;
     let applied = w.dispatch.applied().len();
     read_ended_at(&mut app, "/records/").await;
-    assert_eq!(app.state.put_backs.len(), 1);
+    assert_eq!(app.state.holds.put_back_len(), 1);
     assert_eq!(w.dispatch.applied().len(), applied);
     app.receive(None).await.unwrap();
     app.receive(None).await.unwrap();
-    assert!(app.state.put_backs.is_empty());
+    assert!(app.state.holds.put_backs_is_empty());
 }
 
 /// Nor one that opens records again with a key that came late, if its read of the directory for a
@@ -1334,7 +1339,7 @@ async fn test_read_ends_with_an_ended_reopening() {
     tx.put(crate::app::records::REOPEN_DUE, &()).unwrap();
     tx.delete_prefix("ocert/").unwrap();
     app.commit(tx).await.unwrap();
-    app.directory_asked.clear();
+    app.record_directory.clear_directory_asked();
     ended_at(&mut app, "/directory", async |app: &mut App| {
         app.reopen_if_due().await
     })

@@ -62,6 +62,17 @@ pub(in crate::app) struct Place {
     pub(in crate::app) msg_id: String,
 }
 
+#[cfg(test)]
+impl Place {
+    pub(in crate::app) fn new(resend: bool, queued_ms: u64, msg_id: &str) -> Self {
+        Self {
+            resend,
+            queued_ms,
+            msg_id: msg_id.to_owned(),
+        }
+    }
+}
+
 /// Replay-deadline lifecycle for a single delivery attempt (Dispatch spec 11).
 /// Replaces three loose booleans `(begun, sets_deadline, maybe_accepted)` so only the three
 /// reachable states exist.
@@ -322,7 +333,7 @@ impl Trying {
         };
     }
 
-    pub(super) fn needs_directory_reread(
+    pub(in crate::app) fn needs_directory_reread(
         &mut self,
         requests: &PeerRequests,
         doc: &IdentityDoc,
@@ -415,7 +426,7 @@ pub(super) fn evaluate_replay_deadline(
     }
 }
 
-/// Result of resolving a pending recipient `identity.json` reread in [`super::App::deliver_inner`].
+/// Result of resolving a pending recipient `identity.json` reread in [`super::App::deliver`].
 pub(super) enum RereadOutcome {
     /// Proceed with delivery using the newly fetched document.
     Continue,
@@ -459,7 +470,7 @@ pub(super) fn resolve_reread(
     }
 }
 
-/// Outcome of applying a [`Tried`] result to `item` at the end of [`super::App::try_item_inner`].
+/// Outcome of applying a [`Tried`] result to `item` at the end of [`super::App::try_item`].
 pub(super) enum TryOutcome {
     /// Return this lane step immediately without persisting `item`.
     Step(Step),
@@ -477,7 +488,7 @@ pub(super) enum TryOutcome {
     },
 }
 
-/// Apply `tried` to `item` and determine the persistence action for [`super::App::try_item_inner`].
+/// Apply `tried` to `item` and determine the persistence action for [`super::App::try_item`].
 /// Reads `now` lazily only on variants that record timestamps (`Undeliverable` and `Failed`),
 /// preserving the separate clock observations for counting and exhaustion checks.
 pub(super) fn apply_tried(
@@ -1550,16 +1561,24 @@ mod tests {
         app.fresh_service_time().await.unwrap();
         assert!(app.time_fresh_at.is_some());
 
-        // Short-circuit checks on App::is_too_old and App::replay_deadline_decision without
+        // Short-circuit checks on is_too_old and App::replay_deadline_decision without
         // disturbing the monotonic clock run.
         let mut no_bounds = sample_item();
         clock.reset_calls();
-        assert!(!app.is_too_old(&no_bounds));
+        assert!(!is_too_old(
+            &no_bounds,
+            || app.kept_window_now(),
+            || app.now()
+        ));
         assert_eq!(clock.calls(), 0);
         no_bounds.replay_until_ms = Some(t0 - 1);
         no_bounds.undeliverable_ms = Some(0);
         clock.reset_calls();
-        assert!(app.is_too_old(&no_bounds));
+        assert!(is_too_old(
+            &no_bounds,
+            || app.kept_window_now(),
+            || app.now()
+        ));
         assert_eq!(clock.calls(), 1);
 
         let record = app.outbox_record(&msg_id).await.unwrap();
@@ -1693,10 +1712,7 @@ mod tests {
         // Only the post-refusal save_item put occurred during this flush (existing seal reused).
         assert_eq!(store.outbox_puts(), 1);
         assert_eq!(report.queued, vec![msg_id.clone()]);
-        assert_eq!(
-            app.refused.get(&msg_id).map(|(_, at)| *at),
-            Some(t1 + SAVE_DELAY_MS)
-        );
+        assert_eq!(app.lanes.refused_at(&msg_id), Some(t1 + SAVE_DELAY_MS));
 
         let asked_of_bob = || {
             router

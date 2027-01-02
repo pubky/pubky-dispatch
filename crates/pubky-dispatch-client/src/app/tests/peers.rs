@@ -736,12 +736,12 @@ async fn test_peers_senders_who_do_not_answer_take_no_turn_of_another() {
     s.w.clock.advance_ms(app.config.park_after_ms + 1);
     while app.receive(None).await.unwrap().more {}
     assert_eq!(app.stored_seqs().len(), 128);
-    let round = app.state.parked_round;
+    let round = app.state.feed.parked_round();
     for _ in 0..3 {
         let report = app.receive(None).await.unwrap();
         assert_eq!(report.senders_awaited, 3);
     }
-    assert!(app.state.parked_round == round, "none took a turn");
+    assert!(app.state.feed.parked_round() == round, "none took a turn");
     let (_, _out) = ask_of(&mut app, &silent).await;
     let (work, ask) = ask_of(&mut app, &gone).await;
     s.w.homeserver.set_down(true);
@@ -868,7 +868,7 @@ async fn test_peers_nothing_is_kept_of_senders_no_message_waits_for() {
         }
         assert!(app.stored_seqs().is_empty());
         assert_eq!(app.peer_requests.sizes(), [0; 4]);
-        assert!(app.peer_requests.page.is_none());
+        assert!(app.peer_requests.kept_page().is_none());
         assert!(app.work_due().is_empty());
     }
 }
@@ -898,7 +898,7 @@ async fn test_peers_senders_are_awaited_on_after_a_failed_commit() {
                 Ok(report) if report.more => {}
                 Ok(_) => break,
                 Err(_) => {
-                    passed += u32::from(!app.state.held.contains_key(&seq));
+                    passed += u32::from(!app.state.feed.held().contains_key(&seq));
                     assert!(app.awaits_first_answers(), "commit {nth}");
                 }
             }
@@ -1417,7 +1417,7 @@ async fn test_peers_equivocating_sender_makes_no_loop() {
             }
             asked.push(w.homeserver.identity_reads(&pubky) - before);
             assert_eq!(app.stored_seqs() == [seq], stored, "{gives}");
-            assert_eq!(app.state.held.contains_key(&seq), !stored, "{gives}");
+            assert_eq!(app.state.feed.held().contains_key(&seq), !stored, "{gives}");
             assert!(app.reconcile_mode() && !app.awaits_first_answers());
         }
         let is_fresh = ["held", "other"].contains(&gives);
@@ -1473,7 +1473,7 @@ async fn test_peers_lower_generation_makes_no_loop() {
         }
     }
     assert_eq!(told, [seq]);
-    assert!(app.state.held.contains_key(&hostile));
+    assert!(app.state.feed.held().contains_key(&hostile));
     assert!(app.reconcile_mode() && !app.awaits_first_answers());
 }
 
@@ -1552,7 +1552,7 @@ async fn test_peers_failed_first_try_is_still_to_be_judged() {
         let (work, ask) = ask_of(&mut app, &carol).await;
         take(&mut app, &work, ask.ask().await).await;
         // Those of dave's are in the round of them all, and a read tries one.
-        let ids: Vec<u64> = app.state.parked.keys().copied().collect();
+        let ids: Vec<u64> = app.state.feed.parked().keys().copied().collect();
         for id in [ids[0], ids[2]] {
             app.peer_requests.set_turn(id, StoredTurn::Round);
         }
@@ -1736,7 +1736,7 @@ async fn test_peers_page_is_judged_again_once_without_a_request() {
     let meanwhile = carol.note(&s.w, app.app_id());
     s.w.clock.advance_ms(1_000);
     let asked = feed_requests(&s);
-    let read = app.last_collection_read.clone().unwrap();
+    let read = app.feed.last_collection_read().cloned().unwrap();
     let report = app.receive(None).await.unwrap();
     assert_eq!(received(&report.events), [seq]);
     assert_eq!(feed_requests(&s), asked);
@@ -1789,7 +1789,7 @@ async fn test_peers_page_counts_for_one_read() {
         let report = app.receive(None).await.unwrap();
         assert_eq!(received(&report.events), [seq]);
         assert_eq!(feed_requests(&s), asked + requests);
-        assert!(app.peer_requests.page.is_none());
+        assert!(app.peer_requests.kept_page().is_none());
     }
 }
 
@@ -1865,7 +1865,7 @@ async fn test_peers_page_from_before_a_restored_apps_cursor_move_ends_nothing() 
     assert_eq!(restore(&app), Some(RestorePending::Cursor));
     app.flush_cursor().await.unwrap();
     assert_eq!(restore(&app), Some(RestorePending::Read));
-    assert!(app.peer_requests.page.is_some(), "no page kept");
+    assert!(app.peer_requests.kept_page().is_some(), "no page kept");
     drive(&mut app).await;
     let report = app.receive(None).await.unwrap();
     assert!(!report.page_kept);
@@ -1886,19 +1886,19 @@ async fn test_peers_page_is_dropped_by_an_alarm() {
             let calls = WaitingCalls::default();
             let _waiting = calls.add();
             while app.cursor().seq < s.w.dispatch.seq() {
-                let kept = app.peer_requests.page.as_ref();
+                let kept = app.peer_requests.kept_page();
                 if kept.is_some_and(|kept| kept.rest.is_some() && !kept.page.items.is_empty()) {
                     break;
                 }
                 app.receive_until_called(&calls).await.unwrap();
             }
         }
-        let kept = app.peer_requests.page.as_ref().expect("a page kept");
+        let kept = app.peer_requests.kept_page().expect("a page kept");
         assert_eq!(kept.rest.is_some(), rest);
         if alarm {
             let reason = "test".to_owned();
             app.raise(Alarm::Rollback { reason }).await;
-            app.state.alarm = None;
+            app.state.commit.alarm = None;
         }
         app.peer_requests.read_begins(None);
         app.feed.advance_reads_begun();

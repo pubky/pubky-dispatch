@@ -6,8 +6,9 @@ use pubky_dispatch_core::time::MAX_TIME_MS;
 use serde::{Deserialize, Serialize};
 
 use super::super::list_settlement::{EFFECT_CUTOFF, order_key};
+use super::super::order::FeedEpoch;
 use super::super::state::{Reader, SCHEMA_VERSION, Tx};
-use super::super::{AppError, AppState, FeedPosition};
+use super::super::{AppError, FeedPosition};
 use super::LIST_POSITION;
 use crate::error::StoreError;
 
@@ -247,7 +248,7 @@ impl SavedPeers {
     }
 
     pub(in crate::app) async fn collect(
-        state: &AppState,
+        epoch: FeedEpoch,
         reader: &Reader,
         cursor: FeedPosition,
     ) -> Result<Self, AppError> {
@@ -274,7 +275,7 @@ impl SavedPeers {
                 .await?
                 .into_iter()
                 .filter(|(_, pos)| {
-                    state
+                    epoch
                         .received_order(cursor, *pos)
                         .is_none_or(|order| order.is_lt())
                 })

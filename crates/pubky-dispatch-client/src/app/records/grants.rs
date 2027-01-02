@@ -2,10 +2,59 @@
 
 use std::cmp::Reverse;
 
-use super::{
-    AppCert, DeleteState, IdentityDoc, RecordPut, Standing, WriterCerts, counts_at,
-    holds_write_role, in_force,
-};
+use super::{AppCert, DeleteState, IdentityDoc, RecordPut, Standing, WriterCerts};
+
+/// Whether this certificate can be used to judge the write (Dispatch wire 6.2 step 4).
+/// Without a verified date a removed writer's write can only be held as doubtful.
+pub(super) fn counts_at(standing: Standing, time: Option<u64>) -> bool {
+    match time {
+        Some(at) => standing.counts_for_write_at(at),
+        None => standing.current_now() || matches!(standing, Standing::Removed { .. }),
+    }
+}
+
+/// Whether `cert` was in force at a write at `time`, by the newest own `identity.json`:
+/// its standing counts then, and it hadn't expired (Dispatch wire 6.2 "Accepting a write"
+/// step 4).
+pub(in crate::app) fn in_force(doc: &IdentityDoc, cert: &AppCert, time: Option<u64>) -> bool {
+    counts_at(doc.standing(&cert.app_id(), &cert.hash()), time)
+        && time.is_none_or(|t| !cert.expired_at(t))
+}
+
+/// For a policy with separate roles the selected scope must already have been granted
+/// at the authenticated time of the signed operation (Dispatch wire 6.2, step 5).
+pub(in crate::app) fn holds_write_role(cert: &AppCert, put: &RecordPut, time: Option<u64>) -> bool {
+    (!put.policy.has_operation_scopes() || time.is_none_or(|t| cert.valid_at(t)))
+        && put.allows_writer(cert)
+}
+
+/// Standing and write-role check for a retained deletion observation or its predecessor
+/// (Dispatch spec 10.3 check 2).
+///
+/// Unifies deletion grant checks with [`in_force`] and [`holds_write_role`] while preserving
+/// the local standing rule for an own uniform-policy predecessor (whose standing still
+/// obeys removal cutoffs) and avoiding an unverified-time failure when no document or write
+/// time is available yet.
+pub(in crate::app) fn deletion_grant_counts(
+    cert: &AppCert,
+    put: &RecordPut,
+    time: Option<u64>,
+    doc: Option<&IdentityDoc>,
+    own_app_id: Option<[u8; 16]>,
+) -> bool {
+    let uniform_own = own_app_id == Some(cert.app_id()) && !put.policy.has_operation_scopes();
+    if let Some((doc, at)) = doc.zip(time) {
+        let standing = doc.standing(&cert.app_id(), &cert.hash());
+        if uniform_own {
+            return !matches!(standing, Standing::Removed { .. })
+                || standing.counts_for_write_at(at);
+        }
+        if !in_force(doc, cert, Some(at)) {
+            return false;
+        }
+    }
+    uniform_own || holds_write_role(cert, put, time)
+}
 
 impl WriterCerts {
     /// The certificate a write is judged with (Dispatch wire 6.2 "Accepting a write" steps 1,
@@ -308,5 +357,118 @@ mod tests {
             }),
             Unnamed
         );
+    }
+
+    #[test]
+    fn test_deletion_grant_counts_unifies_expiry_standing_and_uniform_own_rule() {
+        use pubky_dispatch_core::ident::Policy;
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+        use pubky_dispatch_core::ops::{IdInputs, RecordPut, RecordVersion};
+        use pubky_dispatch_core::records::{
+            AppCert, AppCertBody, IdentityBody, IdentityDoc, IdentityPolicy, Inbox, ListedApp,
+            RemovedApp,
+        };
+        use pubky_dispatch_core::sealed::SealedValue;
+
+        let id_key = IdentityKey::from_secret([5; 32]);
+        let app_keys = AppKeys::from_secrets([6; 32], [7; 32]);
+        let cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                app_keys.signing_public(),
+                app_keys.bundle_public(),
+                vec!["scope-a".into()],
+                &[],
+                100,
+                500,
+            ),
+        )
+        .unwrap();
+        let make_doc = |change: &dyn Fn(&mut IdentityBody)| {
+            let mut body = IdentityBody::first(
+                id_key.public(),
+                [0; 16],
+                Inbox::new("https://dispatch.example", [9; 32]),
+                IdentityPolicy::default(),
+            );
+            change(&mut body);
+            IdentityDoc::sign(&id_key, body).unwrap()
+        };
+        let listed_doc = make_doc(&|b| {
+            b.apps.push(ListedApp {
+                app_id: cert.app_id(),
+                cert: cert.hash(),
+            });
+        });
+        let removed_doc = make_doc(&|b| {
+            b.removed.push(RemovedApp {
+                app_id: cert.app_id(),
+                distrust_from: 250,
+            });
+        });
+        let uniform = Policy::new("scope-a", &["scope-a"]);
+        let key = [1; 32];
+        let scope_key = id_key.scope_key(1, "scope-a");
+        let sealed =
+            SealedValue::seal(&scope_key, &id_key.public(), 1, "scope-a", &key, b"").unwrap();
+        let uniform_put = RecordPut {
+            key,
+            collection: [2; 32],
+            policy: uniform,
+            expected_version: RecordVersion::new(1, 1),
+            value_sealed: sealed,
+            id_inputs: IdInputs {
+                blinded_key: [3; 32],
+            },
+        };
+
+        // Foreign writer under uniform policy: valid before expiry, rejected at/after expiry.
+        assert!(super::deletion_grant_counts(
+            &cert,
+            &uniform_put,
+            Some(499),
+            Some(&listed_doc),
+            None
+        ));
+        assert!(!super::deletion_grant_counts(
+            &cert,
+            &uniform_put,
+            Some(500),
+            Some(&listed_doc),
+            None
+        ));
+
+        // Own uniform-policy writer keeps local standing unless removed past distrust_from.
+        assert!(super::deletion_grant_counts(
+            &cert,
+            &uniform_put,
+            Some(600),
+            Some(&listed_doc),
+            Some(cert.app_id())
+        ));
+        assert!(super::deletion_grant_counts(
+            &cert,
+            &uniform_put,
+            Some(250),
+            Some(&removed_doc),
+            Some(cert.app_id())
+        ));
+        assert!(!super::deletion_grant_counts(
+            &cert,
+            &uniform_put,
+            Some(251),
+            Some(&removed_doc),
+            Some(cert.app_id())
+        ));
+
+        // Without doc/time, checks role only.
+        assert!(super::deletion_grant_counts(
+            &cert,
+            &uniform_put,
+            None,
+            None,
+            None
+        ));
     }
 }

@@ -977,6 +977,62 @@ async fn test_queue_again_leaves_the_resend_to_a_flush() {
 }
 
 #[tokio::test]
+async fn test_queue_again_recovers_after_applied_unknown_on_reload_and_reopen() {
+    let s = Setup::new();
+    let (mut app, fault) = join_with_faults(&s).await;
+    let app_id = app.app_id();
+
+    // Case 1 (same App handle): applied-but-Unknown arms real reload; the next `queue_again`
+    // reloads via `ready_local()`, sees the queued resend idempotently with zero commits,
+    // and flushing delivers exactly one resend.
+    let (first, _) = app.send(s.note("first")).await.unwrap();
+    let out_first = crate::app::send::out_key(&first);
+    fault.apply_put_once_as_unknown(out_first.as_bytes());
+    let err = app.queue_again(&first).await.unwrap_err();
+    assert_eq!(err, AppError::Store(crate::error::StoreError::Unknown));
+    assert!(app.needs_reload());
+    assert_eq!(s.peer.received(), vec![first.clone()]);
+
+    let commits_before = fault.commits();
+    app.queue_again(&first).await.unwrap();
+    assert!(!app.needs_reload());
+    assert_eq!(fault.commits(), commits_before);
+    app.flush_outbox().await.unwrap();
+    app.flush_outbox().await.unwrap();
+    assert_eq!(s.peer.received(), vec![first.clone(), first.clone()]);
+
+    // Case 2 (fresh App::load restart): second sent message hits applied-but-Unknown on
+    // `queue_again`; a freshly loaded App over the same backing store flushes once and
+    // delivers exactly one resend without duplication.
+    let (second, _) = app.send(s.note("second")).await.unwrap();
+    assert_eq!(
+        s.peer.received(),
+        vec![first.clone(), first.clone(), second.clone()]
+    );
+    let out_second = crate::app::send::out_key(&second);
+    fault.apply_put_once_as_unknown(out_second.as_bytes());
+    let err = app.queue_again(&second).await.unwrap_err();
+    assert_eq!(err, AppError::Store(crate::error::StoreError::Unknown));
+    assert!(app.needs_reload());
+    drop(app);
+
+    let mut reopened = App::load(
+        s.env_on(fault.inner()),
+        s.protocol.clone(),
+        World::config(),
+        app_id,
+    )
+    .await
+    .unwrap();
+    reopened.flush_outbox().await.unwrap();
+    reopened.flush_outbox().await.unwrap();
+    assert_eq!(
+        s.peer.received(),
+        vec![first.clone(), first, second.clone(), second]
+    );
+}
+
+#[tokio::test]
 async fn test_queue_again_of_an_unknown_message_is_refused() {
     let s = Setup::new();
     let mut app = s.join("wallet").await;

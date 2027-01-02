@@ -20,11 +20,11 @@ async fn test_record_publication_checks_a_second_delete_while_the_first_waits() 
     read_on(&mut reader).await;
     let second = writer.delete_record(&target, vec![]).await.unwrap().version;
     read_on(&mut reader).await;
-    assert_eq!(reader.state.put_backs.len(), 2);
+    assert_eq!(reader.state.holds.put_back_len(), 2);
     writer.put_record(&target, &updated, vec![]).await.unwrap();
     read_on(&mut reader).await;
     read_on(&mut reader).await;
-    assert_eq!(reader.state.put_backs.len(), 1);
+    assert_eq!(reader.state.holds.put_back_len(), 1);
     assert_eq!(
         replacement_at(&reader, &key).unwrap().observation.seq,
         first
@@ -72,7 +72,11 @@ async fn test_record_publication_keeps_the_cursor_until_a_read_covers_an_upload(
             }
             read_on(&mut reader).await;
             assert_eq!(
-                reader.record_upload(&key).await.unwrap().unwrap().seq,
+                crate::app::uploaded::record_upload(&reader.reader(), &key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seq,
                 uploaded
             );
             assert!(s.w.dispatch.app(&id).cursor < deleted);
@@ -123,7 +127,11 @@ async fn test_record_publication_keeps_the_cursor_until_a_read_covers_an_upload(
             assert!(replacement_at(&reader, &key).is_some());
             assert!(s.w.dispatch.lock().faults.is_empty());
             assert_eq!(
-                reader.record_upload(&key).await.unwrap().unwrap().seq,
+                crate::app::uploaded::record_upload(&reader.reader(), &key)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .seq,
                 uploaded
             );
             reader.flush_cursor().await.unwrap();
@@ -143,7 +151,12 @@ async fn test_record_publication_keeps_the_cursor_until_a_read_covers_an_upload(
             assert!(record.divergent, "covering read after retry {retry_first}");
             assert!(replacement_at(&reader, &key).is_none());
             read_on(&mut reader).await;
-            assert!(reader.record_upload(&key).await.unwrap().is_none());
+            assert!(
+                crate::app::uploaded::record_upload(&reader.reader(), &key)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
             assert!(s.w.dispatch.app(&id).cursor >= uploaded);
         })
         .await;
@@ -199,10 +212,15 @@ async fn test_record_publication_waits_for_the_owner_before_changing_divergence(
         s.protocol.observation_unavailable.store(true, SeqCst);
         read_on(&mut reader).await;
         let mut tx = reader.tx().unwrap();
-        reader
-            .note_view_divergence(&key, true, &mut tx)
-            .await
-            .unwrap();
+        crate::app::uploaded::note_view_divergence(
+            &reader.records(),
+            reader.duty_cursor(),
+            &key,
+            true,
+            &mut tx,
+        )
+        .await
+        .unwrap();
         reader.commit(tx).await.unwrap();
         put_items(&mut writer, &target, &["first", "next"]).await;
 
@@ -217,14 +235,22 @@ async fn test_record_publication_waits_for_the_owner_before_changing_divergence(
                 ..
             }
         ));
-        assert!(reader.is_divergent(&key).await.unwrap());
+        assert!(
+            crate::app::uploaded::is_divergent(&reader.reader(), &key)
+                .await
+                .unwrap()
+        );
         s.protocol.observation_unavailable.store(false, SeqCst);
         read_on(&mut reader).await;
         assert!(matches!(
             reader.read_record_fresh(&target).await.unwrap(),
             RecordRead::Fresh(_)
         ));
-        assert!(!reader.is_divergent(&key).await.unwrap());
+        assert!(
+            !crate::app::uploaded::is_divergent(&reader.reader(), &key)
+                .await
+                .unwrap()
+        );
     })
     .await;
 }
@@ -671,7 +697,7 @@ async fn test_record_publication_restoring_an_earlier_merge_keeps_only_its_origi
             .version
             .version;
         read_on(&mut reader).await;
-        assert_eq!(reader.state.put_backs.len(), 2);
+        assert_eq!(reader.state.holds.put_back_len(), 2);
         let successor = writer
             .put_record(&target, &value(&["next"]), vec![])
             .await

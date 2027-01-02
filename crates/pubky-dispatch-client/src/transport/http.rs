@@ -25,8 +25,9 @@ use reqwest::header::{HeaderName, HeaderValue};
 use tokio::sync::Semaphore;
 
 use self::own::Own;
-use super::{BoxFuture, Header, Request, Response, TimeoutClass, Transport, TransportError};
-use crate::app::TURN_MS;
+use super::{
+    BoxFuture, Header, Request, Response, TURN_MS, TimeoutClass, Transport, TransportError,
+};
 
 /// The settings of an [`HttpTransport`].
 ///

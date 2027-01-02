@@ -201,12 +201,137 @@ async fn test_records_older_unauthenticated_write_is_handed_as_older() {
     );
     assert_eq!(write.writer, wallet.app_id());
     assert!(phone.alarm().is_none());
-    // A listing that shows it tells it too.
-    phone.take_events();
+    let is_older = |e: &AppEvent| {
+        matches!(
+            e,
+            AppEvent::RecordShownOlder { key: k, write: w } if *k == key && *w == write
+        )
+    };
+    let read_events = phone.take_events();
+    assert_eq!(
+        read_events.iter().filter(|e| is_older(e)).count(),
+        1,
+        "{read_events:?}"
+    );
+    // A listing that shows it tells it too (exactly once, even with no record state changes).
     phone.list_collection(&items()).await.unwrap();
-    assert!(phone.take_events().iter().any(
-        |e| matches!(e, AppEvent::RecordShownOlder { key: k, write: w } if *k == key && *w == write)
-    ));
+    let list_events = phone.take_events();
+    assert_eq!(
+        list_events.iter().filter(|e| is_older(e)).count(),
+        1,
+        "{list_events:?}"
+    );
+}
+
+/// A paused collection listing whose page head is from an earlier generation in the same
+/// feed sequence stages the accepted writer certificate (`ocert/`) alongside
+/// [`AppEvent::RecordShownOlder`]: a failed `ocert/` commit must not leak the event before
+/// commit, and retrying delivers it once after the commit succeeds.
+#[tokio::test]
+async fn test_records_paused_listing_defers_older_event_until_commit() {
+    use crate::app::ShownWrite;
+    use crate::app::tests::providers;
+
+    let (s, wallet, mut phone, target, held, older) = older_write_held().await;
+    let key = phone.record_key(&target).unwrap();
+    let expected_write = ShownWrite {
+        version: older.state.version,
+        authenticated: false,
+        item_hash: SignedOp::peek(&older.op).unwrap().item_hash().unwrap(),
+        writer: wallet.app_id(),
+    };
+    let gen1_tip = *s.w.dispatch.lock().tips.last().unwrap();
+    assert_eq!(gen1_tip.generation, 1);
+
+    // Move normally to generation 2 (`recovery_from = None`) so generations 1 and 2 remain
+    // in the same feed sequence while `page.head.generation (1) != meta.generation (2)` skips
+    // `chain.write` inside `list_from`.
+    let next_key = providers::next_key();
+    s.w.dispatch
+        .freeze(&providers::freeze_for(&s.w, &next_key, 2))
+        .unwrap();
+    let next = s.w.dispatch.import_into(next_key.to_bytes());
+    s.router.add_dispatch(providers::NEXT, &next);
+    providers::publish_at(
+        &s.w,
+        &next,
+        pubky_dispatch_core::records::Inbox::new(
+            providers::NEXT,
+            next_key.verifying_key().to_bytes(),
+        ),
+        2,
+        None,
+    );
+    phone.receive_known(None).await.unwrap();
+    assert_eq!(phone.cursor().generation, 2);
+    assert_eq!(phone.own_identity().body().recovery_from, None);
+
+    // Prime once so `clwrite/` already holds this exact `(1, next.seq)` observation and
+    // `service_time_dirty` is cleared at the current clock time.
+    {
+        let mut inner = next.lock();
+        inner.shared.records.insert(key, older);
+        inner.shared.hide_proofs = true;
+        inner.tips.push(gen1_tip);
+    }
+    next.fail_next(Fault::Head {
+        path: "records?collection".into(),
+        at: Some(gen1_tip.seq),
+        forked: false,
+    });
+    let primed = phone.list_collection(&items()).await.unwrap();
+    assert_eq!(primed.records, 1);
+    assert!(primed.more);
+    assert!(!phone.session.service_time_dirty());
+    phone.take_events();
+
+    // Fail the `ocert/` commit staged alongside `RecordShownOlder`: the listing fails cleanly
+    // before any store commit and must not leak `RecordShownOlder`.
+    let fault = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    fault.fail_put_once(b"ocert/");
+    phone.set_store(StoreHandle::inline(fault.clone()));
+    next.fail_next(Fault::Head {
+        path: "records?collection".into(),
+        at: Some(gen1_tip.seq),
+        forked: false,
+    });
+    let err = phone.list_collection(&items()).await.unwrap_err();
+    assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+    assert_eq!(fault.commits(), 0);
+    let leaked = phone.take_events();
+    assert!(
+        leaked
+            .iter()
+            .all(|e| !matches!(e, AppEvent::RecordShownOlder { .. })),
+        "{leaked:?}"
+    );
+
+    // Retrying with a healthy store commits the `ocert/` batch once and delivers
+    // `RecordShownOlder` exactly once.
+    next.fail_next(Fault::Head {
+        path: "records?collection".into(),
+        at: Some(gen1_tip.seq),
+        forked: false,
+    });
+    let listed = phone.list_collection(&items()).await.unwrap();
+    assert_eq!(fault.commits(), 1);
+    assert_eq!(listed.records, 1);
+    assert!(listed.more);
+    assert_eq!(phone.shared_record(&key).await.unwrap(), Some(held));
+    assert!(phone.alarm().is_none());
+
+    let events = phone.take_events();
+    let matches = events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e,
+                AppEvent::RecordShownOlder { key: k, write }
+                    if *k == key && *write == expected_write
+            )
+        })
+        .count();
+    assert_eq!(matches, 1, "{events:?}");
 }
 
 /// After a provider loss declared at the same service, under its same key, the lost
@@ -340,7 +465,8 @@ async fn test_records_first_refused_write_promotes_authenticated_metadata() {
     assert_eq!(proved.policy, first.policy);
     assert!(proved.flagged && !proved.not_taken);
     assert!(phone.record_seen(&key).await.unwrap().is_none());
-    let held = serde_json::to_value(phone.held_record(&key).await.unwrap().unwrap()).unwrap();
+    let held =
+        serde_json::to_value(phone.records().held_for(&key, None).await.unwrap().unwrap()).unwrap();
     let body = String::from_utf8(original.op.body_bytes().unwrap()).unwrap();
     assert_eq!(
         held["op"],

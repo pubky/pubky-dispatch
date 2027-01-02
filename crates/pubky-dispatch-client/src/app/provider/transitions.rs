@@ -7,17 +7,172 @@
 use std::collections::BTreeSet;
 
 use pubky_dispatch_core::admission::PeerReason;
-use pubky_dispatch_core::ops::OpKind;
-use pubky_dispatch_core::records::{Freeze, IdentityDoc, Inbox};
+use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::ops::{Condition, OpKind};
+use pubky_dispatch_core::records::{Freeze, IdentityDoc, Inbox, VersionOrder};
+use pubky_dispatch_core::sig::SignedDoc;
 
 use super::{
     Carry, ERASURE_TRIES, ERASURE_TRY_SPACING_MS, ERASURE_WAIT_MS, ErasingRecord, GoneReason,
-    ListsCopy, MoveRecord, MoveStep, NotCurrent,
+    ListsCopy, MoveRecord, MoveStep, NotCurrent, ProviderStatus, ops_of,
 };
 use crate::app::error::AppError;
+use crate::app::events::AppEvent;
+use crate::app::health::RecoveryNotice;
 use crate::app::push::PushRecord;
 use crate::app::state::Meta;
+use crate::client::Batch;
 use crate::client::answers::AllowList;
+use crate::error::ClientError;
+
+/// Map a `RecoveryRequired` error to [`ProviderStatus::RecoveryRequired`] when the current
+/// provider has not been superseded and a recovery notice is held.
+pub(super) fn recovery_refusal_status(
+    error: &AppError,
+    superseded: bool,
+    recovery_required: Option<RecoveryNotice>,
+) -> Option<ProviderStatus> {
+    if error.unkept().code() != Some(ErrorCode::RecoveryRequired) || superseded {
+        return None;
+    }
+    recovery_required.map(|notice| ProviderStatus::RecoveryRequired {
+        generation: notice.generation,
+        permanent: notice.permanent,
+    })
+}
+
+/// Verify the signed freeze carried inside a `410 moved` response's `current` object
+/// (Dispatch wire 3.6, 7.6).
+pub(super) fn verify_moved_freeze(
+    current: &serde_json::Value,
+    identity: &[u8; 32],
+) -> Result<Freeze, AppError> {
+    current
+        .get("freeze")
+        .and_then(|value| SignedDoc::from_strict_value(value).ok())
+        .and_then(|signed| Freeze::verify(&signed, identity).ok())
+        .ok_or_else(|| {
+            AppError::InvalidData(
+                "Dispatch wire 3.6: a 410 moved whose freeze doesn't verify with the identity key"
+                    .into(),
+            )
+        })
+}
+
+/// Compare `doc` against `newest` during a leave without taking `doc` as the own copy.
+/// Updates `newest` when `doc` is a valid successor; returns `false` on equivocation or an
+/// invalid successor so the caller knows no single newest document was established.
+pub(super) fn compare_own_doc_during_leave(newest: &mut IdentityDoc, doc: IdentityDoc) -> bool {
+    match newest.compare(&doc) {
+        VersionOrder::Newer if newest.check_successor(&doc).is_ok() => {
+            *newest = doc;
+            true
+        }
+        VersionOrder::Newer | VersionOrder::Equivocation => false,
+        VersionOrder::Older | VersionOrder::Same | VersionOrder::SameBody => true,
+    }
+}
+
+/// How to follow a later generation announced by `own_doc` when no move is in progress.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum GenerationFollow {
+    /// The document declares a provider loss covering the followed generation.
+    Loss,
+    /// Follow the later generation as an unseen move or key change from the switch step.
+    Move(MoveRecord),
+}
+
+/// Classify a later generation in `doc` as either a provider loss or an unseen move/key change
+/// (Dispatch spec 8.1, 12.5, 12.6).
+pub(super) fn classify_generation_follow(
+    doc: &IdentityDoc,
+    followed_generation: u64,
+) -> GenerationFollow {
+    if doc
+        .body()
+        .recovery_from
+        .is_some_and(|lost| lost >= followed_generation)
+    {
+        GenerationFollow::Loss
+    } else {
+        GenerationFollow::Move(MoveRecord {
+            freeze: None,
+            from_generation: followed_generation,
+            step: MoveStep::Uploaded,
+            batch: Vec::new(),
+        })
+    }
+}
+
+/// Classify the answer of a recovery evidence upload into its host event or retryable error.
+pub(super) fn classify_upload_outcome(
+    answer: Result<(Option<u64>, Option<u64>), ClientError>,
+) -> Result<AppEvent, AppError> {
+    let code = match answer {
+        Ok((heads, proofs)) => {
+            return Ok(AppEvent::EvidenceUploaded {
+                heads: heads.unwrap_or(0),
+                proofs: proofs.unwrap_or(0),
+            });
+        }
+        Err(ClientError::Dispatch { code, .. }) => code,
+        // The same bytes can never be sent; report the refusal and keep the evidence
+        // as after an authenticated too_large answer (Dispatch wire 7.1, 7.4.14).
+        Err(ClientError::BodyOverCap { .. }) => ErrorCode::TooLarge,
+        Err(
+            error @ (ClientError::OwnRecoveryRequired { .. }
+            | ClientError::DisplayReadPending
+            | ClientError::UnknownCode { .. }
+            | ClientError::Transport(_)
+            | ClientError::BadServiceSignature { .. }
+            | ClientError::StaleAnswer { .. }
+            | ClientError::BodyUnread { .. }
+            | ClientError::Unpinned
+            | ClientError::InvalidResponse(_)
+            | ClientError::Chain(_)
+            | ClientError::Core(_)
+            | ClientError::Usage(_)),
+        ) => return Err(error.into()),
+    };
+    Ok(AppEvent::EvidenceRefused {
+        code: code.as_str().to_owned(),
+    })
+}
+
+/// If `kept` carries an `app.put` whose record differs from `held_record`, return updated
+/// operations replacing every `app.put` record with `held_record`; otherwise return `None`.
+pub(super) fn refresh_registration_ops(
+    kept: &Batch,
+    held_record: &SignedDoc,
+) -> Option<Vec<(Vec<Condition>, OpKind)>> {
+    let ops = ops_of(kept);
+    let carries_held = ops.iter().all(|(_, op)| {
+        if let OpKind::AppPut { record } = op {
+            record == held_record
+        } else {
+            true
+        }
+    });
+    if carries_held {
+        return None;
+    }
+    Some(
+        ops.into_iter()
+            .map(|(conditions, op)| {
+                if matches!(op, OpKind::AppPut { .. }) {
+                    (
+                        conditions,
+                        OpKind::AppPut {
+                            record: held_record.clone(),
+                        },
+                    )
+                } else {
+                    (conditions, op)
+                }
+            })
+            .collect(),
+    )
+}
 
 /// Result of validating an incoming signed freeze against the followed generation and any
 /// stored move record (Dispatch wire 3.6).
@@ -884,5 +1039,171 @@ mod tests {
             push_on_gone(GoneReason::NotCurrent, Some(record)),
             PushOnGone::DeleteAll
         );
+    }
+
+    #[test]
+    fn test_recovery_refusal_moved_freeze_generation_follow_and_upload_outcomes() {
+        use pubky_dispatch_core::http::NoticeReason;
+
+        let notice = RecoveryNotice {
+            generation: 2,
+            reason: Some(NoticeReason::Behind),
+            permanent: true,
+            first_seen_ms: 100,
+            service_time_ms: 200,
+        };
+        let recovery_err = AppError::Dispatch(ClientError::Dispatch {
+            status: 503,
+            code: ErrorCode::RecoveryRequired,
+            message: "recover".into(),
+            current: serde_json::Value::Null,
+            known_version: None,
+            retry_after: None,
+            head_present: false,
+        });
+        assert_eq!(
+            recovery_refusal_status(&recovery_err, false, Some(notice)),
+            Some(ProviderStatus::RecoveryRequired {
+                generation: 2,
+                permanent: true,
+            })
+        );
+        assert_eq!(
+            recovery_refusal_status(&recovery_err, true, Some(notice)),
+            None
+        );
+        assert_eq!(recovery_refusal_status(&recovery_err, false, None), None);
+
+        // 410 moved freeze verification.
+        let id = IdentityKey::from_secret([3; 32]);
+        let other = IdentityKey::from_secret([4; 32]);
+        let inbox = Inbox::new("https://next.example", [5; 32]);
+        let freeze = make_freeze(&id, 2, inbox.clone());
+        let valid_current = serde_json::json!({ "freeze": freeze.signed() });
+        assert_eq!(
+            verify_moved_freeze(&valid_current, &id.public()).unwrap(),
+            freeze
+        );
+        assert!(verify_moved_freeze(&valid_current, &other.public()).is_err());
+        assert!(verify_moved_freeze(&serde_json::json!({}), &id.public()).is_err());
+
+        // Generation follow classification.
+        let loss_doc = make_doc(&id, 3, 3, inbox.clone(), |b| {
+            b.recovery_from = Some(2);
+        });
+        assert_eq!(
+            classify_generation_follow(&loss_doc, 2),
+            GenerationFollow::Loss
+        );
+        let move_doc = make_doc(&id, 3, 3, inbox, |_| {});
+        let GenerationFollow::Move(unseen) = classify_generation_follow(&move_doc, 2) else {
+            panic!("expected GenerationFollow::Move");
+        };
+        assert_eq!(unseen.from_generation, 2);
+        assert_eq!(unseen.step, MoveStep::Uploaded);
+
+        // Upload outcome classification.
+        assert_eq!(
+            classify_upload_outcome(Ok((Some(1), None))).unwrap(),
+            AppEvent::EvidenceUploaded {
+                heads: 1,
+                proofs: 0,
+            }
+        );
+        assert_eq!(
+            classify_upload_outcome(Err(ClientError::BodyOverCap { cap: 10 })).unwrap(),
+            AppEvent::EvidenceRefused {
+                code: ErrorCode::TooLarge.as_str().to_owned(),
+            }
+        );
+        assert!(classify_upload_outcome(Err(ClientError::Unpinned)).is_err());
+
+        // Registration batch op refresh replaces outdated AppPut while keeping other ops intact.
+        let old_record = SignedDoc::from_parts(b"old-record", &[1; 64]);
+        let new_record = SignedDoc::from_parts(b"new-record", &[2; 64]);
+        let key_record = SignedDoc::from_parts(b"receive-key", &[3; 64]);
+        let ops = pubky_dispatch_core::ops::sign_batch(
+            &id,
+            &id.public(),
+            None,
+            2,
+            [9; 16],
+            vec![
+                (
+                    Vec::new(),
+                    OpKind::AppPut {
+                        record: old_record.clone(),
+                    },
+                ),
+                (
+                    Vec::new(),
+                    OpKind::ReceiveKeyPut {
+                        record: key_record.clone(),
+                    },
+                ),
+            ],
+        )
+        .unwrap();
+        let batch = Batch::new(ops, None).unwrap();
+        assert!(refresh_registration_ops(&batch, &old_record).is_none());
+        let refreshed = refresh_registration_ops(&batch, &new_record).unwrap();
+        assert_eq!(
+            refreshed,
+            vec![
+                (Vec::new(), OpKind::AppPut { record: new_record },),
+                (Vec::new(), OpKind::ReceiveKeyPut { record: key_record },),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_compare_own_doc_during_leave_handles_successor_older_and_equivocation() {
+        let id = IdentityKey::from_secret([4; 32]);
+        let app_a = [1; 16];
+        let inbox = Inbox::new("https://dispatch.example", [9; 32]);
+        let v2 = make_doc(&id, 1, 2, inbox.clone(), |b| {
+            b.removed.push(RemovedApp {
+                app_id: app_a,
+                distrust_from: 100,
+            });
+        });
+        let v1_older = make_doc(&id, 1, 1, inbox.clone(), |b| {
+            b.apps.push(ListedApp {
+                app_id: app_a,
+                cert: [7; 32],
+            });
+        });
+        let v2_equiv = make_doc(&id, 1, 2, inbox.clone(), |b| {
+            b.record_max_age = Some(3_600);
+        });
+        let v3_invalid = make_doc(&id, 1, 3, inbox.clone(), |b| {
+            b.apps.push(ListedApp {
+                app_id: app_a,
+                cert: [7; 32],
+            });
+        });
+        let v3_valid = make_doc(&id, 1, 3, inbox, |b| {
+            b.removed.push(RemovedApp {
+                app_id: app_a,
+                distrust_from: 100,
+            });
+        });
+
+        // Older and identical documents are ignored and keep newest intact.
+        let mut newest = v2.clone();
+        assert!(compare_own_doc_during_leave(&mut newest, v1_older));
+        assert_eq!(newest, v2);
+        assert!(compare_own_doc_during_leave(&mut newest, v2.clone()));
+        assert_eq!(newest, v2);
+
+        // Equivocation at same version and invalid successor (re-adding removed app) return false.
+        assert!(!compare_own_doc_during_leave(&mut newest, v2_equiv));
+        assert_eq!(newest, v2);
+        assert!(!compare_own_doc_during_leave(&mut newest, v3_invalid));
+        assert_eq!(newest, v2);
+
+        // Valid successor advances newest.
+        assert!(compare_own_doc_during_leave(&mut newest, v3_valid.clone()));
+        assert_eq!(newest, v3_valid);
     }
 }

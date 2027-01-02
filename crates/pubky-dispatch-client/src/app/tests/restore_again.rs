@@ -280,7 +280,10 @@ async fn test_restore_again_repairs_a_call_owed_to_a_protocol_not_registered() {
     let mut app = restore(&w, &backup).await;
     assert!(!app.already_restored());
     first_read(&mut app).await;
-    for (_, owed) in app.owed_calls().await.unwrap() {
+    for (_, owed) in crate::app::feed::owed_calls_in(&app.reader(), &app.protocols)
+        .await
+        .unwrap()
+    {
         assert!(!owed.to.contains(&"gone".to_string()), "{:?}", owed.to);
     }
 }

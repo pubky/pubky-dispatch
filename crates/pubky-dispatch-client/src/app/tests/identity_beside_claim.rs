@@ -346,7 +346,7 @@ fn test_identity_beside_claim_stopped_app_with_a_slow_store_asks_nothing() {
             // Make ready_local read the stored positions. Hold the only blocking
             // thread until the first poll so the store cannot answer at once.
             app.order.invalidate();
-            app.env.store = crate::store::StoreHandle::blocking(w.store.clone());
+            app.set_store(crate::store::StoreHandle::blocking(w.store.clone()));
             let (release, wait) = tokio::sync::oneshot::channel();
             let held = tokio::task::spawn_blocking(move || wait.blocking_recv());
             let mut read = std::pin::pin!(app.read_claim_and_identity(&CLAIM));
@@ -434,7 +434,7 @@ async fn test_identity_beside_claim_failed_claim_tells_a_store_failure() {
     let version = publish_newer(&w, &app);
     let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
     store.fail_put_once(b"ident/");
-    app.env.store = StoreHandle::inline(store);
+    app.set_store(StoreHandle::inline(store));
     fail_claim(&w);
     arrivals.arm(Side::Identity);
     let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
@@ -457,7 +457,7 @@ async fn test_identity_beside_claim_store_failure_of_the_claim_is_the_one_told()
     // The time of the claim's answer is new, so the read has something to save.
     w.clock.advance_ms(1_000);
     let store = FaultStore::new(w.store.clone(), StoreFault::FailBefore(1));
-    app.env.store = StoreHandle::inline(Arc::new(store));
+    app.set_store(StoreHandle::inline(Arc::new(store)));
     arrivals.arm(Side::Identity);
     let error = app.read_claim_and_identity(&CLAIM).await.unwrap_err();
     assert!(matches!(error, AppError::Store(_)), "{error:?}");

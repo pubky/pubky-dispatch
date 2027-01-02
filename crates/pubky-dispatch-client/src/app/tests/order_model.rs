@@ -258,9 +258,13 @@ fn test_order_model_reload_resets_the_walk_and_calls_but_keeps_listing_prerequis
         // A listing ahead of the cursor blocks delivery outside the walk.
         // Inside it, chat can take the intervening item, so the walk rewinds.
         assert!(!app.may_tell("chat"));
-        let start = app
-            .order
-            .begin_walk(&app.state, &app.protocols, seq + 3, &due.kept());
+        let start = app.order.begin_walk(
+            app.state.feed_epoch(),
+            app.state.cursor,
+            &app.protocols,
+            seq + 3,
+            &due.kept(),
+        );
         assert_eq!(start, seq);
         assert!(app.may_tell("chat"));
         app.order.note_pending_call(Kept {
@@ -273,24 +277,67 @@ fn test_order_model_reload_resets_the_walk_and_calls_but_keeps_listing_prerequis
         });
         // The retained call itself can run. Neither protocol can advance past
         // its outstanding work, including at sequence zero.
-        assert!(app.order.ready_at(&app.state, "chat", at, Handover::Call));
-        assert!(
-            !app.order
-                .ready_at(&app.state, "chat", at, Handover::Through)
-        );
-        assert!(!app.order.ready_at(&app.state, "tasks", at, Handover::Gap));
+        assert!(app.order.ready_at(
+            app.state.feed_epoch(),
+            app.state.cursor,
+            &app.state.holds,
+            "chat",
+            at,
+            Handover::Call,
+        ));
+        assert!(!app.order.ready_at(
+            app.state.feed_epoch(),
+            app.state.cursor,
+            &app.state.holds,
+            "chat",
+            at,
+            Handover::Through,
+        ));
+        assert!(!app.order.ready_at(
+            app.state.feed_epoch(),
+            app.state.cursor,
+            &app.state.holds,
+            "tasks",
+            at,
+            Handover::Gap,
+        ));
 
-        app.load_told().await.unwrap();
+        let reader = app.reader();
+        crate::app::order::load_told(
+            &reader,
+            &mut app.order,
+            app.state.feed_epoch(),
+            app.state.cursor,
+            app.state.chain.as_ref().map(|chain| chain.read_through),
+            &app.protocols,
+        )
+        .await
+        .unwrap();
         assert!(!app.may_tell("chat"));
-        assert!(
-            app.order
-                .ready_at(&app.state, "chat", at, Handover::Through)
-        );
-        assert!(!app.order.ready_at(&app.state, "tasks", at, Handover::Gap));
-        assert!(
-            app.order
-                .ready_at(&app.state, "tasks", at, Handover::Listing)
-        );
+        assert!(app.order.ready_at(
+            app.state.feed_epoch(),
+            app.state.cursor,
+            &app.state.holds,
+            "chat",
+            at,
+            Handover::Through,
+        ));
+        assert!(!app.order.ready_at(
+            app.state.feed_epoch(),
+            app.state.cursor,
+            &app.state.holds,
+            "tasks",
+            at,
+            Handover::Gap,
+        ));
+        assert!(app.order.ready_at(
+            app.state.feed_epoch(),
+            app.state.cursor,
+            &app.state.holds,
+            "tasks",
+            at,
+            Handover::Listing,
+        ));
     });
 }
 
@@ -304,14 +351,20 @@ fn test_order_model_interrupted_step_discards_staged_progress_on_reload() {
         let advance = |app: &mut App| {
             // Only chat took the next item. A dropped read must undo both
             // the staged position and the walk that left tasks behind.
-            app.order
-                .begin_walk(&app.state, &app.protocols, original.1, &[]);
+            app.order.begin_walk(
+                app.state.feed_epoch(),
+                app.state.cursor,
+                &app.protocols,
+                original.1,
+                &[],
+            );
             app.order.step_told(
-                &app.state,
+                app.state.feed_epoch(),
+                app.state.cursor,
+                &app.state.holds,
                 &app.protocols,
                 next.1,
-                &BTreeSet::from(["tasks".to_owned()]),
-                &BTreeSet::new(),
+                (&BTreeSet::from(["tasks".to_owned()]), &BTreeSet::new()),
             );
             assert_eq!(app.told("chat"), next);
             assert!(app.may_tell("chat"));
@@ -351,8 +404,8 @@ fn test_order_model_reload_bounds_positions_after_a_trailing_unreadable_item() {
         assert_eq!(b.app.told("chat").1, tail);
         assert!(b.app.cursor().seq < tail);
         assert!(b.app.state.chain.as_ref().unwrap().verified_seq() < tail);
-        assert!(!b.app.state.seen.contains(&tail));
-        assert!(!b.app.state.asked.contains(&tail));
+        assert!(!b.app.state.feed.seen().contains(&tail));
+        assert!(!b.app.state.feed.asked().contains(&tail));
         assert!(!b.app.reader().exists("feed_at").await.unwrap());
         b.reopen().await;
         b.app.ready_local().await.unwrap();
@@ -431,11 +484,11 @@ fn test_order_model_processed_pairs_can_be_forgotten_only_by_their_protocol() {
         );
         for (name, allowed) in [("chat", false), ("tasks", true)] {
             let mut cx = ReceiveContext::new(
-                &b.app.state,
+                b.app.context_state(),
                 &b.app.protocols,
                 name,
-                b.store.as_ref(),
-                &b.app.ns,
+                crate::store::ReadOnly::new(b.store.as_ref()),
+                b.app.session.ns(),
                 true,
                 &[],
                 &[],
@@ -594,11 +647,11 @@ fn test_order_model_restore_restricts_every_protocol_before_owed_calls_recover()
         assert!(b.app.may_attempt(false).is_err());
         for name in &b.names {
             let mut cx = ReceiveContext::new(
-                &b.app.state,
+                b.app.context_state(),
                 &b.app.protocols,
                 name,
-                b.store.as_ref(),
-                &b.app.ns,
+                crate::store::ReadOnly::new(b.store.as_ref()),
+                b.app.session.ns(),
                 b.app.may_attempt(false).is_ok(),
                 &[],
                 &[],
@@ -1439,7 +1492,7 @@ impl Bench {
 
     async fn read(&mut self) -> crate::app::ReceiveReport {
         let stops = |page: &crate::app::peer::KeptPage| page.rest.is_some();
-        let left = self.app.peer_requests.page.as_ref().is_some_and(stops);
+        let left = self.app.peer_requests.kept_page().is_some_and(stops);
         let report = if self.cuts.as_mut().is_some_and(|rng| !rng.chance(4)) {
             self.app.receive_known_and_stop().await.unwrap()
         } else {
@@ -2377,7 +2430,7 @@ async fn crash_run(n: u64, recover_before: bool) -> bool {
     for model in &b.models {
         *model.committed_store.lock().unwrap() = Some((
             Arc::clone(&b.store) as Arc<dyn StateStore>,
-            b.app.ns.clone(),
+            b.app.session.ns().to_owned(),
         ));
     }
     b.model("tasks").failing.lock().unwrap().push(Call::Missed);

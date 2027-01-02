@@ -546,7 +546,9 @@ async fn test_batch_local_failure_stays_the_error_of_a_kept_batch_that_doesnt_re
         batch_id: [7; 16],
         error: Box::new(AppError::Store(crate::error::StoreError::Full)),
     };
-    let error = app.forget_unapplied(failed).await.unwrap();
+    let error = crate::app::batch::forget_unapplied(failed, &mut app.commit_writer())
+        .await
+        .unwrap();
     assert_eq!(error.kept_batch(), Some([7; 16]));
     assert!(
         matches!(
@@ -1099,7 +1101,7 @@ async fn test_receive_behind_a_held_delete_goes_on_after_a_failed_save_and_reloa
     .await
     .unwrap();
     app.receive_known(None).await.unwrap();
-    assert_eq!(app.state.put_backs.len(), 1);
+    assert_eq!(app.state.holds.put_back_len(), 1);
     // From another own app: nothing of the entry is saved before its page is.
     let (seq, _) =
         s.w.dispatch
@@ -1113,8 +1115,8 @@ async fn test_receive_behind_a_held_delete_goes_on_after_a_failed_save_and_reloa
             )
             .unwrap();
     fail_a_save_and_its_reload(&mut app, &store).await;
-    assert!(!app.state.seen.contains(&seq));
+    assert!(!app.state.feed.seen().contains(&seq));
     app.receive_known(None).await.unwrap();
-    assert_eq!(app.state.put_backs.len(), 1);
-    assert!(app.state.seen.contains(&seq));
+    assert_eq!(app.state.holds.put_back_len(), 1);
+    assert!(app.state.feed.seen().contains(&seq));
 }

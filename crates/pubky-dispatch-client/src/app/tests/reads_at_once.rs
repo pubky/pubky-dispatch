@@ -261,7 +261,7 @@ impl Setup {
     pub(super) fn stored(&self) -> Vec<KeyValue> {
         self.w
             .store
-            .scan(&self.app.ns, b"", None, u32::MAX)
+            .scan(self.app.session.ns(), b"", None, u32::MAX)
             .unwrap()
     }
 }
@@ -382,7 +382,7 @@ async fn test_reads_at_once_hold_an_answer_against_those_before_its_request() {
             let (reads, _) = read.unwrap();
             assert!(is_fresh(&reads[1], &value(&["b"])), "{reads:?}");
             assert_eq!(s.app.alarm(), None);
-            let time = s.app.state.service_time.unwrap();
+            let time = s.app.state.commit.service_time.unwrap();
             assert_eq!(time.highest_ms, first);
             assert_eq!(time.offset_ms, Some(-i64::try_from(STEP_MS).unwrap()));
             assert_eq!(s.app.time_fresh_at.as_ref().unwrap().service_ms, first);
@@ -842,7 +842,10 @@ async fn test_reads_at_once_failed_commit_leaves_the_next_answer_the_stored_stat
     assert!(lists.unwrap().is_ok());
     assert!(!s.app.needs_reload());
     let loaded = s.w.load(s.app.app_id()).await;
-    assert_eq!(loaded.state.service_time, s.app.state.service_time);
+    assert_eq!(
+        loaded.state.commit.service_time,
+        s.app.state.commit.service_time
+    );
 }
 
 /// The wallet with `count` collections, one record of another app in each, which the wallet

@@ -13,12 +13,12 @@ use super::{
 use crate::app::checked::CheckedWrites;
 use crate::app::state::{SCAN_PAGE, decode, key};
 use crate::app::{AppError, ProtocolSet, uploaded};
-use crate::store::StateStore;
+use crate::store::ReadOnly;
 
 /// Each stored record may be several MiB: hold one at a time, of the collection `members`
 /// are the policies of, found by the index the installation keeps (`recc/`).
 pub(in crate::app) fn records<'a>(
-    store: &'a dyn StateStore,
+    store: ReadOnly<'a>,
     ns: &'a str,
     selected: &'a AppCert,
     naming: &'a pubky_dispatch_core::ident::NamingKey,
@@ -92,7 +92,7 @@ pub(in crate::app) fn records<'a>(
 }
 
 fn previous_cert(
-    store: &dyn StateStore,
+    store: ReadOnly<'_>,
     ns: &str,
     selected: &AppCert,
     owner: &str,
@@ -124,7 +124,7 @@ fn record_key(row: &[u8], index: &str) -> Result<[u8; 32], AppError> {
 }
 
 fn read(
-    store: &dyn StateStore,
+    store: ReadOnly<'_>,
     ns: &str,
     key: &[u8; 32],
     row: &HeldRow,

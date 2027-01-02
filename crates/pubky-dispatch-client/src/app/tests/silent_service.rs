@@ -667,14 +667,17 @@ async fn last_erasure_try(
 async fn test_silent_service_document_found_goes_before_an_erased_account() {
     for later in [true, false] {
         let (s, read, _) = last_erasure_try(later, StoreFault::None).await;
-        assert!(s.app.state.gone.is_none(), "{later}");
+        assert!(!s.app.state.provider.is_gone(), "{later}");
         if later {
             let report = read.unwrap();
             assert!(followed(&report.events), "{:?}", report.events);
         } else {
             let since_ms = s.w.clock.now_ms();
             assert_eq!(read, Err(AppError::NotAnsweringAsAccount { since_ms }));
-            assert_eq!(s.app.state.erasing.map(|wait| wait.tries), Some(1));
+            assert_eq!(
+                s.app.state.provider.erasing().map(|wait| wait.tries),
+                Some(1)
+            );
         }
     }
 }
@@ -687,9 +690,9 @@ async fn test_silent_service_document_found_ends_the_try_when_the_store_fails() 
         let (_, _, commits) = last_erasure_try(later, StoreFault::None).await;
         let (s, read, _) = last_erasure_try(later, StoreFault::FailBefore(commits + 1)).await;
         assert!(matches!(read, Err(AppError::Store(_))), "{later}: {read:?}");
-        assert!(s.app.state.gone.is_none(), "{later}");
+        assert!(!s.app.state.provider.is_gone(), "{later}");
         // The try that failed counts for nothing.
-        let tries = s.app.state.erasing.map(|wait| wait.tries);
+        let tries = s.app.state.provider.erasing().map(|wait| wait.tries);
         assert_eq!(tries, Some(ERASURE_TRIES - 1), "{later}");
     }
 }

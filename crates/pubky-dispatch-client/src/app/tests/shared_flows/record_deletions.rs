@@ -27,7 +27,7 @@ async fn test_record_deletion_observes_the_signed_source_and_passes_its_cursor()
     reader.read_record(&target).await.unwrap();
     read_on(&mut reader).await;
     assert_eq!(deletion_receipts(&reader).await.len(), 1);
-    assert!(reader.state.deletions.is_empty());
+    assert!(reader.state.holds.deletions_is_empty());
 }
 
 #[derive(Clone, Copy)]
@@ -44,7 +44,7 @@ async fn resume_deletion(install: DeletionInstall) {
     let older = reader.backup_layered().await.unwrap();
     s.protocol.observation_unavailable.store(true, SeqCst);
     read_on(&mut reader).await;
-    assert_eq!(reader.state.deletions.len(), 1);
+    assert_eq!(reader.state.holds.deletion_len(), 1);
     assert!(deletion_receipts(&reader).await.is_empty());
     let successor = value(&["first", "next"]);
     writer
@@ -71,7 +71,7 @@ async fn resume_deletion(install: DeletionInstall) {
         }
         DeletionInstall::OlderInPlace => Box::pin(s.restore_in_place(&older)).await.unwrap(),
     };
-    assert_eq!(restored.state.deletions.len(), 1);
+    assert_eq!(restored.state.holds.deletion_len(), 1);
     s.protocol.observation_unavailable.store(false, SeqCst);
     restored.refresh_identity().await.unwrap();
     read_on(&mut restored).await;
@@ -80,7 +80,7 @@ async fn resume_deletion(install: DeletionInstall) {
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0]["hash"], json!(hash));
     assert_eq!(receipts[0]["value"].as_str().unwrap().as_bytes(), original);
-    assert!(restored.state.deletions.is_empty());
+    assert!(restored.state.holds.deletions_is_empty());
     assert_eq!(
         restored
             .shared_record(&key)
@@ -359,7 +359,7 @@ async fn test_record_deletion_owner_keeps_an_issued_receipt_when_installing_an_e
     assert_eq!(saved.len(), 1);
     put_items(&mut writer, &target, &["issued", "renewed"]).await;
     read_on(&mut reader).await;
-    assert!(reader.state.deletion_receipts.is_empty());
+    assert!(reader.state.holds.receipts_is_empty());
     s.protocol.keep_receipts.store(true, SeqCst);
     for (env, expect) in [
         (s.env_on(Arc::new(MemoryStore::new())), false),
@@ -396,19 +396,19 @@ async fn test_record_deletion_next_delete_has_its_own_receipt_and_hosted_absence
     let s = Setup::new();
     let (mut writer, mut reader, target, first, _) = unread_deletion(&s, &value(&["issued"])).await;
     read_on(&mut reader).await;
-    assert_eq!(reader.state.deletion_receipts.len(), 1);
+    assert_eq!(reader.state.holds.receipt_len(), 1);
     put_items(&mut writer, &target, &["issued", "another"]).await;
     reader.read_record(&target).await.unwrap();
-    assert!(reader.state.deletion_receipts.is_empty());
+    assert!(reader.state.holds.receipts_is_empty());
     let key = writer.delete_record(&target, vec![]).await.unwrap().key;
     reader.read_record(&target).await.unwrap();
     let receipts = deletion_receipts(&reader).await;
     assert_eq!(receipts.len(), 2);
     assert_ne!(receipts[1]["hash"], json!(first));
-    assert_eq!(reader.state.deletion_receipts.len(), 1);
+    assert_eq!(reader.state.holds.receipt_len(), 1);
     s.w.dispatch.lock().shared.records.remove(&key);
     reader.read_record(&target).await.unwrap();
-    assert!(reader.state.deletion_receipts.is_empty());
+    assert!(reader.state.holds.receipts_is_empty());
     assert_eq!(deletion_receipts(&reader).await, receipts);
 }
 
@@ -418,7 +418,7 @@ async fn test_record_deletion_large_owner_write_keeps_the_original_observation()
     let (_, mut reader, _, hash, _) = unread_deletion(&s, &value(&["issued"])).await;
     s.protocol.large_receipt.store(true, SeqCst);
     read_on(&mut reader).await;
-    assert_eq!(reader.state.deletions.len(), 1);
+    assert_eq!(reader.state.holds.deletion_len(), 1);
     assert!(
         reader
             .protocol_get("sample", b"oversize")
@@ -431,7 +431,7 @@ async fn test_record_deletion_large_owner_write_keeps_the_original_observation()
     let receipts = deletion_receipts(&reader).await;
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0]["hash"], json!(hash));
-    assert!(reader.state.deletions.is_empty());
+    assert!(reader.state.holds.deletions_is_empty());
 }
 
 #[tokio::test]
@@ -462,7 +462,14 @@ async fn test_record_deletion_zero_base_leaves_only_that_observation_behind() {
     let loaded = s.load(id).await.unwrap();
     let restored = Box::pin(s.restore_fresh(&backup)).await.unwrap();
     for mut app in [loaded, restored] {
-        assert_eq!(app.state.deletions.keys().collect::<Vec<_>>(), [&valid]);
+        assert_eq!(
+            app.state
+                .holds
+                .deletions()
+                .map(|d| d.id())
+                .collect::<Vec<_>>(),
+            [valid]
+        );
         assert!(
             app.take_events()
                 .iter()
@@ -478,7 +485,7 @@ async fn test_pause_before_a_put_back_is_kept_after_a_load() {
     s.protocol.publish_records.store(true, SeqCst);
     let me = reader.app_id();
     let ns = crate::store::client_namespace(&me);
-    let hold = reader.state.put_backs.values().next().unwrap().store_key();
+    let hold = reader.state.holds.put_backs().next().unwrap().store_key();
     let kept = s.w.store.get(&ns, hold.as_bytes()).unwrap();
     assert!(kept.is_some());
     other_copy_of("phone", &s.w.dispatch, &reader.cert().clone(), 1);
@@ -526,7 +533,7 @@ async fn test_record_deletion_disqualified_hold_preserves_its_sent_replacement()
     for mut app in [restored, loaded, in_place] {
         assert_eq!(app.take_events().iter().filter(|e| matches!(e, AppEvent::KeptBatchDropped { batch_id, .. } if *batch_id == batch)).count(), 1);
         assert_eq!(app.app_id(), id);
-        assert!(app.state.put_backs.is_empty());
+        assert!(app.state.holds.put_backs_is_empty());
         assert!(app.state.cursor.sent >= seq);
         assert!(matches!(
             app.kept_batch(batch).await.unwrap(),
@@ -563,8 +570,8 @@ async fn test_record_deletion_restore_leaves_distrusted_work_behind() {
                     .await
                     .unwrap();
             assert_eq!(restored.app_id(), reader.app_id());
-            assert!(restored.state.deletions.is_empty());
-            assert!(restored.state.put_backs.is_empty());
+            assert!(restored.state.holds.deletions_is_empty());
+            assert!(restored.state.holds.put_backs_is_empty());
             if hold {
                 assert_eq!(
                     restored.protocol_get("sample", b"prepared").await.unwrap(),
@@ -593,7 +600,7 @@ async fn test_deletion_retry_rechecks_the_scoped_delete_after_removal() {
         .await
         .unwrap();
     assert_eq!(s.protocol.deletion_calls.load(SeqCst), calls);
-    assert!(reader.state.deletions.is_empty());
+    assert!(reader.state.holds.deletions_is_empty());
     assert!(
         reader
             .take_events()
@@ -632,7 +639,7 @@ async fn removed_uniform_deletion(restore: bool) {
             ))
             .await
             .unwrap();
-            assert_eq!(reader.state.deletions.len(), usize::from(counts));
+            assert_eq!(reader.state.holds.deletion_len(), usize::from(counts));
             reader.refresh_identity().await.unwrap();
             read_on(&mut reader).await;
             read_on(&mut reader).await;
@@ -655,7 +662,7 @@ async fn removed_uniform_deletion(restore: bool) {
                 value(&["issued"])
             );
         }
-        assert!(reader.state.deletions.is_empty());
+        assert!(reader.state.holds.deletions_is_empty());
     }
 }
 
@@ -701,7 +708,7 @@ async fn test_deletion_omits_a_removed_predecessor_at_its_closure() {
     reader.refresh_identity().await.unwrap();
     for local in [
         deletion::Observations::new(),
-        reader.state.deletions.clone(),
+        reader.state.holds.clone_deletions_for_test(),
     ] {
         let naming = s.w.alice.naming_key();
         let grants =
@@ -726,7 +733,7 @@ async fn test_deletion_omits_a_removed_predecessor_at_its_closure() {
 async fn test_rule_put_back_hold_dated_outside() {
     for removed in [false, true] {
         let (s, writer, mut reader, _) = Box::pin(scoped_deletion_backup(true)).await;
-        let hold = reader.state.put_backs.values().next().unwrap().clone();
+        let hold = reader.state.holds.put_backs().next().unwrap().clone();
         s.protocol.hold_deletes.store(false, SeqCst);
         s.protocol.publish_records.store(true, SeqCst);
         if removed {
@@ -743,7 +750,7 @@ async fn test_rule_put_back_hold_dated_outside() {
             .filter(|r| r.starts_with("POST ") && r.ends_with("/ops"))
             .count();
         assert_eq!(submissions, usize::from(!removed));
-        assert!(!reader.state.put_backs.contains_key(&id));
+        assert!(!reader.state.holds.contains_put_back(&id));
         if removed {
             assert!(
                 reader
@@ -787,7 +794,7 @@ async fn test_deletion_listed_app_closed_until_applies_to_uniform_policy() {
                 ))
                 .await
                 .unwrap();
-                assert_eq!(reader.state.deletions.len(), usize::from(counts));
+                assert_eq!(reader.state.holds.deletion_len(), usize::from(counts));
                 reader.refresh_identity().await.unwrap();
                 read_on(&mut reader).await;
                 read_on(&mut reader).await;
@@ -802,7 +809,7 @@ async fn test_deletion_listed_app_closed_until_applies_to_uniform_policy() {
                 s.protocol.deletion_calls.load(SeqCst) - calls,
                 usize::from(counts)
             );
-            assert!(reader.state.deletions.is_empty());
+            assert!(reader.state.holds.deletions_is_empty());
         }
     }
 }
@@ -830,7 +837,7 @@ async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
         .await;
         let mut third = join_scoped(&s, "desktop", &["sample-a", "sample-c"]).await;
         let _ = third.read_record_fresh(&target).await.unwrap();
-        let hold = reader.state.put_backs.values().next().unwrap().clone();
+        let hold = reader.state.holds.put_backs().next().unwrap().clone();
         let id = hold.observation.id();
         let key = hold.observation.key;
         // Another current app writes a qualifying successor over the delete.
@@ -842,7 +849,7 @@ async fn test_put_back_rechecks_original_delete_before_notifying_successor() {
         let calls_before = s.protocol.successor_calls.load(SeqCst);
         let read = reader.read_record(&target).await.unwrap();
         assert!(read.is_some());
-        assert!(!reader.state.put_backs.contains_key(&id));
+        assert!(!reader.state.holds.contains_put_back(&id));
         assert_eq!(
             s.protocol.successor_calls.load(SeqCst) - calls_before,
             usize::from(!revoked),
@@ -866,9 +873,9 @@ async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
         s.protocol.hold_deletes.store(true, SeqCst);
         let key = reader.record_key(&target).unwrap();
         let _ = reader.read_record(&target).await.unwrap();
-        let id = reader.state.put_backs.keys().next().copied().unwrap();
+        let id = reader.state.holds.first_put_back_id().unwrap();
         {
-            let mut hold = reader.state.put_backs.get(&id).unwrap().clone();
+            let mut hold = reader.state.holds.put_back(&id).unwrap().clone();
             assert!(!hold.protects);
             hold.observation.written_at_ms = None;
             hold.observation.time_proved = false;
@@ -876,7 +883,7 @@ async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
             let mut tx = reader.tx().unwrap();
             tx.put(&hold.store_key(), &hold).unwrap();
             reader.commit(tx).await.unwrap();
-            reader.state.put_backs.insert(id, hold);
+            reader.state.holds.insert_put_back_for_test(hold);
         }
         // Superseding the delete turns its feed item into a bare FeedItem::Stub whose
         // verified envelope carries the original write time `at`.
@@ -895,12 +902,12 @@ async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
         let report = reader.receive(None).await.unwrap();
         if counts {
             assert_eq!(*s.protocol.put_back_time.lock().unwrap(), Some(at));
-            let hold = reader.state.put_backs.get(&id).unwrap();
+            let hold = reader.state.holds.put_back(&id).unwrap();
             assert!(hold.observation.time_proved);
             assert_eq!(hold.observation.written_at_ms, Some(at));
             assert_eq!(hold.observation.key, key);
         } else {
-            assert!(!reader.state.put_backs.contains_key(&id));
+            assert!(!reader.state.holds.contains_put_back(&id));
             assert_eq!(*s.protocol.put_back_time.lock().unwrap(), None);
             assert_eq!(s.protocol.successor_calls.load(SeqCst), successor_before);
         }
@@ -911,7 +918,7 @@ async fn test_bare_feed_stub_dates_retained_deletion_and_rechecks_grant() {
 #[tokio::test]
 async fn test_put_back_reread_dates_the_delete_before_its_callback() {
     let (s, _, mut reader, _) = Box::pin(scoped_deletion_backup(true)).await;
-    let mut hold = reader.state.put_backs.values().next().unwrap().clone();
+    let mut hold = reader.state.holds.put_backs().next().unwrap().clone();
     let proved = hold.observation.written_at_ms.unwrap();
     hold.observation.written_at_ms = Some(1);
     hold.observation.time_proved = false;
@@ -942,7 +949,9 @@ async fn test_record_deletion_load_drops_distrusted_work_once() {
         drop(reader);
         for _ in 0..2 {
             let mut loaded = s.load(id).await.unwrap();
-            assert!(loaded.state.deletions.is_empty() && loaded.state.put_backs.is_empty());
+            assert!(
+                loaded.state.holds.deletions_is_empty() && loaded.state.holds.put_backs_is_empty()
+            );
             assert_eq!(
                 loaded
                     .take_events()
@@ -1013,7 +1022,10 @@ async fn undated_stored_duties(source: UndatedDutySource) {
                 ))
                 .await
                 .unwrap();
-                assert!(before.state.deletions.is_empty() && before.state.put_backs.is_empty());
+                assert!(
+                    before.state.holds.deletions_is_empty()
+                        && before.state.holds.put_backs_is_empty()
+                );
                 drop(before);
                 Box::pin(App::restore(
                     env(),
@@ -1025,8 +1037,8 @@ async fn undated_stored_duties(source: UndatedDutySource) {
                 .unwrap()
             }
         };
-        assert_eq!(app.state.put_backs.contains_key(&id), hold);
-        assert_eq!(app.state.deletions.contains_key(&id), !hold);
+        assert_eq!(app.state.holds.contains_put_back(&id), hold);
+        assert_eq!(app.state.holds.contains_deletion(&id), !hold);
     }
 }
 
@@ -1052,12 +1064,12 @@ async fn test_rule_put_back_hold_undated() {
     creator.delete_record(&target, vec![]).await.unwrap();
     s.w.dispatch.lock().shared.hide_proofs = true;
     reader.read_record_fresh(&target).await.unwrap();
-    assert_eq!(reader.state.put_backs.len(), 1);
+    assert_eq!(reader.state.holds.put_back_len(), 1);
     assert!(
         reader
             .state
-            .put_backs
-            .values()
+            .holds
+            .put_backs()
             .next()
             .unwrap()
             .observation
@@ -1065,7 +1077,7 @@ async fn test_rule_put_back_hold_undated() {
             .is_none()
     );
     read_on(&mut reader).await;
-    let hold = reader.state.put_backs.values().next().unwrap();
+    let hold = reader.state.holds.put_backs().next().unwrap();
     assert!(hold.observation.written_at_ms.is_some());
 }
 
@@ -1108,18 +1120,24 @@ async fn test_rule_restore_fresh_undated() {
                 .unwrap();
             let tx = loaded.tx().unwrap();
             let retained = if hold {
-                &loaded.state.put_backs.values().next().unwrap().observation
+                &loaded.state.holds.put_backs().next().unwrap().observation
             } else {
-                loaded.state.deletions.values().next().unwrap()
+                loaded.state.holds.deletions().next().unwrap()
             };
             let expected = delete_proof.then_some(proved_time);
             let deletion = SignedOp::peek(&retained.operation).unwrap();
-            loaded
-                .with_deletion(retained, &deletion, &tx, |_, input, _| {
+            let view = loaded.record_callback_view();
+            crate::app::records::writer::with_deletion(
+                &view,
+                retained,
+                &deletion,
+                &tx,
+                |_, input, _| {
                     assert_eq!(input.base.written_at_ms, expected);
                     Ok(())
-                })
-                .unwrap();
+                },
+            )
+            .unwrap();
             let prior = retained.predecessor.as_ref().unwrap();
             assert_eq!(prior.written_at_ms.is_some(), prior_proof);
         }
@@ -1220,7 +1238,7 @@ async fn test_record_deletion_an_earlier_view_preserves_the_restored_acknowledge
         forked: false,
     });
     restored.read_record(&target).await.unwrap();
-    assert_eq!(restored.state.deletion_receipts.len(), 1);
+    assert_eq!(restored.state.holds.receipt_len(), 1);
     show_older(&s, &restored, &target, current, true);
     restored.read_record(&target).await.unwrap();
     assert_eq!(deletion_receipts(&restored).await, receipts);
@@ -1247,7 +1265,7 @@ async fn own_write_while_deletion_is_owed(which: OwnTarget) {
     }
     s.protocol.observation_unavailable.store(true, SeqCst);
     read_on(&mut reader).await;
-    assert_eq!(reader.state.deletions.len(), 1);
+    assert_eq!(reader.state.holds.deletion_len(), 1);
 
     let new = value(&["issued", "older", "updated"]);
     let result = reader.put_record(&target, &new, vec![]).await;
@@ -1257,7 +1275,7 @@ async fn own_write_while_deletion_is_owed(which: OwnTarget) {
     assert_eq!(reported.version, service.version);
     assert_eq!(reported.content, service.content);
     assert!(deletion_receipts(&reader).await.is_empty());
-    assert_eq!(reader.state.deletions.len(), 1);
+    assert_eq!(reader.state.holds.deletion_len(), 1);
 
     s.protocol.observation_unavailable.store(false, SeqCst);
     read_on(&mut reader).await;
@@ -1265,11 +1283,11 @@ async fn own_write_while_deletion_is_owed(which: OwnTarget) {
     assert_eq!(receipts.len(), 1);
     assert_eq!(receipts[0]["hash"], json!(hash));
     assert_eq!(receipts[0]["value"].as_str().unwrap().as_bytes(), original);
-    assert!(reader.state.deletions.is_empty());
+    assert!(reader.state.holds.deletions_is_empty());
     let current = reader.read_record(&target).await.unwrap().unwrap();
     assert_eq!(current.content, service.content);
     if which == OwnTarget::Deleted {
-        assert!(reader.state.deletion_receipts.is_empty());
+        assert!(reader.state.holds.receipts_is_empty());
     }
 }
 
@@ -1370,7 +1388,7 @@ async fn test_records_refused_reread_follows_the_delete_in_the_view() {
         crate::app::records::WriteRead::Refused
     );
     phone.commit(tx).await.unwrap();
-    let held = phone.held_record(&key).await.unwrap().unwrap();
+    let held = phone.records().held_for(&key, None).await.unwrap().unwrap();
     let base = held
         .delete_base()
         .expect("the followed write is the reread delete");
@@ -1420,7 +1438,11 @@ async fn test_records_delete_view_requires_the_signed_operation_hash() {
         "{read:?}"
     );
     assert!(tx.is_empty());
-    assert!(!phone.is_divergent(&key).await.unwrap());
+    assert!(
+        !crate::app::uploaded::is_divergent(&phone.reader(), &key)
+            .await
+            .unwrap()
+    );
     assert_eq!(phone.shared_record(&key).await.unwrap(), Some(before));
     assert!(phone.flagged_writes().await.unwrap().is_empty());
 
@@ -1443,7 +1465,8 @@ async fn test_records_delete_view_requires_the_signed_operation_hash() {
     phone.commit(tx).await.unwrap();
     assert_eq!(
         phone
-            .held_record(&key)
+            .records()
+            .held_for(&key, None)
             .await
             .unwrap()
             .unwrap()

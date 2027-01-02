@@ -1040,7 +1040,7 @@ async fn test_provider_loss_lists_the_collections_again_once() {
             let report = app.receive(None).await.unwrap();
             assert!(report.more);
             assert!(report.coverage.is_none(), "the listing is owed");
-            assert!(app.last_collection_read.is_none());
+            assert!(app.feed.last_collection_read().is_none());
         }
         assert!(app.recovery_info().await.unwrap().unwrap().steps_done);
         assert!(app.listing_owed().await.unwrap(), "by_call {by_call}");

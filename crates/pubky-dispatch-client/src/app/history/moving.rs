@@ -14,19 +14,24 @@ use pubky_dispatch_core::history::{
     HistoryFile, HistoryPointer, ListedFile, Sealing, Stored, StoredKind,
 };
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::ident::NamingKey;
 use pubky_dispatch_core::ops::{Condition, RecordVersion, check_record_version};
 use serde::{Deserialize, Serialize};
 
 use super::super::records::{Collection, record_mark, store_corrupt};
-use super::super::state::decode;
+use super::super::session::CommitWriter;
+use super::super::state::{Reader, decode};
 use super::super::{
-    App, AppError, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, ProviderLoss, RecordContent, SharedRecord,
-    server_time_in,
+    App, AppError, CLOCK_TOLERANCE_MS, DAY_MS, OpBatch, ProtocolSet, ProviderLoss, RecordContent,
+    SharedRecord, server_time_in,
 };
 use super::Place;
-use super::files::{FileAccess, Opened, READS_AT_ONCE, Unusable};
+use super::copies::{accounts_for_with_seen, belongs_to};
+use super::filed::{file_again_in, file_rows, missing_files_from};
+use super::files::{Opened, READS_AT_ONCE, Unusable};
 use super::index::{FileKeys, KeptIndex, Rests, Standing, is_trusted, pointer, standing};
-use super::join::{NewIndex, Plan};
+use super::index_sync::{persist_pages, persist_write, plan_keep_root};
+use super::join::{IndexInputs, NewIndex, Plan, plan_index, rest_without_room};
 use super::run::{At, FilesFor, Reads, Step, Work};
 use crate::error::ClientError;
 
@@ -170,6 +175,19 @@ impl Moving {
         self.written.as_ref().is_some_and(|w| w.index.is_some())
     }
 
+    /// Key and version of every due record filed in the pending written file.
+    pub(super) fn written_due_records(
+        &self,
+    ) -> impl Iterator<Item = ([u8; 32], RecordVersion)> + '_ {
+        self.written.iter().flat_map(|written| {
+            self.due
+                .iter()
+                .flatten()
+                .filter(|due| written.filed.contains(&due.key))
+                .map(|due| (due.key, due.version))
+        })
+    }
+
     /// Note the due records of a file that the index lists now.
     fn note_filed(&mut self, written: Written) {
         let Written { file, filed, .. } = written;
@@ -201,6 +219,12 @@ impl Note {
     /// The paths of roots and pages in it.
     fn paths(&self) -> impl Iterator<Item = &String> {
         self.replaced.iter().chain(&self.own)
+    }
+
+    /// Drop every path in `paths` from both `replaced` and `own`.
+    fn remove_paths(&mut self, paths: &[String]) {
+        self.replaced.retain(|path| !paths.contains(path));
+        self.own.retain(|path| !paths.contains(path));
     }
 }
 
@@ -267,6 +291,133 @@ fn conflict_key(error: &AppError) -> Option<[u8; 32]> {
     unb64_array(shown.get("key")?.as_str()?).ok()
 }
 
+/// From when a record that was over and last written at `since_ms` may move, where it may by
+/// `now_ms`.
+pub(super) fn may_move_from(now_ms: Option<u64>, since_ms: u64) -> Option<u64> {
+    let now = now_ms?;
+    let start_ms = since_ms.checked_add(MOVE_AFTER_MS)?;
+    (start_ms <= now).then_some(start_ms)
+}
+
+/// The histories that a record of `collection` with the read scope `scope` can belong to: one,
+/// unless several policies of the collection have that scope.
+fn places_at(
+    protocols: &ProtocolSet,
+    identity: &[u8; 32],
+    naming: &NamingKey,
+    collection: &str,
+    scope: &str,
+) -> Vec<Place> {
+    let mut places = BTreeMap::new();
+    let collections = protocols.collections().into_iter();
+    for member in collections.filter(|member| member.name == collection) {
+        if let Some(member) = member.at_scope(scope)
+            && let Ok(Some(place)) =
+                Place::of(protocols, identity, naming, &member.name, &member.policy)
+        {
+            places.insert(place.key, place);
+        }
+    }
+    places.into_values().collect()
+}
+
+/// Whether the value of `record`, which nothing is open about, accounts for all the app has seen
+/// of it, given the already-loaded `seen` mark for `record.key` and `mark` computing the
+/// protocol's seen mark.
+fn value_is_all_with_seen(
+    protocols: &ProtocolSet,
+    record: &SharedRecord,
+    seen: Option<Vec<u8>>,
+    mark: impl Fn(Option<&[u8]>, &[u8]) -> Result<Option<Vec<u8>>, AppError>,
+) -> bool {
+    let Some(value) = record.content.value() else {
+        return false;
+    };
+    if seen.is_some() {
+        let alone = mark(None, value);
+        if alone.is_ok_and(|alone| alone == seen) {
+            return true;
+        }
+    }
+    accounts_for_with_seen(protocols, record, seen, value, mark)
+}
+
+/// Outcome of classifying a refused batch of move deletes without borrowing [`App`].
+enum ConflictOutcome {
+    /// The conflict named the history record itself: re-read the history record.
+    ReadHistory,
+    /// Proceed directly with this runner step.
+    Step(Step),
+}
+
+/// Classify an error from a move-delete batch, dropping any conflicted due record from `moving`.
+fn classify_conflict(
+    place_key: &[u8; 32],
+    error: AppError,
+    moving: &mut Moving,
+) -> Result<ConflictOutcome, AppError> {
+    if error.code() != Some(ErrorCode::Conflict) {
+        return Err(error);
+    }
+    match conflict_key(&error) {
+        Some(key) if key == *place_key => Ok(ConflictOutcome::ReadHistory),
+        Some(key) if moving.due.iter().flatten().any(|due| due.key == key) => {
+            moving.drop_due(|record| record.key == key);
+            Ok(ConflictOutcome::Step(Step::Again))
+        }
+        Some(_) | None => Ok(ConflictOutcome::Step(Step::Done)),
+    }
+}
+
+/// What to do next with a persisted move [`Note`].
+#[derive(Debug, PartialEq, Eq)]
+enum NoteStep {
+    /// Remove leftover roots and pages in this order after checking for another write.
+    Remove(Vec<String>),
+    /// The current index already lists the noted file; delete the note and continue.
+    DropNote,
+    /// The noted file cannot be read yet; stop for this history.
+    Done,
+    /// Read the noted file from the Homeserver so it can be listed next.
+    ReadNoted([u8; 32]),
+}
+
+/// Decide the next action for a loaded [`Note`] without borrowing [`App`].
+fn plan_note_step(
+    note: Note,
+    place: &Place,
+    index: Option<&KeptIndex>,
+    at: &At,
+    note_closed: bool,
+) -> NoteStep {
+    let current = index.map_or_else(Vec::new, |index| {
+        index_paths(place, &index.name, index.root.pages())
+    });
+    let paths = note.replaced.into_iter().chain(note.own);
+    let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
+    let is_known = index.is_some() || at.over.is_none() && at.lost.everything.is_none();
+    if is_known && !left.is_empty() {
+        return NoteStep::Remove(left);
+    }
+    if index.is_some_and(|index| index.has_file(&note.file)) {
+        return NoteStep::DropNote;
+    }
+    if note_closed {
+        return NoteStep::Done;
+    }
+    NoteStep::ReadNoted(note.file)
+}
+
+/// Read and validate what this app noted for `place` via [`Reader`] without borrowing [`App`].
+async fn read_note(reader: &Reader, place: &Place) -> Result<Option<Note>, AppError> {
+    let note = reader.get::<Note>(&note_key(place)).await?;
+    let is_whole = |note: &Note| note.paths().all(|path| is_index_path(place, path));
+    if note.as_ref().is_some_and(|note| !is_whole(note)) {
+        return Err(store_corrupt());
+    }
+    Ok(note)
+}
+
 impl App {
     /// The next step of moving the due records of `place`, whose current index is `index`, `None`
     /// where nothing was moved yet.
@@ -277,7 +428,7 @@ impl App {
         at: &mut At,
     ) -> Result<Step, AppError> {
         // While an earlier batch may still be answered, so may one that names a file of the note.
-        if !self.can_seal(place) || !self.may_write_now().await? {
+        if !self.seal_ctx().can_seal(place) || !self.may_write_now().await? {
             return Ok(Step::Done);
         }
         // Where the Homeserver refuses the app the folder, only what a listed file has can go.
@@ -305,12 +456,14 @@ impl App {
                 }
                 // No file begins another index yet in place of one of which nothing is left.
                 if at.lost.everything.is_some() {
-                    let answer = self.unusable(None);
-                    self.note_withheld(place, at.asked.as_ref(), answer, Rests::UntilAFile);
+                    let answer = Unusable::new(self.state.cert.hash(), None);
+                    self.withhold(place, at.asked.as_ref(), answer, Rests::UntilAFile);
                 }
                 return Ok(Step::Done);
             };
-            let sealed = self.seal_history(place, StoredKind::File, &file.to_json()?)?;
+            let sealed = self
+                .seal_ctx()
+                .seal_history(place, StoredKind::File, &file.to_json()?)?;
             at.moving.made.insert(sealed.name);
             at.moving.written = Some(Written {
                 file: file.listed(sealed.name)?,
@@ -349,13 +502,32 @@ impl App {
             // A listing without a file of this run isn't whole: nothing is missing by it. One that
             // lacks others only has the device write what is there.
             at.moving.missing = Some(if at.moving.made.is_subset(there) {
-                self.missing_files(place, index, there)?
+                let rows = file_rows(&self.history_view(), place)?;
+                let access = self.file_access(place);
+                missing_files_from(
+                    rows,
+                    &self.state.history.compared_copies.too_large,
+                    &access,
+                    index,
+                    there,
+                )
             } else {
                 FileKeys::new()
             });
         }
+        let seal = self.seal_ctx();
         while let Some((name, keys)) = at.moving.missing.as_mut().and_then(FileKeys::pop_first) {
-            if let Some(file) = self.file_again(place, &name, &keys).await? {
+            if let Some(file) = file_again_in(
+                &self.reader(),
+                &self.protocols,
+                &self.state.naming,
+                &seal,
+                place,
+                &name,
+                &keys,
+            )
+            .await?
+            {
                 return Ok(Step::Task(Work::WriteAgain(file)));
             }
         }
@@ -381,17 +553,25 @@ impl App {
             return Ok(Vec::new());
         }
         let loss = self.loss().await?;
+        let now_ms = self.highest_service_time();
         let mut due = Vec::new();
         for record in finished {
             let held = self.shared_record(&record.key).await?;
             // The place first: judging one of another history takes much longer.
             let held = held.filter(|held| {
                 held.version == record.version
-                    && self.belongs_to(place, &held.collection, &held.policy)
+                    && belongs_to(
+                        &self.protocols,
+                        &self.state.meta.identity,
+                        &self.state.naming,
+                        place,
+                        &held.collection,
+                        &held.policy,
+                    )
             });
             if let Some(held) = held
                 && let Some((_, written_ms)) = self.could_move(loss.as_ref(), &held).await?
-                && let Some(start_ms) = self.may_move_from(record.since_ms.max(written_ms))
+                && let Some(start_ms) = may_move_from(now_ms, record.since_ms.max(written_ms))
             {
                 due.push(Due {
                     key: held.key,
@@ -435,10 +615,12 @@ impl App {
             return Ok(Vec::new());
         }
         let loss = self.loss().await?;
+        let seal = self.seal_ctx();
+        let (identity, naming) = (&self.state.meta.identity, &self.state.naming);
         let mut histories = BTreeMap::new();
         for collection in collections {
             let mut places = BTreeMap::new();
-            for (key, row) in self.held_rows(collection).await? {
+            for (key, row) in self.records().held_rows(collection).await? {
                 let record_len = HistoryFile::record_len(collection, row.value_len);
                 let written = last_write(row.written_at_ms, row.version, loss.as_ref());
                 let Some(written_ms) = written.filter(|at| self.may_move_since(*at)) else {
@@ -450,11 +632,17 @@ impl App {
                 {
                     continue;
                 }
-                let places = places
-                    .entry(row.read_scope)
-                    .or_insert_with_key(|scope| self.places_at(collection, scope));
+                let places = places.entry(row.read_scope).or_insert_with_key(|scope| {
+                    places_at(&self.protocols, identity, naming, collection, scope)
+                });
                 for place in places {
-                    if self.is_too_large(place, key, row.version) {
+                    let access = self.file_access(place);
+                    if self
+                        .state
+                        .history
+                        .compared_copies
+                        .is_too_large(&access, key, row.version)
+                    {
                         continue;
                     }
                     let history = histories.entry(place.key);
@@ -472,18 +660,29 @@ impl App {
         }
         let mut movable = Vec::new();
         for (place, mut left, len) in histories.into_values() {
-            if !self.can_seal(&place) || !self.may_name_index(&place).await? {
+            if !seal.can_seal(&place) || !self.may_name_index(&place).await? {
                 continue;
             }
+            let access = self.file_access(&place);
             if let (Standing::Whole(index), _) = standing(&self.history_view(), &place)? {
                 for of in &mut left {
                     of.is_filed = self
-                        .files_with(&place, &index, of.key, of.version)
+                        .state
+                        .history
+                        .compared_copies
+                        .finished
+                        .remaining(&index, (of.key, of.version), access)
                         .next()
                         .is_some();
                 }
             }
-            if HistoryFile::has_room_for(len) || self.is_refused_folder(&place) {
+            if HistoryFile::has_room_for(len)
+                || self
+                    .state
+                    .history
+                    .withheld_indexes
+                    .is_refused_folder(&access, &place)
+            {
                 left.retain(ToJudge::is_filed);
             }
             if !left.is_empty() {
@@ -513,23 +712,6 @@ impl App {
         Ok(of_history.map(|(_, written_ms)| Movable { record, written_ms }))
     }
 
-    /// The histories that a record of `collection` with the read scope `scope` can belong to: one,
-    /// unless several policies of the collection have that scope. A collection whose history the
-    /// protocol can't have holds up no other history: the run tells of it once it is through
-    /// ([`App::next_history_task`]).
-    fn places_at(&self, collection: &str, scope: &str) -> Vec<Place> {
-        let mut places = BTreeMap::new();
-        let collections = self.protocols.collections().into_iter();
-        for member in collections.filter(|member| member.name == collection) {
-            if let Some(member) = member.at_scope(scope)
-                && let Ok(Some(place)) = self.place_of(&member.name, &member.policy)
-            {
-                places.insert(place.key, place);
-            }
-        }
-        places.into_values().collect()
-    }
-
     /// When `record` was last written, in Unix milliseconds. A write brought back after a provider
     /// loss has no date of its own. It was made before the loss, so by the end of the time in which
     /// the lost service could still take one. `None` where nothing dates it.
@@ -549,15 +731,7 @@ impl App {
     /// Whether a record that was over, and written for the last time, at `since_ms` could move by
     /// now: 30 days and 10 minutes later by the service's clock.
     pub fn may_move_since(&self, since_ms: u64) -> bool {
-        self.may_move_from(since_ms).is_some()
-    }
-
-    /// From when a record that was over and last written at `since_ms` may move, where it may by
-    /// now.
-    fn may_move_from(&self, since_ms: u64) -> Option<u64> {
-        let now = self.highest_service_time()?;
-        let start_ms = since_ms.checked_add(MOVE_AFTER_MS)?;
-        (start_ms <= now).then_some(start_ms)
+        may_move_from(self.highest_service_time(), since_ms).is_some()
     }
 
     async fn loss(&self) -> Result<Option<ProviderLoss>, AppError> {
@@ -566,9 +740,14 @@ impl App {
 
     /// Whether this app may write the history record of `place` over what the Dispatch has of it.
     pub(super) async fn may_name_index(&self, place: &Place) -> Result<bool, AppError> {
-        let held = self.held_record(&place.key).await?;
+        let held = self.records().held_for(&place.key, None).await?;
         let base = held.map_or(RecordVersion::NONE, |held| {
-            held.base(&place.key, &self.state).0
+            held.base(
+                &place.key,
+                self.state.meta.generation,
+                self.state.own_doc.body().recovery_from,
+            )
+            .0
         });
         let policy = &place.target.collection.policy;
         Ok(policy.allows_write(base, false, &self.state.cert))
@@ -600,42 +779,31 @@ impl App {
         let Ok(Some(place)) = self.place_of(&record.collection, policy) else {
             return Ok(None);
         };
-        let may = record.key != place.key
-            && !self.is_too_large(&place, record.key, record.version)
-            && self.value_is_all(record).await?;
-        Ok(may.then_some((place, written_ms)))
-    }
-
-    /// Whether a file with the record at `key`, at this version, was too large for the Homeserver
-    /// ([`App::leave_too_large`]).
-    fn is_too_large(&self, place: &Place, key: [u8; 32], version: RecordVersion) -> bool {
-        let refused = self
-            .state
-            .history
-            .compared_copies
-            .too_large
-            .get(&(key, version));
-        refused.is_some_and(|answer| answer.lasts(&self.state, place))
-    }
-
-    /// Whether the value of `record`, which nothing is open about, accounts for all the app has
-    /// seen of it: a file with that value then stands for the record. Where the mark made of the
-    /// value alone is the one the app keeps, it has seen nothing else, which takes a protocol one
-    /// reading of the value instead of three.
-    async fn value_is_all(&self, record: &SharedRecord) -> Result<bool, AppError> {
-        let Some(value) = record.content.value() else {
-            return Ok(false);
-        };
-        let seen = self.record_seen(&record.key).await?;
-        if seen.is_some() {
-            let member = Collection::new(&record.collection, record.policy.clone());
-            let (protocols, state) = (&self.protocols, &self.state);
-            let alone = record_mark(protocols, state, record.key, &member, value, (None, None));
-            if alone.is_ok_and(|alone| alone == seen) {
-                return Ok(true);
-            }
+        let access = self.file_access(&place);
+        if record.key == place.key
+            || self
+                .state
+                .history
+                .compared_copies
+                .is_too_large(&access, record.key, record.version)
+            || record.content.value().is_none()
+        {
+            return Ok(None);
         }
-        self.accounts_for(record, value).await
+        let seen = self.record_seen(&record.key).await?;
+        let member = Collection::new(&record.collection, record.policy.clone());
+        let may = value_is_all_with_seen(&self.protocols, record, seen, |from, value| {
+            record_mark(
+                &self.protocols,
+                self.state.meta.identity,
+                &self.state.naming,
+                record.key,
+                &member,
+                value,
+                (from, from),
+            )
+        });
+        Ok(may.then_some((place, written_ms)))
     }
 
     /// The copy of a due record, `None` once it changed.
@@ -724,28 +892,15 @@ impl App {
                     });
                 }
                 Opened::Closed(why) => {
-                    self.note_closed(name, Unusable::new(certificate, Some(why)));
+                    self.state
+                        .history
+                        .withheld_indexes
+                        .note_closed(name, Unusable::new(certificate, Some(why)));
                 }
-                Opened::Gone => self.drop_note(place).await?,
+                Opened::Gone => drop_note(place, &mut self.commit_writer()).await?,
             }
         }
         Ok(())
-    }
-
-    /// The files the history record's `index` lists the record at `key` in, but for those that lack
-    /// the value it has at `version`.
-    fn files_with<'a>(
-        &'a self,
-        place: &'a Place,
-        index: &KeptIndex,
-        key: [u8; 32],
-        version: RecordVersion,
-    ) -> impl Iterator<Item = [u8; 32]> {
-        self.state.history.compared_copies.finished.remaining(
-            index,
-            (key, version),
-            FileAccess::new(&self.state, place),
-        )
     }
 
     /// Delete the due records a file of `index` has already, reading those files first; `None`
@@ -761,7 +916,12 @@ impl App {
             if index.listed_in(due.key).next().is_some()
                 && let Some(held) = self.still_due(due).await?
             {
-                let listed = self.files_with(place, index, held.key, held.version);
+                let access = self.file_access(place);
+                let listed = self.state.history.compared_copies.finished.remaining(
+                    index,
+                    (held.key, held.version),
+                    access,
+                );
                 files.extend(listed.filter(|file| !at.moving.filed.contains(&(due.key, *file))));
             }
         }
@@ -862,31 +1022,12 @@ impl App {
         error: AppError,
         moving: &mut Moving,
     ) -> Result<Step, AppError> {
-        if error.code() != Some(ErrorCode::Conflict) {
-            return Err(error);
-        }
-        match conflict_key(&error) {
-            Some(key) if key == place.key => {
+        match classify_conflict(&place.key, error, moving)? {
+            ConflictOutcome::ReadHistory => {
                 Ok(self.another_write(place).await?.unwrap_or(Step::Done))
             }
-            Some(key) if moving.due.iter().flatten().any(|due| due.key == key) => {
-                moving.drop_due(|record| record.key == key);
-                Ok(Step::Again)
-            }
-            _ => Ok(Step::Done),
+            ConflictOutcome::Step(step) => Ok(step),
         }
-    }
-
-    /// The Homeserver takes no file as large as the one this run made, so its records stay at the
-    /// Dispatch, and the next run makes one of others.
-    pub(super) fn leave_too_large(&mut self, moving: &Moving, answer: Unusable) {
-        let Some(written) = &moving.written else {
-            return;
-        };
-        let due = moving.due.iter().flatten();
-        let due = due.filter(|due| written.filed.contains(&due.key));
-        let due = due.map(|due| ((due.key, due.version), answer));
-        self.state.history.compared_copies.too_large.extend(due);
     }
 
     /// A file of due records, the oldest first, once the next one doesn't fit; `None` when they
@@ -918,7 +1059,19 @@ impl App {
         let base = self.history_base(place).await?;
         let root = index.map(|index| &index.root);
         let files = std::slice::from_ref(&file);
-        let new = match self.plan_index(place, base, root, files, at.lost.everything, at)? {
+        let seal = self.seal_ctx();
+        let new = match plan_index(
+            self.history_index_reader(),
+            &seal,
+            place,
+            base,
+            IndexInputs {
+                root,
+                more: files,
+                lost_before: at.lost.everything,
+            },
+            at,
+        )? {
             Plan::Read(work) => return Ok(Step::Task(work)),
             Plan::Write(new) => new,
             Plan::Same => {
@@ -934,42 +1087,7 @@ impl App {
             let pages = pages.filter(|page| !new.root.1.pages().contains(page));
             index_paths(place, &index.name, pages)
         });
-        self.write_noted(place, new, replaced, at).await
-    }
-
-    /// Have the index `new` written, after this run's history file, which it lists, unless that is
-    /// at the Homeserver already. What the app writes to name that file is noted first, with the
-    /// paths that `new` takes the place of. Where the run has no such file, `new` joins others.
-    pub(super) async fn write_noted(
-        &mut self,
-        place: &Place,
-        mut new: Box<NewIndex>,
-        replaced: Vec<String>,
-        at: &mut At,
-    ) -> Result<Step, AppError> {
-        let Some(file) = at.moving.new_file().cloned() else {
-            return Ok(Step::Task(Work::Write(new)));
-        };
-        let noted = self.note(place).await?;
-        let mut own = noted.map_or_else(Vec::new, |note| {
-            if note.file == file.name {
-                note.own
-            } else {
-                Vec::new()
-            }
-        });
-        let pages = new.pages.iter().map(|(page, _)| &page.name);
-        own.extend(index_paths(place, &new.root.0.name, pages));
-        let note = Note {
-            file: file.name,
-            replaced,
-            own,
-        };
-        let mut tx = self.tx()?;
-        tx.put(&note_key(place), &note)?;
-        self.commit(tx).await?;
-        new.file = at.moving.written.as_mut().and_then(|w| w.stored.take());
-        Ok(Step::Task(Work::Write(new)))
+        write_noted(place, new, replaced, at, &mut self.commit_writer()).await
     }
 
     /// Name the index this run wrote in the history record, and delete the first records of its
@@ -1010,14 +1128,26 @@ impl App {
             Ok(_) => {
                 let NewIndex { pages, root, .. } = *new;
                 let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
-                self.keep_pages(place, pages.collect()).await?;
-                self.keep_root(place, name, &root.1).await?;
+                let open = self.state.history.open_indexes.clone();
+                persist_pages(&mut self.commit_writer(), &open, place, pages.collect()).await?;
+                let writes = plan_keep_root(self.history_index_reader(), place, name, &root.1)?;
+                persist_write(&mut self.commit_writer(), &open, &place.key, &writes).await?;
                 at.moving.note_filed(written);
                 self.moved_away(&deleted, &mut at.moving).await?;
                 self.changed_since(place, &held).await?
             }
             Err(error) => {
-                self.rest_without_room(place, at.asked.as_ref(), &error);
+                let recovery_from = self.state.own_doc.body().recovery_from;
+                let certificate = self.state.cert.hash();
+                rest_without_room(
+                    &mut self.state.history.withheld_indexes,
+                    &mut self.history_runner,
+                    recovery_from,
+                    certificate,
+                    place,
+                    at.asked.as_ref(),
+                    &error,
+                );
                 let step = self.after_conflict(place, error, &mut at.moving).await?;
                 written.index = Some(new);
                 at.moving.written = Some(written);
@@ -1040,63 +1170,89 @@ impl App {
         index: Option<&KeptIndex>,
         at: &At,
     ) -> Result<Option<Step>, AppError> {
-        let Some(note) = self.note(place).await? else {
+        let Some(note) = read_note(&self.reader(), place).await? else {
             return Ok(None);
         };
-        let current = index.map_or_else(Vec::new, |index| {
-            index_paths(place, &index.name, index.root.pages())
-        });
-        let paths = note.replaced.into_iter().chain(note.own);
-        let left: Vec<_> = paths.filter(|path| !current.contains(path)).collect();
-        let is_known = index.is_some() || at.over.is_none() && at.lost.everything.is_none();
-        if is_known && !left.is_empty() {
-            // Another app may have named or joined some of them since.
-            let another = self.another_write(place).await?;
-            return Ok(Some(another.unwrap_or(Step::Task(Work::Remove(left)))));
+        let access = self.file_access(place);
+        let closed = self
+            .state
+            .history
+            .withheld_indexes
+            .is_note_closed(&access, &note.file);
+        match plan_note_step(note, place, index, at, closed) {
+            NoteStep::Remove(left) => {
+                // Another app may have named or joined some of them since.
+                let another = self.another_write(place).await?;
+                Ok(Some(another.unwrap_or(Step::Task(Work::Remove(left)))))
+            }
+            NoteStep::DropNote => {
+                drop_note(place, &mut self.commit_writer()).await?;
+                Ok(None)
+            }
+            NoteStep::Done => Ok(Some(Step::Done)),
+            NoteStep::ReadNoted(file) => Ok(Some(Step::Task(Work::Read(
+                Reads::Files(FilesFor::Noted),
+                vec![file],
+            )))),
         }
-        if index.is_some_and(|index| index.has_file(&note.file)) {
-            self.drop_note(place).await?;
-            return Ok(None);
-        }
-        if self.is_note_closed(place, &note.file) {
-            return Ok(Some(Step::Done));
-        }
-        let reads = Reads::Files(FilesFor::Noted);
-        Ok(Some(Step::Task(Work::Read(reads, vec![note.file]))))
     }
+}
 
-    /// Nothing is left to do for what this app noted for `place`.
-    async fn drop_note(&mut self, place: &Place) -> Result<(), AppError> {
-        let mut tx = self.tx()?;
-        tx.delete(&note_key(place))?;
-        self.commit(tx).await
-    }
-
-    /// What this app noted for `place`.
-    async fn note(&self, place: &Place) -> Result<Option<Note>, AppError> {
-        let note = self.reader().get::<Note>(&note_key(place)).await?;
-        let is_whole = |note: &Note| note.paths().all(|path| is_index_path(place, path));
-        if note.as_ref().is_some_and(|note| !is_whole(note)) {
-            return Err(store_corrupt());
+/// Have the index `new` written, after this run's history file, which it lists, unless that is
+/// at the Homeserver already. What the app writes to name that file is noted first, with the
+/// paths that `new` takes the place of. Where the run has no such file, `new` joins others.
+pub(super) async fn write_noted(
+    place: &Place,
+    mut new: Box<NewIndex>,
+    replaced: Vec<String>,
+    at: &mut At,
+    writer: &mut CommitWriter<'_>,
+) -> Result<Step, AppError> {
+    let Some(file) = at.moving.new_file().cloned() else {
+        return Ok(Step::Task(Work::Write(new)));
+    };
+    let noted = read_note(&writer.reader(), place).await?;
+    let mut own = noted.map_or_else(Vec::new, |note| {
+        if note.file == file.name {
+            note.own
+        } else {
+            Vec::new()
         }
-        Ok(note)
-    }
+    });
+    let pages = new.pages.iter().map(|(page, _)| &page.name);
+    own.extend(index_paths(place, &new.root.0.name, pages));
+    let note = Note {
+        file: file.name,
+        replaced,
+        own,
+    };
+    let mut tx = writer.tx();
+    tx.put(&note_key(place), &note)?;
+    writer.commit(tx).await?;
+    new.file = at.moving.written.as_mut().and_then(|w| w.stored.take());
+    Ok(Step::Task(Work::Write(new)))
+}
 
-    /// The files at `paths`, which the note named, are gone.
-    pub(super) async fn note_removed(
-        &mut self,
-        place: &Place,
-        paths: &[String],
-    ) -> Result<(), AppError> {
-        let Some(mut note) = self.note(place).await? else {
-            return Ok(());
-        };
-        note.replaced.retain(|path| !paths.contains(path));
-        note.own.retain(|path| !paths.contains(path));
-        let mut tx = self.tx()?;
-        tx.put(&note_key(place), &note)?;
-        self.commit(tx).await
-    }
+/// Nothing is left to do for what this app noted for `place`.
+async fn drop_note(place: &Place, writer: &mut CommitWriter<'_>) -> Result<(), AppError> {
+    let mut tx = writer.tx();
+    tx.delete(&note_key(place))?;
+    writer.commit(tx).await
+}
+
+/// The files at `paths`, which the note named, are gone.
+pub(super) async fn note_removed(
+    place: &Place,
+    paths: &[String],
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    let Some(mut note) = read_note(&writer.reader(), place).await? else {
+        return Ok(());
+    };
+    note.remove_paths(paths);
+    let mut tx = writer.tx();
+    tx.put(&note_key(place), &note)?;
+    writer.commit(tx).await
 }
 
 /// Where a root is and those of its `pages`, in the order they are removed in: a root goes before
@@ -1110,4 +1266,347 @@ fn index_paths<'a>(
     std::iter::once(StoredKind::Root.path(&place.folder, root))
         .chain(pages.map(|page| StoredKind::Page.path(&place.folder, page)))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::history::Index;
+    use pubky_dispatch_core::ident::Policy;
+    use serde_json::json;
+
+    use super::*;
+    use crate::app::records::RecordTarget;
+    use crate::app::state::encode;
+    use crate::error::StoreError;
+    use crate::store::{MemoryStore, StateStore, StoreHandle, WriteBatch};
+
+    fn test_place() -> Place {
+        let policy = Policy::new("tasks", &["tasks"]).permanent(None);
+        Place {
+            target: RecordTarget::new(Collection::new("tasks.history", policy), b"h"),
+            key: [0x11; 32],
+            folder: "/priv/tasks/history/".into(),
+        }
+    }
+
+    #[test]
+    fn test_may_move_from_checks_threshold_overflow_and_missing_clock() {
+        assert_eq!(may_move_from(None, 0), None);
+        assert_eq!(may_move_from(Some(MOVE_AFTER_MS - 1), 0), None);
+        assert_eq!(may_move_from(Some(MOVE_AFTER_MS), 0), Some(MOVE_AFTER_MS));
+        assert_eq!(may_move_from(Some(u64::MAX), u64::MAX), None);
+    }
+
+    #[tokio::test]
+    async fn test_read_note_accepts_valid_paths_and_rejects_foreign_folder_as_corrupt() {
+        let place = test_place();
+        let ns = "client/detached-note";
+        let store = Arc::new(MemoryStore::new());
+        let reader = Reader::new(ns, StoreHandle::inline(store.clone()));
+
+        let valid = Note {
+            file: [1; 32],
+            replaced: vec![StoredKind::Root.path(&place.folder, &[2; 32])],
+            own: vec![StoredKind::Page.path(&place.folder, &[3; 32])],
+        };
+        let mut batch = WriteBatch::new();
+        batch
+            .put(ns, note_key(&place).into_bytes(), encode(&valid).unwrap())
+            .unwrap();
+        store.commit(batch).unwrap();
+        let loaded = read_note(&reader, &place).await.unwrap().unwrap();
+        assert_eq!(loaded.file, valid.file);
+        assert_eq!(loaded.replaced, valid.replaced);
+        assert_eq!(loaded.own, valid.own);
+
+        // Path targeting another history folder must fail closed as corrupt.
+        let foreign = Note {
+            file: [1; 32],
+            replaced: vec![StoredKind::Root.path("/priv/other/history/", &[4; 32])],
+            own: Vec::new(),
+        };
+        let mut bad = WriteBatch::new();
+        bad.put(ns, note_key(&place).into_bytes(), encode(&foreign).unwrap())
+            .unwrap();
+        store.commit(bad).unwrap();
+        assert_eq!(
+            read_note(&reader, &place).await.err(),
+            Some(AppError::Store(StoreError::Corrupt))
+        );
+    }
+
+    #[test]
+    fn test_plan_note_step_and_classify_conflict_cover_recovery_and_failure_branches() {
+        let place = test_place();
+        let f1 = ListedFile::new([0xA1; 32], [&[1; 32]]).unwrap();
+        let update = Index::with_files(None, [&f1], None).unwrap().unwrap();
+        let p_cur = [0x21; 32];
+        let r_cur = [0x22; 32];
+        let index = Index::new(update.root(&[p_cur]).unwrap(), update.pages).unwrap();
+        let kept = KeptIndex::open(r_cur, &index, &[], None);
+
+        let cur_root_path = StoredKind::Root.path(&place.folder, &r_cur);
+        let stale_page_path = StoredKind::Page.path(&place.folder, &[0x99; 32]);
+        let at = At::default();
+
+        // Leftover path not named by current index -> Remove (excluding current root path).
+        let note_with_leftover = Note {
+            file: [0xB2; 32],
+            replaced: vec![cur_root_path.clone()],
+            own: vec![stale_page_path.clone()],
+        };
+        assert_eq!(
+            plan_note_step(note_with_leftover, &place, Some(&kept), &at, false),
+            NoteStep::Remove(vec![stale_page_path.clone()])
+        );
+
+        // When everything was lost (`at.lost.everything.is_some()`), keep leftover paths intact.
+        let mut lost_at = At::default();
+        lost_at.lost.everything = Some(5_000);
+        let note_during_loss = Note {
+            file: [0xB2; 32],
+            replaced: Vec::new(),
+            own: vec![stale_page_path.clone()],
+        };
+        assert_eq!(
+            plan_note_step(note_during_loss, &place, None, &lost_at, false),
+            NoteStep::ReadNoted([0xB2; 32])
+        );
+
+        // Already listed in current index -> DropNote.
+        let mut note_listed = Note {
+            file: f1.name,
+            replaced: vec![cur_root_path.clone()],
+            own: vec![stale_page_path.clone()],
+        };
+        note_listed.remove_paths(std::slice::from_ref(&stale_page_path));
+        assert!(note_listed.own.is_empty());
+        assert_eq!(note_listed.replaced, vec![cur_root_path]);
+        assert_eq!(
+            plan_note_step(note_listed, &place, Some(&kept), &at, false),
+            NoteStep::DropNote
+        );
+
+        // Closed note waits with Done.
+        let note_closed = Note {
+            file: [0xC3; 32],
+            replaced: Vec::new(),
+            own: Vec::new(),
+        };
+        assert_eq!(
+            plan_note_step(note_closed, &place, Some(&kept), &at, true),
+            NoteStep::Done
+        );
+
+        // `classify_conflict`: history key conflict reads history record; due key drops due record;
+        // non-conflict errors propagate unchanged.
+        let due_key = [0xD4; 32];
+        let mut moving = Moving {
+            due: Some(vec![Due {
+                key: due_key,
+                version: RecordVersion {
+                    generation: 1,
+                    version: 1,
+                },
+                start_ms: 100,
+            }]),
+            ..Moving::default()
+        };
+        let conflict = |key: &[u8; 32]| {
+            AppError::Dispatch(ClientError::Dispatch {
+                status: 409,
+                code: ErrorCode::Conflict,
+                message: "conflict".into(),
+                current: json!({ "record": { "key": b64(key) } }),
+                known_version: None,
+                retry_after: None,
+                head_present: false,
+            })
+        };
+        assert!(matches!(
+            classify_conflict(&place.key, conflict(&place.key), &mut moving).unwrap(),
+            ConflictOutcome::ReadHistory
+        ));
+        assert!(matches!(
+            classify_conflict(&place.key, conflict(&due_key), &mut moving).unwrap(),
+            ConflictOutcome::Step(Step::Again)
+        ));
+        assert!(moving.due.as_ref().unwrap().is_empty());
+        assert_eq!(
+            classify_conflict(
+                &place.key,
+                AppError::Store(StoreError::Unavailable),
+                &mut moving
+            )
+            .err(),
+            Some(AppError::Store(StoreError::Unavailable))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_write_noted_note_removed_and_drop_note_handle_commit_failures_without_app() {
+        use pubky_dispatch_core::history::IndexRoot;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::DutyEpoch;
+        use crate::store::{Fault, FaultStore};
+
+        let policy = Policy::new("tasks", &["tasks"]).permanent(None);
+        let place = Place {
+            target: RecordTarget::new(Collection::new("tasks.history", policy), b"hist"),
+            key: [0x21; 32],
+            folder: "hist/".to_owned(),
+        };
+        let backing = Arc::new(MemoryStore::new());
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::FailBefore(1),
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            "client/moving-note".to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [9; EPOCH_LEN],
+        };
+
+        let file_name = [0xA1; 32];
+        let root_name = [0xB1; 32];
+        let page_name = [0xC1; 32];
+        let make_new_index = || {
+            let file_list = [ListedFile::new(file_name, [&[0xD1; 32]]).unwrap()];
+            let update = Index::with_files(None, &file_list, None).unwrap().unwrap();
+            let page = update.pages.into_iter().next().unwrap();
+            let root = IndexRoot::new(vec![page_name]).unwrap();
+            Box::new(NewIndex {
+                base: None,
+                file: None,
+                pages: vec![(
+                    Stored {
+                        name: page_name,
+                        bytes: vec![1],
+                    },
+                    page,
+                )],
+                root: (
+                    Stored {
+                        name: root_name,
+                        bytes: vec![2],
+                    },
+                    root,
+                ),
+            })
+        };
+        let mut at = At::default();
+        at.moving.written = Some(Written {
+            file: ListedFile::new(file_name, [&[0xD1; 32]]).unwrap(),
+            stored: Some(Stored {
+                name: file_name,
+                bytes: vec![3, 4],
+            }),
+            content: None,
+            filed: BTreeSet::new(),
+            index: None,
+        });
+        let replaced = vec![StoredKind::Root.path(&place.folder, &[0xE1; 32])];
+
+        // 1. Failed commit in `write_noted` leaves `at.moving.written.stored` intact and writes no note.
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            write_noted(
+                &place,
+                make_new_index(),
+                replaced.clone(),
+                &mut at,
+                &mut writer,
+            )
+            .await
+            .err()
+        };
+        assert_eq!(err, Some(AppError::Store(StoreError::Unavailable)));
+        assert!(session.save_needs_reload());
+        assert!(at.moving.written.as_ref().unwrap().stored.is_some());
+        assert!(
+            read_note(&session.reader(), &place)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Retry succeeds, commits the note, and moves `stored` into the returned `Work::Write`.
+        session.clear_reloaded();
+        let step = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            write_noted(
+                &place,
+                make_new_index(),
+                replaced.clone(),
+                &mut at,
+                &mut writer,
+            )
+            .await
+            .unwrap()
+        };
+        match step {
+            Step::Task(Work::Write(written)) => {
+                assert_eq!(written.file.as_ref().map(|s| s.name), Some(file_name));
+            }
+            _ => panic!("expected Work::Write after write_noted"),
+        }
+        assert!(at.moving.written.as_ref().unwrap().stored.is_none());
+        let saved = read_note(&session.reader(), &place).await.unwrap().unwrap();
+        assert_eq!(saved.file, file_name);
+        assert_eq!(saved.replaced, replaced);
+        assert_eq!(saved.own.len(), 2);
+
+        // 3. `note_removed` removes deleted paths durably; `drop_note` deletes the note row.
+        let removed_paths = vec![replaced[0].clone(), saved.own[0].clone()];
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            note_removed(&place, &removed_paths, &mut writer)
+                .await
+                .unwrap();
+        }
+        let after_remove = read_note(&session.reader(), &place).await.unwrap().unwrap();
+        assert!(after_remove.replaced.is_empty());
+        assert_eq!(after_remove.own, vec![saved.own[1].clone()]);
+
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            drop_note(&place, &mut writer).await.unwrap();
+        }
+        assert!(
+            read_note(&session.reader(), &place)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

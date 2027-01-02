@@ -2,8 +2,8 @@
 
 use std::cmp::Ordering;
 
+use super::super::FeedPosition;
 use super::super::chain::ChainView;
-use super::super::{App, AppState, FeedPosition};
 use super::absences::later;
 
 /// The part of the feed in which the app may lack a write. A superseded write comes as a stub,
@@ -40,12 +40,16 @@ impl Stubs {
 
     /// Up to where the app has had every write, once it was told of the feed up to `told`: never
     /// later than that. Where nothing says how far, it is the start of the sequence of `told`.
-    pub(super) fn complete_through(&self, state: &AppState, told: FeedPosition) -> FeedPosition {
-        let Some(Span { from, .. }) = self.0.filter(|span| !span.is_past(state, told)) else {
+    pub(super) fn complete_through(
+        &self,
+        told: FeedPosition,
+        order: impl Fn(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) -> FeedPosition {
+        let Some(Span { from, .. }) = self.0.filter(|span| !span.is_past(told, &order)) else {
             return told;
         };
-        let order = from.and_then(|from| state.received_order(told, from));
-        match (from, order) {
+        let pos_order = from.and_then(|from| order(told, from));
+        match (from, pos_order) {
             (_, Some(Ordering::Less)) => told,
             (Some(from), Some(_)) => FeedPosition {
                 seq: from.seq.saturating_sub(1),
@@ -54,52 +58,57 @@ impl Stubs {
             _ => FeedPosition { seq: 0, ..told },
         }
     }
-}
 
-impl Span {
-    /// Whether an app that was told of the feed up to `told` has had the writes in the place of
-    /// the stubs.
-    fn is_past(&self, state: &AppState, told: FeedPosition) -> bool {
-        let order = state.received_order(self.until, told);
-        matches!(order, Some(Ordering::Less | Ordering::Equal))
-    }
-}
-
-impl App {
-    /// Note that the feed showed the operation at `at` as a stub, on a page with the head `head`.
-    ///
-    /// It joins the part the app is still in as far as the store knows ([`App::end_stubs`]): the
-    /// read under way may have passed that one, but if it fails, the app hasn't.
-    pub(in crate::app) fn note_stub(&mut self, at: FeedPosition, head: FeedPosition) {
-        let state = &self.state;
-        self.state.history.stubs = Stubs(Some(match state.history.stubs.0 {
+    /// Extend the stub span with a stub at `at` seen on a page with head `head`.
+    pub(super) fn with_stub(
+        self,
+        at: FeedPosition,
+        head: FeedPosition,
+        order: impl Fn(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) -> Self {
+        Self(Some(match self.0 {
             // A page read again can show a stub earlier than the first one.
             Some(Span { from, until }) => Span {
-                from: from.map(|from| match state.received_order(at, from) {
+                from: from.map(|from| match order(at, from) {
                     Some(Ordering::Less) => at,
-                    _ => from,
+                    Some(Ordering::Equal | Ordering::Greater) | None => from,
                 }),
-                until: later(state, until, head),
+                until: later(until, head, &order),
             },
             None => Span {
                 from: Some(at),
                 until: head,
             },
-        }));
+        }))
     }
 
-    /// Forget the part whose end every protocol was told of, once a page is saved or the state is
-    /// loaded: while a page is read, the app's place in the feed is ahead of the store.
-    pub(in crate::app) fn end_stubs(&mut self) {
-        let Some(span) = self.state.history.stubs.0 else {
-            return;
+    /// Clear the stub span once every protocol's `told` position has passed its end.
+    pub(super) fn cleared_if_past(
+        self,
+        mut told: impl Iterator<Item = FeedPosition>,
+        order: impl Fn(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) -> Self {
+        let Some(span) = self.0 else {
+            return self;
         };
-        let names = self.protocols.names();
-        let mut told = names.iter().map(|name| self.told(name));
-        if told.all(|(generation, seq)| span.is_past(&self.state, FeedPosition { generation, seq }))
-        {
-            self.state.history.stubs = Stubs::default();
+        if told.all(|pos| span.is_past(pos, &order)) {
+            Self::default()
+        } else {
+            self
         }
+    }
+}
+
+impl Span {
+    /// Whether an app that was told of the feed up to `told` has had the writes in the place of
+    /// the stubs.
+    fn is_past(
+        &self,
+        told: FeedPosition,
+        order: impl Fn(FeedPosition, FeedPosition) -> Option<Ordering>,
+    ) -> bool {
+        let pos_order = order(self.until, told);
+        matches!(pos_order, Some(Ordering::Less | Ordering::Equal))
     }
 }
 
@@ -107,6 +116,25 @@ impl App {
 mod tests {
     use super::*;
     use crate::app::tests::World;
+
+    #[test]
+    fn test_stubs_with_stub_complete_through_and_cleared_if_past() {
+        let pos = |seq| FeedPosition { generation: 1, seq };
+        let order = |a: FeedPosition, b: FeedPosition| Some(a.seq.cmp(&b.seq));
+
+        let stubs = Stubs::default()
+            .with_stub(pos(10), pos(20), order)
+            .with_stub(pos(8), pos(25), order);
+        assert_eq!(stubs.complete_through(pos(7), order), pos(7));
+        assert_eq!(stubs.complete_through(pos(12), order), pos(7));
+        assert_eq!(stubs.complete_through(pos(25), order), pos(25));
+
+        // Remains active until every protocol has passed `until` (25).
+        let kept = stubs.cleared_if_past([pos(24), pos(30)].into_iter(), order);
+        assert_eq!(kept.complete_through(pos(12), order), pos(7));
+        let cleared = stubs.cleared_if_past([pos(25), pos(30)].into_iter(), order);
+        assert_eq!(cleared.complete_through(pos(12), order), pos(12));
+    }
 
     /// After a move and two losses, over every order of a stub, its head and what the app was told
     /// of: the app never has more than it was told of, and never what comes from a stub on.
@@ -120,6 +148,7 @@ mod tests {
         });
         app.state.own_doc = doc.unwrap();
         let state = &app.state;
+        let order = |a, b| state.received_order(a, b);
         let at = |generation, seq| FeedPosition { generation, seq };
         let all: Vec<_> = (1..=4)
             .flat_map(|generation| (1..=4).map(move |seq| at(generation, seq)))
@@ -129,9 +158,9 @@ mod tests {
             matches!(order, Some(Ordering::Less | Ordering::Equal))
         };
         for told in all.iter().copied() {
-            assert_eq!(Stubs::default().complete_through(state, told), told);
+            assert_eq!(Stubs::default().complete_through(told, order), told);
             for until in all.iter().copied() {
-                let known = |from| Stubs(Some(Span { from, until })).complete_through(state, told);
+                let known = |from| Stubs(Some(Span { from, until })).complete_through(told, order);
                 let case = format!("{told:?} {until:?}");
                 assert!(up_to(known(None), told), "{case}");
                 for from in all.iter().copied().filter(|from| up_to(*from, until)) {

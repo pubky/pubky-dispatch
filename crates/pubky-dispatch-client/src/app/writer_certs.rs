@@ -26,7 +26,7 @@
 //!   one by an app removed before the app first saw the entry, can't be uploaded; the
 //!   upload counts it ([`super::SharedEvidence::claim_entries_left_out`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::{b64, unb64_array};
@@ -35,9 +35,12 @@ use pubky_dispatch_core::records::{AppCert, IdentityDoc, Standing};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 
+use super::AppError;
+use super::checked::CheckedWrites;
 use super::records::in_force;
-use super::state::Tx;
-use super::{App, AppError};
+use super::records::store::{self, RecordStore};
+use super::state::{Reader, Tx};
+use crate::client::answers::Directory;
 
 /// A writer of kept claim entries whose certificate the app doesn't hold
 /// (`clcert/<app_id>`), with the version of the own `identity.json` it was last looked for
@@ -73,221 +76,398 @@ fn in_standing(doc: &IdentityDoc, cert: &AppCert) -> bool {
     )
 }
 
-impl App {
-    /// After keeping the claim entry `op`: mark its writer when the own `identity.json`
-    /// lists it and the app holds no certificate of it in standing, in `tx`.
-    pub(crate) async fn note_entry_writer(
-        &self,
-        op: &SignedDoc,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let Some(writer) = SignedOp::peek(op).ok().and_then(|op| op.body().app_id) else {
-            return Ok(());
-        };
-        let doc = &self.state.own_doc;
-        if writer == self.state.meta.app_id || doc.listed_cert(&writer).is_none() {
-            return Ok(());
-        }
-        let mark = writer_key(&writer);
-        if self.reader().exists(&mark).await? {
-            return Ok(());
-        }
-        let held = self.writer_certs_held(&writer).await?;
-        if !held.iter().any(|cert| in_standing(doc, cert)) {
-            tx.put(&mark, &0u64)?;
-        }
-        Ok(())
+/// The current and pending certificates when `writer` is `own_app_id`.
+pub(crate) fn current_writer_certs(
+    own_app_id: &[u8; 16],
+    own_cert: &AppCert,
+    kept_renewal: Option<&AppCert>,
+    writer: &[u8; 16],
+) -> Vec<AppCert> {
+    if writer != own_app_id {
+        return Vec::new();
     }
+    let mut certs = vec![own_cert.clone()];
+    certs.extend(kept_renewal.cloned());
+    certs
+}
 
-    /// The current and pending certificates when `writer` is this app.
-    pub(crate) fn current_writer_certs(&self, writer: &[u8; 16]) -> Vec<AppCert> {
-        if *writer != self.state.meta.app_id {
-            return Vec::new();
-        }
-        let mut certs = vec![self.state.cert.clone()];
-        certs.extend(self.kept_renewal().cloned());
-        certs
+/// Verify a certificate once per signed document hash in `cache`.
+pub(crate) fn verify_writer_cert(
+    identity: &[u8; 32],
+    checked: &CheckedWrites,
+    signed: &SignedDoc,
+    cache: &mut WriterCertCache,
+) -> Option<AppCert> {
+    let hash = signed.doc_hash().ok()?;
+    if let Some(cert) = cache.by_hash.get(&hash) {
+        return cert.clone();
     }
+    let cert = checked.cert(signed, identity).ok();
+    cache.by_hash.insert(hash, cert.clone());
+    cert
+}
 
-    /// A certificate of `writer` that verifies the entry `op` for this identity and writer: a
-    /// Dispatch that forged an entry in a writer's name gets nothing uploaded for it.
-    ///
-    /// A renewal keeps the app's keys, so several certificates can verify one entry. The one
-    /// taken was in force and held the permission when the service took the entry, at `proof`'s
-    /// time, as far as the app holds it (Dispatch wire 6.2 step 4). Where none shows as such, by
-    /// the newest own `identity.json` or by its time, it is one that held the permission, so a
-    /// renewal without it doesn't stand in for the one that signed; and else the first one. The
-    /// current ones come before the others.
-    pub(crate) async fn entry_writer_cert(
-        &self,
-        op: &SignedDoc,
-        proof: &SignedDoc,
-        writer: &[u8; 16],
-        cache: &mut WriterCertCache,
-    ) -> Result<Option<AppCert>, AppError> {
-        let identity = self.state.meta.identity;
-        let certs = self.writer_certs_held_cached(writer, cache).await?;
-        let verifies = |cert: &&AppCert| SignedOp::verify_with_cert(op, cert, &identity).is_ok();
-        let taken = SignedOp::peek(op)
+/// Load and verify certificates held for `writer`, reusing reads and signature checks in `cache`.
+pub(crate) async fn writer_certs_held_cached(
+    reader: &Reader,
+    meta: &super::state::Meta,
+    own_cert: &AppCert,
+    kept_renewal: Option<&AppCert>,
+    checked: &CheckedWrites,
+    writer: &[u8; 16],
+    cache: &mut WriterCertCache,
+) -> Result<Vec<AppCert>, AppError> {
+    if let Some(certs) = cache.held.get(writer) {
+        return Ok(certs.clone());
+    }
+    let identity = &meta.identity;
+    let own_app_id = &meta.app_id;
+    let mut certs = current_writer_certs(own_app_id, own_cert, kept_renewal, writer);
+    let mut stored = Vec::new();
+    if writer == own_app_id {
+        stored.extend(reader.get::<SignedDoc>(REPLACED_CERT).await?);
+    }
+    let prefix = cert_prefix(writer);
+    for (_, signed) in reader.scan::<SignedDoc>(&prefix).await? {
+        stored.push(signed);
+    }
+    for signed in &stored {
+        if let Some(cert) = verify_writer_cert(identity, checked, signed, cache)
+            && !certs.contains(&cert)
+        {
+            certs.push(cert);
+        }
+    }
+    cache.held.insert(*writer, certs.clone());
+    Ok(certs)
+}
+
+/// After keeping claim entry `op`: mark its writer when `records.own_doc` lists it and no
+/// certificate of it in standing is held, in `tx`.
+pub(crate) async fn note_entry_writer(
+    records: &RecordStore<'_>,
+    kept_renewal: Option<&AppCert>,
+    op: &SignedDoc,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let Some(writer) = SignedOp::peek(op).ok().and_then(|op| op.body().app_id) else {
+        return Ok(());
+    };
+    let doc = records.own_doc;
+    if writer == records.meta.app_id || doc.listed_cert(&writer).is_none() {
+        return Ok(());
+    }
+    let mark = writer_key(&writer);
+    if records.reader.exists(&mark).await? {
+        return Ok(());
+    }
+    let held = writer_certs_held_cached(
+        records.reader,
+        records.meta,
+        records.cert,
+        kept_renewal,
+        records.checked,
+        &writer,
+        &mut WriterCertCache::default(),
+    )
+    .await?;
+    if !held.iter().any(|cert| in_standing(doc, cert)) {
+        tx.put(&mark, &0u64)?;
+    }
+    Ok(())
+}
+
+/// A certificate of `writer` that verifies claim entry `op` for this identity and writer.
+pub(crate) async fn entry_writer_cert(
+    records: &RecordStore<'_>,
+    kept_renewal: Option<&AppCert>,
+    op: &SignedDoc,
+    proof: &SignedDoc,
+    writer: &[u8; 16],
+    cache: &mut WriterCertCache,
+) -> Result<Option<AppCert>, AppError> {
+    let identity = records.meta.identity;
+    let certs = writer_certs_held_cached(
+        records.reader,
+        records.meta,
+        records.cert,
+        kept_renewal,
+        records.checked,
+        writer,
+        cache,
+    )
+    .await?;
+    let verifies = |cert: &&AppCert| SignedOp::verify_with_cert(op, cert, &identity).is_ok();
+    let taken = SignedOp::peek(op)
+        .ok()
+        .zip(TransitionProof::peek(proof).ok());
+    let permitted = |cert: &&AppCert| {
+        taken.as_ref().is_some_and(|(entry, _)| {
+            check_permission(&entry.body().kind, Writer::App(cert)).is_ok()
+        })
+    };
+    let counted = |cert: &&AppCert| {
+        taken.as_ref().is_some_and(|(_, proof)| {
+            let at = proof.envelope().server_time;
+            cert.issued_at() <= at && in_force(records.own_doc, cert, Some(at))
+        })
+    };
+    Ok(certs
+        .iter()
+        .find(|cert| counted(cert) && permitted(cert) && verifies(cert))
+        .or_else(|| certs.iter().find(|cert| permitted(cert) && verifies(cert)))
+        .or_else(|| certs.iter().find(verifies))
+        .cloned())
+}
+
+/// Keep the latest replaced certificate with `claims.write` in one bounded slot. A reducing
+/// adoption leaves the previous qualifying certificate available to historical evidence.
+pub(crate) async fn retain_replaced_own_cert(
+    reader: &Reader,
+    identity: &[u8; 32],
+    own_cert: &AppCert,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let retained = if own_cert.has_permission(Permission::ClaimsWrite) {
+        Some(own_cert.clone())
+    } else {
+        reader
+            .get::<SignedDoc>(REPLACED_CERT)
+            .await?
+            .and_then(|signed| AppCert::verify(&signed, identity).ok())
+            .filter(|cert| cert.has_permission(Permission::ClaimsWrite))
+    };
+    if let Some(cert) = retained {
+        tx.put(REPLACED_CERT, cert.signed())?;
+    } else {
+        tx.delete(REPLACED_CERT)?;
+    }
+    Ok(())
+}
+
+/// Scan marked claim-entry writers, drop marks for writers now held or no longer listed in
+/// `records.own_doc`, and return `(app_id, mark_key)` pairs still owed a directory lookup.
+pub(in crate::app) async fn collect_owed_entry_writers(
+    records: &RecordStore<'_>,
+    kept_renewal: Option<&AppCert>,
+    tx: &mut Tx,
+) -> Result<Vec<([u8; 16], String)>, AppError> {
+    let marks = records.reader.scan::<u64>(WRITER_PREFIX).await?;
+    if marks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let doc = records.own_doc;
+    let version = doc.version();
+    let mut owed = Vec::new();
+    let mut cache = WriterCertCache::default();
+    for (rest, looked_at) in marks {
+        let key = format!("{WRITER_PREFIX}{rest}");
+        let listed = unb64_array::<16>(&rest)
             .ok()
-            .zip(TransitionProof::peek(proof).ok());
-        let permitted = |cert: &&AppCert| {
-            taken.as_ref().is_some_and(|(entry, _)| {
-                check_permission(&entry.body().kind, Writer::App(cert)).is_ok()
-            })
+            .filter(|app_id| doc.listed_cert(app_id).is_some());
+        let Some(app_id) = listed else {
+            tx.delete(&key)?;
+            continue;
         };
-        let counted = |cert: &&AppCert| {
-            taken.as_ref().is_some_and(|(_, proof)| {
-                let at = proof.envelope().server_time;
-                cert.issued_at() <= at && in_force(&self.state.own_doc, cert, Some(at))
-            })
-        };
-        Ok(certs
-            .iter()
-            .find(|cert| counted(cert) && permitted(cert) && verifies(cert))
-            .or_else(|| certs.iter().find(|cert| permitted(cert) && verifies(cert)))
-            .or_else(|| certs.iter().find(verifies))
-            .cloned())
-    }
-
-    /// Verify a certificate once per signed document hash in this evidence build.
-    pub(crate) fn verify_writer_cert(
-        &self,
-        signed: &SignedDoc,
-        cache: &mut WriterCertCache,
-    ) -> Option<AppCert> {
-        let hash = signed.doc_hash().ok()?;
-        if let Some(cert) = cache.by_hash.get(&hash) {
-            return cert.clone();
+        let held = writer_certs_held_cached(
+            records.reader,
+            records.meta,
+            records.cert,
+            kept_renewal,
+            records.checked,
+            &app_id,
+            &mut cache,
+        )
+        .await?;
+        if held.iter().any(|cert| in_standing(doc, cert)) {
+            tx.delete(&key)?;
+        } else if looked_at < version {
+            owed.push((app_id, key));
         }
-        let identity = &self.state.meta.identity;
-        let cert = self.state.checked.cert(signed, identity).ok();
-        cache.by_hash.insert(hash, cert.clone());
-        cert
     }
+    Ok(owed)
+}
 
-    /// The certificates the app holds for its own app `writer`, verified with the
-    /// identity's key.
-    pub(crate) async fn writer_certs_held(
-        &self,
-        writer: &[u8; 16],
-    ) -> Result<Vec<AppCert>, AppError> {
-        self.writer_certs_held_cached(writer, &mut WriterCertCache::default())
+/// Apply a fetched own-directory listing to `owed` entry-writer marks: persist certificates in
+/// standing, clear resolved marks, and stamp remaining marks with `doc.version()`.
+pub(in crate::app) fn apply_fetched_entry_writers(
+    identity: [u8; 32],
+    doc: &IdentityDoc,
+    owed: Vec<([u8; 16], String)>,
+    directory: &Directory,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let version = doc.version();
+    let mut found = BTreeSet::new();
+    for app in &directory.apps {
+        let Ok(cert) = AppCert::verify(app.record.cert().signed(), &identity) else {
+            continue;
+        };
+        if cert.app_id() == app.app_id && in_standing(doc, &cert) {
+            store::keep_cert(&cert, tx)?;
+            found.insert(cert.app_id());
+        }
+    }
+    for (app_id, key) in owed {
+        if found.contains(&app_id) {
+            tx.delete(&key)?;
+        } else {
+            tx.put(&key, &version)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+    use pubky_dispatch_core::records::{
+        AppCertBody, AppRecord, AppRecordBody, IdentityBody, IdentityPolicy, Inbox, ListedApp,
+    };
+
+    use super::*;
+    use crate::app::ProtocolSet;
+    use crate::app::state::Meta;
+    use crate::app::tests::SampleProtocol;
+    use crate::client::answers::DirectoryApp;
+    use crate::store::{MemoryStore, StoreHandle};
+
+    #[tokio::test]
+    async fn test_writer_certs_fetch_entry_writers_stores_standing_and_stamps_missing() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let id_key = IdentityKey::from_secret([91; 32]);
+        let own_keys = AppKeys::from_secrets([92; 32], [93; 32]);
+        let found_keys = AppKeys::from_secrets([94; 32], [95; 32]);
+        let missing_keys = AppKeys::from_secrets([96; 32], [97; 32]);
+        let own_cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                own_keys.signing_public(),
+                own_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let found_cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                found_keys.signing_public(),
+                found_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let missing_cert = AppCert::issue(
+            &id_key,
+            AppCertBody::new(
+                id_key.public(),
+                missing_keys.signing_public(),
+                missing_keys.bundle_public(),
+                vec!["sample".into()],
+                &[],
+                100,
+                10_000,
+            ),
+        )
+        .unwrap();
+        let mut body = IdentityBody::first(
+            id_key.public(),
+            [0; 16],
+            Inbox::new("https://dispatch.example", [9; 32]),
+            IdentityPolicy::default(),
+        );
+        body.version = 3;
+        body.apps.push(ListedApp {
+            app_id: own_cert.app_id(),
+            cert: own_cert.hash(),
+        });
+        body.apps.push(ListedApp {
+            app_id: found_cert.app_id(),
+            cert: found_cert.hash(),
+        });
+        body.apps.push(ListedApp {
+            app_id: missing_cert.app_id(),
+            cert: missing_cert.hash(),
+        });
+        let doc = IdentityDoc::sign(&id_key, body).unwrap();
+        let found_rec = AppRecord::sign(
+            &found_keys,
+            AppRecordBody::new(&found_cert, Vec::new(), 500),
+        )
+        .unwrap();
+
+        let unlisted = [77; 16];
+        let mut tx = Tx::new("client/wc");
+        tx.put(&writer_key(&found_cert.app_id()), &0u64).unwrap();
+        tx.put(&writer_key(&missing_cert.app_id()), &0u64).unwrap();
+        tx.put(&writer_key(&unlisted), &0u64).unwrap();
+        tx.commit(&store).await.unwrap();
+
+        let meta = Meta {
+            identity: id_key.public(),
+            app_id: own_cert.app_id(),
+            origin: "https://dispatch.example".into(),
+            service_key: [9; 32],
+            generation: 1,
+        };
+        let naming = id_key.naming_key();
+        let checked = CheckedWrites::default();
+        let protocols = ProtocolSet::new(vec![Arc::new(SampleProtocol::default())]).unwrap();
+        let reader = Reader::new("client/wc", store.clone());
+        let records = RecordStore::new(
+            &reader, &meta, &doc, &naming, &own_cert, &checked, &protocols,
+        );
+        let directory = Directory {
+            identity: doc.clone(),
+            apps: vec![DirectoryApp {
+                app_id: found_cert.app_id(),
+                record: found_rec,
+                receive_key: None,
+            }],
+            directory_version: 1,
+            apps_version: 1,
+            known_version: None,
+            skipped: Vec::new(),
+        };
+
+        let mut tx = Tx::new("client/wc");
+        let owed = collect_owed_entry_writers(&records, None, &mut tx)
             .await
-    }
+            .unwrap();
+        assert_eq!(owed.len(), 2);
+        apply_fetched_entry_writers(meta.identity, &doc, owed, &directory, &mut tx).unwrap();
+        tx.commit(&store).await.unwrap();
 
-    /// [`Self::writer_certs_held`], reusing certificate reads and verification in `cache`.
-    pub(crate) async fn writer_certs_held_cached(
-        &self,
-        writer: &[u8; 16],
-        cache: &mut WriterCertCache,
-    ) -> Result<Vec<AppCert>, AppError> {
-        if let Some(certs) = cache.held.get(writer) {
-            return Ok(certs.clone());
-        }
-        let mut certs = self.current_writer_certs(writer);
-        let mut stored = Vec::new();
-        if *writer == self.state.meta.app_id {
-            stored.extend(self.reader().get::<SignedDoc>(REPLACED_CERT).await?);
-        }
-        // Those of the writes and app records the app took, its own included.
-        let prefix = cert_prefix(writer);
-        for (_, signed) in self.reader().scan::<SignedDoc>(&prefix).await? {
-            stored.push(signed);
-        }
-        for signed in &stored {
-            if let Some(cert) = self.verify_writer_cert(signed, cache)
-                && !certs.contains(&cert)
-            {
-                certs.push(cert);
-            }
-        }
-        cache.held.insert(*writer, certs.clone());
-        Ok(certs)
-    }
-
-    /// Keep the latest replaced certificate with claims.write in one bounded slot. A reducing
-    /// adoption leaves the previous qualifying certificate available to historical evidence.
-    pub(crate) async fn retain_replaced_own_cert(&self, tx: &mut Tx) -> Result<(), AppError> {
-        let retained = if self.state.cert.has_permission(Permission::ClaimsWrite) {
-            Some(self.state.cert.clone())
-        } else {
-            self.reader()
-                .get::<SignedDoc>(REPLACED_CERT)
-                .await?
-                .and_then(|signed| AppCert::verify(&signed, &self.state.meta.identity).ok())
-                .filter(|cert| cert.has_permission(Permission::ClaimsWrite))
-        };
-        if let Some(cert) = retained {
-            tx.put(REPLACED_CERT, cert.signed())?;
-        } else {
-            tx.delete(REPLACED_CERT)?;
-        }
-        Ok(())
-    }
-
-    /// At the end of a read: when a marked writer is due, read the own directory once and
-    /// keep the certificates in standing; drop the marks of writers now held or no longer
-    /// listed, and stamp the rest with the document's version. A failed call or one the
-    /// Dispatch may answer later keeps the marks due, and the feed's read still succeeds; an
-    /// alarm or a store failure fails it.
-    pub(crate) async fn fetch_entry_writers(&mut self) -> Result<(), AppError> {
-        let marks = self.reader().scan::<u64>(WRITER_PREFIX).await?;
-        if marks.is_empty() {
-            return Ok(());
-        }
-        let doc = self.state.own_doc.clone();
-        let version = doc.version();
-        let mut tx = self.tx()?;
-        // The writers still owed a look, with their marks; the others' marks go.
-        let mut owed = Vec::new();
-        for (rest, looked_at) in marks {
-            let key = format!("{WRITER_PREFIX}{rest}");
-            let listed = unb64_array::<16>(&rest)
-                .ok()
-                .filter(|app_id| doc.listed_cert(app_id).is_some());
-            let Some(app_id) = listed else {
-                tx.delete(&key)?;
-                continue;
-            };
-            let held = self.writer_certs_held(&app_id).await?;
-            if held.iter().any(|cert| in_standing(&doc, cert)) {
-                tx.delete(&key)?;
-            } else if looked_at < version {
-                owed.push((app_id, key));
-            }
-        }
-        if !owed.is_empty() {
-            let result = self.client.directory(None).await;
-            match self.take(result).await {
-                Ok(directory) => {
-                    let identity = self.state.meta.identity;
-                    let mut found = std::collections::BTreeSet::new();
-                    for app in &directory.apps {
-                        let Ok(cert) = AppCert::verify(app.record.cert().signed(), &identity)
-                        else {
-                            continue;
-                        };
-                        if cert.app_id() == app.app_id && in_standing(&doc, &cert) {
-                            self.keep_cert(&cert, &mut tx)?;
-                            found.insert(cert.app_id());
-                        }
-                    }
-                    for (app_id, key) in owed {
-                        if found.contains(&app_id) {
-                            tx.delete(&key)?;
-                        } else {
-                            tx.put(&key, &version)?;
-                        }
-                    }
-                }
-                Err(error) if error.refused_or_failed() => {}
-                Err(error) => return Err(error),
-            }
-        }
-        if !tx.is_empty() {
-            self.commit(tx).await?;
-        }
-        Ok(())
+        let reader = Reader::new("client/wc", store);
+        assert!(!reader.exists(&writer_key(&unlisted)).await.unwrap());
+        assert!(
+            !reader
+                .exists(&writer_key(&found_cert.app_id()))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store::kept_certs(&reader, id_key.public(), &checked, &found_cert.app_id())
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            reader
+                .get::<u64>(&writer_key(&missing_cert.app_id()))
+                .await
+                .unwrap(),
+            Some(3)
+        );
     }
 }

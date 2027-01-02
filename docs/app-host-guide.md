@@ -715,7 +715,7 @@ Implement `StateStore::get`, `scan`, `commit`, `acquire` and `commit_if` with th
 | `StoreError::InUse` | Another writer owns the namespace. Wait or use the active instance. Nothing in the refused commit was applied. |
 | `StoreError::NotOwner` | This handle lost the right to commit. Stop using it and reacquire ownership. No writes landed. |
 | `StoreError::Unavailable` | Storage is temporarily unavailable. Nothing landed. Restore access and resume. |
-| `StoreError::Unknown` | The whole commit may or may not have landed. Re-read durable state before taking action. Never replay an external effect on this error alone. |
+| `StoreError::Unknown` | The whole commit may or may not have landed. Re-read durable state before taking action. A notice that belongs to a save whose outcome is unknown may never be shown, so read durable state again instead of waiting for it. Never replay an external effect on this error alone. |
 | `StoreError::Full` | No writes landed for lack of space. Ask the user to free storage, then retry. |
 | `StoreError::Corrupt` | The client could not decode the stored bytes or found a state no writer produces, such as a waiting input whose saved receipt predates its acceptance. Stop using the damaged state. Diagnose the store or offer recovery from a known backup. |
 | `StoreError::TooLarge` | One value or batch exceeds the byte cap. No part of that commit was applied. Reduce the writes. Freeing disk space will not make identical writes fit. |

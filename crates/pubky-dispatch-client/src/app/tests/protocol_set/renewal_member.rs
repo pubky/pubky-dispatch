@@ -934,7 +934,8 @@ async fn test_renewal_member_change_under_a_refused_listing_waits_for_a_renewal(
     assert!(!app.protocol_record("chat").await.unwrap().pending);
     // The point every record is signed at refuses too, and the one every `app.put`
     // leaves through.
-    let body = crate::app::next_body::NextBody::held(&app.state).unwrap();
+    let body =
+        crate::app::next_body::NextBody::held(&app.state.record, &app.state.meta.identity).unwrap();
     let at = p.w.clock.now_ms();
     let signed = app.sign_record_at(body, &Default::default(), at);
     assert!(

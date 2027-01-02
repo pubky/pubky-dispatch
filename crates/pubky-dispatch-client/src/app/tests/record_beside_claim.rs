@@ -91,7 +91,7 @@ async fn assert_stopped(app: &mut App, arrivals: &Arrivals, case: &str) {
 }
 
 fn stored(w: &World, app: &App) -> Vec<KeyValue> {
-    w.store.scan(&app.ns, b"", None, u32::MAX).unwrap()
+    w.store.scan(app.session.ns(), b"", None, u32::MAX).unwrap()
 }
 
 /// The request for `side` gets no answer. The connection fails or, if `late`, it times out.
@@ -644,14 +644,17 @@ async fn test_record_beside_claim_failed_commit_of_the_record_leaves_the_claim()
     w.clock.advance_ms(1_000);
     let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
     store.fail_put_once(b"");
-    app.env.store = StoreHandle::inline(store);
+    app.set_store(StoreHandle::inline(store));
     arrivals.arm_all(&EACH);
     let (record, claim) = read(&mut app).await;
     assert!(matches!(record, Err(AppError::Store(_))), "{record:?}");
     assert_eq!(status(&claim), Some(ClaimStatus::Settled));
     assert!(identity(&claim).unwrap().is_ok(), "{claim:?}");
     let loaded = w.load(app.app_id()).await;
-    assert_eq!(loaded.state.service_time, app.state.service_time);
+    assert_eq!(
+        loaded.state.commit.service_time,
+        app.state.commit.service_time
+    );
 }
 
 /// Another call that comes ends both reads of the Dispatch, and the call waits for no Homeserver.
