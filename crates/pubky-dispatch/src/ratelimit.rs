@@ -198,13 +198,6 @@ impl<K: Eq + Hash> KeyedWindows<K> {
                 state.windows.shrink_to(retained.max(RETAINED_CAPACITY));
             }
         }
-        if limit == 0 {
-            let window_at = state
-                .windows
-                .get(&key)
-                .map_or(minute, |(at, _)| (*at).max(minute));
-            return Err(retry_after_s(window_at, self.window_ms, now_ms));
-        }
         let (at, count) = state.windows.entry(key).or_insert((minute, 0));
         if minute > *at {
             *at = minute;
@@ -457,12 +450,26 @@ mod tests {
     }
 
     #[test]
-    fn test_keyed_windows_zero_limit_inserts_nothing_and_prune_shrinks() {
+    fn test_keyed_windows_zero_limit_advances_window_across_rollback() {
+        for (windows, unit_ms, unit_s) in [
+            (KeyedWindows::default(), MINUTE_MS, 60),
+            (KeyedWindows::hours(), 60 * MINUTE_MS, 3_600),
+        ] {
+            assert_eq!(windows.take("existing", 1, 0), Ok(()));
+            assert_eq!(windows.take("existing", 0, 2 * unit_ms), Err(unit_s));
+            assert_eq!(windows.take("existing", 1, unit_ms), Ok(()));
+            assert_eq!(windows.take("existing", 1, 2 * unit_ms), Err(unit_s));
+
+            assert_eq!(windows.take("absent", 0, 2 * unit_ms), Err(unit_s));
+            assert_eq!(windows.take("absent", 1, unit_ms), Ok(()));
+            assert_eq!(windows.take("absent", 1, 2 * unit_ms), Err(unit_s));
+        }
+    }
+
+    #[test]
+    fn test_keyed_windows_prune_shrinks_capacity() {
         let minute = |m: u64| m * MINUTE_MS;
         let windows = KeyedWindows::default();
-        assert_eq!(windows.take(0u32, 0, minute(10)), Err(60));
-        assert!(windows.is_empty());
-
         for key in 0..(KEYED_PRUNE_AT as u32 + 512) {
             assert_eq!(windows.take(key, 1, minute(10)), Ok(()));
         }
