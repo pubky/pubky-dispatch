@@ -116,6 +116,20 @@ impl VerifiedApp {
     }
 }
 
+/// An own app authenticated under the account lock: its verified certificate and, for
+/// non-first calls, its already-verified [`HeldApp`] so batch state loading does not
+/// re-verify the caller's documents.
+pub(super) struct OwnAppWriter {
+    cert: AppCert,
+    held: Option<HeldApp>,
+}
+
+impl OwnAppWriter {
+    pub(super) fn cert(&self) -> &AppCert {
+        &self.cert
+    }
+}
+
 /// The checks of an own app whose request verified with `verified.key` (Dispatch wire 7.2 "Own
 /// app", 3.8), over what the account holds: `stored`, its row, and `kept`, whether its App ID
 /// is kept for good. They come in the order of 7.2: the certificate it is checked against
@@ -137,6 +151,17 @@ pub(super) fn check_own_app(
     verified: &VerifiedApp,
     time_ms: u64,
 ) -> Result<AppCert, Stop> {
+    check_own_app_held(identity, held, stored, kept, verified, time_ms).map(|(cert, _)| cert)
+}
+
+fn check_own_app_held(
+    identity: &[u8; 32],
+    held: Option<&IdentityDoc>,
+    stored: Option<&StoredApp>,
+    kept: bool,
+    verified: &VerifiedApp,
+    time_ms: u64,
+) -> Result<(AppCert, Option<HeldApp>), Stop> {
     let app = &verified.app;
     let changed_key = || {
         Stop::Unauthenticated(bad_signature(
@@ -147,7 +172,7 @@ pub(super) fn check_own_app(
         .parsed
         .as_ref()
         .and_then(|parsed| first_app_put(parsed, app));
-    let (cert, record) = match first_call {
+    let (cert, held_app) = match first_call {
         // The first call: the record and its certificate verify.
         Some(record) => {
             let record = AppRecord::verify(&record, identity).map_err(|_| {
@@ -177,9 +202,10 @@ pub(super) fn check_own_app(
                 })?;
             let mut state = OpsState::new(*identity, 0, 0, time_ms);
             state.doc = held.cloned();
-            state.apps.insert(*app, held_app.clone());
+            state.apps.insert(*app, held_app);
             let cert = state.checked_cert(app).cloned().ok_or_else(changed_key)?;
-            (cert, held_app.record)
+            let held_app = state.apps.remove(app);
+            (cert, held_app)
         }
     };
     if cert.signing_key() != verified.key {
@@ -210,14 +236,14 @@ pub(super) fn check_own_app(
         )));
     }
     // Check 6 on the record the service holds.
-    if let Some(record) = record
+    if let Some(record) = held_app.as_ref().and_then(|app| app.record.as_ref())
         && !record.carries(&cert)
     {
         return Err(Stop::Refused(not_current(
             "3.8: the held record doesn't carry the certificate",
         )));
     }
-    Ok(cert)
+    Ok((cert, held_app))
 }
 
 /// The app record of an own app's first call (Dispatch wire 7.2): the batch's first `app.put`
@@ -243,7 +269,7 @@ async fn load_state(
     txn: &mut AccountTxn,
     held: Option<&IdentityDoc>,
     ops: &[SignedOp],
-    writer: Option<&[u8; 16]>,
+    writer: Option<&OwnAppWriter>,
     cursor: bool,
     (base_ms, max_claim_age_ms): (u64, u64),
     now: u64,
@@ -257,8 +283,14 @@ async fn load_state(
     // service may carry any `n`: one higher than every `n` it registered (Dispatch spec 3.6,
     // 12.6 step 1; wire 6.2).
     state.recovering = txn.recovery().await?.is_some();
+    let caller_id = writer.map(|w| w.cert.app_id());
+    let caller_held = writer.and_then(|w| w.held.as_ref());
     for app in txn.apps().await? {
-        state.apps.insert(app.app_id, held_app(&app, &identity)?);
+        let verified = match (caller_id, caller_held) {
+            (Some(id), Some(verified)) if id == app.app_id => verified.clone(),
+            _ => held_app(&app, &identity)?,
+        };
+        state.apps.insert(app.app_id, verified);
     }
     state.kept = txn.kept_app_ids().await?.into_iter().collect();
     let needs = Needs::of(ops);
@@ -269,7 +301,7 @@ async fn load_state(
         .into_iter()
         .collect();
     if !needs.kids.is_empty()
-        && let Some(app) = writer
+        && let Some(app) = caller_id.as_ref()
         && let Some(max_n) = txn.max_receive_key_n(app).await?
     {
         state.highest_receive_n.insert(*app, max_n);
@@ -278,7 +310,7 @@ async fn load_state(
     // A cursor move may drop the moving app's passed key bundle parts (Dispatch wire 6.2), so
     // its parts are read too.
     let mut targets = needs.targets.clone();
-    if let (true, Some(app)) = (cursor, writer) {
+    if let (true, Some(app)) = (cursor, caller_id.as_ref()) {
         targets.insert(*app);
     }
     for target in &targets {
@@ -339,7 +371,7 @@ async fn load_state(
     state.totals = Totals {
         live_record_keys,
         record_bytes,
-        claims: match writer {
+        claims: match caller_id.as_ref() {
             Some(writer) => txn.claim_tally(writer, &claim_keys).await?,
             None => Default::default(),
         },
@@ -717,12 +749,12 @@ impl Service {
         held: Option<&IdentityDoc>,
         verified: &VerifiedApp,
         time_ms: u64,
-    ) -> Result<AppCert, Stop> {
-        let cert = self.authenticate_app(txn, held, verified, time_ms).await?;
+    ) -> Result<OwnAppWriter, Stop> {
+        let writer = self.authenticate_app(txn, held, verified, time_ms).await?;
         // Step 6 of Dispatch wire 7.3: an authenticated own app's last-seen time, which a
         // refusal of the endpoint doesn't undo.
         txn.note_last_seen(verified.app, time_ms);
-        Ok(cert)
+        Ok(writer)
     }
 
     /// `POST /v1/{id}/ops` (Dispatch wire 6.4) for an authenticated writer, under the
@@ -735,7 +767,7 @@ impl Service {
         request: &DispatchRequest,
         held: Option<&IdentityDoc>,
         verified: Option<&VerifiedApp>,
-        writer: Option<&AppCert>,
+        writer: Option<&OwnAppWriter>,
         base_ms: u64,
         time_ms: u64,
     ) -> Result<Answer, Stop> {
@@ -764,20 +796,18 @@ impl Service {
         held: Option<&IdentityDoc>,
         verified: &VerifiedApp,
         time_ms: u64,
-    ) -> Result<AppCert, Stop> {
+    ) -> Result<OwnAppWriter, Stop> {
         let identity = txn.head().identity_key;
-        let stored = txn
-            .apps()
+        let (stored, kept) = txn
+            .own_app_row(&verified.app)
             .await
-            .map_err(|e| storage(&e))?
-            .into_iter()
-            .find(|stored| stored.app_id == verified.app);
-        let kept = txn
-            .kept_app_ids()
-            .await
-            .map_err(|e| storage(&e))?
-            .contains(&verified.app);
-        check_own_app(&identity, held, stored.as_ref(), kept, verified, time_ms)
+            .map_err(|e| storage(&e))?;
+        let (cert, held_app) =
+            check_own_app_held(&identity, held, stored.as_ref(), kept, verified, time_ms)?;
+        Ok(OwnAppWriter {
+            cert,
+            held: held_app,
+        })
     }
 
     /// Steps 3 to 11 of a batch whose caller is authenticated.
@@ -788,12 +818,12 @@ impl Service {
         signer: &ServiceSigner,
         held: Option<&IdentityDoc>,
         parsed: &OpsRequest,
-        writer: Option<&AppCert>,
+        writer: Option<&OwnAppWriter>,
         identity: [u8; 32],
         base_ms: u64,
         time_ms: u64,
     ) -> Result<Answer, Stop> {
-        let cert = writer;
+        let cert = writer.map(OwnAppWriter::cert);
         let caller_app = cert.map(AppCert::app_id);
         // Step 3: each operation's signature with the caller's key: an app's with the
         // certificate it is checked against, which binds the operation's `app_id` to it.
@@ -841,7 +871,7 @@ impl Service {
             txn,
             held,
             &ops,
-            caller_app.as_ref(),
+            writer,
             parsed.cursor().is_some(),
             (base_ms, self.limits.max_claim_age_ms),
             time_ms,
@@ -940,7 +970,7 @@ impl Service {
         time_ms: u64,
     ) -> Result<(), Stop> {
         if control
-            && let Err(retry_after) = self.control_rate.take(
+            && let Err(retry_after) = self.rates.control_rate.take(
                 (account.to_string(), Some(*app)),
                 self.limits.control_per_min,
                 time_ms,
@@ -949,7 +979,7 @@ impl Service {
             return Err(ApiError::rate_limited("6.4: the app's control rate", retry_after).into());
         }
         if operation
-            && let Err(retry_after) = self.operation_rate.take(
+            && let Err(retry_after) = self.rates.operation_rate.take(
                 (account.to_string(), *app),
                 self.limits.ops_per_min,
                 time_ms,

@@ -203,7 +203,8 @@ impl Service {
         let body = UploadBody::parse(body);
         let key = (account.to_owned(), verified.app_id());
         let rate =
-            self.upload_rate
+            self.rates
+                .upload_rate
                 .take(key.clone(), self.limits.uploads_per_app_per_hour, time_ms);
         let judging = match (&body, rate) {
             (Ok(_), Ok(())) => Judging::enter(&self.upload_judging, key),

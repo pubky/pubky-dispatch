@@ -67,7 +67,8 @@ impl Service {
             match admit(standing, removed, invite, false).ok_or_else(refused)? {
                 Admitted::Listed => {}
                 Admitted::InviteCode(hash) => {
-                    self.invite_rate
+                    self.rates
+                        .invite_rate
                         .take(
                             (account.id.clone(), hash),
                             self.limits.invite_reads_per_min,

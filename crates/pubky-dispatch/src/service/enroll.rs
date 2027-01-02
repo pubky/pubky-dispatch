@@ -225,7 +225,8 @@ impl Service {
         // Before the look-up: read after it, the limit could be full of the very account that
         // the look-up came too early to see.
         let full = source.and_then(|source| {
-            self.new_accounts
+            self.rates
+                .new_accounts
                 .check(
                     &source,
                     self.limits.new_accounts_per_source_per_min,
@@ -421,7 +422,8 @@ impl Service {
         if creates_new(enrollment, &judged)
             && let Some(network) = network
         {
-            self.new_accounts
+            self.rates
+                .new_accounts
                 .take(
                     network,
                     self.limits.new_accounts_per_source_per_min,

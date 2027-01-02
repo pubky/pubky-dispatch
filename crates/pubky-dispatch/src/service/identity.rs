@@ -300,7 +300,7 @@ impl Service {
                 // signer's control rate. One that starts a generation doesn't: it comes once
                 // for each, and a recovery is never held up (Dispatch wire 7.4.2, 9.4).
                 if held.is_some()
-                    && let Err(retry_after) = self.control_rate.take(
+                    && let Err(retry_after) = self.rates.control_rate.take(
                         (txn.head().id.clone(), None),
                         self.limits.control_per_min,
                         time_ms,
