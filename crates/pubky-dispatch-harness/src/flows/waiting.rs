@@ -19,8 +19,8 @@ use serde_json::json;
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::joined_with_records;
-use super::recovery::{ended, expect_upload, follow_recovery};
-use super::{ORIGIN, STEP_MS};
+use super::recovery::{expect_upload, follow_recovery};
+use super::{ORIGIN, STEP_MS, ended_with_status as ended};
 use crate::parties::notes_collection;
 use crate::{FlowResult, World};
 
@@ -584,7 +584,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_own_wake_pair_leaves_a_future_no_one_woke_unpolled() {
         let polls = Cell::new(0);
         let moves = async {
@@ -598,7 +598,7 @@ mod tests {
         assert_eq!(polls.get(), 1);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn test_own_wake_pair_runs_each_future_to_its_end() {
         let counts = async {
             let mut steps = 0;

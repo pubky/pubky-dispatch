@@ -452,6 +452,21 @@ private suspend fun test_store_callback_errors(ns: String, store: FileStore) {
     }
 }
 
+// A release owed through one handle is confirmed through another handle of the same store.
+private suspend fun test_store_release_through_another_handle(
+    root: Path,
+    ns: String,
+    store: FileStore,
+) {
+    val session = openStoreSession(store, ns)
+    store.failNextRelease.set(true)
+    refused<StoreFailure.Unavailable>("unconfirmed release") { session.end() }
+    val other = FileStore(root)
+    val reopened = openStoreSession(other, ns)
+    reopened.end()
+    require(!store.holds(ns), "released through another handle")
+}
+
 /** Check ordered records, durable commits and exclusive ownership (Dispatch spec 3.1). */
 suspend fun checkStore() {
     val root = Files.createTempDirectory("signer-store")
@@ -462,6 +477,9 @@ suspend fun checkStore() {
         step("test_store_process_ownership") { test_store_process_ownership(root, ns, store) }
         step("test_store_commit_outcomes") { test_store_commit_outcomes(ns, store) }
         step("test_store_callback_errors") { test_store_callback_errors(ns, store) }
+        step("test_store_release_through_another_handle") {
+            test_store_release_through_another_handle(root, ns, store)
+        }
     } finally {
         root.toFile().deleteRecursively()
     }

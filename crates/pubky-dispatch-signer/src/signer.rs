@@ -69,6 +69,8 @@ mod restore;
 mod revocation;
 mod role;
 mod sizing;
+#[cfg(test)]
+mod sizing_tests;
 mod takeover;
 #[cfg(test)]
 mod vector_cases;
@@ -4919,10 +4921,28 @@ mod tests {
         assert!(over_cap(limit + 1, limit, 0));
     }
 
-    /// A removal's state and body at version 99,999 and data epoch 99: `listed` apps listed,
-    /// the first with an open renewal, one removed app ([6; 16]) with three closed entries,
-    /// and an inbox URL longer by `pad` characters. Tombstones come from [`tombstones`].
-    fn removal_at_roll_over(listed: u128, pad: usize) -> (SignerState, IdentityBody) {
+    /// Counter roll-over pairs `(version, data_epoch)` spanning single-digit, two-digit,
+    /// five-digit, `u32::MAX`, and `MAX_INT - 1` boundaries (Dispatch wire 3.3).
+    const ROLL_OVER_COUNTERS: [(u64, u64); 5] = [
+        (9, 9),
+        (99, 99),
+        (99_999, 99),
+        (u32::MAX as u64, u32::MAX as u64),
+        (
+            pubky_dispatch_core::json::MAX_INT - 1,
+            pubky_dispatch_core::json::MAX_INT - 1,
+        ),
+    ];
+
+    /// A removal's state and body at `(version, data_epoch)`: `listed` apps listed, the first
+    /// with an open renewal, one removed app (`[6; 16]`) with three closed entries, and an inbox
+    /// URL longer by `pad` characters. Tombstones come from [`tombstones`].
+    fn removal_at_roll_over(
+        listed: u128,
+        pad: usize,
+        version: u64,
+        data_epoch: u64,
+    ) -> (SignerState, IdentityBody) {
         let key = pubky_dispatch_core::keys::IdentityKey::from_secret([3; 32]);
         let mut body = IdentityBody::first(
             key.public(),
@@ -4933,8 +4953,8 @@ mod tests {
             },
             IdentityPolicy::default(),
         );
-        body.version = 99_999;
-        body.data_epoch = 99;
+        body.version = version;
+        body.data_epoch = data_epoch;
         body.apps = (0..listed)
             .map(|i| pubky_dispatch_core::records::ListedApp {
                 app_id: (1_000 + i).to_be_bytes(),
@@ -4970,75 +4990,80 @@ mod tests {
             .collect()
     }
 
-    /// The removals at the edge of the move-enrollment cap: for each URL pad, which moves the
-    /// edge across every byte of a tombstone's width, the most tombstones with which the
-    /// removal still fits `SizeCheck::Growing`, and the body it keeps (Dispatch wire 3.3).
-    /// With one tombstone more, dropping entries cannot bring a future move's enrollment under
-    /// cap, so the removal is still signed (never refused for a future move) and keeps all of
-    /// `[6; 16]`'s closed entries because the conservatively priced delivery already fits.
+    /// The removals at the edge of the move-enrollment cap across all three base64url modulo
+    /// alignments (`pad in 0..3`) and exact counter digit-boundary lengths: the most tombstones
+    /// with which the removal still fits `SizeCheck::Growing`, and the body it keeps (Dispatch
+    /// wire 3.3). With one tombstone more, dropping entries cannot bring a future move's
+    /// enrollment under cap, so the removal is still signed (never refused for a future move)
+    /// and keeps all of `[6; 16]`'s closed entries because the conservatively priced delivery
+    /// already fits.
     fn removals_at_the_cap(listed: u128) -> Vec<(SignerState, IdentityBody)> {
         let prev = [8; 32];
         let mut previous = None;
-        (0..48)
-            .map(|pad| {
-                let (mut state, body) = removal_at_roll_over(listed, pad);
-                let mut fits_move = |count| {
-                    state.revocation.tombstones = tombstones(count);
-                    let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
-                    Signer::over_limit(&state, &kept, SizeCheck::Growing)
-                        .unwrap()
-                        .is_none()
-                };
-                // One more byte of URL usually leaves the same number of tombstones.
-                // Use that count only if this pad still straddles the cap there.
-                let low = previous
-                    .filter(|&n| fits_move(n) && !fits_move(n + 1))
-                    .unwrap_or_else(|| {
-                        let (mut low, mut high): (u128, u128) = (1, 12_000);
-                        while low < high {
-                            let mid = (low + high).div_ceil(2);
-                            if fits_move(mid) {
-                                low = mid;
-                            } else {
-                                high = mid - 1;
-                            }
+        let mut out = Vec::with_capacity(3 * ROLL_OVER_COUNTERS.len());
+        for pad in 0..3 {
+            let (mut base_state, base_body) = removal_at_roll_over(listed, pad, 99_999, 99);
+            let mut fits_move = |count| {
+                base_state.revocation.tombstones = tombstones(count);
+                let kept =
+                    Signer::select_removal_entries(&base_state, base_body.clone(), prev).unwrap();
+                Signer::over_limit(&base_state, &kept, SizeCheck::Growing)
+                    .unwrap()
+                    .is_none()
+            };
+            let low = previous
+                .filter(|&n| fits_move(n) && !fits_move(n + 1))
+                .unwrap_or_else(|| {
+                    let (mut low, mut high): (u128, u128) = (1, 12_000);
+                    while low < high {
+                        let mid = (low + high).div_ceil(2);
+                        if fits_move(mid) {
+                            low = mid;
+                        } else {
+                            high = mid - 1;
                         }
-                        low
-                    });
-                previous = Some(low);
-                assert!(low > 1 && low < 12_000, "pad {pad}");
-                // One tombstone over the move cap: dropping buys no enrollment fit while the
-                // conservatively priced delivery already fits, so all closed entries of `[6; 16]`
-                // are kept and `SizeCheck::Growing` still reports the enrollment over cap.
-                state.revocation.tombstones = tombstones(low + 1);
-                let over = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
-                assert_eq!(over.renewed, body.renewed, "pad {pad}");
-                assert!(matches!(
-                    Signer::over_limit(&state, &over, SizeCheck::Growing).unwrap(),
-                    Some(Measure {
-                        body: SizedBody::Enrollment,
-                        ..
-                    })
-                ));
-                assert_eq!(
-                    Signer::over_limit(&state, &over, SizeCheck::LeaveRemovalRoom).unwrap(),
-                    None,
-                    "pad {pad}"
-                );
-                state.revocation.tombstones = tombstones(low);
-                let kept = Signer::select_removal_entries(&state, body.clone(), prev).unwrap();
-                (state, kept)
-            })
-            .collect()
+                    }
+                    low
+                });
+            previous = Some(low);
+            assert!(low > 1 && low < 12_000, "pad {pad}");
+            // One tombstone over the move cap: dropping buys no enrollment fit while the
+            // conservatively priced delivery already fits, so all closed entries of `[6; 16]`
+            // are kept and `SizeCheck::Growing` still reports the enrollment over cap.
+            base_state.revocation.tombstones = tombstones(low + 1);
+            let over =
+                Signer::select_removal_entries(&base_state, base_body.clone(), prev).unwrap();
+            assert_eq!(over.renewed, base_body.renewed, "pad {pad}");
+            assert!(matches!(
+                Signer::over_limit(&base_state, &over, SizeCheck::Growing).unwrap(),
+                Some(Measure {
+                    body: SizedBody::Enrollment,
+                    ..
+                })
+            ));
+            assert_eq!(
+                Signer::over_limit(&base_state, &over, SizeCheck::LeaveRemovalRoom).unwrap(),
+                None,
+                "pad {pad}"
+            );
+            let fitting = tombstones(low);
+            for (version, data_epoch) in ROLL_OVER_COUNTERS {
+                let (mut state, body) = removal_at_roll_over(listed, pad, version, data_epoch);
+                state.revocation.tombstones = fitting.clone();
+                let kept = Signer::select_removal_entries(&state, body, prev).unwrap();
+                out.push((state, kept));
+            }
+        }
+        out
     }
 
     /// [`removals_at_the_cap`] with 50 apps listed, computed once for the tests that use it.
     static REMOVALS_WITH_APPS_LISTED: std::sync::LazyLock<Vec<(SignerState, IdentityBody)>> =
         std::sync::LazyLock::new(|| removals_at_the_cap(50));
 
-    /// A restore signs the removal again as its own version, 100,000, a digit longer. With
-    /// conservative counter pricing it fits both `LeaveRemovalRoom` and `Growing` whatever
-    /// the removal kept (Dispatch wire 3.3, 3.13).
+    /// A restore signs the removal again as its own version, crossing each counter digit
+    /// boundary. With conservative counter pricing it fits both `LeaveRemovalRoom` and
+    /// `Growing` whatever the removal kept (Dispatch wire 3.3, 3.13).
     fn assert_restore_fits(removals: &[(SignerState, IdentityBody)], listed: u128) {
         for (state, kept) in removals {
             let mut own = kept.clone();
@@ -5046,12 +5071,14 @@ mod tests {
             assert_eq!(
                 Signer::over_limit(state, &own, SizeCheck::LeaveRemovalRoom).unwrap(),
                 None,
-                "{listed} listed"
+                "{listed} listed, version {}",
+                own.version
             );
             assert_eq!(
                 Signer::over_limit(state, &own, SizeCheck::Growing).unwrap(),
                 None,
-                "{listed} listed"
+                "{listed} listed, version {}",
+                own.version
             );
         }
     }
@@ -5125,7 +5152,14 @@ mod tests {
             let state = SignerState::new(key.public(), [4; 16]);
             measures(&state, &at, Some([8; 32])).unwrap()
         };
-        for (before, after) in [(9, 10), (99, 100), (999, 1000), (9_999, 10_000)] {
+        for (before, after) in [
+            (9, 10),
+            (99, 100),
+            (999, 1000),
+            (9_999, 10_000),
+            (999_999_999, 1_000_000_000),
+            (999_999_999_999_999, 1_000_000_000_000_000),
+        ] {
             for (measured, closing) in measure(before, before)
                 .into_iter()
                 .zip(measure(after, after))
@@ -5182,76 +5216,7 @@ mod tests {
         .join(".");
         let origin = format!("https://{host}:65535");
         assert_eq!(origin.len(), pubky_dispatch_core::net::MAX_ORIGIN_LEN);
-        let service = pubky_dispatch_core::keys::IdentityKey::from_secret([5; 32]);
-        let now = pubky_dispatch_core::time::MAX_TIME_MS
-            - pubky_dispatch_core::records::ACCOUNT_OBSERVATION_VALIDITY_MS;
-        let mut observation_body = pubky_dispatch_core::records::AccountObservationBody {
-            identity: key.public(),
-            origin: origin.clone(),
-            service_key: service.public(),
-            store_id: [8; 16],
-            association: pubky_dispatch_core::records::AccountAssociation::Mark,
-            created: Some(now),
-            erased_at: Some(now),
-            observed_at: now,
-            expires_at: pubky_dispatch_core::time::MAX_TIME_MS,
-        }
-        .to_json()
-        .unwrap();
-        observation_body.resize(
-            pubky_dispatch_core::records::MAX_ACCOUNT_OBSERVATION_BYTES,
-            b' ',
-        );
-        let path = format!("/v1/{}/account", key.id());
-        let timestamp = "2026-01-01T00:00:00Z";
-        let request_signature = pubky_dispatch_core::http::sign_request(
-            &key,
-            &pubky_dispatch_core::http::RequestTarget {
-                method: "GET",
-                path_and_query: &path,
-                origin: &origin,
-                body: b"",
-            },
-            &pubky_dispatch_core::http::RequestHeaders {
-                identity: key.id(),
-                timestamp: timestamp.into(),
-                app: None,
-                cert: None,
-                invite_code: None,
-                created: None,
-            },
-        );
-        let signature = pubky_dispatch_core::enc::b64(&request_signature);
-        let identity = key.id();
-        let headers = pubky_dispatch_core::http::ReceivedHeaders::of([
-            ("Dispatch-Identity", identity.as_bytes()),
-            ("Dispatch-Timestamp", timestamp.as_bytes()),
-            ("Dispatch-Signature", signature.as_bytes()),
-        ]);
-        let response_signature = pubky_dispatch_core::http::sign_response(
-            &service,
-            &pubky_dispatch_core::http::ResponseParts {
-                status: 200,
-                request: pubky_dispatch_core::http::ReceivedRequest {
-                    method: "GET",
-                    path_and_query: &path,
-                    origin: &origin,
-                    body: pubky_dispatch_core::http::BodyField::read(b""),
-                    headers: &headers,
-                },
-                server_time: &pubky_dispatch_core::time::rfc3339(now),
-                head: None,
-                body: &observation_body,
-            },
-        );
-        let observation = pubky_dispatch_core::records::CarriedAccountObservation {
-            body: observation_body,
-            sig: response_signature,
-            request_timestamp: timestamp.into(),
-            request_signature,
-        }
-        .verify(&key.public(), &origin)
-        .unwrap();
+        let intent = super::sizing_tests::maximum_move_intent(&key, &origin);
         let request = |revoked: Vec<[u8; 16]>| {
             let enrollment = pubky_dispatch_core::records::Enrollment::sign(
                 &key,
@@ -5259,7 +5224,7 @@ mod tests {
                     identity: key.public(),
                     origin: origin.clone(),
                     nonce: [1; 16],
-                    intent: observation.enrollment_intent().unwrap(),
+                    intent: intent.clone(),
                     policy: body.policy,
                     identity_doc: Some(doc.signed().clone()),
                     revoked_apps: Some(revoked),
@@ -5271,7 +5236,15 @@ mod tests {
         let real = request(vec![[9; 16], [10; 16], [11; 16]]);
         let request = request(vec![[9; 16], [10; 16], [11; 16], [12; 16]]);
         let measured = measures(&state, &body, Some([6; 32])).unwrap();
+        let listed = body
+            .apps
+            .iter()
+            .filter(|app| !state.revocation.tombstones.contains(&app.app_id))
+            .count();
+        // Each listed App ID in `revoked_apps` adds a 26-character quoted string plus comma
+        // (29 bytes) inside base64url-encoded enrollment JSON (Dispatch wire 2.2, 3.7).
         assert!(measured[1].bytes > real.len());
+        assert!((measured[1].bytes - real.len()).abs_diff(listed * 29 * 4 / 3) <= 2);
         assert_eq!(
             measured,
             [
@@ -5287,6 +5260,59 @@ mod tests {
                 },
             ]
         );
+        // At the enrollment cap edge too, the measure stays above the real move request by the
+        // same per-listed-app overhead and keeps `CAP_HEADROOM` under the cap (Dispatch wire 7.1).
+        let with_renewed = |count: u32| {
+            let mut candidate = body.clone();
+            for n in 0..count {
+                let mut cert = [0u8; 32];
+                cert[..4].copy_from_slice(&n.to_be_bytes());
+                candidate
+                    .renewed
+                    .push(pubky_dispatch_core::records::RenewedCert {
+                        app_id: [12; 16],
+                        cert,
+                        until: Some(1_700_000_000_000),
+                    });
+            }
+            candidate
+        };
+        let (mut low, mut high) = (0u32, 2_000u32);
+        while low < high {
+            let mid = (low + high).div_ceil(2);
+            let m = move_enrollment_measure(&state, &with_renewed(mid))
+                .unwrap()
+                .unwrap();
+            if m.bytes + CAP_HEADROOM <= m.limit {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let edge_body = with_renewed(low);
+        let edge_doc = IdentityDoc::sign(&key, edge_body.clone()).unwrap();
+        let edge_measured = move_enrollment_measure(&state, &edge_body)
+            .unwrap()
+            .unwrap();
+        let edge_real = Enrollment::sign(
+            &key,
+            EnrollmentBody {
+                identity: key.public(),
+                origin,
+                nonce: [1; 16],
+                intent,
+                policy: edge_body.policy,
+                identity_doc: Some(edge_doc.signed().clone()),
+                revoked_apps: Some(vec![[9; 16], [10; 16], [11; 16]]),
+            },
+        )
+        .unwrap()
+        .to_request_json()
+        .unwrap()
+        .len();
+        assert!(edge_measured.bytes >= edge_real);
+        assert!((edge_measured.bytes - edge_real).abs_diff(listed * 29 * 4 / 3) <= 2);
+        assert!(edge_real + CAP_HEADROOM <= edge_measured.limit);
     }
 
     #[test]

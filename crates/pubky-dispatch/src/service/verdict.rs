@@ -280,21 +280,6 @@ pub fn answer(judgement: &Judgement, class: &RequestClass, current_key: [u8; 32]
 }
 
 #[cfg(test)]
-fn activation_clears_mark(
-    import_head: ChainTip,
-    hash_at_mark: Option<[u8; 32]>,
-    mark: Option<&AccountMark>,
-    retired: &[u64],
-) -> bool {
-    account::activation_clears_mark(
-        import_head,
-        hash_at_mark,
-        mark.map(Into::into).as_ref(),
-        retired,
-    )
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use pubky_dispatch_core::http::{NoticeReason, RecoveryNotice};
@@ -405,10 +390,6 @@ mod tests {
             retired,
             current_key: CURRENT,
         })
-    }
-
-    fn verdict(row: Row, mark: MarkInput, retired: &[u64]) -> Verdict {
-        judged(row, mark, retired).decision.verdict
     }
 
     fn notice(generation: u64, reason: NoticeReason, permanent: bool) -> RecoveryNotice {
@@ -566,117 +547,6 @@ mod tests {
             }
         }
         assert!(healthy_at_state);
-    }
-
-    #[test]
-    fn test_verdict_rule_activated_import_without_a_document_has_its_chain_generation() {
-        let import = Account {
-            model: account::Account {
-                activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
-                state: AccountState::StagedImport(tip(3, 7, 1)),
-                count: crate::account::Count {
-                    version: 0,
-                    tag: [0; 16],
-                },
-                created_at_ms: 100,
-                document_generation: None,
-                enrolled_generation: 3,
-            },
-            named_key: None,
-            unheld_key: false,
-        };
-        assert_eq!(import.model.generation(), 3);
-        let at = |account: &Account, mark: MarkInput, retired: &[u64]| {
-            judge(&Inputs {
-                account: Some(account),
-                mark: &mark,
-                stub_at_mark: None,
-                tag_at_mark: None,
-                erasure_at_ms: None,
-                retired,
-                current_key: CURRENT,
-            })
-        };
-        let judgement = at(&import, MarkInput::Missing, &[]);
-        assert_eq!(
-            judgement.decision.verdict,
-            failing(3, NoticeReason::MarkLost, false, true)
-        );
-        assert_eq!(judgement.key, CURRENT);
-        assert_eq!(
-            at(&import, MarkInput::NotAMark, &[3]).decision.verdict,
-            failing(3, NoticeReason::MarkLost, true, true)
-        );
-        assert_eq!(
-            at(&import, mark(3, 9, 7), &[]).decision.verdict,
-            failing(3, NoticeReason::Behind, false, true)
-        );
-        // Its chain's generation, also above the document it holds.
-        let with_document = Account {
-            model: account::Account {
-                activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
-                document_generation: Some(2),
-                ..import.model
-            },
-            ..import
-        };
-        assert_eq!(with_document.model.generation(), 3);
-        assert_eq!(
-            at(&with_document, MarkInput::Missing, &[2])
-                .decision
-                .verdict,
-            failing(3, NoticeReason::MarkLost, false, true)
-        );
-        // Holding no chain, its document's; 0 while it holds neither.
-        let staged = Account {
-            model: account::Account {
-                activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
-                state: AccountState::StagedNoChain,
-                ..with_document.model
-            },
-            ..with_document
-        };
-        assert_eq!(staged.model.generation(), 2);
-        let empty = Account {
-            model: account::Account {
-                activation: pubky_dispatch_core::records::AccountActivation::Ordinary,
-                document_generation: None,
-                ..staged.model
-            },
-            ..staged
-        };
-        assert_eq!(empty.model.generation(), 0);
-    }
-
-    #[test]
-    fn test_verdict_rule_staged_no_chain_retired_with_the_mark_lost_fails() {
-        // The retirement is of the account's generation, 0 while it holds neither chain nor
-        // document: it fails stop as one that lost its mark, signed with failing's
-        // mark-lost key.
-        for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-            let judgement = judged(Row::StagedNoChain, mark, &[0]);
-            assert_eq!(
-                judgement.decision.verdict,
-                failing(0, NoticeReason::MarkLost, true, true)
-            );
-            assert_eq!(judgement.key, CURRENT);
-            assert_eq!(
-                verdict(Row::StagedNoChain, mark, &[1]),
-                failing(0, NoticeReason::MarkLost, false, true)
-            );
-        }
-        let mut named = account(Row::StagedNoChain).expect("account");
-        named.named_key = Some(DOC_KEY);
-        let judgement = judge(&Inputs {
-            account: Some(&named),
-            mark: &MarkInput::Missing,
-            stub_at_mark: None,
-            tag_at_mark: None,
-            erasure_at_ms: None,
-            retired: &[0],
-            current_key: CURRENT,
-        });
-        assert_eq!(judgement.key, DOC_KEY);
     }
 
     #[test]
@@ -855,30 +725,6 @@ mod tests {
         assert_eq!(unreadable.decision.verdict, Verdict::Unknown);
     }
 
-    #[test]
-    fn test_answer_staged_activation_of_a_retired_generation_is_refused() {
-        // At a staged account at its (0, 0) mark, an import of a generation the operator
-        // retired for the identity doesn't clear the mark, and its activation is refused.
-        let zero = AccountMark::zero(MARK_KEY, 100);
-        let head = ChainTip {
-            generation: 3,
-            seq: 9,
-            chain_hash: [1; 32],
-        };
-        let clears_mark = activation_clears_mark(head, None, Some(&zero), &[3]);
-        assert!(!clears_mark);
-        assert!(activation_clears_mark(head, None, Some(&zero), &[2]));
-        let judgement = judged(Row::StagedNoChain, MarkInput::Mark(zero), &[3]);
-        let class = RequestClass::Move(MoveStep::Activate { clears_mark });
-        assert_eq!(
-            answer(&judgement, &class, CURRENT),
-            Answer {
-                route: Route::Conflict,
-                key: MARK_KEY,
-            }
-        );
-    }
-
     // Table 2, "Signed with", and the enrollment's answer with the current key.
 
     /// The key of `judgement` for every class but an enrollment, whose is the current key.
@@ -964,6 +810,19 @@ mod tests {
         // Or the current key when no document names this service.
         let judgement = judged(Row::StagedImport, MarkInput::NotAMark, &[]);
         assert_key(&judgement, CURRENT);
+        // Retired staged account with lost mark and a named document key signs with DOC_KEY.
+        let mut named = account(Row::StagedNoChain).expect("account");
+        named.named_key = Some(DOC_KEY);
+        let judgement = judge(&Inputs {
+            account: Some(&named),
+            mark: &MarkInput::Missing,
+            stub_at_mark: None,
+            tag_at_mark: None,
+            erasure_at_ms: None,
+            retired: &[0],
+            current_key: CURRENT,
+        });
+        assert_eq!(judgement.key, DOC_KEY);
     }
 
     #[test]

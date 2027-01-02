@@ -2094,62 +2094,38 @@ mod tests {
             .unwrap();
     }
 
-    // The third read's points, each shown on the code as it is.
-
     #[tokio::test]
-    async fn test_signer_unknown_acquisition_is_never_reported_closed() {
-        // The host takes the namespace and answers that it doesn't know; its release fails
-        // too, so the namespace stays held and a release is owed. A shutdown through the
-        // store must not answer success while it is so.
-        let environment = offline();
-        let host = MemoryHost::default();
-        host.state().unknown_acquire = true;
-        host.state().fail_release = Some(StoreFailure::Unavailable);
-        assert_store(
-            environment.open_signer(vault(), host.boxed()).await,
-            StoreErrorKind::Unknown,
-        );
-        assert!(host.held());
-        // While the release keeps failing, a shutdown through the store says so.
-        host.state().failing_releases = 1;
-        let ended = shutdown_signers(host.boxed()).await;
-        assert!(
-            ended.is_err(),
-            "shut down with the namespace still held: {ended:?}"
-        );
-        assert!(host.held());
-        // Once it can be released, the shutdown releases it, and only then answers success.
-        shutdown_signers(host.boxed()).await.unwrap();
-        assert!(!host.held());
-    }
-
-    #[tokio::test]
-    async fn test_signer_failed_open_with_an_owed_release_is_never_reported_closed() {
-        // An open of an empty store takes the namespace, finds no signer, and its release
-        // fails: the namespace stays held. A shutdown through the store must not answer
-        // success while it is so.
-        let environment = offline();
-        let host = MemoryHost::default();
-        host.state().fail_release = Some(StoreFailure::Unavailable);
-        assert!(matches!(
-            environment.open_signer(vault(), host.boxed()).await,
-            Err(SignerFfiError::Refused {
-                kind: RefusalKind::NotSetUp,
-                ..
-            })
-        ));
-        assert!(host.held());
-        // While the release keeps failing, a shutdown through the store says so.
-        host.state().failing_releases = 1;
-        let ended = shutdown_signers(host.boxed()).await;
-        assert!(
-            ended.is_err(),
-            "shut down with the namespace still held: {ended:?}"
-        );
-        assert!(host.held());
-        // Once it can be released, the shutdown releases it, and only then answers success.
-        shutdown_signers(host.boxed()).await.unwrap();
-        assert!(!host.held());
+    async fn test_signer_owed_release_after_failed_open_is_never_reported_closed() {
+        // Whether an open fails with an unknown acquisition or finds no signer on an empty
+        // store, if its release fails the namespace stays held and a shutdown through the
+        // store must report the store failure until the release succeeds.
+        for unknown_acquire in [true, false] {
+            let environment = offline();
+            let host = MemoryHost::default();
+            host.state().unknown_acquire = unknown_acquire;
+            host.state().fail_release = Some(StoreFailure::Unavailable);
+            let opened = environment.open_signer(vault(), host.boxed()).await;
+            if unknown_acquire {
+                assert_store(opened, StoreErrorKind::Unknown);
+            } else {
+                assert!(matches!(
+                    opened,
+                    Err(SignerFfiError::Refused {
+                        kind: RefusalKind::NotSetUp,
+                        ..
+                    })
+                ));
+            }
+            assert!(host.held());
+            // While the release keeps failing, a shutdown through the store says so.
+            host.state().failing_releases = 1;
+            let ended = shutdown_signers(host.boxed()).await;
+            assert_store(ended, StoreErrorKind::Unavailable);
+            assert!(host.held());
+            // Once it can be released, the shutdown releases it, and only then answers success.
+            shutdown_signers(host.boxed()).await.unwrap();
+            assert!(!host.held());
+        }
     }
 
     #[tokio::test]

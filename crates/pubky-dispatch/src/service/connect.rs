@@ -124,7 +124,8 @@ impl Service {
         // The rates (Dispatch wire 9.4). Only the sender's own rate counts a hit against it:
         // the strangers' rate belongs to the whole account, and a flood of fresh identities
         // spending it says nothing about whoever asks next.
-        self.connect_rate
+        self.rates
+            .connect_rate
             .take(
                 (account.id.clone(), sender),
                 self.limits.connect_per_min,
@@ -134,7 +135,8 @@ impl Service {
                 self.note_flag_hit(txn, sender);
                 ApiError::rate_limited("9.4: connect requests from this sender", retry_after)
             })?;
-        self.stranger_rate
+        self.rates
+            .stranger_rate
             .take(account.id.clone(), self.limits.stranger_per_min, time_ms)
             .map_err(|retry_after| {
                 ApiError::rate_limited("9.4: strangers at this account", retry_after)

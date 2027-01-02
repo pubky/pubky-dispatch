@@ -759,6 +759,8 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Ok(page);
         }
+        #[cfg(any(test, feature = "test-util"))]
+        let _parked = hub.park_guard();
         tokio::select! {
             changed = changes.changed() => {
                 // The hub went away: answer with the page as it is.
@@ -932,12 +934,7 @@ impl Service {
         asked: Asked<'_>,
     ) -> DispatchResponse {
         #[cfg(any(test, feature = "test-util"))]
-        {
-            let pause = self.feed_sign_pause.lock().take();
-            if let Some(pause) = pause {
-                pause.wait().await;
-            }
-        }
+        super::TestHooks::wait_pause(&self.test_hooks.feed_sign_pause).await;
         struct LockedRefusal {
             error: ApiError,
             snapshot: Option<Box<SnapshotHead>>,
@@ -1051,12 +1048,7 @@ impl Service {
             return response;
         }
         #[cfg(any(test, feature = "test-util"))]
-        {
-            let pause = self.feed_locked_pause.lock().take();
-            if let Some(pause) = pause {
-                pause.wait().await;
-            }
-        }
+        super::TestHooks::wait_pause(&self.test_hooks.feed_locked_pause).await;
         let (answer, signer, time_ms) = match result {
             Ok(page) => {
                 let Some(head) = self.feed_head(&txn, &page.head) else {

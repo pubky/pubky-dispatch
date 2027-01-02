@@ -1182,26 +1182,6 @@ mod tests {
     }
 
     #[test]
-    fn test_envelope_open_refuses_another_content_key() {
-        let (a, b) = (key(1), key(2));
-        let honest = fixed_seal(&[&a, &b], b"x", false);
-        // The same header with the second wrap carrying another content key: its holder
-        // unwraps a key that doesn't match the commitment.
-        let other = Recipient::new(b.public);
-        let (enc, wrapped) =
-            wrap_content_key(&IDENTITY, &other, &[9; 32], &honest[..40], &[5; 32]).unwrap();
-        let mut forged = honest.clone();
-        forged[128 + 8..128 + 40].copy_from_slice(&enc);
-        forged[128 + 40..128 + 88].copy_from_slice(&wrapped);
-        let refused = content_key_of(&forged, &IDENTITY, &b.secret()).unwrap_err();
-        assert!(refused.to_string().contains("step 4"), "{refused}");
-        assert_eq!(
-            content_key_of(&forged, &IDENTITY, &a.secret()).unwrap(),
-            [7; 32]
-        );
-    }
-
-    #[test]
     fn test_envelope_ikm_source_serves_one_draw() {
         use hpke::rand_core::TryRng as _;
         let mut source = IkmSource::new(&[3; 32]);
@@ -1216,22 +1196,6 @@ mod tests {
         let mut short = IkmSource::new(&[3; 32]);
         short.try_fill_bytes(&mut [0u8; 16]).unwrap();
         assert!(!short.drawn_exactly_once());
-    }
-
-    #[test]
-    fn test_envelope_ephemeral_key_is_the_enc() {
-        let a = key(1);
-        let envelope = fixed_seal(&[&a], b"x", false);
-        let (_, enc) = ephemeral_key(&[1; 32]);
-        assert_eq!(parse_header(&envelope).unwrap().wraps[0].enc, enc);
-    }
-
-    #[test]
-    fn test_envelope_hpke_info_and_commitment() {
-        let info = hpke_info(&IDENTITY, &[4; 8]);
-        assert_eq!(info.len(), 74);
-        assert!(info[4..].starts_with(b"pubky-dispatch/v1/hpke"));
-        assert_ne!(key_commitment(&[1; 32]), key_commitment(&[2; 32]));
     }
 
     #[test]

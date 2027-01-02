@@ -46,13 +46,13 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use pubky_dispatch_core::{
     enc::b64,
     http::{header, sign_webhook, webhook_body},
-    net::{UrlUse, check_url},
+    net::{UrlUse, check_addresses, check_url},
 };
 use tokio::time::Instant;
 
 use pubky_dispatch_core::records::IdentityDoc;
 
-use super::Service;
+use super::{Resolver, Service};
 use crate::{
     keys::ServiceSigner,
     store::{HeldRegistration, PUSH_LEASE_MS, PUSH_RETRY_MS, QueuedPush, StoreError},
@@ -77,7 +77,7 @@ const SEND_BY: Duration =
 /// often rows past their minute are dropped.
 const POLL: Duration = Duration::from_secs(1);
 
-/// The client of one attempt, before the address it connects to is set.
+/// The client builder shared by production webhook delivery and routed tests.
 fn relay_client() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         // No proxy from the environment (`HTTPS_PROXY` and the like): a proxy would resolve
@@ -90,6 +90,155 @@ fn relay_client() -> reqwest::ClientBuilder {
         .retry(reqwest::retry::never())
         .pool_max_idle_per_host(0)
         .timeout(ATTEMPT_TIMEOUT)
+}
+
+/// Typed resolution error returned by [`RelayDnsResolver`] so [`Service::post`] preserves
+/// exact [`Failure::Unresolved`] vs [`Failure::Refused`] classification across
+/// [`reqwest::Error`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RelayResolveError {
+    /// The relay host failed to resolve.
+    Unresolved,
+    /// The relay host resolved to an empty list or a non-public address.
+    Refused,
+}
+
+impl std::fmt::Display for RelayResolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unresolved => f.write_str("relay host failed to resolve"),
+            Self::Refused => f.write_str("relay host resolved to a non-public address"),
+        }
+    }
+}
+
+impl std::error::Error for RelayResolveError {}
+
+/// Per-attempt DNS resolver for production webhook deliveries (Dispatch wire 8.2): resolves
+/// the host via the service's [`Resolver`] and checks every returned address with
+/// [`check_addresses`] before hyper opens a TCP connection.
+struct RelayDnsResolver {
+    resolver: Resolver,
+}
+
+impl reqwest::dns::Resolve for RelayDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_owned();
+        let resolver = self.resolver.clone();
+        Box::pin(async move {
+            let addresses =
+                resolver(host)
+                    .await
+                    .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
+                        Box::new(RelayResolveError::Unresolved)
+                    })?;
+            check_addresses(&addresses).map_err(
+                |_| -> Box<dyn std::error::Error + Send + Sync> {
+                    Box::new(RelayResolveError::Refused)
+                },
+            )?;
+            let targets: Vec<SocketAddr> = addresses
+                .into_iter()
+                .map(|ip| SocketAddr::new(ip, 443))
+                .collect();
+            let addrs: reqwest::dns::Addrs = Box::new(targets.into_iter());
+            Ok(addrs)
+        })
+    }
+}
+
+/// Lazily cached shared production webhook client (Dispatch wire 8.2): caches the first
+/// successfully built [`reqwest::Client`] while retrying initialization on later attempts if an
+/// earlier build failed, never permanently disabling webhook delivery.
+pub(super) struct WebhookClientCache {
+    client: parking_lot::Mutex<Option<reqwest::Client>>,
+}
+
+impl WebhookClientCache {
+    pub(super) fn new(resolver: Resolver) -> Self {
+        Self {
+            client: parking_lot::Mutex::new(build_webhook_client(resolver)),
+        }
+    }
+
+    pub(super) fn get_or_build(&self, resolver: &Resolver) -> Option<reqwest::Client> {
+        self.get_or_build_with(|| build_webhook_client(resolver.clone()))
+    }
+
+    fn get_or_build_with(
+        &self,
+        build: impl FnOnce() -> Option<reqwest::Client>,
+    ) -> Option<reqwest::Client> {
+        let mut slot = self.client.lock();
+        if let Some(client) = slot.as_ref() {
+            return Some(client.clone());
+        }
+        let client = build()?;
+        *slot = Some(client.clone());
+        Some(client)
+    }
+}
+
+/// Build the shared production webhook client (Dispatch wire 8.2): TLS configuration and root
+/// certificates are constructed once, while `.pool_max_idle_per_host(0)` disables connection
+/// pooling so every attempt resolves DNS and checks addresses afresh.
+pub(super) fn build_webhook_client(resolver: Resolver) -> Option<reqwest::Client> {
+    match relay_client()
+        .https_only(true)
+        .dns_resolver(Arc::new(RelayDnsResolver { resolver }))
+        .build()
+    {
+        Ok(client) => Some(client),
+        Err(error) => {
+            tracing::warn!(%error, "failed to build shared webhook client");
+            None
+        }
+    }
+}
+
+/// Classify a [`reqwest::Error`] from a webhook POST, walking its error source chain to
+/// recover [`RelayResolveError`] failures before falling back to timeout or connect errors.
+fn classify_request_error(error: &reqwest::Error) -> Failure {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    while let Some(err) = source {
+        if let Some(resolve_error) = err.downcast_ref::<RelayResolveError>() {
+            return match resolve_error {
+                RelayResolveError::Unresolved => Failure::Unresolved,
+                RelayResolveError::Refused => Failure::Refused,
+            };
+        }
+        source = err.source();
+    }
+    if error.is_timeout() {
+        Failure::Timeout
+    } else {
+        Failure::Connect
+    }
+}
+
+/// Send one signed webhook POST through `client` and classify its HTTP or transport outcome.
+async fn send_webhook_request(
+    client: &reqwest::Client,
+    url: reqwest::Url,
+    signature: &str,
+    body: Vec<u8>,
+) -> Result<(), Failure> {
+    let answer = client
+        .post(url)
+        .header("content-type", "application/json")
+        .header(header::SIGNATURE, signature)
+        .body(body)
+        .send()
+        .await
+        .map_err(|error| classify_request_error(&error))?;
+    let status = answer.status();
+    if status.is_success() {
+        Ok(())
+    } else if status.is_redirection() {
+        Err(Failure::Redirect)
+    } else {
+        Err(Failure::Status)
+    }
 }
 
 /// Await `work`, a statement of the worker's own, while still running the attempts under
@@ -185,13 +334,13 @@ fn routed(
     route: &RelayRoute,
     mut url: reqwest::Url,
     addresses: &[IpAddr],
-) -> Result<(reqwest::Url, Vec<SocketAddr>, bool), Failure> {
+) -> Result<(reqwest::Url, Vec<SocketAddr>), Failure> {
     let targets: Vec<SocketAddr> = addresses.iter().filter_map(|ip| route(*ip)).collect();
     let port = targets.first().map(SocketAddr::port);
     if port.is_none() || url.set_scheme("http").is_err() || url.set_port(port).is_err() {
         return Err(Failure::Connect);
     }
-    Ok((url, targets, false))
+    Ok((url, targets))
 }
 
 /// An isolated test relay uses only literal loopback sockets, even when the original
@@ -201,7 +350,7 @@ fn routed_loopback(
     route: &RelayRoute,
     mut url: reqwest::Url,
     addresses: &[IpAddr],
-) -> Result<(reqwest::Url, Vec<SocketAddr>, bool), Failure> {
+) -> Result<(reqwest::Url, Vec<SocketAddr>), Failure> {
     let targets: Vec<SocketAddr> = addresses
         .iter()
         .map(|ip| route(*ip))
@@ -217,7 +366,7 @@ fn routed_loopback(
     {
         return Err(Failure::Refused);
     }
-    Ok((url, targets, false))
+    Ok((url, targets))
 }
 
 impl Service {
@@ -465,6 +614,38 @@ impl Service {
         Ok(Some((held.relay_url.clone(), signature, body)))
     }
 
+    /// POST a webhook through a test [`RelayRoute`] over plain HTTP.
+    #[cfg(any(test, feature = "test-util"))]
+    async fn post_routed(
+        &self,
+        route: &RelayRoute,
+        host: &str,
+        url: reqwest::Url,
+        signature: &str,
+        body: Vec<u8>,
+    ) -> Result<(), Failure> {
+        let addresses = match host.parse::<IpAddr>() {
+            // An address literal was judged by `check_url`.
+            Ok(ip) => vec![ip],
+            Err(_) => (self.resolver)(host.to_owned())
+                .await
+                .map_err(|_| Failure::Unresolved)?,
+        };
+        self.check_relay_addresses(&addresses)
+            .map_err(|_| Failure::Refused)?;
+        let (url, targets) = if self.isolated_relays {
+            routed_loopback(route, url, &addresses)?
+        } else {
+            routed(route, url, &addresses)?
+        };
+        let client = relay_client()
+            .https_only(false)
+            .resolve_to_addrs(host, &targets)
+            .build()
+            .map_err(|_| Failure::Internal)?;
+        send_webhook_request(&client, url, signature, body).await
+    }
+
     /// POST the webhook to `relay_url`, connecting only to an address checked now.
     async fn post(&self, relay_url: &str, signature: &str, body: Vec<u8>) -> Result<(), Failure> {
         #[cfg(any(test, feature = "test-util"))]
@@ -474,55 +655,24 @@ impl Service {
         let host = check_url(relay_url, &UrlUse::Relay)
             .map_err(|_| Failure::Refused)?
             .host;
-        let addresses = match host.parse::<IpAddr>() {
-            // An address literal was judged by `check_url`.
-            Ok(ip) => vec![ip],
-            Err(_) => (self.resolver)(host.clone())
-                .await
-                .map_err(|_| Failure::Unresolved)?,
-        };
-        self.check_relay_addresses(&addresses)
-            .map_err(|_| Failure::Refused)?;
         let url = reqwest::Url::parse(relay_url).map_err(|_| Failure::Refused)?;
-        let targets: Vec<SocketAddr> = addresses
-            .iter()
-            .map(|ip| SocketAddr::new(*ip, 443))
-            .collect();
+
         #[cfg(any(test, feature = "test-util"))]
-        let (url, targets, https_only) = match &self.relay_route {
-            Some(route) if self.isolated_relays => routed_loopback(route, url, &addresses)?,
-            Some(route) => routed(route, url, &addresses)?,
-            None => (url, targets, true),
-        };
-        #[cfg(not(any(test, feature = "test-util")))]
-        let https_only = true;
-        let client = relay_client()
-            .https_only(https_only)
-            .resolve_to_addrs(&host, &targets)
-            .build()
-            .map_err(|_| Failure::Internal)?;
-        let answer = client
-            .post(url)
-            .header("content-type", "application/json")
-            .header(header::SIGNATURE, signature)
-            .body(body)
-            .send()
-            .await
-            .map_err(|error| {
-                if error.is_timeout() {
-                    Failure::Timeout
-                } else {
-                    Failure::Connect
-                }
-            })?;
-        let status = answer.status();
-        if status.is_success() {
-            Ok(())
-        } else if status.is_redirection() {
-            Err(Failure::Redirect)
-        } else {
-            Err(Failure::Status)
+        if let Some(route) = &self.relay_route {
+            return self.post_routed(route, &host, url, signature, body).await;
         }
+
+        // Hyper skips `Resolve` for raw IP literals; check IP literals explicitly before
+        // sending on the shared production client (Dispatch wire 8.2).
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            self.check_relay_addresses(&[ip])
+                .map_err(|_| Failure::Refused)?;
+        }
+        let client = self
+            .webhook_client
+            .get_or_build(&self.resolver)
+            .ok_or(Failure::Internal)?;
+        send_webhook_request(&client, url, signature, body).await
     }
 }
 
@@ -602,5 +752,216 @@ mod tests {
             () = relay => {}
         }
         assert_eq!(refused, 1);
+    }
+
+    #[tokio::test]
+    async fn test_webhook_dns_resolver_classifies_unresolved_and_refused_per_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use reqwest::dns::{Name, Resolve};
+
+        // Direct `Resolve` checks: public addresses pass on port 443; private, loopback,
+        // mixed, and empty lists return `RelayResolveError::Refused`; resolver errors return
+        // `RelayResolveError::Unresolved`.
+        let public_ips: Vec<IpAddr> = vec![
+            "93.184.216.34".parse().expect("v4"),
+            "2606:4700::1111".parse().expect("v6"),
+        ];
+        let expected_targets: Vec<SocketAddr> = public_ips
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, 443))
+            .collect();
+        let ok_resolver = RelayDnsResolver {
+            resolver: Arc::new(move |_host: String| {
+                let ips = public_ips.clone();
+                Box::pin(async move { Ok(ips) })
+            }),
+        };
+        let resolved: Vec<SocketAddr> = ok_resolver
+            .resolve("push.example".parse::<Name>().expect("name"))
+            .await
+            .expect("public addresses accepted")
+            .collect();
+        assert_eq!(resolved, expected_targets);
+
+        let refused_direct = RelayDnsResolver {
+            resolver: Arc::new(|_host: String| {
+                Box::pin(async { Ok(vec!["127.0.0.1".parse::<IpAddr>().expect("loopback")]) })
+            }),
+        };
+        let err = refused_direct
+            .resolve("push.example".parse::<Name>().expect("name"))
+            .await
+            .err()
+            .expect("loopback refused");
+        assert_eq!(
+            err.downcast_ref::<RelayResolveError>(),
+            Some(&RelayResolveError::Refused)
+        );
+
+        let unresolved_direct = RelayDnsResolver {
+            resolver: Arc::new(|_host: String| {
+                Box::pin(async { Err(std::io::Error::other("no such host")) })
+            }),
+        };
+        let err = unresolved_direct
+            .resolve("push.example".parse::<Name>().expect("name"))
+            .await
+            .err()
+            .expect("unresolved error");
+        assert_eq!(
+            err.downcast_ref::<RelayResolveError>(),
+            Some(&RelayResolveError::Unresolved)
+        );
+
+        let blocked_cases: [Vec<IpAddr>; 5] = [
+            vec![],
+            vec!["127.0.0.1".parse().expect("loopback")],
+            vec!["::1".parse().expect("v6 loopback")],
+            vec!["10.0.0.1".parse().expect("private")],
+            vec![
+                "93.184.216.34".parse().expect("public"),
+                "10.0.0.1".parse().expect("private"),
+            ],
+        ];
+        for blocked in blocked_cases {
+            let calls = Arc::new(AtomicUsize::new(0));
+            let counter = calls.clone();
+            let ips = blocked.clone();
+            let client = build_webhook_client(Arc::new(move |_host: String| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let ips = ips.clone();
+                Box::pin(async move { Ok(ips) })
+            }))
+            .expect("client");
+            let url = reqwest::Url::parse("https://push.example/v1/hook").expect("url");
+            for expected_calls in 1..=2 {
+                let outcome = send_webhook_request(&client, url.clone(), "sig", Vec::new()).await;
+                assert_eq!(outcome, Err(Failure::Refused), "blocked={blocked:?}");
+                assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        let client = build_webhook_client(Arc::new(move |_host: String| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(std::io::Error::other("no such host")) })
+        }))
+        .expect("client");
+        let url = reqwest::Url::parse("https://push.example/v1/hook").expect("url");
+        for expected_calls in 1..=2 {
+            let outcome = send_webhook_request(&client, url.clone(), "sig", Vec::new()).await;
+            assert_eq!(outcome, Err(Failure::Unresolved));
+            assert_eq!(calls.load(Ordering::SeqCst), expected_calls);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_webhook_client_re_resolves_and_opens_fresh_connection_each_attempt() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        struct CountingLoopback {
+            target: SocketAddr,
+            calls: Arc<AtomicUsize>,
+        }
+
+        impl Resolve for CountingLoopback {
+            fn resolve(&self, _name: Name) -> Resolving {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let target = self.target;
+                Box::pin(async move {
+                    let addrs: Addrs = Box::new(std::iter::once(target));
+                    Ok(addrs)
+                })
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("listener");
+        let addr = listener.local_addr().expect("addr");
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let accepted_server = accepted.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.expect("accept");
+                accepted_server.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 512];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let read = socket.read(&mut chunk).await.expect("read");
+                        if read == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..read]);
+                    }
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket.flush().await;
+                    let _ = socket.read(&mut chunk).await;
+                });
+            }
+        });
+
+        let resolve_calls = Arc::new(AtomicUsize::new(0));
+        let client = relay_client()
+            .dns_resolver(Arc::new(CountingLoopback {
+                target: addr,
+                calls: resolve_calls.clone(),
+            }))
+            .build()
+            .expect("client");
+        let url = reqwest::Url::parse(&format!("http://push.example:{}/v1/hook", addr.port()))
+            .expect("url");
+
+        for expected in 1..=2 {
+            let outcome = send_webhook_request(&client, url.clone(), "sig", Vec::new()).await;
+            assert_eq!(outcome, Ok(()));
+            assert_eq!(resolve_calls.load(Ordering::SeqCst), expected);
+        }
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("server finished")
+            .expect("server task");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn test_webhook_client_cache_retries_after_initial_build_failure_and_caches_success() {
+        let cache = WebhookClientCache {
+            client: parking_lot::Mutex::new(None),
+        };
+        let mut attempts = 0usize;
+        let first = cache.get_or_build_with(|| {
+            attempts += 1;
+            None
+        });
+        assert!(first.is_none());
+        assert_eq!(attempts, 1);
+
+        let second = cache.get_or_build_with(|| {
+            attempts += 1;
+            relay_client().build().ok()
+        });
+        assert!(second.is_some());
+        assert_eq!(attempts, 2);
+
+        let third = cache.get_or_build_with(|| {
+            attempts += 1;
+            None
+        });
+        assert!(third.is_some());
+        assert_eq!(
+            attempts, 2,
+            "cached client must be reused without rebuilding"
+        );
     }
 }

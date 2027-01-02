@@ -23,7 +23,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::{revoke_time as at, *};
+use support::{revoke_time as at, sql_alice as sql, *};
 
 const CODE: &str = "IRrC78oNIjZ4hcet2fYnJQ";
 
@@ -58,17 +58,6 @@ async fn read_as(replay: &Replay, name: &str, at: &str) -> DispatchResponse {
             ms(at),
         ))
         .await
-}
-
-async fn sql(replay: &Replay, query: &str) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
-    sqlx::query(query)
-        .bind(alice_id())
-        .execute(&mut conn)
-        .await
-        .expect("sql");
 }
 
 fn put_code(code: &str, expires_at: u64, max_uses: u64) -> OpKind {
@@ -598,7 +587,7 @@ async fn until_queued(replay: &Replay, n: usize) {
             std::time::Instant::now() < deadline,
             "{n} reads never queued"
         );
-        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
 }
 
@@ -870,11 +859,8 @@ async fn refused_reads_are_bounded(revoke: bool) {
 }
 
 #[tokio::test]
-async fn test_allow_bounds_the_reads_of_a_revoked_app() {
-    refused_reads_are_bounded(true).await;
-}
-
-#[tokio::test]
-async fn test_allow_bounds_the_reads_of_an_app_without_lists_read() {
-    refused_reads_are_bounded(false).await;
+async fn test_allow_bounds_refused_reads() {
+    for revoke in [true, false] {
+        refused_reads_are_bounded(revoke).await;
+    }
 }

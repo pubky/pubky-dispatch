@@ -2,8 +2,10 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 use inbox_http::{Client, Method, RequestBuilder};
 use pubky_dispatch_client::approval::{ApprovalLink, Error, InboxHttp};
@@ -11,7 +13,7 @@ use pubky_dispatch_core::enc;
 use pubky_dispatch_signer::{ApprovalHost, GrantOutcome};
 use url::Url;
 
-use super::App;
+use crate::common::App;
 
 /// How the relay answers a POST.
 #[derive(Clone, Copy)]
@@ -29,24 +31,46 @@ pub struct Relay {
     pub messages: Mutex<HashMap<String, Vec<u8>>>,
     /// Every request, in order: its method, channel and body.
     pub log: Mutex<Vec<(String, String, Vec<u8>)>>,
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl Relay {
     pub fn start() -> Arc<Self> {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
         let relay = Arc::new(Self {
-            url: format!("http://{}/inbox/", listener.local_addr().unwrap()),
+            url: format!("http://{addr}/inbox/"),
             posts: Mutex::new(Answer::Stored),
             messages: Mutex::default(),
             log: Mutex::default(),
+            addr,
+            stop: Arc::clone(&stop),
+            thread: Mutex::new(None),
         });
-        let serving = Arc::clone(&relay);
-        std::thread::spawn(move || {
-            for stream in listener.incoming().flatten() {
+        let serving = Arc::downgrade(&relay);
+        let handle = std::thread::spawn(move || {
+            loop {
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Ok((stream, _)) = listener.accept() else {
+                    break;
+                };
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                let Some(relay) = serving.upgrade() else {
+                    break;
+                };
                 // A caller that gave up closes the connection.
-                let _ = serving.serve(stream);
+                let _ = relay.serve(stream);
+                drop(relay);
             }
         });
+        *relay.thread.lock().unwrap() = Some(handle);
         relay
     }
 
@@ -133,6 +157,18 @@ impl Relay {
         }
         let request = serde_json::to_vec(&app.request).unwrap();
         ApprovalLink::attach(url.as_str(), &request, None).unwrap()
+    }
+}
+
+impl Drop for Relay {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(handle) = self.thread.get_mut().ok().and_then(Option::take)
+            && handle.thread().id() != std::thread::current().id()
+        {
+            let _ = TcpStream::connect(self.addr);
+            let _ = handle.join();
+        }
     }
 }
 

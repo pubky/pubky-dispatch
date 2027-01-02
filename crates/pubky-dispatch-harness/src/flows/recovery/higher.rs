@@ -53,7 +53,7 @@ async fn check(backend: Backend) {
             Box::pin(back_at_the_first(world, with_the_key)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "{with_the_key}: {result:?}");
+        crate::flows::assert_run_ok(backend, result, format!("{with_the_key}"));
     }
 }
 

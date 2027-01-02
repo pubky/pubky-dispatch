@@ -3024,6 +3024,127 @@ mod tests {
         assert!(asked.met_by(&wanted));
     }
 
+    /// Algebra of [`AskedRenewal`]: reductions vs plain renewals, permission-only reductions,
+    /// scope hierarchy, and merging contradicting or tightening requests (Dispatch spec 3.2;
+    /// wire 3.1, 3.8).
+    #[test]
+    fn test_state_asked_renewal_algebra() {
+        use pubky_dispatch_core::{
+            keys::{AppKeys, IdentityKey},
+            labels::sig,
+            records::AppCertBody,
+        };
+        let key = IdentityKey::from_secret([1; 32]);
+        let keys = AppKeys::from_secrets([3; 32], [4; 32]);
+        let cert = |scopes: &[&str], permissions: &[&str], expires_at: u64| {
+            let mut body = AppCertBody::new(
+                key.public(),
+                keys.signing_public(),
+                keys.bundle_public(),
+                scopes.iter().map(|s| (*s).to_owned()).collect(),
+                &[],
+                1_000,
+                expires_at,
+            );
+            body.permissions = permissions.iter().map(|name| (*name).to_owned()).collect();
+            let signed = key.sign_doc(sig::APP_CERT, &[], body.to_json().unwrap());
+            AppCert::verify(&signed, &key.public()).unwrap()
+        };
+
+        // Scope reduction stays across a plain expiry extension.
+        let held = cert(&["notes", "notes_sync"], &[], 10_000);
+        let asked =
+            AskedRenewal::between(held.app_id(), &held, &cert(&["notes_sync"], &[], 10_000));
+        assert!(asked.reduction());
+        assert!(!asked.met_by(&cert(&["notes", "notes_sync"], &[], 20_000)));
+
+        // Scope reduction is judged by the listed certificate: dropping another scope leaves
+        // the requested removal unmet until the asked scope is gone.
+        let held3 = cert(&["notes", "notes_sync", "notes_tags"], &[], 10_000);
+        let asked = AskedRenewal::between(
+            held3.app_id(),
+            &held3,
+            &cert(&["notes_sync", "notes_tags"], &[], 10_000),
+        );
+        assert!(asked.reduction());
+        assert!(!asked.met_by(&cert(&["notes", "notes_sync"], &[], 10_000)));
+        assert!(asked.met_by(&cert(&["notes_sync"], &[], 10_000)));
+
+        // Plain scope addition is met only by a certificate holding the added scope.
+        let base = cert(&["notes"], &[], 10_000);
+        let asked = AskedRenewal::between(
+            base.app_id(),
+            &base,
+            &cert(&["notes", "notes_tags"], &[], 10_000),
+        );
+        assert!(!asked.reduction());
+        assert!(!asked.met_by(&cert(&["notes"], &[], 20_000)));
+        assert!(asked.met_by(&cert(&["notes", "notes_tags"], &[], 10_000)));
+
+        // Earlier expiry stays until the certificate expires by then.
+        let asked = AskedRenewal::between(base.app_id(), &base, &cert(&["notes"], &[], 3_000));
+        assert!(asked.reduction());
+        assert!(!asked.met_by(&cert(&["notes"], &[], 6_000)));
+        assert!(asked.met_by(&cert(&["notes"], &[], 2_900)));
+
+        // Permission-only removal is a reduction.
+        let with_perm = cert(&["notes"], &["claims.read"], 10_000);
+        let without_perm = cert(&["notes"], &[], 10_000);
+        let asked = AskedRenewal::between(with_perm.app_id(), &with_perm, &without_perm);
+        assert!(asked.reduction());
+        assert!(!asked.met_by(&with_perm));
+        assert!(asked.met_by(&without_perm));
+
+        // Contradicting expiries: the newer request stands.
+        let mut asked = AskedRenewal::between(base.app_id(), &base, &cert(&["notes"], &[], 3_000));
+        assert!(asked.reduction());
+        asked.merge(&AskedRenewal::between(
+            base.app_id(),
+            &base,
+            &cert(&["notes"], &[], 20_000),
+        ));
+        assert!(!asked.reduction());
+        assert!(!asked.met_by(&cert(&["notes"], &[], 15_000)));
+        assert!(asked.met_by(&cert(&["notes"], &[], 20_000)));
+
+        // Two earlier expiries add up to the earlier of the two.
+        let mut asked = AskedRenewal::between(base.app_id(), &base, &cert(&["notes"], &[], 6_000));
+        asked.merge(&AskedRenewal::between(
+            base.app_id(),
+            &base,
+            &cert(&["notes"], &[], 3_000),
+        ));
+        assert!(asked.reduction());
+        assert!(!asked.met_by(&cert(&["notes"], &[], 4_500)));
+        assert!(asked.met_by(&cert(&["notes"], &[], 3_000)));
+
+        // Scope hierarchy: a parent name covers its sub-scope, and a sub-scope only itself.
+        let sub = cert(&["notes", "notes_sync:work"], &[], 10_000);
+        let parent = cert(&["notes", "notes_sync"], &[], 10_000);
+        assert!(!AskedRenewal::between(sub.app_id(), &sub, &parent).reduction());
+        let drop_parent = AskedRenewal::between(parent.app_id(), &parent, &base);
+        assert!(drop_parent.reduction());
+        assert!(drop_parent.met_by(&sub));
+        let drop_sub = AskedRenewal::between(sub.app_id(), &sub, &base);
+        assert!(drop_sub.reduction());
+        assert!(!drop_sub.met_by(&parent));
+        assert!(drop_sub.met_by(&base));
+
+        // Asking a scope back drops it from `remove` while earlier expiries still tighten.
+        let mut asked =
+            AskedRenewal::between(held.app_id(), &held, &cert(&["notes_sync"], &[], 3_000));
+        let extended = cert(&["notes_sync"], &[], 8_000);
+        assert!(!asked.met_by(&extended));
+        asked.merge(&AskedRenewal::between(
+            held.app_id(),
+            &extended,
+            &cert(&["notes", "notes_sync"], &[], 2_000),
+        ));
+        assert!(asked.reduction());
+        assert!(!asked.met_by(&cert(&["notes", "notes_sync"], &[], 2_500)));
+        assert!(asked.met_by(&cert(&["notes", "notes_sync"], &[], 2_000)));
+    }
+
     #[test]
     fn test_decode_state_single_pass_preserves_header_identity_and_error_precedence() {
         let identity = [1; 32];

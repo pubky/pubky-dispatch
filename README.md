@@ -6,7 +6,7 @@ An identity's apps read signed, encrypted messages from one ordered feed. They s
 
 The Dispatch cannot read message contents or shared record values. Each protocol defines its own scopes, message kinds and collections. The first such protocol, [Paykit](https://github.com/pubky/paykit-rs), handles payments between Pubky identities.
 
-> **Status:** in development, and not yet safe for real keys or funds. [`docs/known-issues.md`](docs/known-issues.md) lists the known issues and what will still change.
+> **Status:** in development, and not yet safe for real keys or funds. [`docs/known-issues.md`](docs/known-issues.md) lists the known issues and future changes.
 
 ## What the Dispatch does
 

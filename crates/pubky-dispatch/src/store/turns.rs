@@ -277,11 +277,23 @@ mod tests {
 
     #[tokio::test]
     async fn test_turns_and_the_lock_share_one_timeout() {
-        let Some(db) = database(4_000).await else {
+        let Some(db) = database(1_000).await else {
             return;
         };
         let store = db.store();
         let held = store.lock_identity("alice").await.expect("alice's lock");
+        let mut session = PgConnection::connect_with(db.options())
+            .await
+            .expect("session");
+        let elsewhere = tokio::spawn(async move {
+            sqlx::query("SELECT pg_advisory_lock($1)")
+                .bind(identity_lock_key("alice"))
+                .execute(&mut session)
+                .await
+                .expect("lock");
+            session
+        });
+        let started = tokio::time::Instant::now();
         let waiting = {
             let store = store.clone();
             tokio::spawn(async move {
@@ -290,26 +302,19 @@ mod tests {
                 (error, from.elapsed())
             })
         };
-        let elsewhere = tokio::spawn({
-            let options = db.options().clone();
-            async move {
-                let mut session = PgConnection::connect_with(&options).await.expect("session");
-                sqlx::query("SELECT pg_advisory_lock($1)")
-                    .bind(identity_lock_key("alice"))
-                    .execute(&mut session)
-                    .await
-                    .expect("lock");
-                session
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(3_000)).await;
         // One request waits for the turn, the other session for the advisory lock.
         db.until_waiting(2).await;
+        tokio::time::sleep(Duration::from_millis(600).saturating_sub(started.elapsed())).await;
         drop(held);
         let (error, waited) = waiting.await.expect("task");
         assert!(matches!(error, Some(StoreError::LockTimeout)), "{error:?}");
-        assert!(waited < Duration::from_millis(6_000), "{waited:?}");
-        drop(elsewhere.await.expect("the other session"));
+        assert!(waited < Duration::from_millis(1_400), "{waited:?}");
+        elsewhere
+            .await
+            .expect("the other session")
+            .close()
+            .await
+            .expect("close");
 
         // A transaction that has the lock waits the whole timeout for later ones.
         let mut lock = store.lock_identity("alice").await.expect("free again");
@@ -317,7 +322,7 @@ mod tests {
             .fetch_one(lock.conn())
             .await
             .expect("lock_timeout");
-        assert_eq!(timeout, "4s");
+        assert_eq!(timeout, "1s");
         drop(lock);
         db.drop_database().await.expect("drop");
     }

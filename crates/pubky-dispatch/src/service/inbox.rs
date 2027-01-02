@@ -207,14 +207,14 @@ impl Service {
                 ApiError::rate_limited(format!("9.4: {what}"), retry_after)
             })
         };
-        let taken = self.sender_rate.take(
+        let taken = self.rates.sender_rate.take(
             (account.id.clone(), sender),
             self.limits.sender_per_min,
             time_ms,
         );
         limited(txn, taken, "appends from this sender identity")?;
         if other {
-            let taken = self.sender_app_rate.take(
+            let taken = self.rates.sender_app_rate.take(
                 (account.id.clone(), sender_app),
                 self.limits.sender_app_per_min,
                 time_ms,
@@ -222,7 +222,7 @@ impl Service {
             limited(txn, taken, "appends from this sender app")?;
         }
         if header.notify {
-            let taken = self.notify_rate.take(
+            let taken = self.rates.notify_rate.take(
                 (account.id.clone(), sender),
                 self.limits.notify_per_min,
                 time_ms,

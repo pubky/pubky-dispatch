@@ -12,7 +12,7 @@ use pubky_dispatch::http::{DispatchResponse, Handler};
 use pubky_dispatch_core::{admission::PeerReason, ops::OpKind, sig::SignedDoc};
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::*;
+use support::{sql_alice as sql, *};
 
 fn directory_path() -> String {
     format!("/v1/{}/directory", alice_id())
@@ -29,17 +29,6 @@ fn vector_time() -> String {
 /// The time the setup's requests are signed at, before the vector's.
 fn setup_time() -> String {
     item_time(chain_item(&vectors("chain.json"), 8))
-}
-
-async fn sql(replay: &Replay, query: &str) {
-    let mut conn = sqlx::PgConnection::connect_with(replay.db.options())
-        .await
-        .expect("conn");
-    sqlx::query(query)
-        .bind(alice_id())
-        .execute(&mut conn)
-        .await
-        .expect("sql");
 }
 
 /// A batch of `ops` from alice's app `name`, signed with its keys.

@@ -388,7 +388,7 @@ async fn test_records_first_refused_write_promotes_authenticated_metadata() {
     assert!(!repaired.flagged && !repaired.not_taken);
 }
 
-async fn put_unopenable_record(s: &Setup, wallet: &mut App, target: &RecordTarget) {
+pub(super) async fn put_unopenable_record(s: &Setup, wallet: &mut App, target: &RecordTarget) {
     let (_, OpKind::RecordPut(mut put)) = wallet
         .record_op(target, Some(&value(&["a"])), vec![])
         .await

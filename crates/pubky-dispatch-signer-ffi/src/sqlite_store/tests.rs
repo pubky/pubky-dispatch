@@ -1068,12 +1068,20 @@ async fn test_sqlite_alias_whose_target_appears_later_is_refused_until_then() {
         }
     ));
     assert!(key_vault.held_bytes().is_none());
-    assert!(shutdown_sqlite_signers(alias_str.clone()).await.is_err());
-    assert!(
-        checkpoint_sqlite_store(alias_str.clone(), key_vault.boxed())
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        shutdown_sqlite_signers(alias_str.clone()).await,
+        Err(SignerFfiError::Store {
+            kind: StoreErrorKind::Unavailable,
+            ..
+        })
+    ));
+    assert!(matches!(
+        checkpoint_sqlite_store(alias_str.clone(), key_vault.boxed()).await,
+        Err(SignerFfiError::Store {
+            kind: StoreErrorKind::Unavailable,
+            ..
+        })
+    ));
 
     // Once the target exists, the alias and the real path key the same directory.
     std::fs::create_dir(&real).unwrap();
@@ -1770,7 +1778,13 @@ async fn test_sqlite_restore_that_fails_halfway_goes_on() {
         path: "/identity".into(),
         after: 0,
     });
-    assert!(restore().await.is_err());
+    assert!(matches!(
+        restore().await,
+        Err(SignerFfiError::Service {
+            kind: crate::ServiceFailure::Transport,
+            ..
+        })
+    ));
     assert_eq!(key_vault.held_bytes().unwrap(), key);
     assert_eq!(crate::signer::open_stages(&slot), 0);
     assert_eq!(refusal(restore().await), crate::RefusalKind::AlreadySetUp);
@@ -1844,11 +1858,13 @@ async fn test_sqlite_restore_over_unusable_replaces_damaged_records() {
     let dir = tmp.path().join("damaged").to_string_lossy().into_owned();
     let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
     sqlite_damage(&signer, &dir, &key_vault).await;
-    assert!(
-        sqlite_restore(&service, &id_vault, &dir, &key_vault, Opener::Open)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        sqlite_restore(&service, &id_vault, &dir, &key_vault, Opener::Open).await,
+        Err(SignerFfiError::Records {
+            kind: crate::RecordsFailure::Undecodable,
+            ..
+        })
+    ));
     let restored = sqlite_restore(
         &service,
         &id_vault,
@@ -1914,12 +1930,15 @@ async fn test_sqlite_role_calls_on_an_empty_directory_and_over_damaged_records()
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn test_sqlite_restore_own_refuses_a_malformed_signer_id_before_the_store() {
+async fn test_sqlite_calls_refuse_malformed_input_before_the_store() {
+    // Malformed signer IDs and origins are rejected before reading or writing the store
+    // key vault or creating the directory.
     use std::sync::atomic::Ordering::SeqCst;
 
     let env = test_env();
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("new");
+    let dir_str = dir.to_string_lossy().into_owned();
     let id_vault = new_identity_vault().await;
     let key_vault = Arc::new(TestVault::default());
     let (id_loads, held) = (id_vault.loads.load(SeqCst), id_vault.held_bytes());
@@ -1927,7 +1946,7 @@ async fn test_sqlite_restore_own_refuses_a_malformed_signer_id_before_the_store(
         let refused = env
             .restore_own_sqlite(
                 id_vault.boxed(),
-                dir.to_string_lossy().into_owned(),
+                dir_str.clone(),
                 key_vault.boxed(),
                 signer_id,
                 crate::RestoreConfirmation::ByOwnAction,
@@ -1938,6 +1957,30 @@ async fn test_sqlite_restore_own_refuses_a_malformed_signer_id_before_the_store(
             Err(SignerFfiError::InvalidInput { reason }) if reason.contains("16 bytes")
         ));
     }
+    assert!(matches!(
+        env.survey_key_recovery_new_sqlite(
+            id_vault.boxed(),
+            dir_str.clone(),
+            key_vault.boxed(),
+            Some("not a valid origin".into()),
+        )
+        .await,
+        Err(SignerFfiError::InvalidData {
+            kind: CoreFailure::Invalid
+        })
+    ));
+    assert!(matches!(
+        env.survey_provider_loss_with_key_sqlite(
+            id_vault.boxed(),
+            dir_str,
+            key_vault.boxed(),
+            "not a valid origin".into(),
+        )
+        .await,
+        Err(SignerFfiError::InvalidData {
+            kind: CoreFailure::Invalid
+        })
+    ));
     assert!(key_vault.held_bytes().is_none());
     assert_eq!(key_vault.loads.load(SeqCst), 0);
     assert_eq!(id_vault.loads.load(SeqCst), id_loads);
@@ -2049,11 +2092,13 @@ async fn test_sqlite_key_recovery_on_a_store_set_up_is_refused() {
     let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
     home.files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
     // While the signer is open, the directory is its own.
-    assert!(
-        sqlite_survey(&service, &id_vault, &dir, &key_vault)
-            .await
-            .is_err()
-    );
+    assert!(matches!(
+        sqlite_survey(&service, &id_vault, &dir, &key_vault).await,
+        Err(SignerFfiError::Store {
+            kind: StoreErrorKind::InUse,
+            ..
+        })
+    ));
     assert_eq!(signer.status().unwrap(), SignerStatus::Signing);
     shutdown_sqlite_signers(dir.clone()).await.unwrap();
     let key = key_vault.held_bytes();
@@ -2156,37 +2201,6 @@ async fn test_sqlite_key_recovery_refuses_a_directory_that_resolves_elsewhere() 
     shutdown_sqlite_signers(old_dir).await.unwrap();
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn test_sqlite_key_recovery_survey_refuses_a_malformed_origin_before_the_store() {
-    // As `create_signer_sqlite` does: before the store key vault is read or written, or
-    // the directory made.
-    use std::sync::atomic::Ordering::SeqCst;
-
-    let env = test_env();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("new");
-    let id_vault = new_identity_vault().await;
-    let key_vault = Arc::new(TestVault::default());
-    let err = env
-        .survey_key_recovery_new_sqlite(
-            id_vault.boxed(),
-            dir.to_string_lossy().into_owned(),
-            key_vault.boxed(),
-            Some("not a valid origin".into()),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        SignerFfiError::InvalidData {
-            kind: CoreFailure::Invalid
-        }
-    ));
-    assert!(key_vault.held_bytes().is_none());
-    assert_eq!(key_vault.loads.load(SeqCst), 0);
-    assert!(!dir.exists());
-}
-
 /// A provider loss surveyed on the built-in store in `dir`, at the scripted service.
 #[cfg(feature = "test-fixtures")]
 async fn sqlite_loss(
@@ -2210,87 +2224,41 @@ async fn sqlite_loss(
 
 #[cfg(feature = "test-fixtures")]
 #[tokio::test(flavor = "current_thread")]
-async fn test_sqlite_provider_loss_with_key_declares_on_a_new_directory() {
-    let (service, _home, id_vault) = restore_fixture();
-    let key_vault = Arc::new(TestVault::default());
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("new").to_string_lossy().into_owned();
-    let loss = sqlite_loss(&service, &id_vault, &dir, &key_vault)
-        .await
-        .unwrap();
-    let shown = loss.survey().unwrap();
-    assert_eq!(
-        shown.kind,
-        crate::KeyRecoveryKindView::ProviderLoss { lost: None }
-    );
-    let recovered = loss.declare(Vec::new(), CONFIRMED).await.unwrap();
-    assert_eq!(recovered.status().unwrap(), SignerStatus::Signing);
-    shutdown_sqlite_signers(dir).await.unwrap();
-}
-
-#[cfg(feature = "test-fixtures")]
-#[tokio::test(flavor = "current_thread")]
-async fn test_sqlite_provider_loss_with_key_takes_a_directory_set_up() {
-    let (service, _home, id_vault) = restore_fixture();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("set-up").to_string_lossy().into_owned();
-    let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
-    let install = signer.install_id().unwrap();
-    shutdown_sqlite_signers(dir.clone()).await.unwrap();
-    let loss = sqlite_loss(&service, &id_vault, &dir, &key_vault)
-        .await
-        .unwrap();
-    let recovered = loss.declare(Vec::new(), CONFIRMED).await.unwrap();
-    assert_eq!(recovered.status().unwrap(), SignerStatus::Signing);
-    assert_eq!(recovered.install_id().unwrap(), install);
-    shutdown_sqlite_signers(dir).await.unwrap();
-}
-
-#[cfg(feature = "test-fixtures")]
-#[tokio::test(flavor = "current_thread")]
-async fn test_sqlite_provider_loss_with_key_declares_over_damaged_records() {
-    let (service, _home, id_vault) = restore_fixture();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("damaged").to_string_lossy().into_owned();
-    let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
-    sqlite_damage(&signer, &dir, &key_vault).await;
-    let loss = sqlite_loss(&service, &id_vault, &dir, &key_vault)
-        .await
-        .unwrap();
-    let recovered = loss.declare(Vec::new(), CONFIRMED).await.unwrap();
-    assert_eq!(recovered.status().unwrap(), SignerStatus::Signing);
-    shutdown_sqlite_signers(dir).await.unwrap();
-}
-
-#[tokio::test(flavor = "current_thread")]
-async fn test_sqlite_provider_loss_survey_refuses_a_malformed_origin_before_the_store() {
-    // As `create_signer_sqlite` does: before the store key vault is read or written, or
-    // the directory made.
-    use std::sync::atomic::Ordering::SeqCst;
-
-    let env = test_env();
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path().join("new");
-    let id_vault = new_identity_vault().await;
-    let key_vault = Arc::new(TestVault::default());
-    let err = env
-        .survey_provider_loss_with_key_sqlite(
-            id_vault.boxed(),
-            dir.to_string_lossy().into_owned(),
-            key_vault.boxed(),
-            "not a valid origin".into(),
-        )
-        .await
-        .unwrap_err();
-    assert!(matches!(
-        err,
-        SignerFfiError::InvalidData {
-            kind: CoreFailure::Invalid
+async fn test_sqlite_provider_loss_with_key_declares_across_directory_states() {
+    for mode in ["new", "set-up", "damaged"] {
+        let (service, _home, id_vault) = restore_fixture();
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join(mode).to_string_lossy().into_owned();
+        let (key_vault, prior_install) = match mode {
+            "new" => (Arc::new(TestVault::default()), None),
+            "set-up" => {
+                let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
+                let install = signer.install_id().unwrap();
+                shutdown_sqlite_signers(dir.clone()).await.unwrap();
+                (key_vault, Some(install))
+            }
+            _ => {
+                let (signer, key_vault) = sqlite_enrolled(&service, &id_vault, &dir).await;
+                sqlite_damage(&signer, &dir, &key_vault).await;
+                (key_vault, None)
+            }
+        };
+        let loss = sqlite_loss(&service, &id_vault, &dir, &key_vault)
+            .await
+            .unwrap();
+        if mode == "new" {
+            assert_eq!(
+                loss.survey().unwrap().kind,
+                crate::KeyRecoveryKindView::ProviderLoss { lost: None }
+            );
         }
-    ));
-    assert!(key_vault.held_bytes().is_none());
-    assert_eq!(key_vault.loads.load(SeqCst), 0);
-    assert!(!dir.exists());
+        let recovered = loss.declare(Vec::new(), CONFIRMED).await.unwrap();
+        assert_eq!(recovered.status().unwrap(), SignerStatus::Signing, "{mode}");
+        if let Some(install) = prior_install {
+            assert_eq!(recovered.install_id().unwrap(), install);
+        }
+        shutdown_sqlite_signers(dir).await.unwrap();
+    }
 }
 
 /// The host's Homeserver object over `home`, which tells where its last reference went:

@@ -447,15 +447,20 @@ async fn test_retained_queue_validates_later_calls_before_earlier_callbacks() {
 #[tokio::test]
 async fn test_restore_counts_duplicate_call_owners_without_installing_them() {
     use crate::app::{feed::Owed, state::key};
-    for in_place in [false, true] {
+    use pubky_dispatch_core::scopes::Permission;
+    for (in_place, kind, lists_read) in [(false, 1, false), (true, 1, false), (true, 0, true)] {
         let p = Pair::new();
-        let mut app = Box::pin(p.join()).await;
+        let mut app = if lists_read {
+            Box::pin(p.join_with(&[Permission::ListsRead])).await
+        } else {
+            Box::pin(p.join()).await
+        };
         read(&mut app, 1).await;
         let (generation, seq) = (app.cursor().generation, app.cursor().seq);
         let mut backup = app.backup_layered().await.unwrap();
         let owed = Owed {
             to: vec!["tasks".into(), "tasks".into()],
-            call: retained_call(1, generation, seq),
+            call: retained_call(kind, generation, seq),
         };
         if in_place {
             let mut tx = app.tx().unwrap();

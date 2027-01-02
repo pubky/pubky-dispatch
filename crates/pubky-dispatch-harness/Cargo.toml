@@ -20,13 +20,13 @@ pubky-dispatch-signer.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["rt", "time"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tower.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 sqlx.workspace = true
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util"] }
 
 [lints]
 workspace = true

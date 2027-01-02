@@ -165,37 +165,33 @@ fn test_account_association_is_required_and_consistent() {
 }
 
 #[test]
-fn test_account_association_selects_existing_account() {
-    let mut value = body(Some(NOW - 500));
-    value.association = AccountAssociation::Account;
-    let observation = carried(value).verify(&identity().public(), ORIGIN).unwrap();
+fn test_account_association_enrollment_intent_selection() {
+    let mut existing = body(Some(NOW - 500));
+    existing.association = AccountAssociation::Account;
+    let observation = carried(existing)
+        .verify(&identity().public(), ORIGIN)
+        .unwrap();
     assert_eq!(
         observation.enrollment_intent().unwrap(),
         EnrollmentIntent::Existing { created: NOW - 500 }
     );
-}
 
-#[test]
-fn test_account_association_selects_mark_takeover() {
-    let carried = carried(body(Some(NOW - 500)));
-    let observation = carried.verify(&identity().public(), ORIGIN).unwrap();
+    let mark_carried = carried(body(Some(NOW - 500)));
+    let observation = mark_carried.verify(&identity().public(), ORIGIN).unwrap();
     assert_eq!(
         observation.enrollment_intent().unwrap(),
         EnrollmentIntent::Takeover {
             created: NOW - 500,
-            observation: carried
+            observation: mark_carried
         }
     );
-}
 
-#[test]
-fn test_account_association_selects_absent_creation() {
-    let carried = carried(body(None));
-    let observation = carried.verify(&identity().public(), ORIGIN).unwrap();
+    let absent_carried = carried(body(None));
+    let observation = absent_carried.verify(&identity().public(), ORIGIN).unwrap();
     assert_eq!(
         observation.enrollment_intent().unwrap(),
         EnrollmentIntent::Create {
-            observation: carried
+            observation: absent_carried
         }
     );
 }
@@ -370,46 +366,39 @@ fn enrollment_with_body_bytes(bytes: usize) -> EnrollmentBody {
 }
 
 #[test]
-fn test_enrollment_signing_bounds_complete_envelope() {
+fn test_enrollment_size_bounds_sign_verify_and_request() {
     let boundary = enrollment_with_body_bytes(196_517);
-    let signed = Enrollment::sign(&identity(), boundary).unwrap();
+    let signed = Enrollment::sign(&identity(), boundary.clone()).unwrap();
     let request = signed.to_request_json().unwrap();
     assert_eq!(request.len(), MAX_ENROLLMENT_BYTES);
     Enrollment::from_request(&request, &identity().public(), &signed.body().origin).unwrap();
+
+    let raw_boundary = identity().sign_doc(labels::sig::ENROLL, &[], boundary.to_json().unwrap());
+    Enrollment::verify(&raw_boundary, &identity().public(), &boundary.origin).unwrap();
+
     let excess = enrollment_with_body_bytes(196_518);
     assert!(matches!(
-        Enrollment::sign(&identity(), excess),
+        Enrollment::sign(&identity(), excess.clone()),
         Err(pubky_dispatch_core::Error::Invalid(_))
     ));
-}
-
-#[test]
-fn test_enrollment_signed_reader_bounds_complete_envelope() {
-    let boundary = enrollment_with_body_bytes(196_517);
-    let signed = identity().sign_doc(labels::sig::ENROLL, &[], boundary.to_json().unwrap());
-    Enrollment::verify(&signed, &identity().public(), &boundary.origin).unwrap();
-    let body = enrollment_with_body_bytes(196_518);
-    let signed = identity().sign_doc(labels::sig::ENROLL, &[], body.to_json().unwrap());
+    let raw_excess = identity().sign_doc(labels::sig::ENROLL, &[], excess.to_json().unwrap());
     assert!(matches!(
-        Enrollment::verify(&signed, &identity().public(), &body.origin),
+        Enrollment::verify(&raw_excess, &identity().public(), &excess.origin),
         Err(pubky_dispatch_core::Error::Invalid(_))
     ));
-}
 
-#[test]
-fn test_enrollment_request_reader_counts_outer_whitespace() {
-    let signed = Enrollment::sign(
+    let compact = Enrollment::sign(
         &identity(),
         enrollment(EnrollmentIntent::Existing { created: NOW - 500 }),
     )
     .unwrap();
-    let mut bytes = signed.to_request_json().unwrap();
+    let mut bytes = compact.to_request_json().unwrap();
     bytes.resize(MAX_ENROLLMENT_BYTES, b' ');
     assert_eq!(
         Enrollment::from_request(&bytes, &identity().public(), ORIGIN)
             .unwrap()
             .signed(),
-        signed.signed()
+        compact.signed()
     );
     bytes.push(b' ');
     assert!(matches!(
@@ -825,33 +814,24 @@ fn object_association_rejections(
 }
 
 #[test]
-fn test_account_association_account_requires_string() {
-    assert_eq!(
-        object_association_rejections(AccountAssociation::Account, Some(NOW - 500)),
-        (true, true)
-    );
+fn test_account_association_requires_string_values() {
+    for (association, created) in [
+        (AccountAssociation::Account, Some(NOW - 500)),
+        (AccountAssociation::Mark, Some(NOW - 500)),
+        (AccountAssociation::Absent, None),
+    ] {
+        assert_eq!(
+            object_association_rejections(association, created),
+            (true, true),
+            "{association:?}"
+        );
+    }
 }
 
 #[test]
-fn test_account_association_mark_requires_string() {
-    assert_eq!(
-        object_association_rejections(AccountAssociation::Mark, Some(NOW - 500)),
-        (true, true)
-    );
-}
-
-#[test]
-fn test_account_association_absent_requires_string() {
-    assert_eq!(
-        object_association_rejections(AccountAssociation::Absent, None),
-        (true, true)
-    );
-}
-
-#[test]
-fn test_account_binding_selects_readable_inputs() {
+fn test_account_binding_selection_and_validation_contract() {
     use AccountAssociation::{Absent, Account, Mark};
-    use AccountMarkInput::{Created, Malformed, Missing};
+    use AccountMarkInput::{Created, Malformed, Missing, Unreadable};
     let cases = [
         (Some(10), Created(10), Account, Some(10)),
         (Some(10), Missing, Account, Some(10)),
@@ -861,44 +841,25 @@ fn test_account_binding_selects_readable_inputs() {
         (Some(11), Created(10), Account, Some(11)),
         (None, Missing, Absent, None),
     ];
-    let actual: Vec<_> = cases
-        .iter()
-        .map(|(account, mark, _, _)| {
-            let binding = AccountBinding::select(*account, *mark).unwrap();
-            (binding.association(), binding.created())
-        })
-        .collect();
-    let expected: Vec<_> = cases
-        .iter()
-        .map(|(_, _, association, created)| (*association, *created))
-        .collect();
-    assert_eq!(actual, expected);
-}
-
-#[test]
-fn test_account_binding_refuses_unestablished_inputs() {
-    let actual = [
-        AccountBinding::select(None, AccountMarkInput::Unreadable).is_err(),
-        AccountBinding::select(Some(NOW), AccountMarkInput::Unreadable).is_err(),
-        AccountBinding::select(None, AccountMarkInput::Malformed).is_err(),
-    ];
-    assert_eq!(actual, [true; 3]);
-}
-
-#[test]
-fn test_account_binding_checks_both_creation_times() {
-    assert!(
-        AccountBinding::select(
-            Some(time::MAX_TIME_MS),
-            AccountMarkInput::Created(time::MAX_TIME_MS)
-        )
-        .is_ok()
-    );
-    let actual = [
-        AccountBinding::select(Some(time::MAX_TIME_MS + 1), AccountMarkInput::Created(NOW))
-            .is_err(),
-        AccountBinding::select(Some(NOW), AccountMarkInput::Created(time::MAX_TIME_MS + 1))
-            .is_err(),
-    ];
-    assert_eq!(actual, [true; 2]);
+    for (account, mark, association, created) in cases {
+        let binding = AccountBinding::select(account, mark).unwrap();
+        assert_eq!(
+            (binding.association(), binding.created()),
+            (association, created)
+        );
+    }
+    for (account, mark) in [
+        (None, Unreadable),
+        (Some(NOW), Unreadable),
+        (None, Malformed),
+    ] {
+        assert!(AccountBinding::select(account, mark).is_err());
+    }
+    assert!(AccountBinding::select(Some(time::MAX_TIME_MS), Created(time::MAX_TIME_MS)).is_ok());
+    for (account, mark) in [
+        (Some(time::MAX_TIME_MS + 1), Created(NOW)),
+        (Some(NOW), Created(time::MAX_TIME_MS + 1)),
+    ] {
+        assert!(AccountBinding::select(account, mark).is_err());
+    }
 }

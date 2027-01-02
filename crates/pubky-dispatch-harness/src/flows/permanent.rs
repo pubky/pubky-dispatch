@@ -13,9 +13,9 @@ use super::enrollment::enroll;
 use super::join::events;
 use super::messaging::joined_as;
 use super::records::{look, shown};
-use super::recovery::{RECOVERY_ORIGIN, ended, expect_answer, follow_recovery};
+use super::recovery::{RECOVERY_ORIGIN, expect_answer, follow_recovery};
 use super::upload::{client_of, lose_and_recover};
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended_with_status as ended};
 use crate::parties::{Asking, TASKS, share_counts, task_closures, tasks_protocol_with_permanent};
 use crate::{FlowResult, World};
 

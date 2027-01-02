@@ -13,7 +13,7 @@ use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
 use pubky_dispatch_signer::Signer;
 use serde_json::json;
 
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, debug_word};
 use crate::{FlowResult, World};
 
 /// A new identity's signer enrolls at its Dispatch, delivers the first `identity.json` and
@@ -134,9 +134,7 @@ pub(crate) fn status(signer: &Signer) -> Result<serde_json::Value, Box<dyn std::
     Ok(json!({
         // The status's name: what it carries, such as another install's ID, differs from
         // run to run.
-        "status": format!("{:?}", signer.status())
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .next(),
+        "status": debug_word(&signer.status()),
         "version": doc.as_ref().map(pubky_dispatch_core::records::IdentityDoc::version),
         "generation": doc.as_ref().map(pubky_dispatch_core::records::IdentityDoc::generation),
         "apps": doc.as_ref().map(|doc| doc.body().apps.len()),
@@ -178,10 +176,7 @@ mod tests {
                 Box::pin(expired_first_enrollment(world, applied)).await
             }))
             .await;
-            assert!(
-                matches!(result, Ok(Some(_))),
-                "applied {applied}: {result:?}"
-            );
+            crate::flows::assert_run_ok(backend, result, format!("applied {applied}"));
         }
     }
 
@@ -272,19 +267,16 @@ mod tests {
                 Box::pin(existing_first_account(world, account)).await
             }))
             .await;
-            assert!(matches!(result, Ok(Some(_))), "{account:?}: {result:?}");
+            crate::flows::assert_run_ok(backend, result, format!("{account:?}"));
         }
         let result = Box::pin(crate::run_here(backend, signed_first_creation_changed)).await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "changed signed creation: {result:?}"
-        );
+        crate::flows::assert_run_ok(backend, result, "changed signed creation");
         let result = Box::pin(crate::run_here(
             backend,
             existing_account_behind_a_lost_answer,
         ))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "lost answer: {result:?}");
+        crate::flows::assert_run_ok(backend, result, "lost answer");
     }
 
     fn damage_first_state(store: &MemoryStore, identity: &TestIdentity) -> FlowResult {
@@ -535,7 +527,7 @@ mod tests {
             Box::pin(public_headers(world, seen_only)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        crate::flows::assert_run_ok(backend, result, format!("seen_only {seen_only}"));
     }
 
     async fn public_headers(world: &World, seen_only: bool) -> FlowResult {

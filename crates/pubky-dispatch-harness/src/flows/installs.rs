@@ -36,7 +36,7 @@ use super::enrollment::{enroll, status};
 use super::handover::expect_delivery_refused;
 use super::join::app_status;
 use super::messaging::joined;
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended_kinds};
 use crate::parties::Asking;
 use crate::store::KeptCommits;
 use crate::{FlowResult, World};
@@ -61,22 +61,6 @@ fn deliveries(world: &World) -> usize {
         .filter(|line| line.label == "{alice} PUT /v1/{alice}/identity")
         .filter(|line| line.facts.get("status").map(String::as_str) == Some("200"))
         .count()
-}
-
-/// How a signer's call ended, for the trace: the error's kinds, never its text.
-fn ended<T, E: std::fmt::Debug>(result: &Result<T, E>) -> Value {
-    match result {
-        Ok(_) => json!({ "ok": true }),
-        Err(error) => {
-            let shown = super::recovery::shown_without_messages(error);
-            let kinds: Vec<&str> = shown
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .take(3)
-                .collect();
-            json!({ "ok": false, "error": kinds.join(" ") })
-        }
-    }
 }
 
 /// The published copy put right (Dispatch wire 3.3 "Deliver, then publish"). The signer's
@@ -163,7 +147,7 @@ pub async fn publication_other_document(world: &World) -> FlowResult {
         .ok_or("the signer holds no document")?;
     world.outcome(
         "the signer delivered a second version, its publication failing",
-        &json!({ "ended": ended(&unpublished), "signer": status(&signer)? }),
+        &json!({ "ended": ended_kinds(&unpublished, 3), "signer": status(&signer)? }),
     );
     if unpublished.is_ok() || world.homeserver_faults_left() != 0 {
         return Err("the second version's publication didn't fail".into());
@@ -178,13 +162,13 @@ pub async fn publication_other_document(world: &World) -> FlowResult {
     let alarmed = signer.resume().await;
     world.outcome(
         "the signer's run found another document at its version",
-        &json!({ "ended": ended(&alarmed), "signer": status(&signer)? }),
+        &json!({ "ended": ended_kinds(&alarmed, 3), "signer": status(&signer)? }),
     );
     let delivered = deliveries(world);
     let held = signer.set_record_max_age(Some(3_600)).await;
     world.outcome(
         "the signer was asked for a new version, the alarm held",
-        &json!({ "ended": ended(&held), "signer": status(&signer)? }),
+        &json!({ "ended": ended_kinds(&held, 3), "signer": status(&signer)? }),
     );
     let theirs = world
         .files()
@@ -291,7 +275,7 @@ pub async fn signer_new_install(world: &World) -> FlowResult {
     let refused = old.set_record_max_age(Some(60)).await;
     world.outcome(
         "the first install was asked for a new version",
-        &json!({ "ended": ended(&refused), "signer": status(&old)? }),
+        &json!({ "ended": ended_kinds(&refused, 3), "signer": status(&old)? }),
     );
     // Refused for that reason: the new install is the signer.
     let reason = old.status();
@@ -349,7 +333,7 @@ pub async fn signer_records_behind(world: &World) -> FlowResult {
     let behind = signer.set_record_max_age(Some(60)).await;
     world.outcome(
         "the install, put back, was asked for a new version",
-        &json!({ "ended": ended(&behind), "signer": status(&signer)? }),
+        &json!({ "ended": ended_kinds(&behind, 3), "signer": status(&signer)? }),
     );
     // Refused for that reason: its records are behind its own second version.
     let reason = signer.status();
@@ -413,7 +397,7 @@ pub async fn signer_restore_undelivered(world: &World) -> FlowResult {
     let undelivered = old.set_record_max_age(Some(86_400)).await;
     world.outcome(
         "the signer signed a version whose delivery didn't arrive",
-        &json!({ "ended": ended(&undelivered), "signer": status(&old)? }),
+        &json!({ "ended": ended_kinds(&undelivered, 3), "signer": status(&old)? }),
     );
     if undelivered.is_ok() || world.faults_left() != 0 {
         return Err("the version's delivery wasn't cut off".into());
@@ -515,7 +499,7 @@ pub async fn signer_restore_revocation(world: &World) -> FlowResult {
         .await;
     world.outcome(
         "the signer revoked the phone and heard nothing back",
-        &json!({ "ended": ended(&revoking), "signer": status(&old)? }),
+        &json!({ "ended": ended_kinds(&revoking, 3), "signer": status(&old)? }),
     );
     if revoking.is_ok() || world.faults_left() != 0 {
         return Err("the revocation's answer and the read after it weren't cut off".into());
@@ -597,9 +581,7 @@ pub async fn signer_two_installs_race(world: &World) -> FlowResult {
     let through = restore(world)?;
     let second = async {
         // Once the first install's delivery is on its way and held.
-        while world.held_back_now() == 0 {
-            tokio::task::yield_now().await;
-        }
+        world.wait_until_held_back().await;
         let restored = through.await;
         world.let_go();
         restored
@@ -620,7 +602,7 @@ pub async fn signer_two_installs_race(world: &World) -> FlowResult {
     world.outcome(
         "one restore's delivery arrived first, the other's after it",
         &json!({
-            "late": ended(&late.as_ref().map(|_| ())),
+            "late": ended_kinds(&late.as_ref().map(|_| ()), 3),
             "version_steps": taken.version() - before.version(),
             "names_the_winner": taken.body().signer == winner.install_id(),
             "winner": status(&winner)?,
@@ -643,7 +625,7 @@ pub async fn signer_two_installs_race(world: &World) -> FlowResult {
         return Err(format!(
             "the restore whose delivery arrived second ended {}, not as managed by the other \
              install",
-            ended(&late.as_ref().map(|_| ()))
+            ended_kinds(&late.as_ref().map(|_| ()), 3)
         )
         .into());
     }
@@ -750,7 +732,7 @@ pub async fn signer_key_recovery_after_a_racer(world: &World) -> FlowResult {
     .await;
     world.outcome(
         "a restore on a third device",
-        &ended(&stale.as_ref().map(|_| ())),
+        &ended_kinds(&stale.as_ref().map(|_| ()), 3),
     );
     if !matches!(stale, Err(SignerError::Refused(Refusal::StaleBackup))) {
         return Err("the restore from the stale backup wasn't refused as stale".into());
@@ -781,7 +763,7 @@ pub async fn signer_key_recovery_after_a_racer(world: &World) -> FlowResult {
     let after = account_view(world, &alice, service_key).await?;
     world.outcome(
         "the recovery enrolled with existing, its delivery not arriving",
-        &json!({ "ended": ended(&cut.as_ref().map(|_| ())), "account_unchanged": after == enrolled }),
+        &json!({ "ended": ended_kinds(&cut.as_ref().map(|_| ()), 3), "account_unchanged": after == enrolled }),
     );
     if cut.is_ok() || world.faults_left() != 0 || after != enrolled {
         return Err(
@@ -986,13 +968,13 @@ mod tests {
     #[tokio::test]
     async fn test_restore_damaged_account_binding_scripted() {
         let result = crate::run_here(Backend::Scripted, restore_damaged_binding).await;
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        crate::flows::assert_run_ok(Backend::Scripted, result, "scripted");
     }
 
     #[tokio::test]
     async fn test_restore_damaged_account_binding_service() {
         let result = crate::run_here(Backend::Service, restore_damaged_binding).await;
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        crate::flows::assert_run_ok(Backend::Service, result, "service");
     }
 
     async fn restore_damaged_binding(world: &World) -> FlowResult {

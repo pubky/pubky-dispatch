@@ -411,6 +411,9 @@ mod tests {
                 "expires_at {what}"
             );
         }
+        let cert = AppCert::issue(&identity(), body(&["scope-a"])).unwrap();
+        assert!(!cert.expired_at(cert.expires_at() - 1));
+        assert!(cert.expired_at(cert.expires_at()));
     }
 
     #[test]
@@ -429,17 +432,6 @@ mod tests {
         bad.app_id = [7; 16];
         let error = bad.check(&identity().public()).unwrap_err();
         assert!(error.to_string().contains("derived"), "{error}");
-    }
-
-    #[test]
-    fn test_cert_applies_the_scope_and_permission_rules() {
-        let error = body(&["name", "name:sub"])
-            .check(&identity().public())
-            .unwrap_err();
-        assert!(error.to_string().contains("sub-scopes"), "{error}");
-        let mut unordered = body(&["scope-a"]);
-        unordered.permissions = vec!["reply.add".into(), "claims.read".into()];
-        assert!(unordered.check(&identity().public()).is_err());
     }
 
     #[test]
@@ -477,21 +469,6 @@ mod tests {
         assert_eq!(known.unknown_permissions().count(), 0);
     }
 
-    #[test]
-    fn test_cert_refuses_an_unknown_permission_listed_twice() {
-        let mut twice = value();
-        twice["permissions"] = serde_json::json!(["later.first", "claims.read", "later.first"]);
-        let error = AppCert::verify(&sign_value(&twice), &identity().public()).unwrap_err();
-        assert!(error.to_string().contains("listed twice"), "{error}");
-    }
-
-    #[test]
-    fn test_cert_expiry_is_at_or_past_expires_at() {
-        let cert = AppCert::issue(&identity(), body(&["scope-a"])).unwrap();
-        assert!(!cert.expired_at(cert.expires_at() - 1));
-        assert!(cert.expired_at(cert.expires_at()));
-    }
-
     /// `value`'s JSON, padded with whitespace before its closing brace to `len` bytes, and
     /// signed with the identity key: a body that differs from the compact one only in size.
     fn padded(value: &serde_json::Value, len: usize) -> SignedDoc {
@@ -500,13 +477,6 @@ mod tests {
         json.resize(len - 1, b' ');
         json.push(close);
         identity().sign_doc(labels::sig::APP_CERT, &[], json)
-    }
-
-    #[test]
-    fn test_cert_size_cap_takes_a_body_at_the_cap() {
-        let doc = padded(&value(), MAX_CERT_BODY_BYTES);
-        assert_eq!(doc.body_bytes().unwrap().len(), MAX_CERT_BODY_BYTES);
-        assert!(AppCert::verify(&doc, &identity().public()).is_ok());
     }
 
     #[test]

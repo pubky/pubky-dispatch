@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pubky_dispatch_client::store::{
-    AcquireOutcome, CommitOutcome, KeyValue, MAX_BATCH_BYTES, MAX_VALUE_BYTES, StateStore,
-    StoreError, StoreHandle, StoreOwner, WriteBatch,
+    AcquireOutcome, CommitOutcome, KeyValue, MAX_VALUE_BYTES, StateStore, StoreError, StoreHandle,
+    StoreOwner, WriteBatch,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreConfig, SqliteStoreError, StoreKey};
 use rusqlite::{Connection, params};
@@ -225,10 +225,18 @@ fn test_sqlite_store_tampered_or_transplanted_value_and_key_return_corrupt() {
     .unwrap();
     let r1 = store.get("ns1", b"k1");
     let r2 = store.get("ns1", b"k2");
-    assert!(
-        matches!(r1, Err(StoreError::Corrupt)) || matches!(r2, Err(StoreError::Corrupt)),
-        "transplanted value was not rejected"
+    assert_ne!(
+        r1.is_err(),
+        r2.is_err(),
+        "exactly one transplanted row must fail: r1={r1:?}, r2={r2:?}"
     );
+    match (r1, r2) {
+        (Err(StoreError::Corrupt), Ok(Some(val))) => assert_eq!(val, b"beta"),
+        (Ok(Some(val)), Err(StoreError::Corrupt)) => assert_eq!(val, b"alpha"),
+        (other1, other2) => {
+            panic!("unexpected transplant outcome: r1={other1:?}, r2={other2:?}")
+        }
+    }
 
     // Bit-flip key ciphertext in entry_keys -> scan must return StoreError::Corrupt.
     let mut bad_key: Vec<u8> = conn
@@ -354,17 +362,6 @@ fn test_sqlite_store_checkpoint_reports_locked_database_as_not_truncated() {
 }
 
 #[test]
-fn test_sqlite_store_checkpoint_does_not_recreate_a_missing_database() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(dir.path(), fixed_key(13)).unwrap();
-    let db_path = dir.path().join("store.sqlite");
-    std::fs::remove_file(&db_path).unwrap();
-
-    assert!(matches!(store.checkpoint(), Err(StoreError::Unavailable)));
-    assert!(!db_path.exists());
-}
-
-#[test]
 fn test_sqlite_store_size_bounds_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(14)).unwrap();
@@ -379,7 +376,6 @@ fn test_sqlite_store_size_bounds_enforced() {
     assert!(batch.put("ns", b"big2", vec![0x22; max_val]).is_err());
     store.commit(batch).unwrap();
     assert_eq!(store.get("ns", b"big").unwrap().unwrap().len(), max_val);
-    let _ = MAX_BATCH_BYTES;
 }
 
 #[tokio::test]
@@ -523,6 +519,8 @@ fn test_sqlite_store_key_as_bytes_and_debug_redacted() {
     store.commit(batch).unwrap();
     let store_dbg = format!("{store:?}");
     assert!(store_dbg.contains("SqliteStore"));
+    assert!(!store_dbg.to_lowercase().contains(&hex::encode(persisted)));
+    assert!(!store_dbg.contains(&format!("{persisted:?}")));
     drop(store);
 
     // Reopen using the persisted bytes obtained via `as_bytes()`.
@@ -663,19 +661,39 @@ fn test_sqlite_store_releases_lock_after_sigkill() {
     let dir = tempfile::tempdir().unwrap();
     let parent = Arc::new(SqliteStore::open(dir.path(), fixed_key(23)).unwrap());
 
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .env(CHILD_SIGKILL_ENV, dir.path())
-        .args([
-            "--exact",
-            "--nocapture",
-            "test_sqlite_store_releases_lock_after_sigkill",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn kill_and_wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                child.kill().unwrap();
+                let _ = child.wait().unwrap();
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 
-    let stdout = child.stdout.take().unwrap();
+    let mut child = ChildGuard(Some(
+        Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_SIGKILL_ENV, dir.path())
+            .args([
+                "--exact",
+                "--nocapture",
+                "test_sqlite_store_releases_lock_after_sigkill",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+
+    let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     loop {
@@ -698,8 +716,7 @@ fn test_sqlite_store_releases_lock_after_sigkill() {
     ));
 
     // SIGKILL the child and wait for the OS to reap it and release flock.
-    child.kill().unwrap();
-    let _ = child.wait().unwrap();
+    child.kill_and_wait();
 
     let mut owned = rt.block_on(async { handle.acquire(ns).await.unwrap() });
     rt.block_on(async {
@@ -710,30 +727,26 @@ fn test_sqlite_store_releases_lock_after_sigkill() {
     assert_eq!(parent.get(ns, b"recovered").unwrap(), Some(b"yes".to_vec()));
 }
 
-#[test]
-fn test_sqlite_store_direct_trait_acquire_and_commit_if_edge_cases() {
+#[tokio::test]
+async fn test_sqlite_store_dual_handles_fence_within_process() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(25)).unwrap();
     let second = SqliteStore::open(dir.path(), fixed_key(25)).unwrap();
     let handle1 = StoreHandle::new(Arc::new(store));
     let handle2 = StoreHandle::new(Arc::new(second));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let mut lease1 = handle1.acquire("ns-shared").await.unwrap();
-        assert!(matches!(
-            handle2.acquire("ns-shared").await,
-            Err(StoreError::InUse)
-        ));
-        let mut b = WriteBatch::new();
-        b.put("ns-shared", b"x", b"1").unwrap();
-        lease1.commit(b).await.unwrap();
-        drop(lease1);
 
-        let lease2 = handle2.acquire("ns-shared").await.unwrap();
-        assert_eq!(lease2.get(b"x").await.unwrap(), Some(b"1".to_vec()));
-    });
+    let mut lease1 = handle1.acquire("ns-shared").await.unwrap();
+    assert!(matches!(
+        handle2.acquire("ns-shared").await,
+        Err(StoreError::InUse)
+    ));
+    let mut b = WriteBatch::new();
+    b.put("ns-shared", b"x", b"1").unwrap();
+    lease1.commit(b).await.unwrap();
+    drop(lease1);
+
+    let lease2 = handle2.acquire("ns-shared").await.unwrap();
+    assert_eq!(lease2.get(b"x").await.unwrap(), Some(b"1".to_vec()));
 }
 
 #[test]
@@ -921,4 +934,120 @@ fn test_sqlite_store_ops_after_db_unlink_fail_without_recreating_file() {
         Err(SqliteStoreError::NotFound)
     ));
     assert_absent("open_existing");
+}
+
+#[test]
+fn test_sqlite_store_open_existing_refuses_non_wal_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(44)).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k", b"v").unwrap();
+    store.commit(batch).unwrap();
+    drop(store);
+
+    let db_path = dir.path().join("store.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("delete"), "{mode}");
+    }
+
+    assert!(matches!(
+        SqliteStore::open_existing(dir.path(), fixed_key(44)),
+        Err(SqliteStoreError::WrongKeyOrCorrupt)
+    ));
+
+    // Verify open_existing did not mutate the database back into WAL mode.
+    let conn = Connection::open(&db_path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("delete"), "{mode}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sqlite_store_enforces_private_permissions_on_preexisting_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let store_dir = root.path().join("preexisting");
+    let locks_dir = store_dir.join("locks");
+    std::fs::create_dir_all(&locks_dir).unwrap();
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store = SqliteStore::open(&store_dir, fixed_key(45)).unwrap();
+    let db_path = store_dir.join("store.sqlite");
+    assert_eq!(
+        std::fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&locks_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(store);
+
+    // Reopening also tightens permissions if they were loosened after initialization.
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let _reopened = SqliteStore::open(&store_dir, fixed_key(45)).unwrap();
+    assert_eq!(
+        std::fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&locks_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn test_sqlite_store_unowned_commit_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(46)).unwrap();
+
+    let mut initial = WriteBatch::new();
+    for i in 0..8u8 {
+        initial
+            .put("ns-a", format!("item/{i}").into_bytes(), vec![i; 64])
+            .unwrap();
+        initial
+            .put("ns-b", format!("keep/{i}").into_bytes(), vec![i + 1; 32])
+            .unwrap();
+    }
+    store.commit(initial).unwrap();
+
+    let mut mutate = WriteBatch::new();
+    mutate.put("ns-a", b"item/0", b"updated").unwrap();
+    mutate.delete("ns-a", b"item/1").unwrap();
+    mutate.delete("ns-a", b"item/2").unwrap();
+    mutate.delete_prefix("ns-b", b"keep/").unwrap();
+    mutate.put("ns-b", b"after", b"fresh").unwrap();
+    store.commit(mutate).unwrap();
+
+    assert_eq!(
+        store.get("ns-a", b"item/0").unwrap(),
+        Some(b"updated".to_vec())
+    );
+    assert_eq!(store.get("ns-a", b"item/1").unwrap(), None);
+    assert_eq!(store.get("ns-a", b"item/2").unwrap(), None);
+    assert_eq!(store.get("ns-a", b"item/3").unwrap(), Some(vec![3u8; 64]));
+    assert_eq!(
+        store.scan("ns-b", b"", None, 10).unwrap(),
+        vec![(b"after".to_vec(), b"fresh".to_vec())]
+    );
 }

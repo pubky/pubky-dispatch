@@ -525,6 +525,11 @@ async fn test_readiness_fails_while_the_mark_store_is_away() {
     assert!(answer.contains("\"marks\":\"ok\""), "{answer}");
 
     std::fs::rename(keys.join("accounts"), keys.join("away")).expect("unmount");
+    let missing = ready();
+    assert!(
+        missing.starts_with("HTTP/1.1 503"),
+        "no accounts/: {missing}"
+    );
     std::fs::create_dir(keys.join("accounts")).expect("an empty mount point");
     let answer = ready();
     assert!(answer.starts_with("HTTP/1.1 503"), "{answer}");

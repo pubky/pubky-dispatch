@@ -93,21 +93,9 @@ use pubky_dispatch_core::http::Uncompared;
 /// step 4); the rest go with the next requests.
 const DUE_CLAIMS_PER_REQUEST: u64 = 64;
 
-/// The service.
-pub struct Service {
-    origin: String,
-    store: Store,
-    /// The task keeping the database's instance lock, which this service alone owns: it
-    /// stops when [`Service::shutdown`] ends, or when the service is dropped.
-    keeper: Option<crate::store::LockKeeper>,
-    keys: Arc<dyn KeyStore>,
-    /// The per-account marks, the retirements and the store's identity (Dispatch wire 7.3).
-    marks: MarkStore,
-    /// This run of the service, which the states it stamps record (Dispatch wire 7.3,
-    /// "Trusted time").
-    run: ServiceRun,
-    time: Arc<TrustedTime>,
-    limits: Limits,
+/// The service's rate-limit maps, grouped so per-account forgetting and counting stay in
+/// one place (Dispatch wire 7.4.16, 9.4).
+struct RateLimiters {
     failed_auth: FailedAuthentications,
     /// New accounts per network source (Dispatch wire 9.4).
     new_accounts: MinuteWindows<NetworkSource>,
@@ -125,6 +113,120 @@ pub struct Service {
     notify_rate: KeyedWindows<(String, [u8; 32])>,
     /// Recovery uploads per app per hour (Dispatch wire 7.4.14).
     upload_rate: KeyedWindows<(String, [u8; 16])>,
+}
+
+impl RateLimiters {
+    fn new(limits: &Limits) -> Self {
+        Self {
+            failed_auth: FailedAuthentications::new(limits.auth_failures_per_source_per_min),
+            new_accounts: MinuteWindows::default(),
+            reads_per_source: MinuteWindows::default(),
+            reads_per_account: MinuteWindows::default(),
+            operation_rate: KeyedWindows::default(),
+            control_rate: KeyedWindows::default(),
+            invite_rate: KeyedWindows::default(),
+            stranger_rate: KeyedWindows::default(),
+            connect_rate: KeyedWindows::default(),
+            sender_rate: KeyedWindows::default(),
+            sender_app_rate: KeyedWindows::default(),
+            notify_rate: KeyedWindows::default(),
+            upload_rate: KeyedWindows::hours(),
+        }
+    }
+
+    /// Forget every per-account rate-limit count for `account` (Dispatch wire 7.4.16, 9.4).
+    fn forget_account(&self, account: &str) {
+        self.failed_auth.forget_account(account);
+        self.reads_per_source.forget(|(at, _)| at == account);
+        self.reads_per_account.forget(|at| at == account);
+        self.operation_rate.forget(|(at, _)| at == account);
+        self.control_rate.forget(|(at, _)| at == account);
+        self.invite_rate.forget(|(at, _)| at == account);
+        self.stranger_rate.forget(|at| at == account);
+        self.connect_rate.forget(|(at, _)| at == account);
+        self.sender_rate.forget(|(at, _)| at == account);
+        self.sender_app_rate.forget(|(at, _)| at == account);
+        self.upload_rate.forget(|(at, _)| at == account);
+        self.notify_rate.forget(|(at, _)| at == account);
+    }
+
+    /// Count every per-account rate-limit entry kept for `account`, for tests of erasure
+    /// cleanup (Dispatch wire 7.4.16, 9.4).
+    #[cfg(any(test, feature = "test-util"))]
+    fn counted_at(&self, account: &str) -> usize {
+        self.failed_auth.counted_at(account)
+            + self.reads_per_source.counted(|(at, _)| at == account)
+            + self.reads_per_account.counted(|at| at == account)
+            + self.operation_rate.counted(|(at, _)| at == account)
+            + self.control_rate.counted(|(at, _)| at == account)
+            + self.invite_rate.counted(|(at, _)| at == account)
+            + self.stranger_rate.counted(|at| at == account)
+            + self.connect_rate.counted(|(at, _)| at == account)
+            + self.sender_rate.counted(|(at, _)| at == account)
+            + self.sender_app_rate.counted(|(at, _)| at == account)
+            + self.notify_rate.counted(|(at, _)| at == account)
+            + self.upload_rate.counted(|(at, _)| at == account)
+    }
+}
+
+/// Test-only request pause points and erasure fault hooks on [`Service`].
+#[cfg(any(test, feature = "test-util"))]
+#[derive(Default)]
+struct TestHooks {
+    /// A pause before the next mark move, for tests of what lands between a commit and
+    /// its move.
+    mark_move_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after a request's commit and mark move, before its answer is released.
+    release_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after a feed's mark move and before its final signing turn.
+    feed_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after a feed's final checks, with its account lock still held.
+    feed_locked_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after retention's reads and before its checkpoint signature.
+    checkpoint_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause before withdrawing an erasure whose deletion failed.
+    erase_failure_pause: parking_lot::Mutex<Option<RequestPause>>,
+    /// A pause after recording an erasure attempt, before its deletion.
+    erase_attempt_pause: parking_lot::Mutex<Option<RequestPause>>,
+    erasure_faults: ErasureFaults,
+}
+
+#[cfg(any(test, feature = "test-util"))]
+impl TestHooks {
+    fn arm(slot: &parking_lot::Mutex<Option<RequestPause>>) -> RequestPause {
+        let pause = RequestPause::default();
+        *slot.lock() = Some(pause.clone());
+        pause
+    }
+
+    async fn wait_pause(slot: &parking_lot::Mutex<Option<RequestPause>>) {
+        let pause = slot.lock().take();
+        Self::wait_taken(pause).await;
+    }
+
+    async fn wait_taken(pause: Option<RequestPause>) {
+        if let Some(pause) = pause {
+            pause.wait().await;
+        }
+    }
+}
+
+/// The service.
+pub struct Service {
+    origin: String,
+    store: Store,
+    /// The task keeping the database's instance lock, which this service alone owns: it
+    /// stops when [`Service::shutdown`] ends, or when the service is dropped.
+    keeper: Option<crate::store::LockKeeper>,
+    keys: Arc<dyn KeyStore>,
+    /// The per-account marks, the retirements and the store's identity (Dispatch wire 7.3).
+    marks: MarkStore,
+    /// This run of the service, which the states it stamps record (Dispatch wire 7.3,
+    /// "Trusted time").
+    run: ServiceRun,
+    time: Arc<TrustedTime>,
+    limits: Limits,
+    rates: RateLimiters,
     /// The `(account, app)` whose recovery upload's items are being judged before the lock:
     /// one at a time for each.
     upload_judging: parking_lot::Mutex<std::collections::HashSet<(String, [u8; 16])>>,
@@ -150,6 +252,9 @@ pub struct Service {
     push_enabled: bool,
     /// Resolves relay hosts for the address check (Dispatch wire 8.1, 8.2).
     resolver: Resolver,
+    /// Shared production webhook client cache with per-attempt DNS resolution and SSRF checking
+    /// (Dispatch wire 8.2), lazily retrying initialization if construction initially failed.
+    webhook_client: webhooks::WebhookClientCache,
     /// How many webhooks delivery sends at once (`push.concurrency`).
     push_concurrency: usize,
     /// How long the mark store keeps an erasure's record: the age of the oldest database backup
@@ -164,30 +269,9 @@ pub struct Service {
     /// Whether test relays require an explicit route to a loopback listener.
     #[cfg(any(test, feature = "test-util"))]
     isolated_relays: bool,
-    /// A pause before the next mark move, for tests of what lands between a commit and
-    /// its move.
+    /// Test-only pauses and erasure fault hooks.
     #[cfg(any(test, feature = "test-util"))]
-    mark_move_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after a request's commit and mark move, before its answer is released.
-    #[cfg(any(test, feature = "test-util"))]
-    release_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after a feed's mark move and before its final signing turn.
-    #[cfg(any(test, feature = "test-util"))]
-    feed_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after a feed's final checks, with its account lock still held.
-    #[cfg(any(test, feature = "test-util"))]
-    feed_locked_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after retention's reads and before its checkpoint signature.
-    #[cfg(any(test, feature = "test-util"))]
-    checkpoint_sign_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause before withdrawing an erasure whose deletion failed.
-    #[cfg(any(test, feature = "test-util"))]
-    erase_failure_pause: parking_lot::Mutex<Option<RequestPause>>,
-    /// A pause after recording an erasure attempt, before its deletion.
-    #[cfg(any(test, feature = "test-util"))]
-    erase_attempt_pause: parking_lot::Mutex<Option<RequestPause>>,
-    #[cfg(any(test, feature = "test-util"))]
-    erasure_faults: ErasureFaults,
+    test_hooks: TestHooks,
 }
 
 /// A source of entry IDs.
@@ -312,6 +396,131 @@ impl Refused {
     fn with_head(error: ApiError) -> Self {
         Self { error, head: true }
     }
+
+    fn from_stop(stop: batch::Stop) -> Self {
+        match stop {
+            batch::Stop::Refused(error) => Self::with_head(error),
+            // Not authenticated: no head.
+            batch::Stop::Unauthenticated(error) => Self { error, head: false },
+        }
+    }
+}
+
+/// Pre-lock judgment, classification and timing computed at step 2 of Dispatch wire 7.3.
+struct PreLockVerdict {
+    judged: marking::Judged,
+    routed: verdict::Answer,
+    class: RequestClass,
+    base_ms: u64,
+    mark_floor_ms: Option<u64>,
+    committed_ms: Option<u64>,
+}
+
+impl PreLockVerdict {
+    /// The identity's service time (step 3) for pre-lock time checks: the time base, or the
+    /// last committed time where the time base is earlier.
+    fn service_ms(&self) -> u64 {
+        self.committed_ms
+            .map_or(self.base_ms, |committed| self.base_ms.max(committed))
+    }
+}
+
+/// Account state verified, stamped and swept under the account lock (Dispatch wire 7.3
+/// steps 2-4).
+struct LockedAccount {
+    txn: AccountTxn,
+    identity: String,
+    held: Option<IdentityDoc>,
+    judged: marking::Judged,
+    routed: verdict::Answer,
+    signer: ServiceSigner,
+    store_id: Option<[u8; 16]>,
+    committed_ms: u64,
+    time_ms: u64,
+    carries_head: bool,
+    healthy: bool,
+}
+
+impl LockedAccount {
+    /// Drop the uncommitted transaction and sign a `503 unavailable` at the last committed time.
+    fn fail_unavailable(self, asked: Asked<'_>) -> DispatchResponse {
+        drop(self.txn);
+        Service::signed_error(
+            &self.signer,
+            asked,
+            AnswerTime::Account(self.committed_ms),
+            &ApiError::unavailable("7.6: a temporary failure"),
+        )
+    }
+}
+
+/// Durable commit outcome ready for post-commit page/feed rendering and response signing.
+struct CommittedReply {
+    identity: String,
+    answer_signer: ServiceSigner,
+    time_ms: u64,
+    fallback_head: Option<SignedHead>,
+    reply: AfterCommit,
+}
+
+/// Authenticated caller resolved under the account lock (Dispatch wire 7.3 step 5).
+enum LockedCaller<'a> {
+    Signer,
+    Own(Box<batch::OwnAppWriter>),
+    Other(&'a AppCert),
+}
+
+impl<'a> LockedCaller<'a> {
+    fn app(&self) -> Option<CallingApp<'_>> {
+        match self {
+            Self::Signer => None,
+            Self::Own(own) => Some(CallingApp::Own(own.cert())),
+            Self::Other(cert) => Some(CallingApp::Other(cert)),
+        }
+    }
+
+    fn writer(&self) -> Option<&AppCert> {
+        match self {
+            Self::Own(own) => Some(own.cert()),
+            Self::Signer | Self::Other(_) => None,
+        }
+    }
+
+    fn own_writer(&self) -> Option<&batch::OwnAppWriter> {
+        match self {
+            Self::Own(own) => Some(own),
+            Self::Signer | Self::Other(_) => None,
+        }
+    }
+
+    fn require_app(&self, why: &'static str) -> Result<CallingApp<'_>, Refused> {
+        self.app()
+            .ok_or_else(|| Refused::with_head(ApiError::new(ErrorCode::PermissionMissing, why)))
+    }
+
+    fn require_writer(&self, error: ApiError) -> Result<&AppCert, Refused> {
+        self.writer().ok_or_else(|| Refused::with_head(error))
+    }
+
+    fn require_other_app(&self, why: &'static str) -> Result<&'a AppCert, Refused> {
+        match self {
+            Self::Other(cert) => Ok(cert),
+            Self::Signer | Self::Own(_) => Err(Refused::with_head(ApiError::new(
+                ErrorCode::PermissionMissing,
+                why,
+            ))),
+        }
+    }
+}
+
+fn decoded_query(
+    request: &DispatchRequest,
+) -> Result<&std::collections::BTreeMap<String, String>, Refused> {
+    request
+        .route
+        .query
+        .as_ref()
+        .map_err(|_| Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode")))
 }
 
 /// What a request's caller proved before the account's lock (Dispatch wire 7.2 Order).
@@ -482,12 +691,14 @@ impl Service {
             Some(freshness) => marks.gated(freshness.clone()),
             None => marks,
         };
-        let failed_auth = FailedAuthentications::new(limits.auth_failures_per_source_per_min);
+        let rates = RateLimiters::new(&limits);
         let push_holds = tokio::sync::Semaphore::new(
             usize::try_from(store.max_connections() / 4)
                 .unwrap_or(1)
                 .max(1),
         );
+        let resolver = push::system_resolver();
+        let webhook_client = webhooks::WebhookClientCache::new(resolver.clone());
         Self {
             origin,
             store,
@@ -497,19 +708,7 @@ impl Service {
             run: ServiceRun::start(),
             time,
             limits,
-            failed_auth,
-            new_accounts: MinuteWindows::default(),
-            reads_per_source: MinuteWindows::default(),
-            reads_per_account: MinuteWindows::default(),
-            operation_rate: KeyedWindows::default(),
-            control_rate: KeyedWindows::default(),
-            invite_rate: KeyedWindows::default(),
-            stranger_rate: KeyedWindows::default(),
-            connect_rate: KeyedWindows::default(),
-            sender_rate: KeyedWindows::default(),
-            sender_app_rate: KeyedWindows::default(),
-            notify_rate: KeyedWindows::default(),
-            upload_rate: KeyedWindows::hours(),
+            rates,
             upload_judging: parking_lot::Mutex::default(),
             judged_before_lock: std::sync::atomic::AtomicU64::new(0),
             judged_under_lock: std::sync::atomic::AtomicU64::new(0),
@@ -521,7 +720,8 @@ impl Service {
             changes: ChangeHub::new(),
             entry_ids: Arc::new(random_entry_id),
             push_enabled: crate::config::PushConfig::default().enabled,
-            resolver: push::system_resolver(),
+            resolver,
+            webhook_client,
             push_concurrency: crate::config::PushConfig::default().concurrency,
             backup_retention_ms: None,
             push_holds,
@@ -530,21 +730,7 @@ impl Service {
             #[cfg(any(test, feature = "test-util"))]
             isolated_relays: false,
             #[cfg(any(test, feature = "test-util"))]
-            mark_move_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            release_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            feed_sign_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            feed_locked_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            checkpoint_sign_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            erase_failure_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            erase_attempt_pause: parking_lot::Mutex::default(),
-            #[cfg(any(test, feature = "test-util"))]
-            erasure_faults: ErasureFaults::default(),
+            test_hooks: TestHooks::default(),
         }
     }
 
@@ -583,8 +769,10 @@ impl Service {
     #[must_use]
     pub fn with_isolated_relays(mut self) -> Self {
         self.isolated_relays = true;
-        self.resolver =
+        let resolver: Resolver =
             Arc::new(|_host| Box::pin(async { Ok(vec![push::ISOLATED_RELAY_ADDRESS]) }));
+        self.webhook_client = webhooks::WebhookClientCache::new(resolver.clone());
+        self.resolver = resolver;
         self
     }
 
@@ -593,6 +781,7 @@ impl Service {
     #[cfg(any(test, feature = "test-util"))]
     #[must_use]
     pub fn with_resolver(mut self, resolver: Resolver) -> Self {
+        self.webhook_client = webhooks::WebhookClientCache::new(resolver.clone());
         self.resolver = resolver;
         self
     }
@@ -601,9 +790,7 @@ impl Service {
     /// tests of what lands between a commit and its move (Dispatch wire 7.3, "Moving it").
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_mark_move(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.mark_move_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.mark_move_pause)
     }
 
     /// Pause the next answer of a request under an account's lock once its commit and mark
@@ -611,54 +798,42 @@ impl Service {
     /// a crash in between (Dispatch wire 7.3, "Moving it").
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_release(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.release_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.release_pause)
     }
 
     /// Pause the next feed answer after its mark move and before its final account lock,
     /// for tests of erasure and generation changes before signing (Dispatch wire 7.3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_feed_sign(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.feed_sign_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.feed_sign_pause)
     }
 
     /// Pause the next feed after its final lifecycle checks, while it holds the account
     /// lock, for tests that transitions cannot overtake its signatures (Dispatch wire 7.3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_feed_sign_locked(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.feed_locked_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.feed_locked_pause)
     }
 
     /// Pause the next checkpoint after retention's reads, for tests of an instance lock
     /// that expires while a request waits for storage (Dispatch spec 6.5).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_checkpoint_sign(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.checkpoint_sign_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.checkpoint_sign_pause)
     }
 
     /// Pause after an erasure's deletion fails and before its record is withdrawn, for
     /// tests of requests waiting on that identity (Dispatch wire 7.3, Table 3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_erase_failure(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.erase_failure_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.erase_failure_pause)
     }
 
     /// Pause after an erasure's attempt is recorded and before its deletion, for tests of a
     /// request cut between the two (Dispatch wire 7.3, Table 3).
     #[cfg(any(test, feature = "test-util"))]
     pub fn pause_next_erase_attempt(&self) -> RequestPause {
-        let pause = RequestPause::default();
-        *self.erase_attempt_pause.lock() = Some(pause.clone());
-        pause
+        TestHooks::arm(&self.test_hooks.erase_attempt_pause)
     }
 
     /// How many admitted operations, the webhook worker's round under way included, haven't
@@ -721,18 +896,7 @@ impl Service {
     /// for `account`, for tests of what an erasure forgets (Dispatch wire 7.4.16, 9.4).
     #[cfg(any(test, feature = "test-util"))]
     pub fn counted_at(&self, account: &str) -> usize {
-        self.failed_auth.counted_at(account)
-            + self.reads_per_source.counted(|(at, _)| at == account)
-            + self.reads_per_account.counted(|at| at == account)
-            + self.operation_rate.counted(|(at, _)| at == account)
-            + self.control_rate.counted(|(at, _)| at == account)
-            + self.invite_rate.counted(|(at, _)| at == account)
-            + self.stranger_rate.counted(|at| at == account)
-            + self.connect_rate.counted(|(at, _)| at == account)
-            + self.sender_rate.counted(|(at, _)| at == account)
-            + self.sender_app_rate.counted(|(at, _)| at == account)
-            + self.notify_rate.counted(|(at, _)| at == account)
-            + self.upload_rate.counted(|(at, _)| at == account)
+        self.rates.counted_at(account)
     }
 
     /// The hub that wakes waiting feed reads. Run a [`crate::changes::ChangeListener`]
@@ -743,7 +907,7 @@ impl Service {
 
     /// The failed-authentication counts, for monitoring.
     pub fn failed_authentications(&self) -> &FailedAuthentications {
-        &self.failed_auth
+        &self.rates.failed_auth
     }
 
     /// How many locked erasure-settlement runs started in this service process, for tests
@@ -870,81 +1034,35 @@ impl Service {
                 .as_ref()
                 .map(|found| found.committed_ms(self.run, mark_floor_ms))
         };
-        // The identity's service time (step 3), which the checks before the lock that depend
-        // on time take: the time base, or the last time it stamped where the time base is
-        // earlier.
-        let service_ms = committed_ms.map_or(base_ms, |committed| base_ms.max(committed));
-        // When erasure settlement was skipped because this source is already over its
-        // pre-authentication limit, answer `429 rate_limited` wherever `429` is valid under
-        // the timestamp rules (hosted accounts, `Call::Erase`, and `Call::GetIdentity`); at
-        // an unhosted account for other calls, `verdict_answer` answers `404`/`503`/notice
-        // directly without running any locked settlement (Dispatch spec 6.1; Dispatch wire
-        // 7.1 Timestamp, 7.3).
+        let pre = PreLockVerdict {
+            judged,
+            routed,
+            class,
+            base_ms,
+            mark_floor_ms,
+            committed_ms,
+        };
         if let Some(limited) = source_limited
-            && (judged.judgement.decision.erase_account_again
-                || matches!(
-                    judged.judgement.decision.verdict,
-                    verdict::Verdict::NotHosted { delete_mark: true }
-                )
-                || matches!(routed.route, Route::Unavailable)
-                || *call == Call::Erase)
+            && let Some(response) = self.source_limited_reply(call, &pre, asked, &limited)
         {
-            let at = match (committed_ms, call) {
-                (Some(committed_ms), _) => Some(AnswerTime::Account(committed_ms)),
-                (None, Call::Erase) => Some(AnswerTime::TimeBase(base_ms, Uncompared::Erasure)),
-                (None, Call::GetIdentity) => {
-                    Some(AnswerTime::TimeBase(base_ms, Uncompared::PublicRead))
-                }
-                (None, _) => None,
-            };
-            if let Some(at) = at {
-                return self.keyed_error(&routed.key, asked, at, &limited);
-            }
+            return response;
         }
-        if matches!(routed.route, Route::Notice(_))
-            || (matches!(routed.route, Route::NotHosted)
-                && judged.mark().is_some()
-                && matches!(
-                    judged.judgement.decision.verdict,
-                    verdict::Verdict::NotHosted { delete_mark: false }
-                ))
+        if let Some(response) = self
+            .notice_rate_limit_gate(&account, &request, &pre, asked)
+            .await
         {
-            // A surviving zero mark also supplies a creation for the authenticated
-            // comparison before its not-hosted answer (Dispatch account binding 1).
-            // The notice replaces every later answer, a `401` and a `403` before
-            // authentication included, but a `429` answered before it at an account the
-            // service holds, which commits nothing and carries the last committed time; a
-            // request that would have been a `401` still counts against its source. At an
-            // identity without an account, which has no committed time, the notice answers
-            // in place of that `429` too, with no signature work (Dispatch wire 7.1 Timestamp,
-            // 7.3 under Table 2, 9.4).
-            let limited = self.limited_before_authentication(&account, &request, base_ms);
-            match (limited, committed_ms) {
-                (Some(limited), Some(committed_ms)) => {
-                    let at = AnswerTime::Account(committed_ms);
-                    return self.keyed_error(&routed.key, asked, at, &limited);
-                }
-                (Some(_), None) => {}
-                (None, _) if *call != Call::GetIdentity => {
-                    if let Ok(PreLock::Signer) =
-                        self.pre_lock(&account, &request, base_ms, service_ms).await
-                    {
-                        return self
-                            .signer_notice_under_lock(&account, &request, &class, asked, base_ms)
-                            .await;
-                    }
-                }
-                (None, _) => {}
-            }
+            return response;
         }
-        if let Some(answer) = self.verdict_answer(&account, &routed, asked, base_ms, committed_ms) {
+        if let Some(answer) =
+            self.verdict_answer(&account, &pre.routed, asked, pre.base_ms, pre.committed_ms)
+        {
             return answer;
         }
-        let Some(committed_ms) = committed_ms else {
+        let Some(committed_ms) = pre.committed_ms else {
             // An identity without an account that the verdict lets through: the erasure at
             // a lost identity (Dispatch wire 7.4.16, 7.3 Table 2).
             return self
-                .erase_without_account(&account, &request, &routed, base_ms, asked)
+                .erase_without_account(&account, &request, &pre.routed, pre.base_ms, asked)
                 .await;
         };
         // An answer before the account's lock commits nothing: signed with the verdict's key,
@@ -952,60 +1070,33 @@ impl Service {
         // Timestamp).
         let refused_early = |error: ApiError| {
             self.keyed_error(
-                &routed.key,
+                &pre.routed.key,
                 asked,
                 AnswerTime::Account(committed_ms),
                 &error,
             )
         };
+        let service_ms = pre.service_ms();
         // Everything that needs no account state comes before the lock: the limits that
         // apply before authentication, the headers and the signature (Dispatch wire 7.2).
-        let caller = match self.pre_lock(&account, &request, base_ms, service_ms).await {
+        let caller = match self
+            .pre_lock(&account, &request, pre.base_ms, service_ms)
+            .await
+        {
             Ok(pre) => pre,
             Err(error) => return refused_early(error),
         };
-        // A delivered identity.json is read and verified before the lock too: signature work
-        // needs no account state (Dispatch wire 7.2 Order). Its refusal is answered under the
-        // lock, after the caller's own checks, with the head an own app's refusal carries.
-        // So is a recovery upload's from an own app, which the endpoint takes under the lock
-        // only if what it was judged against is unchanged (Dispatch wire 7.4.14).
-        let verified = caller.own_app();
-        let prepared = match call {
-            Call::PutPeers => {
-                let other = match &caller {
-                    PreLock::OtherApp(cert) => Some(cert.identity()),
-                    PreLock::PublicRead | PreLock::Signer | PreLock::OwnApp(_) => None,
-                };
-                let account_key = pubky_dispatch_core::enc::pubky_key(&account).unwrap_or([0; 32]);
-                Some(Prepared::Delivery(Box::new(peers::verify_delivery(
-                    &request.body,
-                    &account_key,
-                    other.as_ref(),
-                ))))
-            }
-            Call::RecoveryUpload => match verified {
-                Some(app) => Some(Prepared::Upload(Box::new(
-                    self.prepare_upload(&account, app, &request.body, service_ms)
-                        .await,
-                ))),
-                None => None,
-            },
-            Call::PutPush => match verified {
-                Some(app) => Some(Prepared::Push(Box::new(
-                    self.prepare_push(&account, &app.app_id(), &request.body, service_ms)
-                        .await,
-                ))),
-                None => None,
-            },
-            _ => None,
-        };
+        let prepared = self
+            .prepare_call(&account, &request, &caller, service_ms)
+            .await;
         let response = async {
             // The reads that run after the lock on its snapshot take their account's turn and
             // their reader first, so the lock is never held waiting for one. Only an own app's
             // request whose signature verified takes them, a few places per app: the signer's is
             // refused under the lock without a read, and an app of another identity's was
             // refused above. Whether the app is current and may read is judged under the lock.
-            let reading_app = verified
+            let reading_app = caller
+                .own_app()
                 .filter(|_| matches!(call, Call::GetAllow | Call::ListRecords | Call::ListClaims))
                 .map(batch::VerifiedApp::app_id);
             let begun = if let Some(app) = reading_app {
@@ -1019,9 +1110,9 @@ impl Service {
                     return self
                         .answer_after_account_change(
                             &account,
-                            &class,
+                            &pre.class,
                             asked,
-                            base_ms,
+                            pre.base_ms,
                             None,
                             matches!(caller, PreLock::Signer).then_some(&request),
                         )
@@ -1029,17 +1120,8 @@ impl Service {
                 }
                 Err(error) => return refused_early(store_error(&error)),
             };
-            self.at_account(
-                txn,
-                &request,
-                base_ms,
-                mark_floor_ms,
-                asked,
-                &class,
-                &caller,
-                prepared.as_ref(),
-            )
-            .await
+            self.at_account(txn, &request, asked, &pre, &caller, prepared.as_ref())
+                .await
         }
         .await;
         // A key minted for a start goes once the request is over, unless its commit took it
@@ -1049,6 +1131,137 @@ impl Service {
             push.done().await;
         }
         response
+    }
+
+    /// Answer `429 rate_limited` when per-source pre-authentication limits skipped locked
+    /// erasure settlement and `429` is valid under the timestamp rules (hosted accounts,
+    /// `Call::Erase`, and `Call::GetIdentity`); at an unhosted account for other calls,
+    /// `verdict_answer` answers `404`/`503`/notice directly without locked settlement
+    /// (Dispatch spec 6.1; Dispatch wire 7.1 Timestamp, 7.3).
+    fn source_limited_reply(
+        &self,
+        call: &Call,
+        pre: &PreLockVerdict,
+        asked: Asked<'_>,
+        limited: &ApiError,
+    ) -> Option<DispatchResponse> {
+        let skipped = pre.judged.judgement.decision.erase_account_again
+            || matches!(
+                pre.judged.judgement.decision.verdict,
+                verdict::Verdict::NotHosted { delete_mark: true }
+            )
+            || matches!(pre.routed.route, Route::Unavailable)
+            || *call == Call::Erase;
+        if !skipped {
+            return None;
+        }
+        let at = match (pre.committed_ms, call) {
+            (Some(committed_ms), _) => Some(AnswerTime::Account(committed_ms)),
+            (None, Call::Erase) => Some(AnswerTime::TimeBase(pre.base_ms, Uncompared::Erasure)),
+            (None, Call::GetIdentity) => {
+                Some(AnswerTime::TimeBase(pre.base_ms, Uncompared::PublicRead))
+            }
+            (None, _) => None,
+        }?;
+        Some(self.keyed_error(&pre.routed.key, asked, at, limited))
+    }
+
+    /// Pre-authentication rate-limit and signer-notice gate for recovery notices and
+    /// surviving zero-mark not-hosted accounts (Dispatch wire 7.1 Timestamp, 7.3 under
+    /// Table 2, 9.4; Dispatch account binding 1).
+    async fn notice_rate_limit_gate(
+        &self,
+        account: &str,
+        request: &DispatchRequest,
+        pre: &PreLockVerdict,
+        asked: Asked<'_>,
+    ) -> Option<DispatchResponse> {
+        let gated = matches!(pre.routed.route, Route::Notice(_))
+            || (matches!(pre.routed.route, Route::NotHosted)
+                && pre.judged.mark().is_some()
+                && matches!(
+                    pre.judged.judgement.decision.verdict,
+                    verdict::Verdict::NotHosted { delete_mark: false }
+                ));
+        if !gated {
+            return None;
+        }
+        // A surviving zero mark also supplies a creation for the authenticated comparison
+        // before its not-hosted answer (Dispatch account binding 1). The notice replaces
+        // every later answer, a `401` and a `403` before authentication included, but a `429`
+        // answered before it at an account the service holds, which commits nothing and
+        // carries the last committed time; a request that would have been a `401` still counts
+        // against its source. At an identity without an account, which has no committed time,
+        // the notice answers in place of that `429` too, with no signature work (Dispatch wire
+        // 7.1 Timestamp, 7.3 under Table 2, 9.4).
+        let limited = self.limited_before_authentication(account, request, pre.base_ms);
+        match (limited, pre.committed_ms) {
+            (Some(limited), Some(committed_ms)) => {
+                let at = AnswerTime::Account(committed_ms);
+                Some(self.keyed_error(&pre.routed.key, asked, at, &limited))
+            }
+            (None, _) if request.route.call != Call::GetIdentity => {
+                if let Ok(PreLock::Signer) = self
+                    .pre_lock(account, request, pre.base_ms, pre.service_ms())
+                    .await
+                {
+                    return Some(
+                        self.signer_notice_under_lock(
+                            account,
+                            request,
+                            &pre.class,
+                            asked,
+                            pre.base_ms,
+                        )
+                        .await,
+                    );
+                }
+                None
+            }
+            (Some(_), None) | (None, _) => None,
+        }
+    }
+
+    /// Prepare work that needs no account lock: verifying a delivered peer `identity.json`,
+    /// pre-judging an own app's recovery upload, or validating and minting a push key
+    /// (Dispatch wire 7.2 Order, 7.4.14, 8.1).
+    async fn prepare_call(
+        &self,
+        account: &str,
+        request: &DispatchRequest,
+        caller: &PreLock,
+        service_ms: u64,
+    ) -> Option<Prepared> {
+        let verified = caller.own_app();
+        match &request.route.call {
+            Call::PutPeers => {
+                let other = match caller {
+                    PreLock::OtherApp(cert) => Some(cert.identity()),
+                    PreLock::PublicRead | PreLock::Signer | PreLock::OwnApp(_) => None,
+                };
+                let account_key = pubky_dispatch_core::enc::pubky_key(account).unwrap_or([0; 32]);
+                Some(Prepared::Delivery(Box::new(peers::verify_delivery(
+                    &request.body,
+                    &account_key,
+                    other.as_ref(),
+                ))))
+            }
+            Call::RecoveryUpload => match verified {
+                Some(app) => Some(Prepared::Upload(Box::new(
+                    self.prepare_upload(account, app, &request.body, service_ms)
+                        .await,
+                ))),
+                None => None,
+            },
+            Call::PutPush => match verified {
+                Some(app) => Some(Prepared::Push(Box::new(
+                    self.prepare_push(account, &app.app_id(), &request.body, service_ms)
+                        .await,
+                ))),
+                None => None,
+            },
+            _ => None,
+        }
     }
 
     /// The service's current key.
@@ -1068,6 +1281,7 @@ impl Service {
         if request.route.call == Call::GetIdentity {
             let source = request.source?;
             return self
+                .rates
                 .reads_per_source
                 .check(
                     &(account.to_string(), source),
@@ -1106,7 +1320,8 @@ impl Service {
         source: Option<NetworkSource>,
         base_ms: u64,
     ) -> Result<(), ApiError> {
-        self.failed_auth
+        self.rates
+            .failed_auth
             .check(source, base_ms)
             .map_err(|retry_after| {
                 ApiError::rate_limited(
@@ -1266,7 +1481,7 @@ impl Service {
         base_ms: u64,
     ) -> Result<(), ApiError> {
         if let Some(source) = source
-            && let Err(retry_after) = self.reads_per_source.take(
+            && let Err(retry_after) = self.rates.reads_per_source.take(
                 (account.to_string(), source),
                 self.limits.identity_reads_per_source_per_min,
                 base_ms,
@@ -1277,7 +1492,7 @@ impl Service {
                 retry_after,
             ));
         }
-        if let Err(retry_after) = self.reads_per_account.take(
+        if let Err(retry_after) = self.rates.reads_per_account.take(
             account.to_string(),
             self.limits.identity_reads_per_min,
             base_ms,
@@ -1293,34 +1508,109 @@ impl Service {
     /// The processing order under the account's lock (Dispatch wire 7.3 steps 3 to 10), for a
     /// request authenticated as far as needs no account state, or the public read: judged
     /// again first, since the state may have changed while the request waited.
-    #[allow(clippy::too_many_arguments)]
     async fn at_account(
         &self,
-        mut txn: AccountTxn,
+        txn: AccountTxn,
         request: &DispatchRequest,
-        base_ms: u64,
-        mark_floor_ms: Option<u64>,
         asked: Asked<'_>,
-        class: &RequestClass,
+        pre: &PreLockVerdict,
         caller: &PreLock,
         prepared: Option<&Prepared>,
     ) -> DispatchResponse {
+        let mut locked = match self
+            .enter_locked_account(txn, request, asked, pre, caller)
+            .await
+        {
+            Ok(locked) => locked,
+            Err(response) => return response,
+        };
+        // What the endpoint writes is undone if it is refused, whatever step refuses it: a
+        // refusal commits the stamped time and nothing else, so no later request can build
+        // on a write it was never answered for (step 10).
+        let savepoint = match locked.txn.savepoint().await {
+            Ok(savepoint) => savepoint,
+            Err(error) => {
+                let _ = store_error(&error);
+                return locked.fail_unavailable(asked);
+            }
+        };
+        let reply = match self
+            .run_at_account(&mut locked, request, caller, prepared, pre.base_ms)
+            .await
+        {
+            Ok(AccountOutcome::Commit(reply)) => reply,
+            Ok(AccountOutcome::Erase(erasure)) => {
+                return self
+                    .finish_erasure(
+                        locked.txn,
+                        &locked.signer,
+                        asked,
+                        locked.committed_ms,
+                        locked.time_ms,
+                        erasure,
+                    )
+                    .await;
+            }
+            Err(Refused { error, head }) => {
+                if let Err(failure) = locked.txn.rollback_to(savepoint).await {
+                    // Dropped uncommitted: nothing of the request stays, the stamp included.
+                    tracing::error!(%failure, "rolling back a refused request");
+                    return locked.fail_unavailable(asked);
+                }
+                // Every 401 counts against the network source, whatever the step: a request
+                // signature, an operation's, a first call's record (Dispatch wire 7.2, 9.4).
+                if is_failed_authentication(error.code) {
+                    self.record_failure(request, locked.identity.clone());
+                }
+                // An error to the authenticated signer or own app carries the current head
+                // (Dispatch wire 7.1), where the verdict lets the answer carry one. Not to an
+                // app of another identity, which no answer shows the head. No answer to an
+                // erasure carries one, an error included (7.4.16).
+                let own = matches!(caller, PreLock::Signer | PreLock::OwnApp(_));
+                let head =
+                    if own && head && locked.carries_head && request.route.call != Call::Erase {
+                        self.head(&locked.txn, &locked.signer).await
+                    } else {
+                        None
+                    };
+                AfterCommit::Ready(Answer::error(&error).with_head(head))
+            }
+        };
+        let committed = match self.commit_and_advance_mark(locked, reply, asked).await {
+            Ok(committed) => committed,
+            Err(response) => return response,
+        };
+        self.finalize_committed_reply(committed, request, asked)
+            .await
+    }
+
+    /// Lock entry under the account's transaction (Dispatch wire 7.3 steps 2-4): verify the
+    /// held `identity.json`, re-judge account and mark, stamp service time, run step-4
+    /// maintenance and chain retention, and prepare the snapshot for post-commit reads.
+    async fn enter_locked_account(
+        &self,
+        mut txn: AccountTxn,
+        request: &DispatchRequest,
+        asked: Asked<'_>,
+        pre: &PreLockVerdict,
+        caller: &PreLock,
+    ) -> Result<LockedAccount, DispatchResponse> {
         let unavailable = || ApiError::unavailable("7.6: a temporary failure");
         let identity = txn.head().id.clone();
         let identity_key = txn.head().identity_key;
         // The time the account last committed: what an answer that commits nothing carries
         // (Dispatch wire 7.1 Timestamp), under the time floor of the mark read before the lock
         // (Dispatch wire 7.3, "Trusted time").
-        let committed_ms = txn.head().committed_ms(self.run, mark_floor_ms);
+        let committed_ms = txn.head().committed_ms(self.run, pre.mark_floor_ms);
         let bound_signer = matches!(caller, PreLock::Signer);
         let pre_inputs = if bound_signer {
             let inputs = self.mark_inputs(&identity).await;
             if inputs.store_id().is_none() {
-                return self.service_error(
+                return Err(self.service_error(
                     asked,
                     AnswerTime::Account(committed_ms),
                     &unavailable(),
-                );
+                ));
             }
             Some(inputs)
         } else {
@@ -1331,20 +1621,20 @@ impl Service {
                 Ok(doc) => Some(doc),
                 Err(_) => {
                     tracing::error!("a held identity.json doesn't verify");
-                    return self.service_error(
+                    return Err(self.service_error(
                         asked,
                         AnswerTime::Account(committed_ms),
                         &unavailable(),
-                    );
+                    ));
                 }
             },
             Ok(None) => None,
             Err(error) => {
-                return self.service_error(
+                return Err(self.service_error(
                     asked,
                     AnswerTime::Account(committed_ms),
                     &store_error(&error),
-                );
+                ));
             }
         };
         // The verdict again, under the lock (Dispatch wire 7.3 step 2).
@@ -1372,11 +1662,11 @@ impl Service {
             match judged.store_id {
                 Some(id) => Some(id),
                 None => {
-                    return self.service_error(
+                    return Err(self.service_error(
                         asked,
                         AnswerTime::Account(committed_ms),
                         &unavailable(),
-                    );
+                    ));
                 }
             }
         } else {
@@ -1384,36 +1674,40 @@ impl Service {
         };
         if judged.judgement.decision.erase_account_again {
             drop(txn);
-            return self
+            return Err(self
                 .answer_after_account_change(
                     &identity,
-                    class,
+                    &pre.class,
                     asked,
-                    base_ms,
+                    pre.base_ms,
                     Some(committed_ms),
                     bound_signer.then_some(request),
                 )
-                .await;
+                .await);
         }
-        let routed = verdict::answer(&judged.judgement, class, self.current_key());
+        let routed = verdict::answer(&judged.judgement, &pre.class, self.current_key());
         if bound_signer
             && !matches!(routed.route, Route::Unavailable)
             && let Err(error) = account::check_creation(request, &judged)
         {
-            return self.keyed_error(
+            return Err(self.keyed_error(
                 &routed.key,
                 asked,
-                AnswerTime::TimeBase(base_ms, Uncompared::CreationConflict),
+                AnswerTime::TimeBase(pre.base_ms, Uncompared::CreationConflict),
                 &error,
-            );
+            ));
         }
         if let Some(answer) =
-            self.verdict_answer(&identity, &routed, asked, base_ms, Some(committed_ms))
+            self.verdict_answer(&identity, &routed, asked, pre.base_ms, Some(committed_ms))
         {
-            return answer;
+            return Err(answer);
         }
         let Some(signer) = self.signer_of(&routed.key) else {
-            return self.service_error(asked, AnswerTime::Account(committed_ms), &unavailable());
+            return Err(self.service_error(
+                asked,
+                AnswerTime::Account(committed_ms),
+                &unavailable(),
+            ));
         };
         // Only an answer the verdict lets carry a head carries one (Dispatch wire 7.3 under
         // Table 2): the start of a generation carries its own.
@@ -1423,18 +1717,18 @@ impl Service {
         // of the state; the mark's time floor rises first where it passes it (Dispatch wire
         // 7.3, "Trusted time"). An erasure's stamp too: a refused one commits it.
         let time_ms = match self
-            .stamp_under_lock(&mut txn, base_ms, judged.mark())
+            .stamp_under_lock(&mut txn, pre.base_ms, judged.mark())
             .await
         {
             Ok(time_ms) => time_ms,
             Err(error) => {
                 drop(txn);
-                return Self::signed_error(
+                return Err(Self::signed_error(
                     &signer,
                     asked,
                     AnswerTime::Account(committed_ms),
                     &error,
-                );
+                ));
             }
         };
         // A failure under the lock: the transaction is dropped, nothing of it stays, and the
@@ -1463,138 +1757,124 @@ impl Service {
                 verdict::Verdict::Failing { .. } | verdict::Verdict::Bounded { .. }
             )
         {
-            let swept = match self.step_four(&mut txn, base_ms).await {
-                Ok(()) => self.retain_chain(&mut txn, &signer, healthy, base_ms).await,
+            let swept = match self.step_four(&mut txn, held.as_ref(), pre.base_ms).await {
+                Ok(()) => {
+                    self.retain_chain(&mut txn, &signer, held.as_ref(), healthy, pre.base_ms)
+                        .await
+                }
                 Err(error) => Err(error),
             };
             if let Err(error) = swept {
                 let _ = store_error(&error);
-                return failed(txn);
+                return Err(failed(txn));
             }
         }
         // A read after the lock takes this transaction's snapshot now, outside the endpoint's
         // savepoint, which can't export one.
         if let Err(failure) = txn.prepare_snapshot().await {
             tracing::error!(%failure, "a snapshot for a read after the lock");
-            return failed(txn);
+            return Err(failed(txn));
         }
-        // What the endpoint writes is undone if it is refused, whatever step refuses it: a
-        // refusal commits the stamped time and nothing else, so no later request can build
-        // on a write it was never answered for (step 10).
-        let savepoint = match txn.savepoint().await {
-            Ok(savepoint) => savepoint,
-            Err(error) => {
-                let _ = store_error(&error);
-                return failed(txn);
-            }
-        };
-        let reply = match self
-            .run_at_account(
-                &mut txn,
-                &signer,
-                request,
-                held.as_ref(),
-                &judged,
-                &routed,
-                caller,
-                prepared,
-                base_ms,
-                time_ms,
-            )
-            .await
-        {
-            Ok(AccountOutcome::Commit(reply)) => reply,
-            Ok(AccountOutcome::Erase(erasure)) => {
-                return self
-                    .finish_erasure(txn, &signer, asked, committed_ms, time_ms, erasure)
-                    .await;
-            }
-            Err(Refused { error, head }) => {
-                if let Err(failure) = txn.rollback_to(savepoint).await {
-                    // Dropped uncommitted: nothing of the request stays, the stamp included.
-                    tracing::error!(%failure, "rolling back a refused request");
-                    return failed(txn);
-                }
-                // Every 401 counts against the network source, whatever the step: a request
-                // signature, an operation's, a first call's record (Dispatch wire 7.2, 9.4).
-                if is_failed_authentication(error.code) {
-                    self.record_failure(request, identity.clone());
-                }
-                // An error to the authenticated signer or own app carries the current head
-                // (Dispatch wire 7.1), where the verdict lets the answer carry one. Not to an
-                // app of another identity, which no answer shows the head. No answer to an
-                // erasure carries one, an error included (7.4.16).
-                let own = matches!(caller, PreLock::Signer | PreLock::OwnApp(_));
-                let head = if own && head && carries_head && request.route.call != Call::Erase {
-                    self.head(&txn, &signer).await
-                } else {
-                    None
-                };
-                AfterCommit::Ready(Answer::error(&error).with_head(head))
-            }
-        };
+        Ok(LockedAccount {
+            txn,
+            identity,
+            held,
+            judged,
+            routed,
+            signer,
+            store_id,
+            committed_ms,
+            time_ms,
+            carries_head,
+            healthy,
+        })
+    }
+
+    /// Commit the locked account transaction durably, advance the account's mark, and delete
+    /// any owed push keys covered by the new mark (Dispatch wire 7.3 step 10, 8.1).
+    async fn commit_and_advance_mark(
+        &self,
+        locked: LockedAccount,
+        reply: AfterCommit,
+        asked: Asked<'_>,
+    ) -> Result<CommittedReply, DispatchResponse> {
+        let unavailable = || ApiError::unavailable("7.6: a temporary failure");
         // Reads that fail after commit answer with this request's head (Dispatch wire 7.1).
-        let fallback_head = if carries_head && !matches!(reply, AfterCommit::Ready(_)) {
-            self.head(&txn, &signer).await
+        let fallback_head = if locked.carries_head && !matches!(reply, AfterCommit::Ready(_)) {
+            self.head(&locked.txn, &locked.signer).await
         } else {
             None
         };
         // A delivery that starts a generation uses its own service key (Dispatch wire 7.3).
         let (answer_key, starts_generation, has_head) = match &reply {
             AfterCommit::Ready(answer) => (
-                answer.key.unwrap_or(routed.key),
+                answer.key.unwrap_or(locked.routed.key),
                 answer.starts_generation,
                 answer.head.is_some(),
             ),
-            AfterCommit::Page { .. } => (routed.key, false, true),
-            AfterCommit::Feed(_) => (routed.key, false, false),
+            AfterCommit::Page { .. } => (locked.routed.key, false, true),
+            AfterCommit::Feed(_) => (locked.routed.key, false, false),
         };
-        let answer_signer = if answer_key == routed.key {
-            signer.clone()
+        let answer_signer = if answer_key == locked.routed.key {
+            locked.signer.clone()
         } else {
             match self.signer_of(&answer_key) {
                 Some(signer) => signer,
-                None => return failed(txn),
+                None => return Err(locked.fail_unavailable(asked)),
             }
         };
         // A serving account before its first chain item has a position to move the mark to
         // too (Dispatch wire 7.3, "The mark").
-        let has_position = txn.head().head_tip().is_some() || healthy;
+        let has_position = locked.txn.head().head_tip().is_some() || locked.healthy;
         // A commit that gives out a `seq`, signs a head or may move a mark waits for no stale
         // instance lock: another process may hold the database by now (Dispatch spec 6.5).
-        let gives = txn.head().last_seq != txn.loaded().last_seq
-            || txn.head().chain != txn.loaded().chain
+        let gives = locked.txn.head().last_seq != locked.txn.loaded().last_seq
+            || locked.txn.head().chain != locked.txn.loaded().chain
             || has_head
             || fallback_head.is_some()
-            || ((healthy || carries_head || starts_generation) && has_position);
+            || ((locked.healthy || locked.carries_head || starts_generation) && has_position);
         if gives && !self.lock_is_fresh() {
             tracing::error!("the instance lock isn't confirmed: a commit refused");
-            return failed(txn);
+            return Err(locked.fail_unavailable(asked));
         }
-        let created_at_ms = txn.head().created_at_ms;
+        let created_at_ms = locked.txn.head().created_at_ms;
         // The push keys the request let go (Dispatch wire 8.1), deleted once the mark covers
         // its commit: a restore to the state the mark covers may still name one.
-        let owed = txn.owed_keys().to_vec();
+        let owed = locked.txn.owed_keys().to_vec();
         // Durable, then answered (step 10). An answer is sent even when the request only
         // stamped the time, which must be durable before it is shown. The commit runs to its
         // end in a task of its own, also when the request is dropped meanwhile (a client that
         // hangs up).
-        let coverage = if healthy {
+        let coverage = if locked.healthy {
             MarkCoverage::ServingPosition
-        } else if carries_head || starts_generation {
+        } else if locked.carries_head || starts_generation {
             MarkCoverage::ChainHead
         } else {
             MarkCoverage::None
         };
         let marks = self.marks.clone();
-        let prior = judged
+        let prior = locked
+            .judged
             .mark()
             .filter(|_| {
-                healthy
-                    || (matches!(judged.judgement.decision.verdict, verdict::Verdict::Staged)
-                        && !matches!(coverage, MarkCoverage::None))
+                locked.healthy
+                    || (matches!(
+                        locked.judged.judgement.decision.verdict,
+                        verdict::Verdict::Staged
+                    ) && !matches!(coverage, MarkCoverage::None))
             })
             .copied();
+        let LockedAccount {
+            txn,
+            identity,
+            judged,
+            routed,
+            signer,
+            store_id,
+            committed_ms,
+            time_ms,
+            ..
+        } = locked;
         let commit = async move {
             Self::commit_marked(&marks, txn, coverage, prior, false)
                 .await
@@ -1604,20 +1884,21 @@ impl Service {
         };
         let Some(Ok((committed, update))) = erase::to_the_end(&self.store, commit).await else {
             // Nothing committed, the stamp included: the mark doesn't move.
-            return Self::signed_error(
+            return Err(Self::signed_error(
                 &signer,
                 asked,
                 AnswerTime::Account(committed_ms),
                 &unavailable(),
-            );
+            ));
         };
         // The mark moves to the committed position, its head or the position before the
         // first, with its count and tag, durably, before the answer is released: after a
         // commit at a healthy account, one whose answer carries a head, or a generation
         // start. This includes a refused erasure that committed the sweep before its
-        // savepoint (Dispatch wire 7.3). No answer carries a head where the verdict is behind or a fork,
-        // so no mark moves there but by a start. A commit that held whose mark didn't move
-        // answers `503`, and its retry is answered as a retry (Dispatch wire 7.3, "Moving it").
+        // savepoint (Dispatch wire 7.3). No answer carries a head where the verdict is behind
+        // or a fork, so no mark moves there but by a start. A commit that held whose mark
+        // didn't move answers `503`, and its retry is answered as a retry (Dispatch wire 7.3,
+        // "Moving it").
         let target = committed.mark_target;
         if let Some(target) = target {
             let moved = if starts_generation
@@ -1656,12 +1937,12 @@ impl Service {
                 // signed with a generation start's own key: the signer checks every other
                 // status with the key it has pinned, the one the account was answered with
                 // (Dispatch wire 7.4.2 "Which key signs the answer").
-                return Self::signed_error(
+                return Err(Self::signed_error(
                     &signer,
                     asked,
                     AnswerTime::Account(time_ms),
                     &unavailable(),
-                );
+                ));
             }
         }
         if target.is_some() && !owed.is_empty() {
@@ -1671,13 +1952,25 @@ impl Service {
             let _ = erase::to_the_end(&self.store, erase::delete_owed(store, keys, owed)).await;
         }
         #[cfg(any(test, feature = "test-util"))]
-        {
-            let pause = self.release_pause.lock().take();
-            if let Some(pause) = pause {
-                pause.wait().await;
-            }
-        }
-        let answer = match reply {
+        TestHooks::wait_pause(&self.test_hooks.release_pause).await;
+        Ok(CommittedReply {
+            identity,
+            answer_signer,
+            time_ms,
+            fallback_head,
+            reply,
+        })
+    }
+
+    /// Render any post-commit snapshot read or feed page and sign the final HTTP response
+    /// (Dispatch wire 7.1, 7.3 step 10).
+    async fn finalize_committed_reply(
+        &self,
+        committed: CommittedReply,
+        request: &DispatchRequest,
+        asked: Asked<'_>,
+    ) -> DispatchResponse {
+        let answer = match committed.reply {
             AfterCommit::Ready(answer) => answer,
             AfterCommit::Page { read, head } => {
                 let body = match *read {
@@ -1687,7 +1980,7 @@ impl Service {
                 };
                 match body {
                     Ok(body) => Answer::ok(body).with_head(Some(head)),
-                    Err(error) => Answer::error(&error).with_head(fallback_head),
+                    Err(error) => Answer::error(&error).with_head(committed.fallback_head),
                 }
             }
             AfterCommit::Feed(read) => {
@@ -1695,54 +1988,41 @@ impl Service {
                 if let Err(feed::FeedStop::Refused(refusal)) = &result
                     && is_failed_authentication(refusal.error.code)
                 {
-                    self.record_failure(request, identity.clone());
+                    self.record_failure(request, committed.identity);
                 }
-                return self.feed_answer(&read, result, fallback_head, asked).await;
+                return self
+                    .feed_answer(&read, result, committed.fallback_head, asked)
+                    .await;
             }
         };
         // The response signature is made last, over the whole body (Dispatch wire 7.1).
-        sign_answer(&answer_signer, asked, AnswerTime::Account(time_ms), answer)
+        sign_answer(
+            &committed.answer_signer,
+            asked,
+            AnswerTime::Account(committed.time_ms),
+            answer,
+        )
     }
-    /// Steps 4 to 9 under the lock, under the verdict `judged` and its answer `routed`.
-    // The request's verified callers and times, each from a different step of 7.3.
-    #[allow(clippy::too_many_arguments)]
-    async fn run_at_account(
+
+    /// Authenticate the caller under the lock (step 5), enforce signer-only restrictions,
+    /// and apply the staged gate (step 7) before dispatching `call` (Dispatch wire 7.3).
+    async fn resolve_locked_caller<'a>(
         &self,
         txn: &mut AccountTxn,
-        signer: &ServiceSigner,
-        request: &DispatchRequest,
         held: Option<&IdentityDoc>,
-        judged: &marking::Judged,
-        routed: &verdict::Answer,
-        caller: &PreLock,
-        prepared: Option<&Prepared>,
-        base_ms: u64,
+        caller: &'a PreLock,
+        call: &Call,
+        serving: bool,
         time_ms: u64,
-    ) -> Result<AccountOutcome, Refused> {
-        let call = &request.route.call;
-        let serving = names_this_service(held, &self.origin, &signer.public_key_bytes());
-
-        // Step 5 comes before the staged gate: an own app is authenticated in full first.
-        let stop = |stop: batch::Stop| match stop {
-            batch::Stop::Refused(error) => Refused::with_head(error),
-            // Not authenticated: no head.
-            batch::Stop::Unauthenticated(error) => Refused { error, head: false },
-        };
-        let own;
-        let app = match caller {
-            PreLock::PublicRead => {
-                return self
-                    .public_identity(held, serving)
-                    .map(AccountOutcome::ready)
-                    .map_err(Refused::with_head);
-            }
-            PreLock::Signer => None,
+    ) -> Result<LockedCaller<'a>, Refused> {
+        let locked_caller = match caller {
+            PreLock::Signer => LockedCaller::Signer,
             PreLock::OwnApp(verified) => {
-                own = self
+                let own = self
                     .own_app_writer(txn, held, verified, time_ms)
                     .await
-                    .map_err(stop)?;
-                Some(CallingApp::Own(&own))
+                    .map_err(Refused::from_stop)?;
+                LockedCaller::Own(Box::new(own))
             }
             PreLock::OtherApp(cert) => {
                 // Expiry at the committed time precedes an endpoint refusal (Dispatch wire
@@ -1756,16 +2036,17 @@ impl Service {
                 if !rules::takes_other_apps(call) {
                     return Err(Refused::with_head(rules::other_app_refusal(call)));
                 }
-                Some(CallingApp::Other(cert))
+                LockedCaller::Other(cert)
             }
-        };
-        let writer = match app {
-            Some(CallingApp::Own(cert)) => Some(cert),
-            Some(CallingApp::Other(_)) | None => None,
+            PreLock::PublicRead => {
+                return Err(Refused::with_head(ApiError::unavailable(
+                    "7.6: a temporary failure",
+                )));
+            }
         };
         // A call only the signer makes, from an own app that verified: refused with the head
         // (Dispatch wire 7.4, 7.1).
-        if writer.is_some()
+        if locked_caller.writer().is_some()
             && matches!(
                 call,
                 Call::PutIdentity
@@ -1781,8 +2062,47 @@ impl Service {
                 "7.4: a call only the signer may make",
             )));
         }
-        // Step 7: the staged gate. Step 9: the endpoint.
+        // Step 7: the staged gate.
         staged_gate(call, !serving).map_err(Refused::with_head)?;
+        Ok(locked_caller)
+    }
+
+    /// Steps 5 to 9 under the lock, under the verdict `locked.judged` and its answer
+    /// `locked.routed`.
+    async fn run_at_account(
+        &self,
+        locked: &mut LockedAccount,
+        request: &DispatchRequest,
+        caller: &PreLock,
+        prepared: Option<&Prepared>,
+        base_ms: u64,
+    ) -> Result<AccountOutcome, Refused> {
+        let LockedAccount {
+            txn,
+            signer,
+            held,
+            judged,
+            routed,
+            time_ms,
+            ..
+        } = locked;
+        let (signer, held, judged, routed, time_ms) =
+            (&*signer, held.as_ref(), &*judged, &*routed, *time_ms);
+        let call = &request.route.call;
+        let serving = names_this_service(held, &self.origin, &signer.public_key_bytes());
+
+        if matches!(caller, PreLock::PublicRead) {
+            return self
+                .public_identity(held, serving)
+                .map(AccountOutcome::ready)
+                .map_err(Refused::with_head);
+        }
+        // Steps 5 and 7: authenticate the caller under the lock and apply the staged gate.
+        let locked_caller = self
+            .resolve_locked_caller(txn, held, caller, call, serving, time_ms)
+            .await?;
+        let writer = locked_caller.writer();
+        // Step 9: dispatch the endpoint.
         let answer = match call {
             Call::Ops => {
                 return self
@@ -1792,13 +2112,13 @@ impl Service {
                         request,
                         held,
                         caller.own_app(),
-                        writer,
+                        locked_caller.own_writer(),
                         base_ms,
                         time_ms,
                     )
                     .await
                     .map(AccountOutcome::ready)
-                    .map_err(stop);
+                    .map_err(Refused::from_stop);
             }
             Call::GetAllow => {
                 return self
@@ -1808,18 +2128,14 @@ impl Service {
             }
             Call::GetRecord(key) => self.get_record(txn, signer, writer, key).await,
             Call::ListRecords => {
-                let query = request.route.query.as_ref().map_err(|_| {
-                    Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode"))
-                })?;
+                let query = decoded_query(request)?;
                 return self
                     .list_records(txn, signer, writer, query)
                     .await
                     .map_err(Refused::with_head);
             }
             Call::ListClaims => {
-                let query = request.route.query.as_ref().map_err(|_| {
-                    Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode"))
-                })?;
+                let query = decoded_query(request)?;
                 return self
                     .list_claims(txn, signer, held, writer, query, base_ms, time_ms)
                     .await
@@ -1832,15 +2148,9 @@ impl Service {
                     .map_err(Refused::with_head);
             }
             Call::Append => {
-                let Some(appender) = app else {
-                    return Err(Refused::with_head(ApiError::new(
-                        ErrorCode::PermissionMissing,
-                        "7.4.3: apps append; the signer doesn't",
-                    )));
-                };
-                let query = request.route.query.as_ref().map_err(|_| {
-                    Refused::with_head(ApiError::bad_request("7.1: the query doesn't decode"))
-                })?;
+                let appender =
+                    locked_caller.require_app("7.4.3: apps append; the signer doesn't")?;
+                let query = decoded_query(request)?;
                 let headers = request.signed_headers();
                 let invite_code = headers.text(header::INVITE_CODE);
                 self.append(
@@ -1857,35 +2167,23 @@ impl Service {
             }
             Call::PostConnect => {
                 // Apps of another identity ask to connect; the account's own don't.
-                let Some(CallingApp::Other(cert)) = app else {
-                    return Err(Refused::with_head(ApiError::new(
-                        ErrorCode::PermissionMissing,
-                        "7.4.7: apps of another identity ask to connect",
-                    )));
-                };
+                let cert = locked_caller
+                    .require_other_app("7.4.7: apps of another identity ask to connect")?;
                 self.post_connect(txn, held, cert, time_ms).await
             }
             Call::GetConnect => self.get_connect(txn, signer, held, writer).await,
             Call::DeleteConnect(pubky) => self.delete_connect(txn, signer, writer, pubky).await,
             Call::Directory => {
-                let Some(reader) = app else {
-                    return Err(Refused::with_head(ApiError::new(
-                        ErrorCode::PermissionMissing,
-                        "7.4.10: apps read the directory; the signer doesn't",
-                    )));
-                };
+                let reader = locked_caller
+                    .require_app("7.4.10: apps read the directory; the signer doesn't")?;
                 let headers = request.signed_headers();
                 let invite_code = headers.text(header::INVITE_CODE);
                 self.directory(txn, signer, held, reader, invite_code, time_ms)
                     .await
             }
             Call::PutPeers => {
-                let Some(deliverer) = app else {
-                    return Err(Refused::with_head(ApiError::new(
-                        ErrorCode::PermissionMissing,
-                        "7.4.5: apps deliver peers' documents",
-                    )));
-                };
+                let deliverer =
+                    locked_caller.require_app("7.4.5: apps deliver peers' documents")?;
                 let delivered = match prepared {
                     Some(Prepared::Delivery(delivered)) => Some(&**delivered),
                     _ => None,
@@ -1934,24 +2232,20 @@ impl Service {
             }
             Call::Leave(app_id) => {
                 // Only the app itself leaves (Dispatch wire 7.4.12).
-                let Some(caller) = writer else {
-                    return Err(Refused::with_head(ApiError::new(
-                        ErrorCode::PermissionMissing,
-                        "7.4.12: only the app itself leaves",
-                    )));
-                };
+                let caller = locked_caller.require_writer(ApiError::new(
+                    ErrorCode::PermissionMissing,
+                    "7.4.12: only the app itself leaves",
+                ))?;
                 self.leave(txn, signer, held, caller, app_id, &request.body, time_ms)
                     .await
             }
             Call::RecoveryUpload => {
                 // An own app uploads (Dispatch wire 7.4.14); a staged service's uploads, in a
                 // cooperative move, aren't served yet.
-                let Some(caller) = writer else {
-                    return Err(Refused::with_head(ApiError::new(
-                        ErrorCode::PermissionMissing,
-                        "7.4.14: an own app uploads",
-                    )));
-                };
+                let caller = locked_caller.require_writer(ApiError::new(
+                    ErrorCode::PermissionMissing,
+                    "7.4.14: an own app uploads",
+                ))?;
                 if !serving {
                     return Err(Refused::with_head(ApiError::unavailable(
                         "7.4.14: this stage isn't served yet",
@@ -1971,9 +2265,7 @@ impl Service {
             Call::GetKeys(app_id) | Call::RequestKeys(app_id) => {
                 // Only the app itself; the signer stores the parts with `key_bundle.put`
                 // (Dispatch wire 7.4.11).
-                let Some(caller) = writer else {
-                    return Err(Refused::with_head(app_keys::only_that_app()));
-                };
+                let caller = locked_caller.require_writer(app_keys::only_that_app())?;
                 let keys_call = if matches!(call, Call::GetKeys(_)) {
                     app_keys::KeysCall::Read
                 } else {
@@ -2002,10 +2294,10 @@ impl Service {
             Call::GetHandover => {
                 // The signer, or the own app it is for (Dispatch wire 7.4.17). An app of another
                 // identity was refused above; refused here too, so the read fails closed.
-                let reader = match app {
-                    Some(CallingApp::Own(cert)) => handover::Reader::OwnApp(cert),
-                    None => handover::Reader::Signer,
-                    Some(CallingApp::Other(_)) => {
+                let reader = match &locked_caller {
+                    LockedCaller::Own(own) => handover::Reader::OwnApp(own.cert()),
+                    LockedCaller::Signer => handover::Reader::Signer,
+                    LockedCaller::Other(_) => {
                         return Err(Refused::with_head(rules::other_app_refusal(call)));
                     }
                 };
@@ -2013,9 +2305,7 @@ impl Service {
             }
             Call::PutPush => {
                 // An app can change only its own push registration (Dispatch wire 8.1).
-                let Some(caller) = writer else {
-                    return Err(Refused::with_head(rules::other_app_refusal(call)));
-                };
+                let caller = locked_caller.require_writer(rules::other_app_refusal(call))?;
                 let prepared = match prepared {
                     Some(Prepared::Push(prepared)) => Some(&**prepared),
                     _ => None,
@@ -2123,7 +2413,7 @@ impl Service {
             .to_string();
         let claimed_app = headers.text(header::APP).map(str::to_string);
         let base_ms = self.time.peek().base_ms;
-        self.failed_auth.record(
+        self.rates.failed_auth.record(
             request.source,
             (account, claimed_identity, claimed_app),
             base_ms,

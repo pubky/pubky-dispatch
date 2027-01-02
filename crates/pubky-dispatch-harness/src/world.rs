@@ -6,7 +6,7 @@
 //! [`Signer`](pubky_dispatch_signer::Signer) and the real
 //! [`App`](pubky_dispatch_client::app::App); it never calls a Dispatch's test calls.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::TransportError;
@@ -26,14 +26,10 @@ use pubky_dispatch_signer::{
 };
 use serde_json::Value;
 
-use crate::HarnessError;
 use crate::check::Checker;
 use crate::service::{RealDispatch, database_configured};
 use crate::trace::{Fault, Names, Recorder, Trace};
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::{HarnessError, lock};
 
 /// What answers a world's requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -804,6 +800,11 @@ impl World {
         self.recorder.held_back_now()
     }
 
+    /// Wait until at least one request is held back.
+    pub async fn wait_until_held_back(&self) {
+        self.recorder.wait_until_held_back().await;
+    }
+
     /// Let the requests [`World::hold_back`] holds go.
     pub fn let_go(&self) {
         self.recorder.let_go();
@@ -1145,7 +1146,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         let mut enrolled = false;
-        for _ in 0..100 {
+        for _ in 0..500 {
             let mut identity =
                 tokio::time::timeout(std::time::Duration::from_secs(5), store.lock_identity(&id))
                     .await??;
@@ -1155,7 +1156,7 @@ mod tests {
             if enrolled || !park {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(
             enrolled, park,

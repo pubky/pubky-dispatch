@@ -25,6 +25,8 @@
 //! A request in a minute that isn't due pays one indexed update that matches no row. A due
 //! one with no deleted key held pays one lookup in `shared_records_deleted`.
 
+use pubky_dispatch_core::records::IdentityDoc;
+
 use super::{DUE_CLAIMS_PER_REQUEST, Service};
 use crate::store::{AccountTxn, StoreError};
 
@@ -34,10 +36,11 @@ pub(super) const PER_MINUTE: u64 = 256;
 
 impl Service {
     /// Step 4 at service time `base`: the due claims go, then, once a minute, the sweeps
-    /// (the module's doc).
+    /// (the module's doc). `held` is the account's already-verified `identity.json`.
     pub(super) async fn step_four(
         &self,
         txn: &mut AccountTxn,
+        held: Option<&IdentityDoc>,
         base: u64,
     ) -> Result<(), StoreError> {
         txn.delete_due_claims(base, self.limits.max_claim_age_ms, DUE_CLAIMS_PER_REQUEST)
@@ -49,7 +52,7 @@ impl Service {
         // frozen, since an export carries it"). Freezes aren't served, so there is nothing
         // to check; the check comes with the cooperative move.
         if txn.deleted_key_held().await? {
-            self.forget_deleted_keys(txn).await?;
+            self.forget_deleted_keys(txn, held).await?;
         }
         txn.drop_spent_invite_codes(base, PER_MINUTE).await?;
         txn.drop_expired_batch_proofs(base, self.limits.batch_proofs_ms, PER_MINUTE)
@@ -65,10 +68,15 @@ impl Service {
     /// forgotten here would let back in (spec 12.6). With no `identity.json` held, nothing
     /// goes. Forgetting is the service's choice, not a promise: an app that stops reading
     /// only delays it, and removing that app, the signer's own path, frees the keys.
-    async fn forget_deleted_keys(&self, txn: &mut AccountTxn) -> Result<(), StoreError> {
-        let Some(current) = self.current_cursors(txn).await? else {
+    async fn forget_deleted_keys(
+        &self,
+        txn: &mut AccountTxn,
+        held: Option<&IdentityDoc>,
+    ) -> Result<(), StoreError> {
+        let Some(held) = held else {
             return Ok(());
         };
+        let current = self.current_cursors(txn, held).await?;
         let Some(through) = current.deletes_passed(txn.head()) else {
             return Ok(());
         };

@@ -1114,10 +1114,7 @@ impl Service {
 
     #[cfg(any(test, feature = "test-util"))]
     pub(super) async fn wait_before_mark_move(&self) {
-        let pause = self.mark_move_pause.lock().take();
-        if let Some(pause) = pause {
-            pause.wait().await;
-        }
+        super::TestHooks::wait_pause(&self.test_hooks.mark_move_pause).await;
     }
 
     /// Write `identity`'s lost mark anew at `target` under the identity's lock, only while its

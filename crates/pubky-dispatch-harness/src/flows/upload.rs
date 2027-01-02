@@ -23,10 +23,10 @@ use super::join::events;
 use super::messaging::{joined, joined_as, joined_with_records};
 use super::records::{look, shown};
 use super::recovery::{
-    BOBS_FIRST_CALL, RECOVERY_ORIGIN, SENDERS_ORIGIN, ended, expect_answer, expect_staged,
-    expect_upload, follow_recovery, recovered, send, upload_of,
+    BOBS_FIRST_CALL, RECOVERY_ORIGIN, SENDERS_ORIGIN, expect_answer, expect_staged, expect_upload,
+    follow_recovery, recovered, send, upload_of,
 };
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended_with_status as ended};
 use crate::parties::{Asking, NOTES_READER, notes_collection, notes_protocol};
 use crate::{FlowResult, World};
 

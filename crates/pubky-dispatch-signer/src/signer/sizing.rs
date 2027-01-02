@@ -243,8 +243,8 @@ pub(super) fn delivery_measure(
 }
 
 /// The future cooperative move's enrollment (`POST /enroll`) measure carrying `body` and every
-/// revoked App ID (those in `state.tombstones`, `body.removed`, and `body.apps` as if revoked
-/// already), at the longest origin a Dispatch may have (Dispatch wire 3.7, 7.1).
+/// revoked App ID (those in `state.revocation.tombstones`, `body.removed`, and `body.apps` as if
+/// revoked already), at the longest origin a Dispatch may have (Dispatch wire 3.7, 7.1).
 pub(super) fn move_enrollment_measure(
     state: &SignerState,
     body: &IdentityBody,

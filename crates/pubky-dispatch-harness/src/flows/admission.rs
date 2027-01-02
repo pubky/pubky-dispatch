@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::joined;
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, debug_word};
 use crate::parties::NOTE_KIND;
 use crate::{FlowResult, World};
 
@@ -28,18 +28,11 @@ pub(super) fn note(to: [u8; 32], text: &str, code: Option<&str>) -> OutgoingMess
 /// How a send ended, for the trace: the delivery's state, or the error's kind and its code
 /// at the Dispatch, never its text.
 fn sent<T>(result: &Result<(T, Delivery), AppError>) -> Value {
-    let first_word = |shown: String| {
-        shown
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .next()
-            .unwrap_or_default()
-            .to_owned()
-    };
     match result {
-        Ok((_, delivery)) => json!({ "ok": true, "delivery": first_word(format!("{delivery:?}")) }),
+        Ok((_, delivery)) => json!({ "ok": true, "delivery": debug_word(delivery) }),
         Err(error) => json!({
             "ok": false,
-            "error": first_word(format!("{error:?}")),
+            "error": debug_word(error),
             "code": error.code().map(|code| code.as_str().to_owned()),
         }),
     }

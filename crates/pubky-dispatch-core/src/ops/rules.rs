@@ -6,7 +6,6 @@ use serde_json::json;
 
 use super::Refusal;
 use super::body::{InviteCodePut, KeyBundlePut, OpBody, OpKind, RecordPut};
-use crate::enc::carrying;
 use crate::error::Error;
 use crate::http::ErrorCode;
 use crate::records::{AppCert, AppRecord, IdentityDoc, ReceiveKeyRecord};
@@ -336,7 +335,7 @@ pub fn check_app_put(
 
 /// A signed document's carrying form as a JSON value.
 fn signed_value(doc: &SignedDoc) -> serde_json::Value {
-    serde_json::from_slice(&carrying(doc)).unwrap_or(serde_json::Value::Null)
+    json!({ "body": doc.body, "sig": doc.sig })
 }
 
 /// What a `receive_key.put` does (Dispatch wire 6.2).

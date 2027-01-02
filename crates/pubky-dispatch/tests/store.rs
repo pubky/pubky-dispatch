@@ -14,7 +14,7 @@ use pubky_dispatch::{
     store::{
         AccountTxn, DatabaseConfig, ErasedKey, HeldIdentity, NewAccount, RECOVERY_KEEPS, Recovery,
         Store, StoreError, recovery_clears,
-        testing::{TestDatabase, test_database},
+        testing::{TestDatabase, test_database, test_database_with},
     },
 };
 use sqlx::{Connection, Executor, PgConnection};
@@ -698,13 +698,12 @@ async fn test_store_other_accounts_proceed_while_one_is_locked() {
 
 #[tokio::test]
 async fn test_store_lock_timeout_is_reported() {
-    let Some(db) = TestDatabase::create(&DatabaseConfig {
+    let Some(db) = test_database_with(&DatabaseConfig {
         lock_timeout_ms: 100,
         ..DatabaseConfig::default()
     })
     .await
-    .ok() else {
-        eprintln!("skipped: no test database");
+    else {
         return;
     };
     let fx = Fixture { db };
@@ -1233,6 +1232,7 @@ async fn test_store_record_taken_from_an_upload_keeps_no_proof() {
     );
     assert_eq!(held.origin.proof(), None);
     assert!(!held.divergent);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1290,6 +1290,7 @@ async fn test_store_record_write_of_another_policy_is_refused() {
         .expect("put");
     txn.commit().await.expect("commit");
     assert!(!record_at(&fx, key).await.state.deleted);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1317,6 +1318,7 @@ async fn test_store_record_written_here_keeps_its_upload_base() {
         txn.commit().await.expect("commit");
     }
     assert_eq!(record_at(&fx, key).await.origin, record.origin);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1397,6 +1399,7 @@ async fn test_store_divergent_uploads_keep_their_order_until_a_write_here() {
         txn.commit().await.expect("commit");
     }
     assert!(!record_at(&fx, key).await.divergent);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1464,6 +1467,8 @@ async fn test_store_record_origin_checks_refuse_mixed_rows() {
             .await
             .expect(columns);
     }
+    conn.close().await.expect("close");
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1487,6 +1492,7 @@ async fn test_store_kept_proof_generations_leave_out_uploaded_records() {
         vec![1]
     );
     drop(txn);
+    fx.finish().await;
 }
 
 #[tokio::test]
@@ -1536,6 +1542,8 @@ async fn test_store_kept_proof_generations_name_each_generation_once() {
         (vec![1, 3], vec![1, 3])
     );
     drop(txn);
+    conn.close().await.expect("close");
+    fx.finish().await;
 }
 
 #[tokio::test]

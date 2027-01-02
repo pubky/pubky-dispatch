@@ -117,7 +117,7 @@ impl Service {
             }
         };
         #[cfg(any(test, feature = "test-util"))]
-        if let Some(outcome) = self.erasure_faults.take() {
+        if let Some(outcome) = self.test_hooks.erasure_faults.take() {
             if let Err(failure) = self.marks.begin_erasure(&account, attempt.clone()).await {
                 tracing::error!(%failure, "recording an erasure attempt");
                 return Self::signed_error(
@@ -145,9 +145,9 @@ impl Service {
             self.store.lock_freshness.clone(),
         );
         #[cfg(any(test, feature = "test-util"))]
-        let pause = self.erase_failure_pause.lock().take();
+        let pause = self.test_hooks.erase_failure_pause.lock().take();
         #[cfg(any(test, feature = "test-util"))]
-        let recorded_pause = self.erase_attempt_pause.lock().take();
+        let recorded_pause = self.test_hooks.erase_attempt_pause.lock().take();
         // The attempt is recorded on the same task as the deletion it announces: a request
         // cut after the record and before the deletion would leave the attempt with no
         // outcome, and the identity answering `503` until its signer erased again.
@@ -157,9 +157,7 @@ impl Service {
                 return Err(format!("recording an erasure attempt: {failure}"));
             }
             #[cfg(any(test, feature = "test-util"))]
-            if let Some(pause) = recorded_pause {
-                pause.wait().await;
-            }
+            super::TestHooks::wait_taken(recorded_pause).await;
             if let Err(failure) = txn.erase_recorded(&attempt, freshness.as_ref()).await {
                 let (error, account) = failure.into_parts();
                 let fresh = || {
@@ -207,9 +205,7 @@ impl Service {
                     None
                 };
                 #[cfg(any(test, feature = "test-util"))]
-                if let Some(pause) = pause {
-                    pause.wait().await;
-                }
+                super::TestHooks::wait_taken(pause).await;
                 if let Some(lock) = cleanup_lock {
                     match marks.clear_erasure_attempt(&identity, attempt).await {
                         Ok(()) => forget_outcome(lock, freshness.as_ref()).await,
@@ -822,18 +818,7 @@ impl Service {
     /// Forget every count the service keeps for `account` (Dispatch wire 7.4.16, 9.4).
     fn forget_account(&self, account: &str) {
         self.erasure_settlement.clear(account);
-        self.failed_auth.forget_account(account);
-        self.reads_per_source.forget(|(at, _)| at == account);
-        self.reads_per_account.forget(|at| at == account);
-        self.operation_rate.forget(|(at, _)| at == account);
-        self.control_rate.forget(|(at, _)| at == account);
-        self.invite_rate.forget(|(at, _)| at == account);
-        self.stranger_rate.forget(|at| at == account);
-        self.connect_rate.forget(|(at, _)| at == account);
-        self.sender_rate.forget(|(at, _)| at == account);
-        self.sender_app_rate.forget(|(at, _)| at == account);
-        self.upload_rate.forget(|(at, _)| at == account);
-        self.notify_rate.forget(|(at, _)| at == account);
+        self.rates.forget_account(account);
     }
 }
 

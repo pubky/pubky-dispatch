@@ -731,6 +731,37 @@ async fn test_push_minted_key_left_by_a_crash_is_swept_at_start() {
 }
 
 #[tokio::test]
+async fn test_push_erased_account_owed_key_is_swept_at_start() {
+    // A push key left owed after a completed erasure (account absent) is swept on service
+    // start (Dispatch wire 7.4.16, 8.1), exercising the absent-account branch of
+    // `OwedKey::covered_by`.
+    let Some((replay, keys)) = pushing().await else {
+        return;
+    };
+    started(&replay, RELAY, None).await;
+    let id = stored(&replay).await.expect("held").1;
+    keys.fail_delete.store(true, Ordering::SeqCst);
+    assert_eq!(erase(&replay).await.status, 200);
+    assert!(exists(&keys, &id).await);
+    assert_eq!(owed(&replay).await, vec![id.as_str().to_string()]);
+    keys.fail_delete.store(false, Ordering::SeqCst);
+    let started = Service::start(
+        ORIGIN.into(),
+        replay.db.store().clone(),
+        keys.clone(),
+        replay.marks.clone(),
+        replay.time.clone(),
+        pubky_dispatch::limits::Limits::default(),
+    )
+    .await
+    .expect("start");
+    assert!(!exists(&keys, &id).await);
+    assert!(owed(&replay).await.is_empty());
+    drop(started);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
 async fn test_push_claim_of_a_key_no_longer_owed_is_refused() {
     // A sweep that took a minted key's row deleted the key: the start can't name it, so no
     // registration ever names a key that is gone.
@@ -860,6 +891,7 @@ async fn test_push_replaced_key_of_a_start_dropped_during_its_commit_stays_owed(
     replay.db.drop_database().await.expect("drop");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_push_replaced_key_stays_while_the_mark_doesnt_cover_the_replacement() {
     // A replacement commits and its mark can't move: `503`, and the replaced key stays, so
@@ -955,5 +987,46 @@ async fn test_push_replaced_key_whose_deletion_failed_is_swept_later() {
     );
     assert_eq!(keys.public_key(&new_id).await.expect("current"), new);
     assert!(owed(&replay).await.is_empty());
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_push_shutdown_ends_with_a_webhook_worker_left_unpolled() {
+    // A host that stops polling the webhook worker between rounds and awaits the shutdown
+    // isn't kept waiting by it.
+    let Some(replay) = replay().await else { return };
+    let service = locked_service(&replay).await;
+    let mut worker = Box::pin(service.clone().deliver_pushes_until(std::future::pending()));
+    let long_wait = std::time::Duration::from_secs(60);
+    let deadline = std::time::Instant::now() + long_wait;
+    loop {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), &mut worker)
+                .await
+                .is_err(),
+            "the worker ended before the shutdown"
+        );
+        if service.admitted_work() == 0 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worker's round never ended"
+        );
+    }
+    tokio::time::timeout(long_wait, service.shutdown())
+        .await
+        .expect("shutdown ends");
+    drop(worker);
+    replay.db.drop_database().await.expect("drop");
+}
+
+#[tokio::test]
+async fn test_push_service_shut_down_sweeps_no_owed_keys() {
+    // After its shutdown a service writes nothing more: another may hold the lock by then.
+    let Some(replay) = replay().await else { return };
+    let service = locked_service(&replay).await;
+    service.shutdown().await;
+    assert_eq!(service.sweep_erased_keys().await, None);
     replay.db.drop_database().await.expect("drop");
 }

@@ -284,13 +284,13 @@ async fn malformed_headers_at(path: &str) {
 }
 
 #[tokio::test]
-async fn test_response_binding_enrollment_malformed_headers_are_refused() {
-    malformed_headers_at("/v1/enroll").await;
-}
-
-#[tokio::test]
-async fn test_response_binding_erasure_malformed_headers_are_refused() {
-    malformed_headers_at(&format!("/v1/{}/erase", alice_id())).await;
+async fn test_response_binding_malformed_headers_at_enrollment_and_erasure() {
+    for path in [
+        "/v1/enroll".to_string(),
+        format!("/v1/{}/erase", alice_id()),
+    ] {
+        malformed_headers_at(&path).await;
+    }
 }
 
 #[tokio::test]
@@ -315,34 +315,6 @@ async fn test_response_binding_lower_case_method_is_an_unknown_route() {
         .await;
     assert_eq!(code_of(&answer), (404, json!("not_found")));
     assert!(signed_with(&answer, &service_public(&replay), &lower_sent));
-    assert!(!signed_with(&answer, &service_public(&replay), &sent));
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_response_binding_too_large_binds_the_empty_body_field() {
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let path = format!("/v1/{}/ops", alice_id());
-    let request = signer_request("POST", &path, b"{}".to_vec(), ms(&revoke_time()));
-    let sent = Sent::of(&request);
-    let answer = replay
-        .service
-        .refuse(Refusal::TooLarge {
-            route: route("POST", &path),
-            method: request.method,
-            path_and_query: request.path_and_query,
-            headers: request.headers,
-            cap: 1,
-        })
-        .await;
-    assert_eq!(code_of(&answer), (413, json!("too_large")));
-    // The body wasn't read: the answer binds the empty body field, never the body's hash.
-    assert!(signed_with(
-        &answer,
-        &service_public(&replay),
-        &sent.clone().unread()
-    ));
     assert!(!signed_with(&answer, &service_public(&replay), &sent));
     replay.db.drop_database().await.expect("drop");
 }

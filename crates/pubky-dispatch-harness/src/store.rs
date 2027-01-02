@@ -1,14 +1,12 @@
 //! A store that can be copied as it stood earlier: for a party whose device is put back to
 //! an older state, as by a device backup restored.
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use pubky_dispatch_client::error::StoreError;
 use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, WriteBatch};
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::lock;
 
 /// A store in memory that keeps every batch it committed, in order.
 #[derive(Debug, Default)]

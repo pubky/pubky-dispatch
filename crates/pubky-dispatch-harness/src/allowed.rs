@@ -171,4 +171,22 @@ mod tests {
         difference.label = "{bob} GET /v1/{bob}/apps".into();
         assert!(!entry.allows(&difference), "another call");
     }
+
+    #[test]
+    fn test_allowed_rejects_unrelated_sixty_second_timestamp_shift() {
+        let unrelated = Difference {
+            line: 1,
+            label: "{alice/phone} GET /v1/{alice}/records/abc".into(),
+            fact: "header dispatch-server-time".into(),
+            service: Some("time 2026-01-01T00:01:00.000Z".into()),
+            scripted: Some("time 2026-01-01T00:00:00.000Z".into()),
+        };
+        for entry in ALLOWED {
+            assert!(
+                !entry.allows(&unrelated),
+                "unexpectedly admitted unrelated 60s shift via flow {:?}",
+                entry.flow
+            );
+        }
+    }
 }
