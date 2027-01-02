@@ -1511,6 +1511,65 @@ async fn test_unconfirmed_writer_deleted_record_retained_and_forgotten() {
         phone.receive(None).await.unwrap();
         assert!(record_reads(&s.log()[before..]).is_empty());
     }
+
+    // 3. Unconfirmed history delete over a held copy that is later confirmed unlisted names its
+    //    writer and clears the stored `follow.delete` payload instead of retaining dead bytes.
+    {
+        let s = Setup::new();
+        s.protocol.has_history.store(true, SeqCst);
+        let mut phone = s.join("phone").await;
+        let target = s.target("hist-del-unlisted");
+        put_items(&mut phone, &target, &["a"]).await;
+        phone.receive(None).await.unwrap();
+        let key = phone.record_key(&target).unwrap();
+        let doc_before = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+
+        let mut rogue = s.join("rogue").await;
+        let rogue_id = rogue.app_id();
+        rogue.receive(None).await.unwrap();
+        s.protocol.has_history.store(false, SeqCst);
+        rogue.delete_record(&target, vec![]).await.unwrap();
+        s.protocol.has_history.store(true, SeqCst);
+
+        s.w.homeserver.publish(&doc_before).unwrap();
+        s.w.homeserver.set_down(true);
+        phone.read_record_fresh(&target).await.unwrap();
+
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["a"]);
+        assert!(
+            held.may_be_deleted && !held.flagged && !held.deleted,
+            "{held:?}"
+        );
+        assert!(
+            !stored_record(&phone, &key).await["follow"]["delete"].is_null(),
+            "unconfirmed history delete keeps follow.delete while writer standing is unconfirmed"
+        );
+        assert!(marked_write(&phone, &key).await.is_some());
+
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.read_record_fresh(&target).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["a"]);
+        assert!(
+            held.flagged && !held.not_taken && !held.may_be_deleted && !held.deleted,
+            "{held:?}"
+        );
+        assert!(
+            phone
+                .flagged_writes()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.writer == rogue_id)
+        );
+        assert!(
+            stored_record(&phone, &key).await["follow"]["delete"].is_null(),
+            "named follow must clear dead follow.delete bytes on disk"
+        );
+        assert_eq!(marked_write(&phone, &key).await, None);
+    }
 }
 
 #[tokio::test]
@@ -3239,4 +3298,347 @@ async fn test_unconfirmed_writer_unopenable_write_is_flagged_once_confirmed() {
     let before = s.log().len();
     phone.receive(None).await.unwrap();
     assert!(record_reads(&s.log()[before..]).is_empty());
+}
+
+/// Helper reading the `at_version` recorded in `unconf/<key>`, if any.
+async fn marked_version(app: &App, key: &[u8; 32]) -> Option<u64> {
+    #[derive(serde::Deserialize)]
+    struct Mark {
+        at_version: u64,
+    }
+    let path = format!("unconf/{}", pubky_dispatch_core::enc::b64(key));
+    app.reader()
+        .get::<Mark>(&path)
+        .await
+        .unwrap()
+        .map(|mark| mark.at_version)
+}
+
+/// When 16 newer-version unconfirmed marks fill a full `RECORD_REREADS_PER_READ` batch and a
+/// same-version mark waits behind them while an identity look is allowed, `receive` keeps
+/// `more = true` so the host's normal receive loop drains both groups on a quiet feed.
+#[tokio::test]
+async fn test_unconfirmed_writer_drains_same_version_after_full_newer_batch() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+    let phone_seq = phone.cursor().seq;
+    let v1 =
+        s.w.homeserver
+            .identity_doc(&s.w.alice.public())
+            .unwrap()
+            .version();
+
+    let mut writer_a = s.join("writer-a").await;
+    let doc_v2 = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+    let v2 = doc_v2.version();
+    assert!(v2 > v1);
+    let mut newer_keys = Vec::new();
+    for i in 0..crate::app::RECORD_REREADS_PER_READ {
+        let target = s.target(&format!("newer-{i}"));
+        put_items(&mut writer_a, &target, &[&format!("n{i}")]).await;
+        newer_keys.push(writer_a.record_key(&target).unwrap());
+    }
+
+    let mut writer_b = s.join("writer-b").await;
+    let doc_v3 = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+    let same_target = s.target("same-behind-16");
+    put_items(&mut writer_b, &same_target, &["s0"]).await;
+    let same_key = writer_b.record_key(&same_target).unwrap();
+
+    s.w.clock.advance_ms(31 * DAY_MS);
+    s.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    writer_b.keep_peer(&[0xaa; 32]).await.unwrap();
+    writer_b.receive(None).await.unwrap();
+    writer_b.flush_cursor().await.unwrap();
+    assert!(s.w.dispatch.retained().1 > phone_seq);
+    s.w.dispatch.set_retention(None);
+
+    // Homeserver silent: phone crosses the gap listing, sits at the feed tip, and marks all
+    // 17 writes at `at_version = v1`.
+    s.w.homeserver.set_down(true);
+    for _ in 0..4 {
+        phone.receive(None).await.unwrap();
+    }
+    assert_eq!(phone.cursor().seq, s.w.dispatch.lock().seq);
+    for key in newer_keys.iter().chain(std::iter::once(&same_key)) {
+        assert_eq!(marked_version(&phone, key).await, Some(v1));
+    }
+
+    // Phone learns `doc_v2` (listing `writer_a`, not `writer_b`). Re-reading `same_target` by
+    // key while Homeserver is down again renews its mark to `at_version = v2`, leaving 16
+    // `newer` marks (`v1 < v2`) and 1 `same` mark (`v2 == v2`) on a quiet feed.
+    s.w.homeserver.publish(&doc_v2).unwrap();
+    s.w.homeserver.set_down(false);
+    assert!(matches!(
+        phone.refresh_identity().await.unwrap(),
+        IdentityRefresh::Newer { .. }
+    ));
+    s.w.homeserver.set_down(true);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.read_record_fresh(&same_target).await.unwrap();
+    for key in &newer_keys {
+        assert_eq!(marked_version(&phone, key).await, Some(v1));
+    }
+    assert_eq!(marked_version(&phone, &same_key).await, Some(v2));
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+    // Homeserver returns with `doc_v3` on a quiet feed (after pacing expires):
+    // normal host receive loop drains all 16 newer marks first (`more = true`, 0 Homeserver
+    // reads), then refreshes and drains the same-version mark (`more = false`).
+    s.w.homeserver.publish(&doc_v3).unwrap();
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    assert_eq!(phone.cursor().seq, s.w.dispatch.lock().seq);
+    let hs_before = s.w.homeserver.identity_reads(&s.w.alice.public());
+    let first = phone.receive(None).await.unwrap();
+    assert!(
+        first.more,
+        "same-version mark left behind 16 newer marks must keep more = true"
+    );
+    assert_eq!(
+        s.w.homeserver.identity_reads(&s.w.alice.public()),
+        hs_before,
+        "full newer batch must not query Homeserver before draining newer marks"
+    );
+    let second = phone.receive(None).await.unwrap();
+    assert!(!second.more);
+
+    for (i, key) in newer_keys.iter().enumerate() {
+        let held = phone.shared_record(key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec![format!("n{i}")]);
+        assert!(!held.flagged && !held.not_taken);
+        assert_eq!(marked_write(&phone, key).await, None);
+    }
+    let held_same = phone.shared_record(&same_key).await.unwrap().unwrap();
+    assert_eq!(ids(held_same.content.value()), vec!["s0"]);
+    assert!(!held_same.flagged && !held_same.not_taken);
+    assert_eq!(marked_write(&phone, &same_key).await, None);
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+    let before = s.log().len();
+    phone.receive(None).await.unwrap();
+    assert!(record_reads(&s.log()[before..]).is_empty());
+}
+
+/// When a budget-limited batch fetches a newer-version mark whose response intentionally preserves
+/// that mark unchanged (such as an older unauthenticated view), deferred same-version continuation
+/// does not spin `more = true` without progress; once the current view returns, both groups drain
+/// through the normal receive loop.
+#[tokio::test]
+async fn test_unconfirmed_writer_unchanged_older_view_does_not_spin_more() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    let mut known = s.join("known").await;
+    let target_a = s.target("older-no-spin");
+    put_items(&mut phone, &target_a, &["a"]).await;
+    let key_a = phone.record_key(&target_a).unwrap();
+    let older_record =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .get(&key_a)
+            .cloned()
+            .unwrap();
+    known.receive(None).await.unwrap();
+    put_items(&mut known, &target_a, &["a", "b"]).await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+    let phone_seq = phone.cursor().seq;
+    let v1 =
+        s.w.homeserver
+            .identity_doc(&s.w.alice.public())
+            .unwrap()
+            .version();
+
+    let mut writer_a = s.join("writer-a").await;
+    let doc_v2 = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+    let v2 = doc_v2.version();
+    assert!(v2 > v1);
+    writer_a.receive(None).await.unwrap();
+    put_items(&mut writer_a, &target_a, &["a", "b", "c"]).await;
+    let current_record =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .get(&key_a)
+            .cloned()
+            .unwrap();
+
+    let mut writer_b = s.join("writer-b").await;
+    let doc_v3 = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+    let target_b = s.target("same-after-older");
+    put_items(&mut writer_b, &target_b, &["s0"]).await;
+    let key_b = writer_b.record_key(&target_b).unwrap();
+
+    s.w.clock.advance_ms(31 * DAY_MS);
+    s.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    writer_b.keep_peer(&[0xaa; 32]).await.unwrap();
+    writer_b.receive(None).await.unwrap();
+    writer_b.flush_cursor().await.unwrap();
+    assert!(s.w.dispatch.retained().1 > phone_seq);
+    s.w.dispatch.set_retention(None);
+
+    // Homeserver silent: phone crosses the gap listing and marks both keys at `v1`.
+    s.w.homeserver.set_down(true);
+    for _ in 0..4 {
+        phone.receive(None).await.unwrap();
+    }
+    assert_eq!(phone.cursor().seq, s.w.dispatch.lock().seq);
+    assert_eq!(marked_version(&phone, &key_a).await, Some(v1));
+    assert_eq!(marked_version(&phone, &key_b).await, Some(v1));
+
+    // Phone learns `doc_v2` (listing `writer_a`, not `writer_b`) and renews `target_b` at `v2`.
+    s.w.homeserver.publish(&doc_v2).unwrap();
+    s.w.homeserver.set_down(false);
+    assert!(matches!(
+        phone.refresh_identity().await.unwrap(),
+        IdentityRefresh::Newer { .. }
+    ));
+    s.w.homeserver.set_down(true);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.read_record_fresh(&target_b).await.unwrap();
+    assert_eq!(marked_version(&phone, &key_a).await, Some(v1));
+    assert_eq!(marked_version(&phone, &key_b).await, Some(v2));
+
+    // Dispatch serves an older unauthenticated view for `key_a` that preserves `key_a`'s mark
+    // unchanged without pacing Homeserver, while budget exhaustion stops scanning right at `key_b`.
+    s.w.homeserver.publish(&doc_v3).unwrap();
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    s.w.dispatch.lock().shared.hide_proofs = true;
+    s.w.dispatch
+        .lock()
+        .shared
+        .records
+        .insert(key_a, older_record);
+    phone.config.call_budget_ms = 0;
+
+    let before = s.log().len();
+    let stalled = phone.receive(None).await.unwrap();
+    assert_eq!(record_reads(&s.log()[before..]).len(), 1);
+    assert!(
+        !stalled.more,
+        "unchanged mark with zero progress must not spin more = true"
+    );
+    assert_eq!(marked_version(&phone, &key_a).await, Some(v1));
+    assert_eq!(marked_version(&phone, &key_b).await, Some(v2));
+
+    // Once Dispatch serves the current record again, the budget-stopped batch drains `key_a`
+    // (`more = true` for deferred `key_b`) and the next normal receive drains `key_b`.
+    s.w.dispatch.lock().shared.hide_proofs = false;
+    s.w.dispatch
+        .lock()
+        .shared
+        .records
+        .insert(key_a, current_record);
+    let first = phone.receive(None).await.unwrap();
+    assert!(first.more);
+    let second = phone.receive(None).await.unwrap();
+    assert!(!second.more);
+
+    let held_a = phone.shared_record(&key_a).await.unwrap().unwrap();
+    assert_eq!(ids(held_a.content.value()), vec!["a", "b", "c"]);
+    assert!(!held_a.flagged && !held_a.not_taken);
+    assert_eq!(marked_write(&phone, &key_a).await, None);
+    let held_b = phone.shared_record(&key_b).await.unwrap().unwrap();
+    assert_eq!(ids(held_b.content.value()), vec!["s0"]);
+    assert!(!held_b.flagged && !held_b.not_taken);
+    assert_eq!(marked_write(&phone, &key_b).await, None);
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+    // 2. When a same-version `Current` refresh newly acquires reusable confirmation without
+    //    advancing `own_doc.version()`, an unchanged first mark still continues once so the next
+    //    receive can reuse confirmation, then stops if the next already-confirmed turn also makes
+    //    no progress.
+    {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        let mut known = s.join("known").await;
+        let mut target_a = s.target("same-confirm-a");
+        let mut target_b = s.target("same-confirm-b");
+        let mut key_a = phone.record_key(&target_a).unwrap();
+        let mut key_b = phone.record_key(&target_b).unwrap();
+        if pubky_dispatch_core::enc::b64(&key_a) > pubky_dispatch_core::enc::b64(&key_b) {
+            std::mem::swap(&mut target_a, &mut target_b);
+            std::mem::swap(&mut key_a, &mut key_b);
+        }
+        put_items(&mut phone, &target_a, &["a"]).await;
+        let older_record =
+            s.w.dispatch
+                .lock()
+                .shared
+                .records
+                .get(&key_a)
+                .cloned()
+                .unwrap();
+        known.receive(None).await.unwrap();
+        put_items(&mut known, &target_a, &["a", "b"]).await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+        let doc_v1 = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+        let v1 = doc_v1.version();
+
+        let mut writer = s.join("writer").await;
+        writer.receive(None).await.unwrap();
+        put_items(&mut writer, &target_a, &["a", "b", "c"]).await;
+        put_items(&mut writer, &target_b, &["b1"]).await;
+
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer.receive(None).await.unwrap();
+        writer.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+        s.w.dispatch.set_retention(None);
+
+        s.w.homeserver.publish(&doc_v1).unwrap();
+        s.w.homeserver.set_down(true);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        assert_eq!(phone.cursor().seq, s.w.dispatch.lock().seq);
+        assert_eq!(marked_version(&phone, &key_a).await, Some(v1));
+        assert_eq!(marked_version(&phone, &key_b).await, Some(v1));
+
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        s.w.dispatch.lock().shared.hide_proofs = true;
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .insert(key_a, older_record);
+        phone.config.call_budget_ms = 0;
+
+        let first = phone.receive(None).await.unwrap();
+        assert!(
+            first.more,
+            "newly acquired Current confirmation must count as progress once"
+        );
+        let hs_after_first = s.w.homeserver.identity_reads(&s.w.alice.public());
+        let second = phone.receive(None).await.unwrap();
+        assert_eq!(
+            s.w.homeserver.identity_reads(&s.w.alice.public()),
+            hs_after_first,
+            "second receive must reuse the fresh confirmation without another Homeserver read"
+        );
+        assert!(
+            !second.more,
+            "already-confirmed turn with unchanged mark must stop instead of spinning"
+        );
+    }
 }

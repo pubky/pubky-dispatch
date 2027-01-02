@@ -102,7 +102,7 @@ pub(super) fn unconfirmed_key(key: &[u8; 32]) -> String {
     format!("{UNCONFIRMED_PREFIX}{}", b64(key))
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct UnconfirmedWrite {
     pub(super) item_hash: [u8; 32],
     pub(super) at_version: u64,
@@ -5073,7 +5073,8 @@ impl App {
         if rows.is_empty() {
             return Ok((false, false));
         }
-        let version = self.state.own_doc.version();
+        let start_version = self.state.own_doc.version();
+        let version = start_version;
         let paced = self.own_doc_paced();
         let already_confirmed = paced && self.last_try_confirmed();
         // Waiting on a quiet feed can spend the whole time of every read, so this look doesn't
@@ -5116,29 +5117,29 @@ impl App {
                 continue;
             };
             if self.may_tell_of(Some(&proto.name)) {
-                ready.push((
-                    key,
-                    Collection::new(&h.collection, h.policy),
-                    mark.item_hash,
-                    mark.at_version,
-                ));
+                ready.push((key, Collection::new(&h.collection, h.policy), mark));
                 if ready.len() > limit {
                     break;
                 }
             }
         }
+        let mut deleted_any = false;
         if !stale.is_empty() {
             let mut tx = self.tx()?;
             for key in stale {
                 tx.delete(&unconfirmed_key(&key))?;
             }
             self.commit(tx).await?;
+            deleted_any = true;
         }
         if ready.is_empty() {
             return Ok((false, false));
         }
-        let needs_look =
-            !already_confirmed && ready.iter().take(limit).any(|(_, _, _, at)| version <= *at);
+        let needs_look = !already_confirmed
+            && ready
+                .iter()
+                .take(limit)
+                .any(|(_, _, mark)| version <= mark.at_version);
         let refreshed = if needs_look && can_refresh {
             match Box::pin(self.refresh_identity()).await {
                 Ok(res) => Some(res),
@@ -5161,29 +5162,38 @@ impl App {
                 )
             );
         let version = self.state.own_doc.version();
+        let ready_len = ready.len();
         let mut due: Vec<_> = ready
             .into_iter()
-            .filter(|(_, _, _, at)| confirmed || version > *at)
+            .filter(|(_, _, mark)| confirmed || version > mark.at_version)
             .collect();
         if due.is_empty() {
             return Ok((false, false));
         }
+        let deferred_same = !needs_look
+            && !confirmed
+            && can_confirm
+            && (ready_len > due.len() || (scan_stopped && !newer_left));
         let mut left = (scan_stopped && (confirmed || newer_left)) || due.len() > limit;
         due.truncate(limit);
-        for (index, (key, collection, item_hash, _)) in due.iter().enumerate() {
+        let mut aborted = false;
+        let mut fetched = 0usize;
+        for (index, (key, collection, mark)) in due.iter().enumerate() {
             if index > 0 && self.spent(budget) {
                 left = true;
                 break;
             }
+            fetched += 1;
             let paced_now = self.own_doc_paced();
             let turn_confirmed = confirmed || (paced_now && self.last_try_confirmed());
             let expected = Some(UnconfirmedIdentity {
-                item_hash: *item_hash,
+                item_hash: mark.item_hash,
                 confirmed: (turn_confirmed || paced_now).then_some(turn_confirmed),
             });
             match Box::pin(self.fetch_record_with(key, collection, None, expected)).await {
                 Ok((Fetched::Read(_) | Fetched::Absent(_), _)) => {}
                 Ok((Fetched::NotHosted(_), _)) => {
+                    aborted = true;
                     left = false;
                     break;
                 }
@@ -5191,8 +5201,10 @@ impl App {
                     let mut tx = self.tx()?;
                     tx.delete(&unconfirmed_key(key))?;
                     self.commit(tx).await?;
+                    deleted_any = true;
                 }
                 Err(error) if error.refused_or_failed() => {
+                    aborted = true;
                     left = false;
                     break;
                 }
@@ -5200,6 +5212,30 @@ impl App {
             }
             if self.not_current_here().is_some() || self.state.commit.alarm.is_some() {
                 return Ok((false, true));
+            }
+        }
+        if !aborted && deferred_same && (!self.own_doc_paced() || self.last_try_confirmed()) {
+            left = true;
+        }
+        if left {
+            let newly_confirmed =
+                !already_confirmed && self.own_doc_paced() && self.last_try_confirmed();
+            let mut progressed =
+                deleted_any || newly_confirmed || self.state.own_doc.version() > start_version;
+            if !progressed {
+                for (key, _, mark) in &due[..fetched] {
+                    let current = self
+                        .reader()
+                        .get::<UnconfirmedWrite>(&unconfirmed_key(key))
+                        .await?;
+                    if current != Some(*mark) {
+                        progressed = true;
+                        break;
+                    }
+                }
+            }
+            if !progressed {
+                left = false;
             }
         }
         Ok((left, false))

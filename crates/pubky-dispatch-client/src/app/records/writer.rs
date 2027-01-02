@@ -468,10 +468,16 @@ pub(super) async fn follow_write(
     {
         followed.retain(write.version, write.proof.as_ref());
         followed.written_at_ms = time.or(followed.written_at_ms);
+        // A delete that passes every check names nobody, whatever it lacked before. Shown
+        // with less later, it stays taken. Once the write is named, any kept delete is dead.
         followed.named = write.named || (followed.named && !taken);
-        let before = followed.delete.as_ref().map(|delete| delete.state);
-        if write.delete.as_ref().map(|delete| delete.state) >= before {
-            followed.delete = write.delete.take();
+        if followed.named {
+            followed.delete = None;
+        } else {
+            let before = followed.delete.as_ref().map(|delete| delete.state);
+            if write.delete.as_ref().map(|delete| delete.state) >= before {
+                followed.delete = write.delete.take();
+            }
         }
         if current.is_some() {
             followed.applied = write.applied;
