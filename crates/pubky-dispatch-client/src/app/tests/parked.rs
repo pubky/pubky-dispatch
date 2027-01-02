@@ -4141,3 +4141,139 @@ async fn test_app_commit_rejects_sub_scopes_while_commit_with_scopes_forwards_po
             .has_sub_scope_for_test("sample", "sample/child")
     );
 }
+
+#[cfg(feature = "tokio")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_scoped_commit_cancelled_after_apply_preserves_history_scope_across_reload() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StoreHandle, StoreOwner, WriteBatch,
+    };
+
+    struct GatedApplyStore {
+        inner: Arc<MemoryStore>,
+        applied: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+        release: Mutex<Option<mpsc::Receiver<()>>>,
+        done: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    }
+
+    impl StateStore for GatedApplyStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            self.inner.get(ns, key)
+        }
+
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            let result = self.inner.commit(batch);
+            if let Some(tx) = self.applied.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            if let Some(tx) = self.done.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            result
+        }
+
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    let w = World::new();
+    let protocol = ParkingProtocol::new(Mode::Local);
+    let backing = Arc::clone(&w.store);
+    let mut app = wallet_on(&w, &protocol, backing.clone()).await;
+    app.history_index.seed_scanned_collection_for_test("sample");
+
+    let (applied_tx, applied_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = mpsc::sync_channel(1);
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    let gated = Arc::new(GatedApplyStore {
+        inner: Arc::clone(&backing),
+        applied: Mutex::new(Some(applied_tx)),
+        release: Mutex::new(Some(release_rx)),
+        done: Mutex::new(Some(done_tx)),
+    });
+    app.set_store(StoreHandle::blocking(gated));
+
+    let mut tx = app.tx().unwrap();
+    tx.put("custom/scope-cancel", &42u64).unwrap();
+    tx.sub_scopes.push(("sample".into(), "sample/child".into()));
+
+    {
+        let commit = app.commit_with_scopes(tx);
+        tokio::pin!(commit);
+        tokio::select! {
+            biased;
+            applied = tokio::time::timeout(Duration::from_secs(5), applied_rx) => {
+                applied
+                    .expect("timed out waiting for store commit to apply")
+                    .expect("applied channel closed before store commit applied");
+            }
+            res = &mut commit => {
+                panic!("scoped commit finished before release gate: {res:?}");
+            }
+        }
+    }
+    let _ = release_tx.send(());
+    tokio::time::timeout(Duration::from_secs(5), done_rx)
+        .await
+        .expect("timed out waiting for gated store commit worker to finish")
+        .expect("done channel closed before gated store commit worker finished");
+
+    // Dropping the scoped commit after store application and before reply arms reload,
+    // preserves the applied write on disk, and notes the history sub-scope via SubScopeGuard.
+    assert!(app.session.save_needs_reload());
+    assert!(
+        app.history_index
+            .has_sub_scope_for_test("sample", "sample/child"),
+        "cancelled scoped commit after apply must preserve sub-scope in HistoryIndex"
+    );
+    assert_eq!(
+        app.reader()
+            .get::<u64>("custom/scope-cancel")
+            .await
+            .unwrap(),
+        Some(42)
+    );
+
+    // Reloading local state clears the reload latch while keeping both durable storage and
+    // HistoryIndex sub-scope visibility intact.
+    app.ready_local().await.unwrap();
+    assert!(!app.session.save_needs_reload());
+    assert!(
+        app.history_index
+            .has_sub_scope_for_test("sample", "sample/child"),
+        "HistoryIndex sub-scope visibility must survive reload after post-apply cancellation"
+    );
+    assert_eq!(
+        app.reader()
+            .get::<u64>("custom/scope-cancel")
+            .await
+            .unwrap(),
+        Some(42)
+    );
+}
