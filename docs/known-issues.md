@@ -4,9 +4,13 @@ Pubky Dispatch is in development and is not yet safe for real keys or funds. Thi
 
 ## Future changes
 
-Stored formats may change before release.
+Stored formats may change before release. Pre-v7 client stores and backups are refused; when replacing a service database, preserve its service keys (see [configuration.md](configuration.md)).
 
 Cooperative moves between providers and a public generator for the complete test-vector set are deferred. The published vectors are available for checking implementations now.
+
+Current client operational rules to check alongside the issues below:
+- In provider-loss recovery info, zero timestamps on both bounds mean every obligation remains uncertain, and the 35-minute loss window already includes clock tolerance (Dispatch spec 12.6).
+- Always inspect both `SharedRecord::flagged` and `SharedRecord::not_taken` before relying on shared record contents (see [app-host-guide.md](app-host-guide.md)).
 
 The service's store begins every transaction through a helper of its own, because sqlx 0.8 can leave a transaction open on a connection when its `BEGIN` is cut short. Once the store moves to an sqlx release that fixes this, the helper can go, and the store can use sqlx's own `begin`. The check that closes a connection handed back inside a transaction stays.
 
