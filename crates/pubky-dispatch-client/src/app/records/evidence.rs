@@ -218,6 +218,23 @@ impl App {
                 base = Order::Newer;
             }
         }
+        // A first write held only until its writer's standing can be checked was never taken. So it
+        // holds nothing back from another upload at its version (Dispatch spec 12.6 step 3) that is
+        // the record's current write. An authenticated version stays the newest one known.
+        if matches!(content, Order::Older(_))
+            && matches!(base, Order::Newer | Order::Equal)
+            && matches!(
+                current_at,
+                CurrentAt::Answer(_) | CurrentAt::KeyAtKnownTip(..) | CurrentAt::Listing(_)
+            )
+            && held.is_some_and(|h| {
+                h.content == RecordContent::Unreadable(Unopened::Unconfirmed)
+                    && !h.authenticated
+                    && h.version == version.version
+            })
+        {
+            content = Order::Newer;
+        }
         let selects_base = matches!(base, Order::Newer | Order::Equal)
             || (current_at.viewed() && held.is_some_and(|h| version.version == h.base_write().0));
         let historical = match (base, content) {
@@ -325,11 +342,16 @@ impl HeldRecord {
         self.observed = observed;
         self.gone = false;
         self.applied = write.applied;
-        self.follow = if self.content == RecordContent::Unreadable(Unopened::Refused) {
-            write.named = true;
-            Some(write)
-        } else {
-            None
+        self.follow = match self.content {
+            RecordContent::Unreadable(Unopened::Refused) => {
+                write.named = true;
+                Some(write)
+            }
+            RecordContent::Unreadable(Unopened::Unconfirmed) => {
+                write.named = false;
+                Some(write)
+            }
+            _ => None,
         };
     }
 
