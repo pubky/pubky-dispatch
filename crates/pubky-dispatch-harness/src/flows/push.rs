@@ -11,8 +11,7 @@ use serde_json::{Value, json};
 use super::enrollment::{enroll, status};
 use super::join::app_status;
 use super::messaging::joined;
-use super::removal::result;
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended_app};
 use crate::{FlowResult, World};
 
 // The flow fills one relay host to the service's per-host limit from one registration, so
@@ -42,7 +41,7 @@ impl PushRelay for Relay {
 fn registered(registration: &Result<PushRegistration, AppError>) -> Value {
     match registration {
         Ok(registration) => json!({ "ok": true, "handles": registration.handles }),
-        Err(_) => result(registration),
+        Err(_) => ended_app(registration, 1),
     }
 }
 

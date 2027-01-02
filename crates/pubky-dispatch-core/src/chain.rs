@@ -9,7 +9,7 @@
 //! heads it reads extend it, so that a service that rolls back or forks its history is caught
 //! while the app can verify continuity (Dispatch spec 10.1).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value, json};
 
@@ -1216,28 +1216,7 @@ fn reason(error: Error) -> String {
 /// verified chain until the stubs reach them.
 #[derive(Clone, Debug, Default)]
 pub struct Verifier {
-    generation: u64,
-    last_seq: u64,
-    last_hash: [u8; 32],
-    /// The previous stub's `server_time`; none right after continuing from a checkpoint.
-    last_time: Option<u64>,
-    /// The open batch: its ID, count and the items seen.
-    open_batch: Option<(BatchRef, u64)>,
-    /// The batch IDs within the window, each with its first stub's `server_time`.
-    batches: HashMap<[u8; 16], u64>,
-    /// The chain hash at each verified `seq` from the latest checkpoint on.
-    at: BTreeMap<u64, [u8; 32]>,
-    /// Heads beyond the verified chain.
-    pending_heads: Vec<SignedHead>,
-    /// The latest checkpoint accepted from the current service, 0 for none.
-    checkpoint_seq: u64,
-    /// The newest checkpoint accepted from any service, 0 for none: no chain hash is kept
-    /// behind it.
-    pruned_seq: u64,
-    /// A checkpoint beyond the verified chain, accepted once the stubs reach it.
-    pending_checkpoint: Option<SignedHead>,
-    /// The highest `server_time` verified.
-    highest_time: Option<u64>,
+    state: VerifierState,
 }
 
 /// The generation a sequence's first item names (Dispatch wire 6.6): `recovery_from` plus one
@@ -1257,60 +1236,60 @@ impl Verifier {
     /// A verifier made for a later generation of the sequence would refuse the earlier
     /// generations' stubs, which the sequence keeps.
     pub fn new(generation: u64) -> Self {
-        let mut v = Self {
+        let mut state = VerifierState {
             generation,
-            ..Self::default()
+            ..VerifierState::default()
         };
-        v.at.insert(0, ZERO_HASH);
-        v
+        state.at.insert(0, ZERO_HASH);
+        Self { state }
     }
 
     /// A verifier that continues from a checkpoint head's `seq` and chain hash (Dispatch wire
     /// 7.4.4): there is no previous time, so the next stub's isn't compared. An app takes it
     /// only in reconcile mode, its continuity unverified, or before its first read.
     pub fn from_checkpoint(checkpoint: &SignedHead) -> Self {
-        let mut v = Self {
+        let mut state = VerifierState {
             generation: checkpoint.generation,
             last_seq: checkpoint.seq,
             last_hash: checkpoint.chain_hash,
             checkpoint_seq: checkpoint.seq,
             pruned_seq: checkpoint.seq,
-            ..Self::default()
+            ..VerifierState::default()
         };
-        v.at.insert(checkpoint.seq, checkpoint.chain_hash);
-        v
+        state.at.insert(checkpoint.seq, checkpoint.chain_hash);
+        Self { state }
     }
 
     /// The generation followed.
     pub fn generation(&self) -> u64 {
-        self.generation
+        self.state.generation
     }
 
     /// The last verified `seq` and its chain hash.
     pub fn last(&self) -> (u64, [u8; 32]) {
-        (self.last_seq, self.last_hash)
+        (self.state.last_seq, self.state.last_hash)
     }
 
     /// The highest service time verified, if any.
     pub fn highest_time(&self) -> Option<u64> {
-        self.highest_time
+        self.state.highest_time
     }
 
     /// The chain hash verified at `seq`, if the verifier keeps it.
     pub fn chain_hash_at(&self, seq: u64) -> Option<[u8; 32]> {
-        self.at.get(&seq).copied()
+        self.state.at.get(&seq).copied()
     }
 
     /// Whether the verifier holds a batch ID in its window.
     pub fn holds_batch(&self, id: &[u8; 16]) -> bool {
-        self.batches.contains_key(id)
+        self.state.batches.contains_key(id)
     }
 
     /// The app follows a cooperative move to the next service (Dispatch wire 7.4.4): it
     /// compares checkpoints only with those it accepted from that service from now on. The
     /// chain, its hashes and the batch IDs go on.
     pub fn switch_service(&mut self) {
-        self.checkpoint_seq = 0;
+        self.state.checkpoint_seq = 0;
     }
 
     /// Check the next stub of the feed, in the order of Dispatch wire 6.6: its chain hash
@@ -1329,23 +1308,27 @@ impl Verifier {
         if env.chain_version != CHAIN_VERSION {
             return Err(ChainError::ChainVersion { seq });
         }
-        if seq <= self.last_seq {
+        if seq <= self.state.last_seq {
             return Err(ChainError::Seq { seq });
         }
-        if env.prev_chain_hash != self.last_hash {
+        if env.prev_chain_hash != self.state.last_hash {
             return Err(ChainError::Link { seq });
         }
-        if env.generation < self.generation {
+        if env.generation < self.state.generation {
             return Err(ChainError::Generation { seq });
         }
-        if self.last_time.is_some_and(|prev| env.server_time < prev) {
+        if self
+            .state
+            .last_time
+            .is_some_and(|prev| env.server_time < prev)
+        {
             return Err(ChainError::Stamp { seq });
         }
-        let mut next_open_batch = self.open_batch;
+        let mut next_open_batch = self.state.open_batch;
         let mut new_batch = None;
-        match (self.open_batch, env.batch) {
+        match (self.state.open_batch, env.batch) {
             (Some((open, seen)), Some(batch))
-                if open == batch && self.last_seq.checked_add(1) == Some(seq) =>
+                if open == batch && self.state.last_seq.checked_add(1) == Some(seq) =>
             {
                 let seen = seen.saturating_add(1);
                 next_open_batch = (seen < open.count).then_some((open, seen));
@@ -1359,6 +1342,7 @@ impl Verifier {
             (None, Some(batch)) => {
                 let t = env.server_time;
                 if self
+                    .state
                     .batches
                     .get(&batch.id)
                     .is_some_and(|first| t.saturating_sub(*first) < BATCH_ID_WINDOW_MS)
@@ -1378,7 +1362,7 @@ impl Verifier {
             }
             (None, None) => {}
         }
-        let checkpoint_accept = match self.pending_checkpoint {
+        let checkpoint_accept = match self.state.pending_checkpoint {
             Some(checkpoint) if seq < checkpoint.seq => None,
             Some(checkpoint)
                 if seq == checkpoint.seq && stub.chain_hash == checkpoint.chain_hash =>
@@ -1392,38 +1376,40 @@ impl Verifier {
             }
             None => None,
         };
-        let next_pruned = checkpoint_accept.unwrap_or(self.pruned_seq);
-        for head in &self.pending_heads {
+        let next_pruned = checkpoint_accept.unwrap_or(self.state.pruned_seq);
+        for head in &self.state.pending_heads {
             Self::check_resolved_head(
                 head,
                 seq,
                 next_pruned,
-                &self.at,
+                &self.state.at,
                 Some((seq, stub.chain_hash)),
             )?;
         }
         if let Some((batch_id, t)) = new_batch {
             // Stamps never go back, so an ID the window has passed is beyond the window of
             // every later batch too: forget it.
-            self.batches
+            self.state
+                .batches
                 .retain(|_, first| t.saturating_sub(*first) < BATCH_ID_WINDOW_MS);
-            self.batches.insert(batch_id, t);
+            self.state.batches.insert(batch_id, t);
         }
-        self.open_batch = next_open_batch;
-        self.generation = env.generation;
-        self.last_seq = seq;
-        self.last_hash = stub.chain_hash;
-        self.last_time = Some(env.server_time);
-        self.highest_time = Some(
-            self.highest_time
+        self.state.open_batch = next_open_batch;
+        self.state.generation = env.generation;
+        self.state.last_seq = seq;
+        self.state.last_hash = stub.chain_hash;
+        self.state.last_time = Some(env.server_time);
+        self.state.highest_time = Some(
+            self.state
+                .highest_time
                 .map_or(env.server_time, |h| h.max(env.server_time)),
         );
-        self.at.insert(seq, stub.chain_hash);
+        self.state.at.insert(seq, stub.chain_hash);
         if let Some(checkpoint_seq) = checkpoint_accept {
-            self.pending_checkpoint = None;
+            self.state.pending_checkpoint = None;
             self.accept_checkpoint(checkpoint_seq);
         }
-        self.pending_heads.retain(|head| head.seq > seq);
+        self.state.pending_heads.retain(|head| head.seq > seq);
         Ok(env)
     }
 
@@ -1481,15 +1467,25 @@ impl Verifier {
     /// [`ChainError::Head`] for a head that doesn't match the chain, or another head: a
     /// rollback or a fork.
     pub fn head(&mut self, head: SignedHead) -> std::result::Result<(), ChainError> {
-        if Self::check_resolved_head(&head, self.last_seq, self.pruned_seq, &self.at, None)? {
+        if Self::check_resolved_head(
+            &head,
+            self.state.last_seq,
+            self.state.pruned_seq,
+            &self.state.at,
+            None,
+        )? {
             return Ok(());
         }
-        let mut same_seq = self.pending_heads.iter().filter(|h| h.seq == head.seq);
+        let mut same_seq = self
+            .state
+            .pending_heads
+            .iter()
+            .filter(|h| h.seq == head.seq);
         if same_seq.any(|h| h.chain_hash != head.chain_hash) {
             return Err(ChainError::Head { seq: head.seq });
         }
-        if !self.pending_heads.contains(&head) {
-            self.pending_heads.push(head);
+        if !self.state.pending_heads.contains(&head) {
+            self.state.pending_heads.push(head);
         }
         Ok(())
     }
@@ -1501,10 +1497,10 @@ impl Verifier {
     ///
     /// [`ChainError::FeedEndsInBatch`] or [`ChainError::HeadBeyondFeed`].
     pub fn end_of_feed(&self) -> std::result::Result<(), ChainError> {
-        if let Some((open, _)) = self.open_batch {
+        if let Some((open, _)) = self.state.open_batch {
             return Err(ChainError::FeedEndsInBatch { batch_id: open.id });
         }
-        if let Some(head) = self.pending_heads.first() {
+        if let Some(head) = self.state.pending_heads.first() {
             return Err(ChainError::HeadBeyondFeed { seq: head.seq });
         }
         Ok(())
@@ -1525,68 +1521,42 @@ impl Verifier {
     /// [`ChainError::Checkpoint`].
     pub fn checkpoint(&mut self, checkpoint: SignedHead) -> std::result::Result<(), ChainError> {
         let seq = checkpoint.seq;
-        if seq < self.checkpoint_seq {
+        if seq < self.state.checkpoint_seq {
             return Err(ChainError::Checkpoint { seq });
         }
-        if seq <= self.last_seq {
-            if seq < self.pruned_seq {
-                self.checkpoint_seq = seq;
+        if seq <= self.state.last_seq {
+            if seq < self.state.pruned_seq {
+                self.state.checkpoint_seq = seq;
                 return Ok(());
             }
-            if self.at.get(&seq) != Some(&checkpoint.chain_hash) {
+            if self.state.at.get(&seq) != Some(&checkpoint.chain_hash) {
                 return Err(ChainError::Checkpoint { seq });
             }
             self.accept_checkpoint(seq);
         } else {
-            self.pending_checkpoint = Some(checkpoint);
+            self.state.pending_checkpoint = Some(checkpoint);
         }
         Ok(())
     }
 
     fn accept_checkpoint(&mut self, seq: u64) {
-        self.checkpoint_seq = seq;
-        self.pruned_seq = seq;
-        self.at = self.at.split_off(&seq);
-        self.pending_heads.retain(|h| h.seq > seq);
+        self.state.checkpoint_seq = seq;
+        self.state.pruned_seq = seq;
+        self.state.at = self.state.at.split_off(&seq);
+        self.state.pending_heads.retain(|h| h.seq > seq);
     }
 
     /// The verifier's whole state, as plain data an app persists between runs, so that
     /// rollback detection survives a restart (Dispatch spec 10.1).
     pub fn state(&self) -> VerifierState {
-        VerifierState {
-            generation: self.generation,
-            last_seq: self.last_seq,
-            last_hash: self.last_hash,
-            last_time: self.last_time,
-            open_batch: self.open_batch,
-            batches: self.batches.iter().map(|(id, t)| (*id, *t)).collect(),
-            at: self.at.clone(),
-            pending_heads: self.pending_heads.clone(),
-            checkpoint_seq: self.checkpoint_seq,
-            pruned_seq: self.pruned_seq,
-            pending_checkpoint: self.pending_checkpoint,
-            highest_time: self.highest_time,
-        }
+        self.state.clone()
     }
 
     /// A verifier with a state [`Verifier::state`] gave, as an app reloads it. A state the
     /// app builds itself, such as an anchor at its own first registration (Dispatch spec
     /// 8.3), is taken as given: where it starts verifying is the app's own decision.
     pub fn from_state(state: VerifierState) -> Self {
-        Self {
-            generation: state.generation,
-            last_seq: state.last_seq,
-            last_hash: state.last_hash,
-            last_time: state.last_time,
-            open_batch: state.open_batch,
-            batches: state.batches.into_iter().collect(),
-            at: state.at,
-            pending_heads: state.pending_heads,
-            checkpoint_seq: state.checkpoint_seq,
-            pruned_seq: state.pruned_seq,
-            pending_checkpoint: state.pending_checkpoint,
-            highest_time: state.highest_time,
-        }
+        Self { state }
     }
 }
 

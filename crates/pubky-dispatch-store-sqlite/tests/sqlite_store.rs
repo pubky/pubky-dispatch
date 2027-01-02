@@ -935,3 +935,119 @@ fn test_sqlite_store_ops_after_db_unlink_fail_without_recreating_file() {
     ));
     assert_absent("open_existing");
 }
+
+#[test]
+fn test_sqlite_store_open_existing_refuses_non_wal_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(44)).unwrap();
+    let mut batch = WriteBatch::new();
+    batch.put("ns", b"k", b"v").unwrap();
+    store.commit(batch).unwrap();
+    drop(store);
+
+    let db_path = dir.path().join("store.sqlite");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        let mode: String = conn
+            .query_row("PRAGMA journal_mode = DELETE", [], |row| row.get(0))
+            .unwrap();
+        assert!(mode.eq_ignore_ascii_case("delete"), "{mode}");
+    }
+
+    assert!(matches!(
+        SqliteStore::open_existing(dir.path(), fixed_key(44)),
+        Err(SqliteStoreError::WrongKeyOrCorrupt)
+    ));
+
+    // Verify open_existing did not mutate the database back into WAL mode.
+    let conn = Connection::open(&db_path).unwrap();
+    let mode: String = conn
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert!(mode.eq_ignore_ascii_case("delete"), "{mode}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_sqlite_store_enforces_private_permissions_on_preexisting_dir() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = tempfile::tempdir().unwrap();
+    let store_dir = root.path().join("preexisting");
+    let locks_dir = store_dir.join("locks");
+    std::fs::create_dir_all(&locks_dir).unwrap();
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let store = SqliteStore::open(&store_dir, fixed_key(45)).unwrap();
+    let db_path = store_dir.join("store.sqlite");
+    assert_eq!(
+        std::fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&locks_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(store);
+
+    // Reopening also tightens permissions if they were loosened after initialization.
+    std::fs::set_permissions(&store_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&locks_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    let _reopened = SqliteStore::open(&store_dir, fixed_key(45)).unwrap();
+    assert_eq!(
+        std::fs::metadata(&store_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&locks_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn test_sqlite_store_unowned_commit_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteStore::open(dir.path(), fixed_key(46)).unwrap();
+
+    let mut initial = WriteBatch::new();
+    for i in 0..8u8 {
+        initial
+            .put("ns-a", format!("item/{i}").into_bytes(), vec![i; 64])
+            .unwrap();
+        initial
+            .put("ns-b", format!("keep/{i}").into_bytes(), vec![i + 1; 32])
+            .unwrap();
+    }
+    store.commit(initial).unwrap();
+
+    let mut mutate = WriteBatch::new();
+    mutate.put("ns-a", b"item/0", b"updated").unwrap();
+    mutate.delete("ns-a", b"item/1").unwrap();
+    mutate.delete("ns-a", b"item/2").unwrap();
+    mutate.delete_prefix("ns-b", b"keep/").unwrap();
+    mutate.put("ns-b", b"after", b"fresh").unwrap();
+    store.commit(mutate).unwrap();
+
+    assert_eq!(
+        store.get("ns-a", b"item/0").unwrap(),
+        Some(b"updated".to_vec())
+    );
+    assert_eq!(store.get("ns-a", b"item/1").unwrap(), None);
+    assert_eq!(store.get("ns-a", b"item/2").unwrap(), None);
+    assert_eq!(store.get("ns-a", b"item/3").unwrap(), Some(vec![3u8; 64]));
+    assert_eq!(
+        store.scan("ns-b", b"", None, 10).unwrap(),
+        vec![(b"after".to_vec(), b"fresh".to_vec())]
+    );
+}

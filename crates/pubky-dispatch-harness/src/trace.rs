@@ -35,7 +35,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use pubky_dispatch::http::route::route;
 use pubky_dispatch_client::TransportError;
@@ -45,8 +45,8 @@ use pubky_dispatch_core::http::header;
 use pubky_dispatch_core::time::parse_rfc3339;
 use serde_json::Value;
 
-use crate::HarnessError;
 use crate::check::Checker;
+use crate::{HarnessError, lock};
 
 /// The members whose string value is one of the wire format's fixed words or a name the
 /// flow chose, kept by value whatever its length: error codes, document kinds, operations,
@@ -86,10 +86,6 @@ const HEADERS: [&str; 4] = [
     header::SERVICE_SIGNATURE,
     header::RETRY_AFTER,
 ];
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// The names of the IDs a run uses: Pubky IDs and App IDs, each replaced by its name
 /// wherever it shows, so two runs with different keys read alike.
@@ -191,9 +187,11 @@ pub struct Recorder {
     /// The different enrollments sent, in order, each as it was first sent.
     enrollments: Mutex<Vec<Request>>,
     /// The requests held back on their way: the method, and a part of the path.
-    held_back: Mutex<Option<HeldBack>>,
-    /// How many requests are held back now.
-    waiting: Mutex<usize>,
+    held_back: Mutex<HoldState>,
+    /// Wakes requests held back when [`Recorder::let_go`] clears the hold.
+    released: tokio::sync::Notify,
+    /// How many requests are held back now, broadcast to waiters.
+    waiting_tx: tokio::sync::watch::Sender<usize>,
 }
 
 /// A fault of the network between a party and its Dispatch, applied to the next request of
@@ -243,6 +241,14 @@ impl Fault {
     }
 }
 
+/// Current hold rule and release counter so a new hold never re-traps an already released
+/// request.
+#[derive(Default)]
+struct HoldState {
+    active: Option<HeldBack>,
+    generation: u64,
+}
+
 /// The requests held back on their way: of this method, their path containing this text.
 #[derive(Clone, Debug)]
 struct HeldBack {
@@ -284,8 +290,9 @@ impl Recorder {
             distortion: Mutex::new(None),
             faults: Mutex::new(Vec::new()),
             enrollments: Mutex::new(Vec::new()),
-            held_back: Mutex::new(None),
-            waiting: Mutex::new(0),
+            held_back: Mutex::new(HoldState::default()),
+            released: tokio::sync::Notify::new(),
+            waiting_tx: tokio::sync::watch::Sender::new(0),
         }
     }
 
@@ -311,7 +318,7 @@ impl Recorder {
     /// while other calls go on. For a flow in which one party's step must not overtake
     /// another's answer.
     pub fn hold_back(&self, method: &str, path: &str) {
-        *lock(&self.held_back) = Some(HeldBack {
+        lock(&self.held_back).active = Some(HeldBack {
             method: method.to_owned(),
             path: path.to_owned(),
             begins_with: None,
@@ -324,7 +331,7 @@ impl Recorder {
     /// those of the held kind sent before it go through. For a caller that sends the like
     /// both before and after the step the flow waits for.
     pub fn hold_back_after(&self, first: (&str, &str), method: &str, path: &str) {
-        *lock(&self.held_back) = Some(HeldBack {
+        lock(&self.held_back).active = Some(HeldBack {
             method: method.to_owned(),
             path: path.to_owned(),
             begins_with: Some((first.0.to_owned(), first.1.to_owned())),
@@ -337,7 +344,7 @@ impl Recorder {
     /// through while it waits. For two parties' requests of one kind that race, where the
     /// flow decides which arrives first.
     pub fn hold_back_next(&self, method: &str, path: &str) {
-        *lock(&self.held_back) = Some(HeldBack {
+        lock(&self.held_back).active = Some(HeldBack {
             method: method.to_owned(),
             path: path.to_owned(),
             begins_with: None,
@@ -348,20 +355,30 @@ impl Recorder {
 
     /// Let the requests [`Recorder::hold_back`] holds go, and hold none back from now on.
     pub fn let_go(&self) {
-        *lock(&self.held_back) = None;
+        let mut state = lock(&self.held_back);
+        state.active = None;
+        state.generation = state.generation.wrapping_add(1);
+        drop(state);
+        self.released.notify_waiters();
     }
 
     /// How many requests are held back now.
     pub fn held_back_now(&self) -> usize {
-        *lock(&self.waiting)
+        *self.waiting_tx.borrow()
+    }
+
+    /// Wait until at least one request is held back.
+    pub async fn wait_until_held_back(&self) {
+        let mut waiting = self.waiting_tx.subscribe();
+        let _ = waiting.wait_for(|&count| count > 0).await;
     }
 
     /// Whether `request` is one to hold back: every matching one, or the first of them.
-    fn holds_back(&self, request: &Request) -> bool {
-        let mut held = lock(&self.held_back);
-        let Some(held) = held.as_mut() else {
-            return false;
-        };
+    /// Returns the hold generation that caught it.
+    fn holds_back(&self, request: &Request) -> Option<u64> {
+        let mut state = lock(&self.held_back);
+        let generation = state.generation;
+        let held = state.active.as_mut()?;
         let is = |method: &str, path: &str| {
             request.method == method && request.path_and_query.contains(path)
         };
@@ -369,13 +386,13 @@ impl Recorder {
             if is(method, path) {
                 held.begins_with = None;
             }
-            return false;
+            return None;
         }
         if !is(&held.method, &held.path) || (held.only_next && held.taken) {
-            return false;
+            return None;
         }
         held.taken = true;
-        true
+        Some(generation)
     }
 
     /// How many different enrollments were sent through this recorder.
@@ -546,18 +563,18 @@ impl Recorder {
 }
 
 /// A request held back, counted until it goes or its caller gives it up.
-struct Waiting<'a>(&'a Mutex<usize>);
+struct Waiting<'a>(&'a tokio::sync::watch::Sender<usize>);
 
 impl<'a> Waiting<'a> {
-    fn count(waiting: &'a Mutex<usize>) -> Self {
-        *lock(waiting) += 1;
+    fn count(waiting: &'a tokio::sync::watch::Sender<usize>) -> Self {
+        waiting.send_modify(|count| *count += 1);
         Self(waiting)
     }
 }
 
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
-        *lock(self.0) -= 1;
+        self.0.send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 
@@ -570,10 +587,20 @@ impl Recorder {
         Box::pin(async move {
             // Held back, the request isn't on its way yet: it takes its place in the trace
             // when it goes.
-            if self.holds_back(&request) {
-                let _waiting = Waiting::count(&self.waiting);
-                while lock(&self.held_back).is_some() {
-                    tokio::task::yield_now().await;
+            if let Some(generation) = self.holds_back(&request) {
+                let _waiting = Waiting::count(&self.waiting_tx);
+                loop {
+                    let mut notified = std::pin::pin!(self.released.notified());
+                    // Register before checking `held_back` so a concurrent `let_go` cannot be
+                    // missed.
+                    notified.as_mut().enable();
+                    {
+                        let state = lock(&self.held_back);
+                        if state.active.is_none() || state.generation != generation {
+                            break;
+                        }
+                    }
+                    notified.await;
                 }
             }
             if let Some(first) = first {
@@ -1314,6 +1341,41 @@ mod tests {
         recorder.hold_back("POST", "/ops");
         drop(held_post(&recorder));
         assert_eq!(recorder.held_back_now(), 0);
+        assert!(inner.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_wait_until_held_back_wakes_and_respects_cancellation() {
+        use futures_util::FutureExt as _;
+
+        let (recorder, inner) = recorder();
+        recorder.hold_back("POST", "/ops");
+
+        let mut waiter = std::pin::pin!(recorder.wait_until_held_back());
+        assert!(
+            waiter.as_mut().now_or_never().is_none(),
+            "waiter must stay pending while nothing is held"
+        );
+
+        let held = held_post(&recorder);
+        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter wakes once a request is held");
+        // Calling again while already held returns immediately.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            recorder.wait_until_held_back(),
+        )
+        .await
+        .expect("already held returns at once");
+
+        // Cancelling the held request clears the count and leaves subsequent waits pending.
+        drop(held);
+        assert_eq!(recorder.held_back_now(), 0);
+        assert!(
+            recorder.wait_until_held_back().now_or_never().is_none(),
+            "cancelled request must clear held count"
+        );
         assert!(inner.requests().is_empty());
     }
 

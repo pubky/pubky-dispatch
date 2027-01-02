@@ -15,27 +15,9 @@ use serde_json::{Value, json};
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::joined;
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended};
 use crate::parties::{Asking, NOTE_KIND, notes_protocol};
 use crate::{FlowResult, World};
-
-/// How a call ended, for the trace: nothing of an error but its kind, which names no key
-/// and no time.
-fn ended<T, E: std::fmt::Debug>(result: &Result<T, E>) -> Value {
-    match result {
-        Ok(_) => json!({ "ok": true }),
-        Err(error) => {
-            let shown = format!("{error:?}");
-            // The variants' names, without what they carry.
-            let kinds: Vec<&str> = shown
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .take(4)
-                .collect();
-            json!({ "ok": false, "error": kinds.join(" ") })
-        }
-    }
-}
 
 /// The signer's calls, each failed once and made again: the enrollment's answer is lost;
 /// the first `identity.json` never reaches the Dispatch; an approval's delivery is answered
@@ -706,7 +688,7 @@ mod tests {
         let held = tokio::select! {
             result = &mut pending => Err(format!("batch ended before the hold: {result:?}")),
             () = sleep(LIMIT) => Err("POST /ops did not reach the hold".to_owned()),
-            () = async { while world.held_back_now() == 0 { tokio::task::yield_now().await; } } => {
+            () = world.wait_until_held_back() => {
                 world.advance_ms(60_000);
                 Ok(())
             }

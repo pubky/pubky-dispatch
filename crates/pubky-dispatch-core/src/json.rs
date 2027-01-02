@@ -145,6 +145,23 @@ impl<'de> Visitor<'de> for NamesVisitor {
     }
 }
 
+/// `serde_json`'s default container recursion limit: at most 127 nested arrays or objects
+/// succeed, and the 128th fails with recursion limit exceeded.
+const JSON_RECURSION_LIMIT: usize = 128;
+
+/// Check that `bytes` are a strict JSON document without opaque members (Dispatch wire 1.1)
+/// in a single pass, and report whether its container nesting depth leaves `headroom` levels
+/// below `serde_json`'s recursion limit.
+///
+/// Returns `Ok(true)` when the document is valid strict JSON and still parses when wrapped in
+/// `headroom` outer containers, `Ok(false)` when it is valid strict JSON on its own but would
+/// exceed `serde_json`'s recursion limit once wrapped, and `Err` when `bytes` are not valid
+/// strict JSON (including exceeding the recursion limit on their own).
+pub(crate) fn check_json_with_depth_headroom(bytes: &[u8], headroom: usize) -> Result<bool> {
+    let max_depth = check_json_depth(bytes, Doc::Plain)?;
+    Ok(max_depth.saturating_add(headroom) < JSON_RECURSION_LIMIT)
+}
+
 /// Check that `bytes` are a strict JSON document without opaque members (Dispatch wire 1.1).
 ///
 /// # Errors
@@ -162,6 +179,12 @@ pub fn check_json(bytes: &[u8]) -> Result<()> {
 /// value but whitespace, a duplicate member name, a lone surrogate, or, outside the opaque
 /// members, a reserved member name or a number that isn't an integer from 0 to 2^53 - 1.
 pub fn check_json_as(bytes: &[u8], doc: Doc<'_>) -> Result<()> {
+    check_json_depth(bytes, doc)?;
+    Ok(())
+}
+
+/// Run the strict check over `bytes` and return the maximum container nesting depth observed.
+fn check_json_depth(bytes: &[u8], doc: Doc<'_>) -> Result<usize> {
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return invalid("Dispatch wire 1.1: JSON with a byte order mark");
     }
@@ -177,7 +200,7 @@ pub fn check_json_as(bytes: &[u8], doc: Doc<'_>) -> Result<()> {
     if let Some((_, why)) = outcome.pending.into_iter().next() {
         return Err(Error::Invalid(why));
     }
-    Ok(())
+    Ok(outcome.max_depth)
 }
 
 /// Check that `text` is a lower-case UUID version 4: `8-4-4-4-12` hex, version nibble 4,
@@ -280,6 +303,7 @@ impl<'a> Node<'a> {
 struct Outcome<'a> {
     pending: Vec<(&'a str, String)>,
     text: Option<String>,
+    max_depth: usize,
 }
 
 /// The strict checker: no duplicate names at any depth, and outside the opaque members no
@@ -298,6 +322,7 @@ impl<'a> Strict<'a> {
             Node::KindSpecific(member) => Ok(Outcome {
                 pending: vec![(member, why.to_owned())],
                 text: None,
+                max_depth: 0,
             }),
             _ => Err(E::custom(why)),
         }
@@ -344,6 +369,7 @@ impl<'de, 'a> Visitor<'de> for Strict<'a> {
         Ok(Outcome {
             pending: Vec::new(),
             text: self.capture.then(|| value.to_owned()),
+            max_depth: 0,
         })
     }
     fn visit_unit<E>(self) -> std::result::Result<Outcome<'a>, E> {
@@ -354,16 +380,19 @@ impl<'de, 'a> Visitor<'de> for Strict<'a> {
         mut seq: A,
     ) -> std::result::Result<Outcome<'a>, A::Error> {
         let mut pending = Vec::new();
+        let mut child_depth = 0;
         let element = self.node.element();
         while let Some(outcome) = seq.next_element_seed(Strict {
             node: element,
             capture: false,
         })? {
             pending.extend(outcome.pending);
+            child_depth = child_depth.max(outcome.max_depth);
         }
         Ok(Outcome {
             pending,
             text: None,
+            max_depth: child_depth.saturating_add(1),
         })
     }
     fn visit_map<A: de::MapAccess<'de>>(
@@ -373,6 +402,7 @@ impl<'de, 'a> Visitor<'de> for Strict<'a> {
         let mut keys = HashSet::new();
         let mut kind = None;
         let mut pending = Vec::new();
+        let mut child_depth = 0;
         while let Some(key) = map.next_key::<String>()? {
             if !keys.insert(key.clone()) {
                 return Err(de::Error::custom(
@@ -389,6 +419,7 @@ impl<'de, 'a> Visitor<'de> for Strict<'a> {
                 capture,
             })?;
             pending.extend(outcome.pending);
+            child_depth = child_depth.max(outcome.max_depth);
             if let Some(text) = outcome.text {
                 kind = Some(text);
             }
@@ -405,6 +436,7 @@ impl<'de, 'a> Visitor<'de> for Strict<'a> {
         Ok(Outcome {
             pending,
             text: None,
+            max_depth: child_depth.saturating_add(1),
         })
     }
 }
@@ -472,6 +504,47 @@ mod tests {
         assert!(check_uuid_v4("1b4e28ba-2fa1-11d2-883f-0016d3cca427").is_err());
         assert!(check_uuid_v4("1b4e28ba-2fa1-41d2-c83f-0016d3cca427").is_err());
         assert!(check_uuid_v4("1b4e28ba2fa141d2883f0016d3cca427").is_err());
+    }
+
+    #[test]
+    fn test_check_json_with_depth_headroom_matches_wrapped_serde_json_limit() {
+        let arrays = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+        let objects = |depth: usize| {
+            format!(
+                "{}{{}}{}",
+                "{\"a\":".repeat(depth - 1),
+                "}".repeat(depth - 1)
+            )
+        };
+        for depth in [124, 125, 126, 127, 128] {
+            for (kind, text) in [("array", arrays(depth)), ("object", objects(depth))] {
+                let bytes = text.as_bytes();
+                let wrapped = [b"[[[".as_slice(), bytes, b"]]]"].concat();
+                let single_ok = check_json(bytes).is_ok();
+                let wrapped_ok = check_json(&wrapped).is_ok();
+                match check_json_with_depth_headroom(bytes, 3) {
+                    Ok(fits) => {
+                        assert!(single_ok, "{kind} depth {depth}");
+                        assert_eq!(fits, wrapped_ok, "{kind} depth {depth}");
+                    }
+                    Err(_) => {
+                        assert!(!single_ok, "{kind} depth {depth}");
+                        assert!(!wrapped_ok, "{kind} depth {depth}");
+                    }
+                }
+            }
+        }
+        assert!(check_json_with_depth_headroom(arrays(124).as_bytes(), 3).unwrap());
+        assert!(!check_json_with_depth_headroom(arrays(125).as_bytes(), 3).unwrap());
+        assert!(check_json_with_depth_headroom(arrays(128).as_bytes(), 3).is_err());
+
+        // Invalid strict JSON at a depth exceeding headroom still returns Err, not Ok(false).
+        let bad_deep = format!("{}{{\"x\":1,\"x\":2}}{}", "[".repeat(125), "]".repeat(125));
+        assert!(check_json_with_depth_headroom(bad_deep.as_bytes(), 3).is_err());
+
+        // Boundary headroom values do not underflow.
+        assert!(check_json_with_depth_headroom(arrays(127).as_bytes(), 0).unwrap());
+        assert!(!check_json_with_depth_headroom(b"{}", 128).unwrap());
     }
 
     #[test]

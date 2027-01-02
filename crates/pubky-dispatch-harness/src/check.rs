@@ -47,7 +47,7 @@
 //! comparison covers by setting the two runs' states side by side.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::Mutex;
 
 use pubky_dispatch_client::client::SentRequest;
 use pubky_dispatch_client::transport::{Request, Response};
@@ -61,9 +61,7 @@ use pubky_dispatch_core::records::IdentityDoc;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde_json::Value;
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::lock;
 
 /// One stub the run showed: its chain hash, and the chain hash it follows.
 #[derive(Clone, Copy)]

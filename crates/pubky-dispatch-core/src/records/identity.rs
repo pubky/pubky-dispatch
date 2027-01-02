@@ -490,7 +490,7 @@ impl IdentityDoc {
             let unread = match read.get(name) {
                 Some(known) => value.holds_unread(known),
                 // A name it leaves out can only be `null` or empty here: else it would read it.
-                None => !self.left_out_when_empty(name)?,
+                None => !Self::left_out_when_empty(name),
             };
             if unread {
                 return Ok(true);
@@ -499,19 +499,10 @@ impl IdentityDoc {
         Ok(false)
     }
 
-    /// Whether this version reads the top-level member `name`, which its own encoding of this
-    /// body leaves out: the reader is asked, not a list kept beside it. A name it reads, given
-    /// a value of no type it takes, fails to read or reads otherwise; an unknown one is passed
-    /// over.
-    fn left_out_when_empty(&self, name: &str) -> Result<bool> {
-        let mut probe = serde_json::to_value(&self.body)?;
-        if let Some(members) = probe.as_object_mut() {
-            members.insert(name.to_owned(), Value::String("\u{0}".to_owned()));
-        }
-        Ok(
-            serde_json::from_value::<IdentityBody>(probe)
-                .map_or(true, |probed| probed != self.body),
-        )
+    /// Whether `name` is a top-level `IdentityBody` member omitted by serialization when absent
+    /// or empty.
+    fn left_out_when_empty(name: &str) -> bool {
+        matches!(name, "record_max_age" | "service_keys" | "renewed")
     }
 
     /// The signed document, in its exact bytes.
@@ -823,6 +814,51 @@ mod tests {
             v["renewed"] = Value::Array(Vec::new());
         });
         assert_eq!(doc.next_base().unwrap(), body());
+        let null_lists = edited(|v| {
+            v["record_max_age"] = Value::Null;
+            v["service_keys"] = Value::Null;
+            v["renewed"] = Value::Null;
+        });
+        assert_eq!(null_lists.next_base().unwrap(), body());
+    }
+
+    #[test]
+    fn test_identity_left_out_when_empty_matches_omitted_fields() {
+        let empty = body();
+        let mut populated = body();
+        populated.generation = 2;
+        populated.record_max_age = Some(60);
+        populated.service_keys.push(ServiceKeyEntry {
+            generation: 1,
+            key: [3; 32],
+        });
+        populated.renewed.push(RenewedCert {
+            app_id: app().app_id_bytes(),
+            cert: [2; 32],
+            until: None,
+        });
+
+        let empty_value = serde_json::to_value(&empty).unwrap();
+        let populated_value = serde_json::to_value(&populated).unwrap();
+        let empty_keys = empty_value.as_object().unwrap();
+        let populated_keys = populated_value.as_object().unwrap();
+
+        let omitted: BTreeSet<&str> = populated_keys
+            .keys()
+            .filter(|k| !empty_keys.contains_key(k.as_str()))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            omitted,
+            BTreeSet::from(["record_max_age", "service_keys", "renewed"])
+        );
+        for key in populated_keys.keys() {
+            assert_eq!(
+                IdentityDoc::left_out_when_empty(key),
+                !empty_keys.contains_key(key.as_str()),
+                "{key}"
+            );
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::text::{Members, bytes32, elements, string};
 use super::{ListedFile, document};
 use crate::enc::{Obj, array, b64, quote};
 use crate::error::{Error, Result, invalid};
-use crate::json::check_json;
+use crate::json::check_json_with_depth_headroom;
 use crate::sealed::MAX_JSON_LEN;
 
 /// The bytes of a file's JSON around its records: `{"v":1,"records":[` and `]}`, with the comma
@@ -110,13 +110,12 @@ impl HistoryFile {
     /// JSON (Dispatch wire 1.1) or has space around it, which the file wouldn't give back, or a
     /// record the file holds already.
     pub fn add(&mut self, collection: &str, key: [u8; 32], value: &[u8]) -> Result<bool> {
-        check_json(value)?;
+        // In a file, three containers lie around the value: a reader refuses what is nested too
+        // deep, and with it the whole file.
+        let fits_depth = check_json_with_depth_headroom(value, 3)?;
         if value.trim_ascii().len() != value.len() {
             return invalid("Dispatch wire 3.14: a value with space around it");
         }
-        // In a file, three containers lie around the value: a reader refuses what is nested too
-        // deep, and with it the whole file.
-        let too_deep = check_json(&[b"[[[".as_slice(), value, b"]]]"].concat()).is_err();
         let value = std::str::from_utf8(value)
             .map_err(|_| Error::Invalid("Dispatch wire 1.1: JSON that isn't UTF-8".into()))?;
         let Err(at) = self.records.binary_search_by_key(&key, |record| record.key) else {
@@ -128,7 +127,7 @@ impl HistoryFile {
             value: value.to_owned(),
         };
         let records_len = self.records_len.saturating_add(record.json_len()?);
-        if too_deep || !Self::has_room_for(records_len) {
+        if !fits_depth || !Self::has_room_for(records_len) {
             return Ok(false);
         }
         self.records_len = records_len;

@@ -433,9 +433,7 @@ async fn role_call_loses(world: &World, own: bool) -> FlowResult {
     world.hold_back_next("PUT", "/identity");
     let call = sign_here(world, &alice, &store, own.then_some(kept));
     let wins = async {
-        while world.held_back_now() == 0 {
-            tokio::task::yield_now().await;
-        }
+        world.wait_until_held_back().await;
         let won = Box::pin(other.resume()).await;
         world.let_go();
         won

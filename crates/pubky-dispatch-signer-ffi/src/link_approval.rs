@@ -509,7 +509,8 @@ mod tests {
         async fn test_link_approval_refuses_a_forbidden_relay_at_the_review() {
             bounded(async {
                 let (_service, signer, _host) = signing(&Home::default()).await;
-                let link = FixtureRelay::new().unwrap().sign_in_link(true).unwrap();
+                let relay = FixtureRelay::new().unwrap();
+                let link = relay.sign_in_link(true).unwrap();
                 signer.review_link(link.clone()).await.unwrap();
                 // The same relay over HTTPS: a private address, on another port than 443.
                 let link = link.replace("relay=http%3A", "relay=https%3A");

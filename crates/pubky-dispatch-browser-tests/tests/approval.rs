@@ -20,7 +20,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use common::{App, World};
+use common::World;
 use pubky_dispatch_client::approval::{ApprovalLink, Inbox};
 use pubky_dispatch_client::clock::{Clock, SystemClock};
 use pubky_dispatch_client::testing::ScriptedDispatch;
