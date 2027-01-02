@@ -157,7 +157,8 @@ The flows send every call the service serves, each at both Dispatches. What they
   the entry that then waits asks for nothing. A fetch that an entry's own step starts
   takes an app that learns of an epoch without having been sent its part, which no honest
   signer produces: the client's tests script it.
-- **More of the sweeps** (Dispatch wire 9.1). The `deleted key forgotten` and `codes swept`
+- **More of the sweeps** (Dispatch wire 9.1). The `records, a deleted key forgotten` and
+  `invite code, spent and expired codes swept`
   flows look a step after what frees a key or spends a code, where both Dispatches have
   swept: the service sweeps before the first request a minute on from a caller that has
   verified, the scripted Dispatch forgets keys at a cursor move. Not sent: a key freed by
@@ -208,10 +209,12 @@ touch TLS, the listener, the proxy's client-address header, the client's HTTPS
 transport, the time source (trusted time comes from the test clock), name resolution
 (every relay host resolves to one public address), key generation (accounts take keys
 from fixed seeds), or more than one instance on a database. Of a service's limits, a
-world carries only the inbox quota, the app limit, the hourly limit of recovery uploads
-and the limits a batch is checked against to the scripted Dispatch
-(`World::add_dispatch_with`): a flow that leaned on another would compare a service so set
-with a scripted Dispatch at its defaults. `src/check.rs` says what of an answer the harness
+world carries the inbox quota (`quota_bytes`), the record quota (`record_quota_bytes`), the
+app limit (`app_limit`), the hourly limit of recovery uploads (`uploads_per_app_per_hour`),
+all five chain-retention settings (`chain_retention`, `checkpoint_behind`, `cursor_hold_ms`,
+`checkpoint_at_head`, `retention_per_request`) and the limits a batch is checked against
+(`ops_limits`) to the scripted Dispatch (`World::add_dispatch_with`): a flow that leaned on
+another would compare a service so set with a scripted Dispatch at its defaults. `src/check.rs` says what of an answer the harness
 verifies itself and what it leaves to the client and the signer.
 
 ## Adding a flow
