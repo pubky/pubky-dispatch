@@ -13,7 +13,7 @@ use pubky_dispatch_core::records::{IDENTITY_PATH, IdentityDoc};
 use pubky_dispatch_signer::Signer;
 use serde_json::json;
 
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, debug_word};
 use crate::{FlowResult, World};
 
 /// A new identity's signer enrolls at its Dispatch, delivers the first `identity.json` and
@@ -134,9 +134,7 @@ pub(crate) fn status(signer: &Signer) -> Result<serde_json::Value, Box<dyn std::
     Ok(json!({
         // The status's name: what it carries, such as another install's ID, differs from
         // run to run.
-        "status": format!("{:?}", signer.status())
-            .split(|c: char| !c.is_ascii_alphanumeric())
-            .next(),
+        "status": debug_word(&signer.status()),
         "version": doc.as_ref().map(pubky_dispatch_core::records::IdentityDoc::version),
         "generation": doc.as_ref().map(pubky_dispatch_core::records::IdentityDoc::generation),
         "apps": doc.as_ref().map(|doc| doc.body().apps.len()),

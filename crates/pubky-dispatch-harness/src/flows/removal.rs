@@ -1,14 +1,14 @@
 //! Removing an app: a revocation by the signer, and a departure by the app itself, each
 //! with the rotation that follows (Dispatch spec 12.2, 12.3, 3.5, Dispatch wire 7.4.11, 7.4.12).
 
-use pubky_dispatch_client::app::{App, AppError, Delivery, LeaveMode, OutgoingMessage};
+use pubky_dispatch_client::app::{App, Delivery, LeaveMode, OutgoingMessage};
 use pubky_dispatch_signer::UserConfirmed;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::joined;
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, debug_word, ended_app};
 use crate::parties::NOTE_KIND;
 use crate::{FlowResult, World};
 
@@ -48,7 +48,7 @@ pub async fn revocation(world: &World) -> FlowResult {
 
     follow(world, &mut wallet, "the wallet after the revocation").await?;
     let refused = phone.receive(None).await;
-    world.outcome("the revoked phone reads its feed", &result(&refused));
+    world.outcome("the revoked phone reads its feed", &ended_app(&refused, 1));
     world.advance_ms(STEP_MS);
 
     // An app approved now joins at the new epoch.
@@ -245,11 +245,7 @@ pub async fn revocation_held(world: &World) -> FlowResult {
 
 /// A delivery's state, for the trace: its variant's name.
 fn shown(delivery: &Delivery) -> String {
-    format!("{delivery:?}")
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .next()
-        .unwrap_or_default()
-        .to_owned()
+    debug_word(delivery)
 }
 
 /// As [`shown`], for a delivery the app may not know.
@@ -273,21 +269,4 @@ pub(crate) async fn follow(world: &World, app: &mut App, name: &str) -> FlowResu
     world.outcome(&format!("{name}: keys fetched"), &app_status(app));
     world.advance_ms(STEP_MS);
     Ok(())
-}
-
-/// How a call ended, for the trace: the error's kind and its code at the Dispatch, never its
-/// text.
-pub(crate) fn result<T>(result: &Result<T, AppError>) -> Value {
-    match result {
-        Ok(_) => json!({ "ok": true }),
-        Err(error) => {
-            let shown = format!("{error:?}");
-            let kind = shown.split(|c: char| !c.is_ascii_alphanumeric()).next();
-            json!({
-                "ok": false,
-                "error": kind,
-                "code": error.code().map(|code| code.as_str().to_owned()),
-            })
-        }
-    }
 }

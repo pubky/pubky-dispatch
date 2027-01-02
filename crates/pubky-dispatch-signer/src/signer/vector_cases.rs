@@ -7,7 +7,7 @@
 //! A signer draws its own ID at random, so this module, alone, writes that signer's records
 //! into the store, taken from the records the vector's hand-over seals; every step after that
 //! goes through the public API. The new signer's and the restore's cases, which need no such
-//! set-up, are in `tests/vectors.rs`.
+//! set-up, are in `tests/suite/vectors.rs`.
 
 // Test code reading fixed vector files: a failure is a test failure.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]

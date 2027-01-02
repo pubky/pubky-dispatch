@@ -12,10 +12,10 @@ use super::admission::{lists, note, send};
 use super::enrollment::{enroll, status};
 use super::messaging::joined;
 use super::recovery::{
-    RECOVERY_ORIGIN, SENDERS_ORIGIN, ended, expect_answer, expect_staged, expect_upload,
-    follow_recovery, recovered,
+    RECOVERY_ORIGIN, SENDERS_ORIGIN, expect_answer, expect_staged, expect_upload, follow_recovery,
+    recovered,
 };
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended_with_status as ended};
 use crate::{FlowResult, World};
 
 /// The policy that takes connect requests, at most `max_pending` of them pending.

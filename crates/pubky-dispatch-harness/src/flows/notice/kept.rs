@@ -13,10 +13,11 @@ use serde_json::{Value, json};
 
 use crate::trace::Line;
 
+use super::super::ended_with_status as ended;
 use super::super::enrollment::enroll;
 use super::super::join::{app_status, events};
 use super::super::messaging::joined;
-use super::super::recovery::{RECOVERY_ORIGIN, ended, expect_upload, follow_recovery, upload_of};
+use super::super::recovery::{RECOVERY_ORIGIN, expect_upload, follow_recovery, upload_of};
 use super::super::upload::lose_and_recover;
 use super::{Notice, ORIGIN, STEP_MS, expect_notices, serving};
 use crate::{FlowResult, World};

@@ -16,30 +16,14 @@ use pubky_dispatch_signer::{
     AbortOutcome, HandoverKeyVault, ReceivingApp, Refusal, Signer, SignerError, SignerStatus,
     UserConfirmed, new_handover_key,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::joined;
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, debug_word, ended};
 use crate::parties::Asking;
 use crate::{FlowResult, World};
-
-/// How a signer's call ended, for the trace: nothing of an error but its kinds.
-fn ended<T, E: std::fmt::Debug>(result: &Result<T, E>) -> Value {
-    match result {
-        Ok(_) => json!({ "ok": true }),
-        Err(error) => {
-            let shown = format!("{error:?}");
-            let kinds: Vec<&str> = shown
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .take(4)
-                .collect();
-            json!({ "ok": false, "error": kinds.join(" ") })
-        }
-    }
-}
 
 /// What the install taking the identity over presents: the receiving app's keys and
 /// certificate, and the Dispatch its `identity.json` names.
@@ -172,10 +156,7 @@ pub async fn hand_over_aborted(world: &World) -> FlowResult {
         "the hand-over was aborted",
         &json!({
             "ended": ended(&aborted),
-            "outcome": aborted.as_ref().ok().map(|outcome| format!("{outcome:?}")
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .next()
-                .map(str::to_owned)),
+            "outcome": aborted.as_ref().ok().map(debug_word),
             "signer": status(&old)?,
         }),
     );
@@ -250,9 +231,7 @@ pub async fn hand_over_abort_late(world: &World) -> FlowResult {
     let abort = old.abort_hand_over(UserConfirmed::shown_and_confirmed());
     let take_over = async {
         // Once the abort's delivery is on its way and held.
-        while world.held_back_now() == 0 {
-            tokio::task::yield_now().await;
-        }
+        world.wait_until_held_back().await;
         let new = Signer::receive_hand_over(env, &app, one_time, world.empty_vault()).await;
         world.let_go();
         new
@@ -268,10 +247,7 @@ pub async fn hand_over_abort_late(world: &World) -> FlowResult {
         "the take-over arrived first, and the abort after it",
         &json!({
             "abort": ended(&aborted),
-            "outcome": aborted.as_ref().ok().map(|outcome| format!("{outcome:?}")
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .next()
-                .map(str::to_owned)),
+            "outcome": aborted.as_ref().ok().map(debug_word),
             "old": status(&old)?,
             "new": status(&new)?,
         }),
@@ -323,9 +299,7 @@ pub async fn hand_over_take_over_late(world: &World) -> FlowResult {
     let take_over = Signer::receive_hand_over(env, &app, one_time, world.empty_vault());
     let abort = async {
         // Once the take-over's delivery is on its way and held.
-        while world.held_back_now() == 0 {
-            tokio::task::yield_now().await;
-        }
+        world.wait_until_held_back().await;
         let aborted = old
             .abort_hand_over(UserConfirmed::shown_and_confirmed())
             .await;

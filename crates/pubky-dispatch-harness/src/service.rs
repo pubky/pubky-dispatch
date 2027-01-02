@@ -8,7 +8,7 @@
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
@@ -34,7 +34,7 @@ use pubky_dispatch_client::transport::{
 use pubky_dispatch_core::chain::ChainTip;
 use tower::ServiceExt;
 
-use crate::HarnessError;
+use crate::{HarnessError, lock};
 
 /// The largest answer the adapter reads: above every page and directory the service builds.
 const MAX_ANSWER_BYTES: usize = 256 * 1024 * 1024;
@@ -42,10 +42,6 @@ const MAX_ANSWER_BYTES: usize = 256 * 1024 * 1024;
 /// The address requests seem to come from: the service's source-based limits count them as
 /// one network source (Dispatch wire 9.4).
 const PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 4000);
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// The service's clock, read from the test clock the client and the signer use, so one clock
 /// moves every party.

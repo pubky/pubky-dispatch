@@ -43,11 +43,18 @@ pub mod store;
 pub mod trace;
 pub mod world;
 
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
 use pubky_dispatch::store::testing::TEST_DATABASE_URL_ENV;
 
 pub use compare::Verdict;
 pub use trace::Trace;
 pub use world::{Backend, World};
+
+/// Lock `mutex`, recovering the inner value if a previous holder panicked.
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 /// A failure of the harness itself, or of a flow in one world.
 #[derive(Debug, thiserror::Error)]

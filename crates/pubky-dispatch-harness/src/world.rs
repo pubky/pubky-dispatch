@@ -6,7 +6,7 @@
 //! [`Signer`](pubky_dispatch_signer::Signer) and the real
 //! [`App`](pubky_dispatch_client::app::App); it never calls a Dispatch's test calls.
 
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch_client::TransportError;
@@ -26,14 +26,10 @@ use pubky_dispatch_signer::{
 };
 use serde_json::Value;
 
-use crate::HarnessError;
 use crate::check::Checker;
 use crate::service::{RealDispatch, database_configured};
 use crate::trace::{Fault, Names, Recorder, Trace};
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+use crate::{HarnessError, lock};
 
 /// What answers a world's requests.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -802,6 +798,11 @@ impl World {
     /// How many requests are held back now.
     pub fn held_back_now(&self) -> usize {
         self.recorder.held_back_now()
+    }
+
+    /// Wait until at least one request is held back.
+    pub async fn wait_until_held_back(&self) {
+        self.recorder.wait_until_held_back().await;
     }
 
     /// Let the requests [`World::hold_back`] holds go.

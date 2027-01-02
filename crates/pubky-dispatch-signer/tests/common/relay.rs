@@ -11,7 +11,7 @@ use pubky_dispatch_core::enc;
 use pubky_dispatch_signer::{ApprovalHost, GrantOutcome};
 use url::Url;
 
-use super::App;
+use crate::common::App;
 
 /// How the relay answers a POST.
 #[derive(Clone, Copy)]
