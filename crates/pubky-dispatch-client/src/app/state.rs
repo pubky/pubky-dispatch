@@ -16,6 +16,8 @@
 //! deletion due, and the store deletes it for real.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use pubky_dispatch_core::enc::{b64, pubky_id, serde_b64, serde_b64_vec, zbase32_encode};
 use pubky_dispatch_core::keys::ReceiveKey;
@@ -28,7 +30,7 @@ use super::error::AppError;
 use super::events::{AppEvent, ParkReason};
 use super::protocol::{EntryReceipt, LocalWrite};
 use crate::error::StoreError;
-use crate::store::{StoreHandle, Write, WriteBatch};
+use crate::store::{ReadOnly, StoreHandle, Write, WriteBatch};
 
 /// The schema version of every value the app layer writes.
 pub const SCHEMA_VERSION: u32 = 7;
@@ -100,6 +102,9 @@ pub(crate) mod key {
     /// The collections the protocols registered when the app last ran, with their policies
     /// (`colls`, [`super::records::CollectionPolicies`]).
     pub(crate) const COLLECTIONS: &str = "colls";
+    /// Set in the commit that takes a scope key while records held `Unreadable` are owed a
+    /// reopening (`reopen`, [`super::super::App::reopen_unreadable`]).
+    pub(crate) const REOPEN_DUE: &str = "reopen";
     /// The protocols that ended the reconcile mode under way (`rcd`,
     /// [`super::App::end_reconcile_for`]); the mode ends when the last of them does.
     pub(crate) const RECONCILED: &str = "rcd";
@@ -319,7 +324,7 @@ pub(crate) struct KnownKid {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum RegStatus {
     /// The app's own key, lost to a restore or deleted on another device, or one that shows no
-    /// other copy ([`super::App::shows_another_copy`]): older keys can be deleted after it.
+    /// other copy ([`super::pause::shows_another_copy`]): older keys can be deleted after it.
     Own,
     /// A key another device of the app registered; this device waits for device sync.
     AwaitingSync,
@@ -372,7 +377,7 @@ pub(crate) struct Cursor {
     pub(crate) time_ms: u64,
     /// The furthest `seq` of this sequence that a record replacement's first send carried the
     /// cursor to, kept once that replacement's batch ended applied or of unknown outcome
-    /// ([`super::App::end_kept_batch`]): the service may hold the cursor there, so the held
+    /// ([`super::kept::stage_end_kept_batch`]): the service may hold the cursor there, so the held
     /// cursor counts it, no further than one past the committed cursor (Dispatch spec 8.3).
     /// Never lowered; zero again at a provider loss, which starts a new sequence.
     pub(crate) sent: u64,
@@ -790,13 +795,114 @@ pub(crate) struct ServiceTime {
     pub(crate) offset_ms: Option<i64>,
 }
 
+/// Upper bound in bytes on one encoded `key::SERVICE_TIME` value (worst case is 120-byte
+/// inner JSON plus the 12-byte schema-v7 envelope = 132 bytes).
+pub(crate) const SERVICE_TIME_VALUE_RESERVE_BYTES: u64 = 160;
+
+/// Byte headroom reserved in chunking transactions so commit-time `key::SERVICE_TIME` staging
+/// always fits inside the same atomic `MAX_BATCH_BYTES` batch (Dispatch spec 10.1).
+pub(crate) fn service_time_reserve(ns: &str) -> u64 {
+    u64::try_from(ns.len())
+        .unwrap_or(u64::MAX)
+        .saturating_add(u64::try_from(key::SERVICE_TIME.len()).unwrap_or(u64::MAX))
+        .saturating_add(SERVICE_TIME_VALUE_RESERVE_BYTES)
+}
+
+/// Held while a step or transaction changes the app's memory ahead of the store. Dropped
+/// before the step ends well or the transaction commits -- by an error or because the host
+/// dropped the call -- it has the next call read the store again (`App::ready_local`).
+pub(super) struct ReloadGuard(Option<Arc<AtomicBool>>);
+
+impl ReloadGuard {
+    pub(super) fn arm(flag: Arc<AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+
+    pub(super) fn disarm(&mut self) {
+        self.0 = None;
+    }
+
+    pub(super) fn done(mut self) {
+        self.disarm();
+    }
+
+    pub(super) fn finish<T>(self, result: Result<T, AppError>) -> Result<T, AppError> {
+        if result.is_ok() {
+            self.done();
+        }
+        result
+    }
+}
+
+impl std::fmt::Debug for ReloadGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ReloadGuard")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
+impl Drop for ReloadGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+/// Tracks whether a feed page transaction currently holds uncommitted writes against
+/// [`super::session::StoreSession::has_dirty_page_tx`].
+struct PageTxTracker {
+    dirty_count: Arc<AtomicUsize>,
+    marked_dirty: bool,
+}
+
+impl PageTxTracker {
+    fn new(dirty_count: Arc<AtomicUsize>) -> Self {
+        Self {
+            dirty_count,
+            marked_dirty: false,
+        }
+    }
+
+    fn mark_dirty(&mut self) {
+        if !self.marked_dirty {
+            self.dirty_count.fetch_add(1, Ordering::AcqRel);
+            self.marked_dirty = true;
+        }
+    }
+
+    fn clear_dirty(&mut self) {
+        if self.marked_dirty {
+            self.dirty_count.fetch_sub(1, Ordering::AcqRel);
+            self.marked_dirty = false;
+        }
+    }
+
+    fn counter(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.dirty_count)
+    }
+}
+
+impl std::fmt::Debug for PageTxTracker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PageTxTracker")
+            .field("marked_dirty", &self.marked_dirty)
+            .finish()
+    }
+}
+
+impl Drop for PageTxTracker {
+    fn drop(&mut self) {
+        self.clear_dirty();
+    }
+}
+
 /// A transaction: the writes of one commit, in the app's namespace, and the duty events
 /// it keeps, reported once it commits.
 #[derive(Debug)]
 pub(crate) struct Tx {
     ns: String,
-    /// Changes to install in memory when certificate adoption succeeds.
-    pub(super) renewal: Option<Box<super::RenewalChanges>>,
     batch: WriteBatch,
     duties: super::duty_delivery::StagedDuties,
     /// The protocol's local writes in the batch, in order, which a receive step later in
@@ -809,24 +915,100 @@ pub(crate) struct Tx {
     pub(super) advanced_list_cursor: bool,
     /// The collection and read scope of each record written with a sub-scope.
     pub(super) sub_scopes: Vec<(String, String)>,
+    /// Shared reload flag supplied by `App::tx()` so mutating steps can arm this transaction
+    /// without borrowing `App`.
+    reload_flag: Option<Arc<AtomicBool>>,
+    /// Armed when in-memory state ran ahead of this transaction; disarmed on confirmed commit
+    /// and triggers reload if dropped uncommitted.
+    reload_guard: Option<ReloadGuard>,
+    /// Present on transactions owned by an open feed page (`Read::tx`).
+    page_tracker: Option<PageTxTracker>,
 }
 
 impl Tx {
     pub(crate) fn new(ns: &str) -> Self {
         Self {
             ns: ns.to_owned(),
-            renewal: None,
             batch: WriteBatch::new(),
             duties: super::duty_delivery::StagedDuties::default(),
             local: Vec::new(),
             list_positions: BTreeMap::new(),
             advanced_list_cursor: false,
             sub_scopes: Vec::new(),
+            reload_flag: None,
+            reload_guard: None,
+            page_tracker: None,
         }
     }
 
-    /// A duty event whose record this transaction writes: reported once it commits, and
-    /// never if it doesn't.
+    pub(crate) fn new_with_reload(ns: &str, reload_flag: Arc<AtomicBool>) -> Self {
+        let mut tx = Self::new(ns);
+        tx.reload_flag = Some(reload_flag);
+        tx
+    }
+
+    /// Tag this transaction as belonging to an open feed page (`Read::tx`).
+    pub(crate) fn attach_page_tracker(&mut self, dirty_count: Arc<AtomicUsize>) {
+        let mut tracker = PageTxTracker::new(dirty_count);
+        if !self.batch.is_empty() {
+            tracker.mark_dirty();
+        }
+        self.page_tracker = Some(tracker);
+    }
+
+    /// Whether this transaction belongs to an open feed page (`Read::tx`).
+    pub(crate) fn is_page_tx(&self) -> bool {
+        self.page_tracker.is_some()
+    }
+
+    /// Clone the page-dirty counter if this is a page transaction (used when replacing `Read::tx`).
+    pub(crate) fn page_tracker_counter(&self) -> Option<Arc<AtomicUsize>> {
+        self.page_tracker.as_ref().map(PageTxTracker::counter)
+    }
+
+    /// Arm this transaction's reload guard so dropping it uncommitted triggers a reload.
+    pub(crate) fn arm_reload(&mut self) {
+        if self.reload_guard.is_none()
+            && let Some(flag) = &self.reload_flag
+        {
+            self.reload_guard = Some(ReloadGuard::arm(Arc::clone(flag)));
+        }
+    }
+
+    fn disarm_reload(&mut self) {
+        if let Some(mut guard) = self.reload_guard.take() {
+            guard.disarm();
+        }
+    }
+
+    fn mark_page_dirty(&mut self) {
+        if let Some(tracker) = &mut self.page_tracker {
+            tracker.mark_dirty();
+        }
+    }
+
+    fn clear_page_dirty(&mut self) {
+        if let Some(tracker) = &mut self.page_tracker {
+            tracker.clear_dirty();
+        }
+    }
+
+    /// Whether this transaction stages any write, delete, or prefix delete touching
+    /// `key::CURSOR` or the `told/` prefix.
+    pub(crate) fn touches_cursor_or_told(&self) -> bool {
+        let cursor = key::CURSOR.as_bytes();
+        let told = super::order::TOLD_PREFIX.as_bytes();
+        self.batch.writes().iter().any(|write| match write {
+            Write::Put { key, .. } | Write::Delete { key, .. } => {
+                key.as_slice() == cursor || key.starts_with(told)
+            }
+            Write::DeletePrefix { prefix, .. } => {
+                cursor.starts_with(prefix) || prefix.starts_with(told) || told.starts_with(prefix)
+            }
+        })
+    }
+
+    /// An event reported once this transaction commits, and never if it doesn't.
     pub(crate) fn report(&mut self, event: AppEvent) {
         self.duties.report(event);
     }
@@ -925,12 +1107,14 @@ impl Tx {
     pub(crate) fn put<T: Serialize>(&mut self, key: &str, value: &T) -> Result<(), AppError> {
         let bytes = encode(value)?;
         self.batch.put(&self.ns, key.as_bytes().to_vec(), bytes)?;
+        self.mark_page_dirty();
         Ok(())
     }
 
     /// Store bytes in their existing encoding.
     pub(crate) fn put_raw(&mut self, key: &str, value: Vec<u8>) -> Result<(), AppError> {
         self.batch.put(&self.ns, key.as_bytes().to_vec(), value)?;
+        self.mark_page_dirty();
         Ok(())
     }
 
@@ -938,17 +1122,20 @@ impl Tx {
     #[cfg(test)]
     pub(crate) fn put_raw_bytes(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), AppError> {
         self.batch.put(&self.ns, key, value)?;
+        self.mark_page_dirty();
         Ok(())
     }
 
     pub(crate) fn delete(&mut self, key: &str) -> Result<(), AppError> {
         self.batch.delete(&self.ns, key.as_bytes().to_vec())?;
+        self.mark_page_dirty();
         Ok(())
     }
 
     pub(crate) fn delete_prefix(&mut self, prefix: &str) -> Result<(), AppError> {
         self.batch
             .delete_prefix(&self.ns, prefix.as_bytes().to_vec())?;
+        self.mark_page_dirty();
         Ok(())
     }
 
@@ -977,6 +1164,9 @@ impl Tx {
                 }
             }
         }
+        if !self.batch.is_empty() {
+            self.mark_page_dirty();
+        }
         Ok(())
     }
 
@@ -1003,6 +1193,9 @@ impl Tx {
                 }
             }
             self.local.push(write.clone());
+        }
+        if !writes.is_empty() {
+            self.mark_page_dirty();
         }
         Ok(())
     }
@@ -1038,23 +1231,20 @@ impl Tx {
             }
             .into());
         }
-        // A renewal installs its cursor and duties only after its own commit.
         // Account for every part of a staged transaction before moving any writes.
         let Self {
             ns: _,
-            renewal: None,
             batch,
             duties,
             local,
             list_positions,
             advanced_list_cursor,
             sub_scopes,
-        } = other
-        else {
-            return Err(AppError::Store(StoreError::Other(
-                "cannot append a certificate renewal to another transaction".into(),
-            )));
-        };
+            reload_flag,
+            mut reload_guard,
+            page_tracker: _,
+        } = other;
+        let had_writes = !batch.is_empty();
         self.duties.check_extend(&duties)?;
         for write in batch.into_writes() {
             match write {
@@ -1062,6 +1252,19 @@ impl Tx {
                 Write::Delete { ns, key } => self.batch.delete(&ns, key)?,
                 Write::DeletePrefix { ns, prefix } => self.batch.delete_prefix(&ns, prefix)?,
             };
+        }
+        if had_writes {
+            self.mark_page_dirty();
+        }
+        if self.reload_flag.is_none() {
+            self.reload_flag = reload_flag;
+        }
+        if let Some(mut guard) = reload_guard.take() {
+            if self.reload_guard.is_some() {
+                guard.disarm();
+            } else {
+                self.reload_guard = Some(guard);
+            }
         }
         self.duties.extend(duties)?;
         self.local.extend(local);
@@ -1147,13 +1350,29 @@ impl Tx {
         self.batch.is_empty()
     }
 
+    /// Whether this transaction carries either durable writes or staged reports to deliver on
+    /// commit. Prefer [`Self::is_empty`] when checking durable write batch contents alone.
+    pub(crate) fn has_effects(&self) -> bool {
+        !self.batch.is_empty() || self.duties.has_reports()
+    }
+
+    /// Whether this transaction carries no staged reports.
+    pub(crate) fn reports_is_empty(&self) -> bool {
+        !self.duties.has_reports()
+    }
+
     /// Commit, checked against the namespace first.
-    pub(crate) async fn commit(self, store: &StoreHandle) -> Result<(), AppError> {
+    pub(crate) async fn commit(mut self, store: &StoreHandle) -> Result<(), AppError> {
         self.batch.check_namespace(&self.ns)?;
         if self.batch.is_empty() {
+            self.disarm_reload();
+            self.clear_page_dirty();
             return Ok(());
         }
-        store.commit(self.batch).await?;
+        let batch = std::mem::replace(&mut self.batch, WriteBatch::new());
+        store.commit(batch).await?;
+        self.disarm_reload();
+        self.clear_page_dirty();
         Ok(())
     }
 }
@@ -1161,18 +1380,58 @@ impl Tx {
 /// Reads of the app's namespace.
 #[derive(Clone, Debug)]
 pub(crate) struct Reader {
-    pub(crate) ns: String,
-    pub(crate) store: StoreHandle,
+    ns: String,
+    store: StoreHandle,
 }
 
 /// The most entries one scan returns; scans page through larger sets.
 pub(crate) const SCAN_PAGE: u32 = 512;
 
 impl Reader {
+    pub(crate) fn new(ns: impl Into<String>, store: StoreHandle) -> Self {
+        Self {
+            ns: ns.into(),
+            store,
+        }
+    }
+
+    pub(crate) fn ns(&self) -> &str {
+        &self.ns
+    }
+
+    pub(crate) fn read_only(&self) -> ReadOnly<'_> {
+        self.store.read_only()
+    }
+
+    pub(crate) fn owned_read_only(&self) -> crate::store::OwnedReadOnly {
+        self.store.owned_read_only()
+    }
+
+    pub(crate) async fn scan_raw_page(
+        &self,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<crate::store::KeyValue>, AppError> {
+        Ok(self.store.scan(&self.ns, prefix, after, limit).await?)
+    }
+
     pub(crate) async fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, AppError> {
         match self.store.get(&self.ns, key.as_bytes()).await? {
             None => Ok(None),
             Some(bytes) => decode(&bytes).map(Some),
+        }
+    }
+
+    /// What `tx` leaves at `key` once it commits: its own write there, else the store's value.
+    pub(in crate::app) async fn get_in_tx<T: DeserializeOwned>(
+        &self,
+        key: &str,
+        tx: &Tx,
+    ) -> Result<Option<T>, AppError> {
+        match tx.pending_get::<T>(key)? {
+            Some(pending) => Ok(pending),
+            None => self.get(key).await,
         }
     }
 
@@ -1443,23 +1702,38 @@ mod tests {
     }
 
     #[test]
-    fn test_state_append_rejects_a_renewal_before_moving_any_writes() {
+    fn test_state_append_carries_reported_events_and_reload_guard() {
+        let reload = Arc::new(AtomicBool::new(false));
         let mut tx = Tx::new("app");
         tx.put("prior", &1_u64).unwrap();
-        let before = tx.pending_writes().to_vec();
+        tx.report(AppEvent::ClaimChanged { claim_key: [1; 32] });
 
-        let mut renewal = Tx::new("app");
-        renewal.delete(key::CERT_RENEWAL).unwrap();
-        renewal.renewal = Some(Box::default());
-        renewal.advanced_list_cursor = true;
+        let mut child = Tx::new_with_reload("app", Arc::clone(&reload));
+        child.put("next", &2_u64).unwrap();
+        child.arm_reload();
+        child.report(AppEvent::ClaimChanged { claim_key: [2; 32] });
+        child.advanced_list_cursor = true;
 
-        assert!(matches!(
-            tx.append(renewal),
-            Err(AppError::Store(StoreError::Other(_)))
-        ));
-        assert_eq!(tx.pending_writes(), before);
-        assert!(!tx.advanced_list_cursor);
-        assert!(tx.renewal.is_none());
+        tx.append(child).unwrap();
+        assert!(tx.advanced_list_cursor);
+        assert!(!reload.load(Ordering::Acquire));
+
+        let duties = tx.take_duties();
+        let mut next_duty = 0;
+        let mut delivery = super::super::duty_delivery::EventDelivery::default();
+        let epoch = DutyEpoch {
+            epoch: [1; crate::app::events::EPOCH_LEN],
+        };
+        duties.apply(&mut next_duty, epoch, &mut delivery);
+        assert_eq!(
+            delivery.pending(),
+            &[
+                AppEvent::ClaimChanged { claim_key: [1; 32] },
+                AppEvent::ClaimChanged { claim_key: [2; 32] },
+            ]
+        );
+        drop(tx);
+        assert!(reload.load(Ordering::Acquire));
     }
 
     /// What a commit notes of the records it writes goes along.
@@ -1713,10 +1987,7 @@ mod tests {
         }])
         .unwrap();
         tx.commit(&handle).await.unwrap();
-        let reader = Reader {
-            ns: "client/a".into(),
-            store: handle.clone(),
-        };
+        let reader = Reader::new("client/a", handle.clone());
         let held: BTreeMap<u64, HeldEntry> = reader.scan_numbered("held/").await.unwrap();
         assert_eq!(held.len(), 600);
         assert_eq!(
@@ -1744,8 +2015,7 @@ mod tests {
             tx.put(&format!("time/{}/a", key::num(at)), &()).unwrap();
         }
         tx.commit(&store).await.unwrap();
-        let ns = "client/a".into();
-        let reader = Reader { ns, store };
+        let reader = Reader::new("client/a", store);
         for (cutoff, through) in [(3, 0), (4, 1), (5, 2), (u64::MAX - 1, 4), (u64::MAX, 5)] {
             let read = reader.scan_until("time/", cutoff).await.unwrap();
             let expected: Vec<_> = times
@@ -1802,5 +2072,57 @@ mod tests {
         expected.sort();
         assert_eq!(left, expected);
         assert_eq!(store.scan("client/b", b"", None, 10).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_tx_reload_guard_and_page_tracker_lifecycle() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reload = Arc::new(AtomicBool::new(false));
+        let dirty = Arc::new(AtomicUsize::new(0));
+
+        // Uncommitted drop of an armed page tx sets reload and clears dirty count.
+        {
+            let mut tx = Tx::new_with_reload("client/a", Arc::clone(&reload));
+            tx.attach_page_tracker(Arc::clone(&dirty));
+            assert_eq!(dirty.load(Ordering::Acquire), 0);
+            tx.put("k", &1u64).unwrap();
+            assert_eq!(dirty.load(Ordering::Acquire), 1);
+            tx.arm_reload();
+        }
+        assert!(reload.swap(false, Ordering::AcqRel));
+        assert_eq!(dirty.load(Ordering::Acquire), 0);
+
+        // Empty commit disarms reload guard without touching the store.
+        let mut empty = Tx::new_with_reload("client/a", Arc::clone(&reload));
+        empty.arm_reload();
+        empty.commit(&store).await.unwrap();
+        assert!(!reload.load(Ordering::Acquire));
+
+        // Appending an armed child transfers the guard to parent and disarms child.
+        let mut parent = Tx::new_with_reload("client/a", Arc::clone(&reload));
+        parent.attach_page_tracker(Arc::clone(&dirty));
+        let mut child = Tx::new_with_reload("client/a", Arc::clone(&reload));
+        child.put("k2", &2u64).unwrap();
+        child.arm_reload();
+        parent.append(child).unwrap();
+        assert!(!reload.load(Ordering::Acquire));
+        assert_eq!(dirty.load(Ordering::Acquire), 1);
+        parent.commit(&store).await.unwrap();
+        assert!(!reload.load(Ordering::Acquire));
+        assert_eq!(dirty.load(Ordering::Acquire), 0);
+
+        // CURSOR / told/ detection covers put, delete, and overlapping prefix deletes.
+        let mut cursor_tx = Tx::new("client/a");
+        assert!(!cursor_tx.touches_cursor_or_told());
+        cursor_tx.put(key::CURSOR, &1u64).unwrap();
+        assert!(cursor_tx.touches_cursor_or_told());
+
+        let mut told_tx = Tx::new("client/a");
+        told_tx.put("told/sample", &1u64).unwrap();
+        assert!(told_tx.touches_cursor_or_told());
+
+        let mut prefix_tx = Tx::new("client/a");
+        prefix_tx.delete_prefix("told/").unwrap();
+        assert!(prefix_tx.touches_cursor_or_told());
     }
 }

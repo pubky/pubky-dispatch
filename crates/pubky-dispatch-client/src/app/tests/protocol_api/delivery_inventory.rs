@@ -2801,7 +2801,7 @@ async fn test_delivery_view_status_errors_match_app_and_hold() {
         for unavailable in [false, true] {
             if !unavailable {
                 let mut writes = crate::store::WriteBatch::new();
-                writes.put(&wallet.ns, key.as_bytes(), b"not state JSON").unwrap();
+                writes.put(wallet.session.ns(), key.as_bytes(), b"not state JSON").unwrap();
                 store.commit(writes).unwrap();
             }
             fault.fail.store(unavailable, std::sync::atomic::Ordering::SeqCst);
@@ -3078,6 +3078,143 @@ async fn test_delivery_view_unaccepted_retries_preserve_attempt_kind() {
                 "{seen:?}"
             );
         }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn test_queue_signed_with_samples_kept_window_after_given_up_check() {
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StoreHandle, StoreOwner, WriteBatch,
+    };
+
+    struct ClockOnPrefixGetStore {
+        inner: Arc<dyn StateStore>,
+        prefix: Vec<u8>,
+        clock: Arc<crate::clock::TestClock>,
+        advance_ms: u64,
+    }
+
+    impl StateStore for ClockOnPrefixGetStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            let value = self.inner.get(ns, key)?;
+            if key.starts_with(self.prefix.as_slice()) {
+                self.clock.advance_ms(self.advance_ms);
+            }
+            Ok(value)
+        }
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.inner.commit(batch)
+        }
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    Box::pin(async {
+        let local = [LocalWrite::Put {
+            key: b"edge".to_vec(),
+            value: b"nope".to_vec(),
+        }];
+
+        // Case A: not given up; `get` on `outgone/` advances clock from `until_ms` to
+        // `until_ms + 1` -> `PastReplayWindow { until_ms }` with zero outbox or local writes.
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let (store, mut wallet) = p.wallet_with_store(&protocol).await;
+        let created_at_ms = p.clock.now_ms();
+        let signed = wallet.sign_message(Pair::note(&p.bob, "edge-a")).unwrap();
+        let until_ms = created_at_ms
+            .saturating_sub(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS)
+            .saturating_add(SENT_RETENTION_MS);
+        p.clock.advance_ms(until_ms - p.clock.now_ms());
+        assert_eq!(p.clock.now_ms(), until_ms);
+        wallet.set_store(StoreHandle::inline(Arc::new(ClockOnPrefixGetStore {
+            inner: store as Arc<dyn StateStore>,
+            prefix: b"outgone/".to_vec(),
+            clock: Arc::clone(&p.clock),
+            advance_ms: 1,
+        })));
+        let err = wallet
+            .queue_signed_with("sample", signed.clone(), &local)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppError::Refused(Refusal::WontDeliver(WontDeliver::PastReplayWindow {
+                until_ms
+            }))
+        );
+        assert!(wallet.outbox_record(signed.msg_id()).await.is_none());
+        assert!(
+            wallet
+                .reader()
+                .get_raw(b"p/sample/edge")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Case B: `outgone/<msg_id>` present; clock still crosses `until_ms` during the
+        // `given_up` read, yet `GivenUp` keeps precedence over `PastReplayWindow`.
+        let p = Pair::new();
+        let protocol = ApiProtocol::new(Mode::Plain);
+        let (store, mut wallet) = p.wallet_with_store(&protocol).await;
+        let created_at_ms = p.clock.now_ms();
+        let signed = wallet.sign_message(Pair::note(&p.bob, "edge-b")).unwrap();
+        let until_ms = created_at_ms
+            .saturating_sub(pubky_dispatch_core::records::CLOCK_TOLERANCE_MS)
+            .saturating_add(SENT_RETENTION_MS);
+        let mut seed_tx = wallet.tx().unwrap();
+        seed_tx
+            .put(
+                &format!("outgone/{}", signed.msg_id()),
+                &(until_ms + 10_000),
+            )
+            .unwrap();
+        wallet.commit(seed_tx).await.unwrap();
+        p.clock.advance_ms(until_ms - p.clock.now_ms());
+        assert_eq!(p.clock.now_ms(), until_ms);
+        wallet.set_store(StoreHandle::inline(Arc::new(ClockOnPrefixGetStore {
+            inner: store as Arc<dyn StateStore>,
+            prefix: b"outgone/".to_vec(),
+            clock: Arc::clone(&p.clock),
+            advance_ms: 1,
+        })));
+        let err = wallet
+            .queue_signed_with("sample", signed.clone(), &local)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err,
+            AppError::Refused(Refusal::WontDeliver(WontDeliver::GivenUp))
+        );
+        assert!(wallet.outbox_record(signed.msg_id()).await.is_none());
+        assert!(
+            wallet
+                .reader()
+                .get_raw(b"p/sample/edge")
+                .await
+                .unwrap()
+                .is_none()
+        );
     })
     .await;
 }

@@ -248,9 +248,15 @@ async fn test_records_of_scans_divergence_once_for_several_records() {
     let keys = fill(&mut app, &items(), 3, 0).await;
     for (count, scans) in [(1, 0), (2, 1)] {
         let mut tx = app.tx().unwrap();
-        app.note_divergent(&keys[count], true, &mut tx)
-            .await
-            .unwrap();
+        crate::app::uploaded::note_divergent(
+            &app.records(),
+            app.duty_cursor(),
+            &keys[count],
+            true,
+            &mut tx,
+        )
+        .await
+        .unwrap();
         app.commit(tx).await.unwrap();
         store.take();
         let care = app.records_needing_care(&items().name).await.unwrap();
@@ -431,8 +437,8 @@ async fn test_collection_index_rejects_a_row_that_differs_from_its_record() {
 
 fn previous_keys(app: &App) -> Result<Vec<[u8; 32]>, AppError> {
     previous::records(
-        app.env.store.store().as_ref(),
-        &app.ns,
+        app.session.read_only(),
+        app.session.ns(),
         &app.state.cert,
         &app.state.naming,
         ("sample", &app.protocols),
@@ -619,7 +625,10 @@ async fn test_collection_index_follows_an_ordinary_and_a_permanent_policy() {
     let deleted = as_deleted(&app, &second).await;
     for (held, expected) in [(deleted, false), (live, true)] {
         let mut tx = app.tx().unwrap();
-        app.put_held(&mut tx, &second, &held).await.unwrap();
+        app.records()
+            .put_held(&mut tx, &second, &held)
+            .await
+            .unwrap();
         app.commit(tx).await.unwrap();
         assert_eq!(row_is_live(&app, &permanent, &second).await, Some(expected));
     }
@@ -678,9 +687,13 @@ async fn test_records_needing_care_reads_no_other_record() {
     let others = fill(&mut app, &other, 2, 1024).await;
     let mut tx = app.tx().unwrap();
     for key in [&keys[3], &others[0], &others[1]] {
-        app.note_divergent(key, true, &mut tx).await.unwrap();
+        crate::app::uploaded::note_divergent(&app.records(), app.duty_cursor(), key, true, &mut tx)
+            .await
+            .unwrap();
         // Once listed, a record counts once.
-        app.note_divergent(key, true, &mut tx).await.unwrap();
+        crate::app::uploaded::note_divergent(&app.records(), app.duty_cursor(), key, true, &mut tx)
+            .await
+            .unwrap();
     }
     app.commit(tx).await.unwrap();
     for count in [20, 40] {
@@ -710,7 +723,15 @@ async fn test_records_needing_care_rejects_bad_rows() {
         let keys = fill(&mut app, &read, 2, 0).await;
         let foreign = fill(&mut app, &other, 1, 0).await;
         let mut tx = app.tx().unwrap();
-        app.note_divergent(&keys[0], true, &mut tx).await.unwrap();
+        crate::app::uploaded::note_divergent(
+            &app.records(),
+            app.duty_cursor(),
+            &keys[0],
+            true,
+            &mut tx,
+        )
+        .await
+        .unwrap();
         app.commit(tx).await.unwrap();
         assert_eq!(needing_care(&app, &read).await, [keys[0]]);
         let list = format!(
@@ -754,11 +775,19 @@ async fn put_back_takes_a_live_successor(before: bool, shown: bool) {
         true,
     ))
     .await;
-    let hold = reader.state.put_backs.values().next().unwrap().clone();
+    let hold = reader.state.holds.put_backs().next().unwrap().clone();
     let key = hold.observation.key;
     if before {
         let mut tx = reader.tx().unwrap();
-        reader.note_divergent(&key, true, &mut tx).await.unwrap();
+        crate::app::uploaded::note_divergent(
+            &reader.records(),
+            reader.duty_cursor(),
+            &key,
+            true,
+            &mut tx,
+        )
+        .await
+        .unwrap();
         reader.commit(tx).await.unwrap();
     }
     reader.take_events();

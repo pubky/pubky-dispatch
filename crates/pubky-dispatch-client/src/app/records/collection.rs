@@ -2,12 +2,11 @@
 
 use pubky_dispatch_core::enc::serde_b64;
 use pubky_dispatch_core::ident::{NamingKey, Policy, collection_id};
-use pubky_dispatch_core::ops::RecordPut;
 use pubky_dispatch_core::records::AppCert;
 use pubky_dispatch_core::scopes::split;
 use serde::{Deserialize, Serialize};
 
-use super::{App, AppError, Refusal};
+use super::{AppError, Refusal};
 
 /// Which policies a collection's records may have (Dispatch spec 3.3, 10.3).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -253,45 +252,5 @@ impl RecordTarget {
             collection,
             natural_key: natural_key.to_vec(),
         }
-    }
-}
-
-impl App {
-    /// The registered protocol other than `name` that the record `put` writes belongs to
-    /// ([`super::ProtocolSet::foreign_owner`]): by the collection of a registered protocol
-    /// it names, or by its read scope.
-    pub(crate) fn foreign_put(&self, name: &str, put: &RecordPut) -> Option<String> {
-        // Ownership belongs to the collection ID even when the supplied policy is not
-        // one this protocol accepts for reading (Dispatch spec 3.3).
-        let collection = self
-            .protocols
-            .collections()
-            .into_iter()
-            .find(|collection| {
-                collection.id(&self.state.meta.identity, &self.state.naming) == put.collection
-            })
-            .map(|collection| collection.name);
-        self.protocols
-            .foreign_owner(name, collection.as_deref(), &put.policy.read_scope)
-            .map(str::to_owned)
-    }
-
-    /// The collection member matching both the ID and an admitted policy.
-    pub(crate) fn collection_of(&self, put: &RecordPut) -> Option<Collection> {
-        let identity = self.state.meta.identity;
-        self.protocols
-            .collections()
-            .into_iter()
-            .find(|c| {
-                c.id(&identity, &self.state.naming) == put.collection && c.admits(&put.policy)
-            })
-            .map(|c| Collection::new(&c.name, put.policy.clone()))
-    }
-
-    pub(crate) fn collection_of_name(&self, collection: &Collection) -> bool {
-        self.protocols
-            .collections()
-            .iter()
-            .any(|c| c.name == collection.name && c.admits(&collection.policy))
     }
 }

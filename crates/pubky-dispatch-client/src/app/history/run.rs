@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Weak};
 
 use pubky_dispatch_core::enc::unb64_array;
-use pubky_dispatch_core::history::{IndexPage, IndexRoot, MAX_STORED_LEN, Stored, StoredKind};
+use pubky_dispatch_core::history::{IndexRoot, MAX_STORED_LEN, Stored, StoredKind};
 use pubky_dispatch_core::ident::Policy;
 use pubky_dispatch_core::ops::RecordVersion;
 use pubky_dispatch_core::shared::ApplicationRef;
@@ -19,12 +19,17 @@ use super::super::records::{Collection, Fetched, PolicyFamily, WriteRead};
 use super::super::send::is_local;
 use super::super::state::Meta;
 use super::super::{App, AppError, FeedPosition, SharedRecord};
-use super::files::{Closed, FileRead, Opened, READS_AT_ONCE, Unusable, current, read_all};
-use super::index::{Judge, Rests, Standing, Wants, standing};
-use super::join::{NewIndex, list, remove, write};
+use super::copies::select_accounted_copies;
+use super::filed::{kept_files, next_file_from};
+use super::files::{Closed, FileAccess, FileRead, READS_AT_ONCE, Unusable, current, read_all};
+use super::index::{
+    Judge, Rests, Standing, Wants, WithheldIndexes, note_given, note_withheld, standing,
+};
+use super::index_sync::{self, ReadIndexPlan};
+use super::join::{NewIndex, SealContext, list, remove, write};
 use super::lost::Lost;
-use super::moving::{Finished, Moving};
-use super::{Histories, HistoryHomeserver, Place, Wanted};
+use super::moving::{self, Finished, Moving};
+use super::{HistoryHomeserver, HistoryRunnerState, Place, Wanted};
 use crate::error::TransportError;
 
 /// One run of the background work, for one time the host is idle ([`App::next_history_task`]).
@@ -219,11 +224,11 @@ impl HistoryRun {
 pub(super) struct WantedHistories(BTreeMap<[u8; 32], (Place, bool)>);
 
 impl WantedHistories {
-    fn want(&mut self, place: &Place) {
+    pub(super) fn want(&mut self, place: &Place) {
         self.0.insert(place.key, (place.clone(), true));
     }
 
-    fn is_asked(&self, place: &Place) -> bool {
+    pub(super) fn is_asked(&self, place: &Place) -> bool {
         self.0.get(&place.key).is_some_and(|(_, ask)| *ask)
     }
 
@@ -236,6 +241,15 @@ impl WantedHistories {
 
     pub(super) fn remove(&mut self, place: &Place) {
         self.0.remove(&place.key);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&[u8; 32], &Place)> {
+        self.0.iter().map(|(key, (place, _))| (key, place))
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.0.len()
     }
 }
 
@@ -290,7 +304,7 @@ pub(super) enum FilesFor {
 }
 
 /// The files to examine, in request order. A missing file has no bytes.
-type FileContents = Vec<([u8; 32], Option<Vec<u8>>)>;
+pub(super) type FileContents = Vec<([u8; 32], Option<Vec<u8>>)>;
 
 impl Reads {
     fn kind(self) -> StoredKind {
@@ -405,11 +419,11 @@ impl HistoryTask {
 
 /// The roots and pages of a read that the app can't go by.
 #[derive(Default)]
-struct Unread {
+pub(super) struct Unread {
     /// The names of those that aren't there, or are other files than their name says.
-    gone: Vec<[u8; 32]>,
+    pub(super) gone: Vec<[u8; 32]>,
     /// Why the app can't read one that is there.
-    closed: Option<Closed>,
+    pub(super) closed: Option<Closed>,
 }
 
 /// What a read of the history record says of the write that is at the Dispatch now
@@ -443,7 +457,7 @@ impl Step {
     }
 }
 
-impl Histories {
+impl HistoryRunnerState {
     /// An index lookup can run beside the background work. A dropped run
     /// leaves no strong reference, even if its task is still at the host.
     fn begin(&mut self, run: &HistoryRun, meta: &Meta) -> bool {
@@ -489,6 +503,50 @@ impl Histories {
 }
 
 impl App {
+    pub(super) fn seal_ctx(&self) -> SealContext<'_> {
+        SealContext {
+            identity: &self.state.meta.identity,
+            scope_keys: &self.state.scope_keys,
+            data_epoch: self.state.own_doc.data_epoch(),
+        }
+    }
+
+    pub(super) fn file_access<'a>(&'a self, place: &'a Place) -> FileAccess<'a> {
+        FileAccess::for_place(self.state.cert.hash(), &self.state.scope_keys, place)
+    }
+
+    pub(super) fn place_of(
+        &self,
+        collection: &str,
+        policy: &Policy,
+    ) -> Result<Option<Place>, AppError> {
+        Place::of(
+            &self.protocols,
+            &self.state.meta.identity,
+            &self.state.naming,
+            collection,
+            policy,
+        )
+    }
+
+    pub(super) fn withhold(
+        &mut self,
+        place: &Place,
+        asked: Option<&Wants>,
+        answer: Unusable,
+        rests: Rests,
+    ) {
+        note_withheld(
+            &mut self.state.history.withheld_indexes,
+            &mut self.history_runner,
+            self.state.own_doc.body().recovery_from,
+            place,
+            asked,
+            answer,
+            rests,
+        );
+    }
+
     /// The next thing to do at the Homeserver in this run, `None` when nothing is left. The host
     /// runs it when idle, in a loop, and other calls of the app may go in between. After each batch
     /// that deletes moved records at the Dispatch comes a task with nothing to do, so that those
@@ -525,7 +583,7 @@ impl App {
             if matches!(next, Ok(Some(_))) {
                 run.state = RunState::AwaitingAnswer;
             } else {
-                self.histories.end(run);
+                self.history_runner.end(run);
             }
             match next {
                 Ok(None) => run.failed.take().map_or(Ok(None), Err),
@@ -539,7 +597,7 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         run.app.get_or_insert((self.identity(), self.app_id()));
-        if self.not_current_here().is_some() || !self.histories.begin(run, &self.state.meta) {
+        if self.not_current_here().is_some() || !self.history_runner.begin(run, &self.state.meta) {
             return Ok(None);
         }
         if run.places.is_none() {
@@ -605,7 +663,7 @@ impl App {
     ) -> Result<(), AppError> {
         Box::pin(async move {
             if !self
-                .histories
+                .history_runner
                 .accept_answer(run, &answer.asked, &self.state.meta)
             {
                 return Ok(());
@@ -616,7 +674,7 @@ impl App {
                 run.leave();
             }
             if taken.is_err() || run.state == RunState::Ended {
-                self.histories.end(run);
+                self.history_runner.end(run);
             }
             taken
         })
@@ -625,7 +683,13 @@ impl App {
 
     /// The scopes that the certificates of the own apps name.
     pub(super) async fn own_scopes(&self) -> Result<BTreeSet<String>, AppError> {
-        let certs = self.own_certs().await?;
+        let certs = super::super::records::store::certs_under(
+            &self.reader(),
+            self.state.meta.identity,
+            &self.state.checked,
+            super::super::records::CERT_PREFIX,
+        )
+        .await?;
         let certs = certs.iter().chain([&self.state.cert]);
         let scopes = certs.flat_map(|cert| cert.scopes().iter().cloned());
         Ok(scopes.collect())
@@ -654,12 +718,12 @@ impl App {
             if collection.family == PolicyFamily::SubScopes
                 && (lost || histories.contains(&collection.name))
             {
-                let held = match self.histories.sub_scopes.get(&collection.name) {
+                let held = match self.history_index.sub_scopes.get(&collection.name) {
                     Some(held) => held.clone(),
-                    None => self.read_scopes_of(&collection.name).await?,
+                    None => self.records().read_scopes_of(&collection.name).await?,
                 };
                 scopes.extend(held.iter().cloned());
-                self.histories
+                self.history_index
                     .sub_scopes
                     .insert(collection.name.clone(), held);
             }
@@ -667,7 +731,11 @@ impl App {
         let mut members = Vec::new();
         for collection in collections {
             members.extend(scopes.iter().filter_map(|scope| collection.at_scope(scope)));
-            for (record, _) in self.records_listed_for_care(&collection.name).await? {
+            for (record, _) in self
+                .records()
+                .records_listed_for_care(&collection.name)
+                .await?
+            {
                 members.push(Collection::new(&collection.name, record.policy));
             }
             members.push(collection);
@@ -680,7 +748,7 @@ impl App {
                 Err(error) => self.set_aside(failed, error)?,
             }
         }
-        for (key, (place, _)) in &self.histories.wanted.0 {
+        for (key, place) in self.history_runner.wanted.iter() {
             places.entry(*key).or_insert_with(|| place.clone());
         }
         places.retain(|_, place| self.state.cert.holds_scope(place.read_scope()));
@@ -725,15 +793,6 @@ impl App {
         Ok(places.into_values().collect())
     }
 
-    /// The history the records of `collection` under `policy` belong to.
-    pub(super) fn place_of(
-        &self,
-        collection: &str,
-        policy: &Policy,
-    ) -> Result<Option<Place>, AppError> {
-        Place::of(&self.protocols, &self.state, collection, policy)
-    }
-
     /// Whether the record at `key` under `policy` is the history record of the records that one of
     /// the registered collections has at its read scope.
     pub(in crate::app) fn is_history_record(&self, key: &[u8; 32], policy: &Policy) -> bool {
@@ -753,11 +812,17 @@ impl App {
         run: &mut HistoryRun,
     ) -> Result<Step, AppError> {
         let index_only = run.index_of.is_some();
-        let refused = || self.is_refused_folder(place);
+        let refused = || {
+            let access = self.file_access(place);
+            self.state
+                .history
+                .withheld_indexes
+                .is_refused_folder(&access, place)
+        };
         let only_reads = *run.at.only_reads.get_or_insert_with(refused);
         let (at, finished) = (&mut run.at, run.finished.as_deref());
         // Another app may have written the history record since the last step.
-        let held = self.held_record(&place.key).await?;
+        let held = self.records().held_for(&place.key, None).await?;
         let over = held.map(|held| held.base_application());
         if std::mem::replace(&mut at.over, over) != over {
             at.list_anew();
@@ -769,14 +834,29 @@ impl App {
         let moving = finished.is_some() && !only_reads && self.may_write_now().await?;
         let (standing, known) = standing(&self.history_view(), place)?;
         match standing {
-            Standing::Whole(_) => self.note_given(place),
-            Standing::None => self.histories.wanted.remove(place),
-            _ => {}
+            Standing::Whole(_) => note_given(
+                &mut self.state.history.withheld_indexes,
+                &mut self.history_runner,
+                place,
+            ),
+            Standing::None => self.history_runner.wanted.remove(place),
+            Standing::Left
+            | Standing::Unreadable
+            | Standing::Unknown(_)
+            | Standing::Unjoined { .. }
+            | Standing::Behind(_) => {}
         }
         at.asked = standing.wants();
+        let access = self.file_access(place);
+        let recovery_from = self.state.own_doc.body().recovery_from;
         if !index_only
-            && !self.histories.wanted.is_asked(place)
-            && let Some(rests) = self.withheld(place, at.asked.as_ref())
+            && !self.history_runner.wanted.is_asked(place)
+            && let Some(rests) = self.state.history.withheld_indexes.rests(
+                &access,
+                recovery_from,
+                place,
+                at.asked.as_ref(),
+            )
         {
             let goes_on = match rests {
                 Rests::All => false,
@@ -803,7 +883,7 @@ impl App {
             }
             _ if index_only => {
                 if at.asked.is_some() {
-                    self.histories.wanted.want(place);
+                    self.history_runner.wanted.want(place);
                 }
                 return Ok(Step::Done);
             }
@@ -824,10 +904,17 @@ impl App {
         }
         if finished.is_some() {
             // First, so that what moved is there to show also where nothing more can move.
-            if let Some(index) = &index
-                && let Some(work) = self.next_file(place, index)?
-            {
-                return Ok(Step::Task(work));
+            if let Some(index) = &index {
+                let kept = kept_files(&self.history_view(), place)?;
+                let access = self.file_access(place);
+                if let Some(work) = next_file_from(
+                    &kept,
+                    &self.state.history.withheld_indexes.files,
+                    &access,
+                    index,
+                ) {
+                    return Ok(Step::Task(work));
+                }
             }
             return self.move_records(place, index.as_deref(), at).await;
         }
@@ -842,29 +929,25 @@ impl App {
         at: &mut At,
         moving: bool,
     ) -> Result<Step, AppError> {
-        let kept = self.kept_page_names(place)?;
-        let have = |page: &[u8; 32]| kept.contains(page);
-        let roots = BTreeSet::from([root]);
-        if let Some(work) = unread(&roots, at, have) {
-            return Ok(Step::Task(work));
-        }
-        if let Some(step) = at.without(&at.gone_of(&roots), moving) {
-            if matches!(step, Step::Done) && !moving {
-                let answer = self.unusable(None);
-                self.note_withheld(place, at.asked.as_ref(), answer, Rests::Reading);
+        match index_sync::plan_read_index(self.history_index_reader(), place, root, moving, at)? {
+            ReadIndexPlan::Step(step) => Ok(step),
+            ReadIndexPlan::WithholdReading => {
+                let answer = Unusable::new(self.state.cert.hash(), None);
+                self.withhold(place, at.asked.as_ref(), answer, Rests::Reading);
+                Ok(Step::Done)
             }
-            return Ok(step);
+            ReadIndexPlan::CommitRoot(writes) => {
+                let open = self.state.history.open_indexes.clone();
+                index_sync::persist_write(&mut self.commit_writer(), &open, &place.key, &writes)
+                    .await?;
+                Ok(Step::Again)
+            }
         }
-        let Some(opened) = at.roots.get(&root).filter(|_| at.lost.parts.is_empty()) else {
-            return Ok(Step::Again);
-        };
-        self.keep_root(place, root, opened).await?;
-        Ok(Step::Again)
     }
 
     /// The history record of `place` as the app holds it.
     pub(super) async fn history_base(&self, place: &Place) -> Result<HistoryBase, AppError> {
-        let current = self.held_record(&place.key).await?;
+        let current = self.records().held_for(&place.key, None).await?;
         let current = current.map(|held| held.base_application());
         Ok(self.shared_record(&place.key).await?.zip(current))
     }
@@ -889,31 +972,19 @@ impl App {
     async fn read_history_record(&mut self, place: &Place) -> Result<Current, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
-        let seen = self.state.chain.as_ref().and_then(|chain| chain.newest);
+        let seen = self.state.chain.as_ref().and_then(|chain| {
+            chain.newest.map(|head| FeedPosition {
+                generation: head.generation,
+                seq: head.seq,
+            })
+        });
         let target = &place.target;
         let natural_key = Some(target.natural_key.as_slice());
         let read = self.fetch_record_application(&place.key, &target.collection, natural_key);
         let (read, shown) = Box::pin(read).await?;
-        let head = match read {
-            Fetched::Absent(head) => Some(head),
-            _ => shown.map(|(_, _, head)| head),
-        };
-        // An older answer may leave out a write that is there by now.
-        let is_older = seen.is_some_and(|seen| {
-            let seen = FeedPosition {
-                generation: seen.generation,
-                seq: seen.seq,
-            };
-            head.is_none_or(|head| !self.covers(head, seen))
-        });
-        Ok(match read {
-            Fetched::NotHosted(error) => return Err(AppError::Dispatch(*error)),
-            _ if is_older => Current::Unsaid,
-            Fetched::Absent(_) | Fetched::Read(WriteRead::Taken | WriteRead::Equal) => {
-                Current::Held
-            }
-            Fetched::Read(read) if read.says_of_now() => Current::NotTaken,
-            Fetched::Read(_) => Current::Unsaid,
+        let records = self.records();
+        classify_read_history_record(read, shown.map(|(_, _, head)| head), seen, |head, seen| {
+            records.covers(head, seen)
         })
     }
 
@@ -950,14 +1021,14 @@ impl App {
     /// directory of the identity's apps couldn't be read, or the Dispatch said nothing of it.
     async fn read_unknown(&mut self, place: &Place) -> Result<Step, AppError> {
         // The read may bring another certificate of this app.
-        let answer = self.unusable(None);
+        let answer = Unusable::new(self.state.cert.hash(), None);
         let current = self.read_history_record(place).await?;
         let (standing, _) = standing(&self.history_view(), place)?;
         if !matches!(standing, Standing::Unknown(_)) {
             return Ok(Step::Again);
         }
-        if self.directory_failed_ms.is_none() && !matches!(current, Current::Unsaid) {
-            self.note_withheld(place, standing.wants().as_ref(), answer, Rests::All);
+        if !self.record_directory.directory_failed() && !matches!(current, Current::Unsaid) {
+            self.withhold(place, standing.wants().as_ref(), answer, Rests::All);
         }
         Ok(Step::Done)
     }
@@ -985,8 +1056,7 @@ impl App {
             Outcome::Listed(kind, names) => match names.iter().map(|n| unb64_array(n)).collect() {
                 Ok(names) => _ = run.at.listed.insert(kind, names),
                 Err(_) => {
-                    let asked = run.at.asked.as_ref();
-                    self.note_withheld(&place, asked, unusable(None), Rests::All);
+                    self.withhold(&place, run.at.asked.as_ref(), unusable(None), Rests::All);
                     run.leave();
                 }
             },
@@ -1004,7 +1074,24 @@ impl App {
                         FilesFor::Listed => {
                             self.take_history_files(&place, certificate, &files, moving)
                                 .await?;
-                            self.let_copies_go(&place, certificate, &files).await?;
+                            if let (Standing::Whole(index), known) =
+                                standing(&self.history_view(), &place)?
+                            {
+                                let kept = self.kept_deleted(&place, &index, known).await?;
+                                let reader = self.reader();
+                                let (accounted, noted) = select_accounted_copies(
+                                    &self.history_view(),
+                                    &reader,
+                                    &place,
+                                    &index,
+                                    kept,
+                                    certificate,
+                                    &files,
+                                )
+                                .await?;
+                                self.state.history.compared_copies.kept.note_all(noted);
+                                self.let_all_go(&accounted).await?;
+                            }
                         }
                         FilesFor::Noted => {
                             self.take_noted(&place, certificate, files, moving).await?;
@@ -1017,20 +1104,38 @@ impl App {
                         .await?
                 };
                 if let Some(error) = failed {
-                    self.stop(run, &place, &error, unusable(None));
+                    let recovery_from = self.state.own_doc.body().recovery_from;
+                    stop_history_run(
+                        &mut self.state.history.withheld_indexes,
+                        &mut self.history_runner,
+                        recovery_from,
+                        run,
+                        &place,
+                        &error,
+                        unusable(None),
+                    );
                 } else if unread.closed.is_some() || !unread.gone.is_empty() {
                     // Another app's index may have taken the place of the one just read.
                     let asked = run.at.asked.clone();
                     match self.read_record_again(&place, asked.as_ref()).await? {
                         None if unread.closed.is_some() => {
-                            let answer = unusable(unread.closed);
-                            self.note_withheld(&place, asked.as_ref(), answer, Rests::All);
+                            self.withhold(
+                                &place,
+                                asked.as_ref(),
+                                unusable(unread.closed),
+                                Rests::All,
+                            );
                             run.leave();
                         }
-                        None => self.miss(&place, unread.gone, &mut run.at)?,
+                        None => super::lost::miss(
+                            self.history_index_reader(),
+                            &place,
+                            unread.gone,
+                            &mut run.at,
+                        )?,
                         Some(Step::Done) => run.leave(),
                         // The next step goes by that one.
-                        Some(_) => {}
+                        Some(Step::Again | Step::Task(_)) => {}
                     }
                 }
             }
@@ -1050,8 +1155,17 @@ impl App {
                         base, pages, root, ..
                     } = *new;
                     let pages = pages.into_iter().map(|(stored, page)| (stored.name, page));
-                    self.keep_pages(&place, pages.collect()).await?;
-                    self.histories.joined_roots.note(&place, &base, root.0.name);
+                    let open = self.state.history.open_indexes.clone();
+                    index_sync::persist_pages(
+                        &mut self.commit_writer(),
+                        &open,
+                        &place,
+                        pages.collect(),
+                    )
+                    .await?;
+                    self.history_runner
+                        .joined_roots
+                        .note(&place, &base, root.0.name);
                     let asked = run.at.asked.as_ref();
                     let step = self.name_index(&place, base, root.0.name, &root.1, asked);
                     let step = step.await?;
@@ -1061,18 +1175,36 @@ impl App {
                 }
             }
             Outcome::TooLarge => {
-                self.leave_too_large(&run.at.moving, unusable(None));
+                self.state
+                    .history
+                    .compared_copies
+                    .note_too_large(run.at.moving.written_due_records(), unusable(None));
                 run.leave();
             }
             Outcome::WrittenAgain(name, is_taken) => {
                 if !is_taken {
-                    let too_large = &mut self.state.history.compared_copies.too_large;
-                    too_large.insert((name, RecordVersion::NONE), unusable(None));
+                    self.state
+                        .history
+                        .compared_copies
+                        .note_too_large([(name, RecordVersion::NONE)], unusable(None));
                 }
             }
-            Outcome::Removed(paths) => self.note_removed(&place, &paths).await?,
+            Outcome::Removed(paths) => {
+                moving::note_removed(&place, &paths, &mut self.commit_writer()).await?;
+            }
             Outcome::Paused => {}
-            Outcome::Failed(error) => self.stop(run, &place, &error, unusable(None)),
+            Outcome::Failed(error) => {
+                let recovery_from = self.state.own_doc.body().recovery_from;
+                stop_history_run(
+                    &mut self.state.history.withheld_indexes,
+                    &mut self.history_runner,
+                    recovery_from,
+                    run,
+                    &place,
+                    &error,
+                    unusable(None),
+                );
+            }
         }
         Ok(())
     }
@@ -1085,52 +1217,69 @@ impl App {
         files: FileContents,
         at: &mut At,
     ) -> Result<Unread, AppError> {
-        let mut unread = Unread::default();
-        let mut pages = Vec::new();
-        let mut lost_before = None;
-        for (name, bytes) in files {
-            let bytes = bytes.as_deref();
-            let taken = if kind == StoredKind::Root {
-                let root = self.open_stored(place, kind, &name, bytes, IndexRoot::read);
-                root.map(|root| {
-                    lost_before = lost_before.max(root.lost_before());
-                    at.roots.insert(name, root);
-                })
-            } else {
-                let page = self.open_stored(place, kind, &name, bytes, IndexPage::read);
-                page.map(|page| pages.push((name, page)))
-            };
-            match taken {
-                Opened::File(()) => {}
-                Opened::Closed(why) => unread.closed = unread.closed.or(Some(why)),
-                Opened::Gone => unread.gone.push(name),
-            }
-        }
-        at.seen.extend(pages.iter().map(|(name, _)| *name));
-        self.keep_lost_before(place, lost_before).await?;
-        self.keep_pages(place, pages).await?;
-        Ok(unread)
+        let plan = index_sync::plan_take_index_files(
+            &self.state.meta.identity,
+            &self.state.scope_keys,
+            self.history_index_reader(),
+            place,
+            kind,
+            files,
+            at,
+        )?;
+        let open = self.state.history.open_indexes.clone();
+        index_sync::persist_take_index(&mut self.commit_writer(), &open, place, plan).await
     }
+}
 
-    /// End the run where the Homeserver may not answer at all, or leave the history where it
-    /// answers and doesn't give the index, as to an app without access to the folder, or where all
-    /// that could moved: the other histories come first then. `refused` is what a refusal comes to.
-    fn stop(
-        &mut self,
-        run: &mut HistoryRun,
-        place: &Place,
-        error: &TransportError,
-        refused: Unusable,
-    ) {
-        if is_refusal(error) {
-            self.note_withheld(place, run.at.asked.as_ref(), refused, Rests::All);
-            self.note_refused_folder(place, refused);
-            run.leave();
-        } else if run.at.moving.is_over {
-            run.leave();
-        } else {
-            run.state = RunState::Ended;
-        }
+/// Classify the result of reading the history record against the app's newest seen chain head.
+fn classify_read_history_record(
+    read: Fetched,
+    shown_head: Option<FeedPosition>,
+    seen: Option<FeedPosition>,
+    covers: impl FnOnce(FeedPosition, FeedPosition) -> bool,
+) -> Result<Current, AppError> {
+    let head = match &read {
+        Fetched::Absent(head) => Some(*head),
+        Fetched::Read(_) | Fetched::NotHosted(_) => shown_head,
+    };
+    // An older answer may leave out a write that is there by now.
+    let is_older = seen.is_some_and(|seen| head.is_none_or(|head| !covers(head, seen)));
+    Ok(match read {
+        Fetched::NotHosted(error) => return Err(AppError::Dispatch(*error)),
+        Fetched::Absent(_) | Fetched::Read(_) if is_older => Current::Unsaid,
+        Fetched::Absent(_) | Fetched::Read(WriteRead::Taken | WriteRead::Equal) => Current::Held,
+        Fetched::Read(read) if read.says_of_now() => Current::NotTaken,
+        Fetched::Read(_) => Current::Unsaid,
+    })
+}
+
+/// End the run where the Homeserver may not answer at all, or leave the history where it answers
+/// and doesn't give the index, or where all that could moved.
+fn stop_history_run(
+    withheld: &mut WithheldIndexes,
+    runner: &mut HistoryRunnerState,
+    recovery_from: Option<u64>,
+    run: &mut HistoryRun,
+    place: &Place,
+    error: &TransportError,
+    refused: Unusable,
+) {
+    if is_refusal(error) {
+        note_withheld(
+            withheld,
+            runner,
+            recovery_from,
+            place,
+            run.at.asked.as_ref(),
+            refused,
+            Rests::All,
+        );
+        withheld.note_refused_folder(place, refused);
+        run.leave();
+    } else if run.at.moving.is_over {
+        run.leave();
+    } else {
+        run.state = RunState::Ended;
     }
 }
 
@@ -1212,5 +1361,247 @@ mod tests {
             [([2; 32], Some(vec![7])), ([4; 32], None), ([7; 32], None)]
         );
         assert_eq!(failed, Some(TransportError::Timeout));
+    }
+
+    #[test]
+    fn test_history_runner_state_lease_concurrency_provider_change_and_leave_reset() {
+        use crate::app::RecordTarget;
+
+        let mut meta = Meta {
+            identity: [0x11; 32],
+            app_id: [0x22; 16],
+            origin: "https://dispatch.example".into(),
+            service_key: [0x33; 32],
+            generation: 1,
+        };
+        let other_meta = Meta {
+            app_id: [0x99; 16],
+            ..meta.clone()
+        };
+        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+        let place = Place {
+            target: RecordTarget::new(Collection::new("sample.history", policy), b"h"),
+            key: [0x44; 32],
+            folder: "/priv/sample/history/".into(),
+        };
+        let mut runner = HistoryRunnerState::default();
+
+        // Unbound or foreign-app runs cannot begin.
+        let mut unbound = HistoryRun::reading();
+        assert!(!runner.begin(&unbound, &meta));
+        unbound.app = Some((other_meta.identity, other_meta.app_id));
+        assert!(!runner.begin(&unbound, &meta));
+
+        // First background run acquires the lease; a second background run is rejected while
+        // `index_of` runs concurrently beside it.
+        let mut bg1 = HistoryRun::reading();
+        bg1.app = Some((meta.identity, meta.app_id));
+        let mut bg2 = HistoryRun::reading();
+        bg2.app = Some((meta.identity, meta.app_id));
+        let mut idx = HistoryRun::index_of(&[]);
+        idx.app = Some((meta.identity, meta.app_id));
+
+        assert!(runner.begin(&bg1, &meta));
+        assert!(runner.begin(&bg1, &meta));
+        assert!(!runner.begin(&bg2, &meta));
+        assert!(runner.begin(&idx, &meta));
+
+        // `accept_answer` rejects non-waiting state, foreign runs, and mismatched apps without
+        // disturbing the outstanding task, and transitions a matching run back to `Ready`.
+        let bg1_asked = AskedBy {
+            run: Arc::downgrade(&bg1.alive),
+            certificate: [0xAA; 32],
+        };
+        let bg2_asked = AskedBy {
+            run: Arc::downgrade(&bg2.alive),
+            certificate: [0xBB; 32],
+        };
+        assert!(!runner.accept_answer(&mut bg1, &bg1_asked, &meta));
+        bg1.state = RunState::AwaitingAnswer;
+        assert!(!runner.accept_answer(&mut bg1, &bg2_asked, &meta));
+        assert!(bg1.state == RunState::AwaitingAnswer);
+        assert!(!runner.accept_answer(&mut bg1, &bg1_asked, &other_meta));
+        assert!(bg1.state == RunState::AwaitingAnswer);
+        assert!(runner.accept_answer(&mut bg1, &bg1_asked, &meta));
+        assert!(bg1.state == RunState::Ready);
+
+        // Wanted histories and joined roots clear on `forget_on_leave`, while the active
+        // background lease stays bound to `bg1`.
+        runner.wanted.want(&place);
+        assert!(runner.wanted.is_asked(&place));
+        runner.wanted.answered(&place);
+        assert!(!runner.wanted.is_asked(&place));
+        assert_eq!(runner.wanted.iter().count(), 1);
+        runner.joined_roots.note(&place, &None, [0x55; 32]);
+        assert_eq!(runner.joined_roots.get(&place, &None), Some([0x55; 32]));
+
+        runner.forget_on_leave();
+        assert_eq!(runner.wanted.iter().count(), 0);
+        assert_eq!(runner.joined_roots.get(&place, &None), None);
+        assert!(!runner.begin(&bg2, &meta));
+
+        // Advancing provider generation after discovery ends `bg1` on answer and frees the lease.
+        bg1.generation = 1;
+        bg1.places = Some(VecDeque::new());
+        bg1.state = RunState::AwaitingAnswer;
+        meta.generation = 2;
+        assert!(!runner.accept_answer(&mut bg1, &bg1_asked, &meta));
+        assert!(bg1.state == RunState::Ended);
+        assert!(runner.begin(&bg2, &meta));
+
+        // Dropping the leased background run automatically releases the weak lease.
+        drop(bg2);
+        let mut bg3 = HistoryRun::reading();
+        bg3.app = Some((meta.identity, meta.app_id));
+        assert!(runner.begin(&bg3, &meta));
+    }
+
+    #[test]
+    fn test_classify_read_history_record_handles_staleness_not_hosted_and_write_read_variants() {
+        use crate::error::ClientError;
+
+        let pos = |seq| FeedPosition { generation: 1, seq };
+        let covers = |head: FeedPosition, seen: FeedPosition| head.seq >= seen.seq;
+
+        // `NotHosted` always surfaces the Dispatch error even when older than `seen`.
+        let not_hosted = ClientError::BadServiceSignature { status: 404 };
+        assert!(matches!(
+            classify_read_history_record(
+                Fetched::NotHosted(Box::new(not_hosted)),
+                None,
+                Some(pos(10)),
+                covers,
+            ),
+            Err(AppError::Dispatch(ClientError::BadServiceSignature {
+                status: 404
+            }))
+        ));
+
+        // Answer older than `seen` (or missing head) is `Unsaid`.
+        assert!(matches!(
+            classify_read_history_record(Fetched::Absent(pos(4)), None, Some(pos(5)), covers),
+            Ok(Current::Unsaid)
+        ));
+        assert!(matches!(
+            classify_read_history_record(
+                Fetched::Read(WriteRead::Taken),
+                None,
+                Some(pos(5)),
+                covers,
+            ),
+            Ok(Current::Unsaid)
+        ));
+
+        // Current `Absent` / `Taken` / `Equal` are `Held`; `Refused` says of now -> `NotTaken`;
+        // `Unordered` does not say of now -> `Unsaid`.
+        assert!(matches!(
+            classify_read_history_record(Fetched::Absent(pos(5)), None, Some(pos(5)), covers),
+            Ok(Current::Held)
+        ));
+        assert!(matches!(
+            classify_read_history_record(
+                Fetched::Read(WriteRead::Equal),
+                Some(pos(6)),
+                Some(pos(5)),
+                covers,
+            ),
+            Ok(Current::Held)
+        ));
+        assert!(matches!(
+            classify_read_history_record(
+                Fetched::Read(WriteRead::Refused),
+                Some(pos(6)),
+                Some(pos(5)),
+                covers,
+            ),
+            Ok(Current::NotTaken)
+        ));
+        assert!(matches!(
+            classify_read_history_record(
+                Fetched::Read(WriteRead::Unordered),
+                Some(pos(6)),
+                Some(pos(5)),
+                covers,
+            ),
+            Ok(Current::Unsaid)
+        ));
+    }
+
+    #[test]
+    fn test_stop_history_run_distinguishes_refusal_post_move_and_transient_errors() {
+        use pubky_dispatch_core::keys::{ScopeKey, ScopeKeys};
+
+        use crate::app::RecordTarget;
+
+        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+        let place = Place {
+            target: RecordTarget::new(Collection::new("sample.history", policy), b"h"),
+            key: [0x44; 32],
+            folder: "/priv/sample/history/".into(),
+        };
+        let keys = ScopeKeys {
+            keys: vec![ScopeKey {
+                data_epoch: 1,
+                scope: "sample-a".into(),
+                key: [0x22; 32],
+            }],
+        };
+        let cert = [0xAA; 32];
+        let access = FileAccess::for_place(cert, &keys, &place);
+        let refused = Unusable::new(cert, None);
+        let mut withheld = WithheldIndexes::default();
+        let mut runner = HistoryRunnerState::default();
+        runner.wanted.want(&place);
+
+        // 1. Homeserver refusal withholds the index, marks folder refused, and leaves `place`.
+        let mut run = HistoryRun::reading();
+        run.places = Some(VecDeque::from([place.clone()]));
+        stop_history_run(
+            &mut withheld,
+            &mut runner,
+            Some(2),
+            &mut run,
+            &place,
+            &TransportError::Refused("403".into()),
+            refused,
+        );
+        assert!(!runner.wanted.is_asked(&place));
+        assert_eq!(
+            withheld.rests(&access, Some(2), &place, None),
+            Some(Rests::All)
+        );
+        assert!(withheld.is_refused_folder(&access, &place));
+        assert!(run.places.as_ref().unwrap().is_empty());
+        assert!(run.state == RunState::Ready);
+
+        // 2. Transient error after `moving.is_over` leaves `place` without ending the run.
+        let mut over_run = HistoryRun::reading();
+        over_run.places = Some(VecDeque::from([place.clone()]));
+        over_run.at.moving.is_over = true;
+        stop_history_run(
+            &mut withheld,
+            &mut runner,
+            Some(2),
+            &mut over_run,
+            &place,
+            &TransportError::Timeout,
+            refused,
+        );
+        assert!(over_run.places.as_ref().unwrap().is_empty());
+        assert!(over_run.state == RunState::Ready);
+
+        // 3. Transient error mid-run ends the run.
+        let mut mid_run = HistoryRun::reading();
+        mid_run.places = Some(VecDeque::from([place.clone()]));
+        stop_history_run(
+            &mut withheld,
+            &mut runner,
+            Some(2),
+            &mut mid_run,
+            &place,
+            &TransportError::Timeout,
+            refused,
+        );
+        assert!(mid_run.state == RunState::Ended);
     }
 }

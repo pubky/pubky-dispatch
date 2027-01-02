@@ -6,17 +6,62 @@ use serde::{Deserialize, Serialize};
 
 use super::{FeedPosition, ListProgress, position, serde_b64};
 use crate::app::chain::LookedTo;
+use crate::app::own_record::RecordPublication;
 use crate::app::renewal::{Listed, Look};
+use crate::app::state::UnreadEntry;
 use crate::app::{App, AppError, CallBudget};
 use crate::client::answers::{FeedItem, FeedQuery, OwnDirectory, OwnEntry};
 
 pub(super) const READER_RENEWAL: &str = "record_reader_renewal";
 
 #[derive(PartialEq, Eq)]
-pub(in crate::app) struct PageReader {
+struct PageReader {
     service: [u8; 32],
     head: SignedHead,
     cert: [u8; 32],
+}
+
+/// In-memory record-directory lookup and page-reader confirmation cache (`records.rs`).
+///
+/// Cleared whenever durable state reloads (`reset_on_reload`) or keys are destroyed.
+#[derive(Default)]
+pub(crate) struct RecordDirectoryCache {
+    /// Listed certificates the own directory answered a read for when judging record writes.
+    pub(super) directory_asked: Vec<[u8; 32]>,
+    /// Device-clock timestamp when the own directory lookup last failed.
+    directory_failed_ms: Option<u64>,
+    /// Which local certificate a checked own directory establishes at one signed service head.
+    page_reader: Option<PageReader>,
+}
+
+impl RecordDirectoryCache {
+    /// Drop all store-coupled directory and page-reader caches after a reload or leave.
+    pub(crate) fn reset_on_reload(&mut self) {
+        self.directory_asked.clear();
+        self.directory_failed_ms = None;
+        self.page_reader = None;
+    }
+
+    /// Whether the own directory failed within `reread_ms` on the device clock.
+    pub(super) fn directory_paced(&self, now: u64, reread_ms: u64) -> bool {
+        self.directory_failed_ms
+            .is_some_and(|at| at <= now && now - at < reread_ms)
+    }
+
+    /// Whether the last own-directory lookup failed without a subsequent answer.
+    pub(crate) fn directory_failed(&self) -> bool {
+        self.directory_failed_ms.is_some()
+    }
+
+    /// Record whether an own-directory lookup answered (`answered == true`) or failed at `now`.
+    pub(super) fn note_directory_result(&mut self, answered: bool, now: u64) {
+        self.directory_failed_ms = (!answered).then_some(now);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_directory_asked(&mut self) {
+        self.directory_asked.clear();
+    }
 }
 
 /// A search for the account's signed renewal is independent of delivery to the
@@ -36,6 +81,26 @@ struct RenewalSearch {
     verified: LookedTo,
 }
 
+/// The certificate of the app's record at the service: the one its own entry shows, or,
+/// once the app went on over an entry whose record doesn't verify, the one the service
+/// accepted (Dispatch spec 4.2).
+fn record_cert(
+    shown: &OwnEntry,
+    unread_entry: Option<UnreadEntry>,
+    publication: &RecordPublication,
+    identity: &[u8; 32],
+) -> Result<Option<[u8; 32]>, AppError> {
+    if let Some(record) = shown.record.verified() {
+        return Ok(Some(record.cert().hash()));
+    }
+    if unread_entry.is_some_and(|entry| entry.went_on) && shown.record.is_unreadable() {
+        return Ok(publication
+            .verified_accepted(identity)?
+            .map(|record| record.cert().hash()));
+    }
+    Ok(None)
+}
+
 impl App {
     /// Check the reader at the returned page's head. With no page to read, a
     /// fresh own directory establishes whether the grant really reads nothing.
@@ -53,8 +118,8 @@ impl App {
             progress.cert == cert && progress.generation == self.state.meta.generation;
         if same_reader
             && let Some(head) = page
-            && self.record_page_reader.as_ref()
-                == Some(&PageReader {
+            && self.record_directory.page_reader
+                == Some(PageReader {
                     service,
                     head,
                     cert,
@@ -63,87 +128,62 @@ impl App {
             return Ok(None);
         }
         let own = self.read_own_directory().await.inspect_err(|_| {
-            self.record_page_reader = None;
-            self.last_collection_read = None;
+            self.record_directory.page_reader = None;
+            self.feed.clear_last_collection_read();
         })?;
         let (directory, head) = (&own.directory, own.head);
         let me = self.app_id();
-        if same_reader
+        let confirmed = if same_reader
             && head.generation == self.state.meta.generation
             && directory.identity.generation() == head.generation
             && directory.identity.listed_cert(&me) == Some(cert)
-            && self.record_cert(&own.entry)? == Some(cert)
-            && match page {
-                Some(expected) => expected == head,
-                None => self.current_directory_head(head, upload).await?,
-            }
+            && record_cert(
+                &own.entry,
+                self.state.unread_entry,
+                &self.state.publication,
+                &self.state.meta.identity,
+            )? == Some(cert)
         {
-            self.record_page_reader = Some(PageReader {
+            match page {
+                Some(expected) => expected == head,
+                None => {
+                    self.current_at(head, None).await?;
+                    if upload.is_some_and(|at| {
+                        !self
+                            .records()
+                            .covers_upload(position(head.generation, head.seq), at)
+                    }) {
+                        false
+                    } else {
+                        let mut tx = self.tx()?;
+                        match self.state.chain.as_mut() {
+                            Some(chain)
+                                if chain.newest == Some(head)
+                                    && chain.verified_seq() <= head.seq =>
+                            {
+                                chain.write(&mut tx)?;
+                                self.commit(tx).await?;
+                                true
+                            }
+                            _ => false,
+                        }
+                    }
+                }
+            }
+        } else {
+            false
+        };
+        if confirmed {
+            self.record_directory.page_reader = Some(PageReader {
                 service,
                 head,
                 cert,
             });
             return Ok(None);
         }
-        self.record_page_reader = None;
-        self.last_collection_read = None;
+        self.record_directory.page_reader = None;
+        self.feed.clear_last_collection_read();
         Ok(Some(own))
-    }
-
-    /// The certificate of the app's record at the service: the one its own entry shows, or,
-    /// once the app went on over an entry whose record doesn't verify, the one the service
-    /// accepted (Dispatch spec 4.2).
-    fn record_cert(&self, shown: &OwnEntry) -> Result<Option<[u8; 32]>, AppError> {
-        if let Some(record) = shown.record.verified() {
-            return Ok(Some(record.cert().hash()));
-        }
-        let went_on = self.state.unread_entry.is_some_and(|entry| entry.went_on);
-        if went_on && shown.record.is_unreadable() {
-            return Ok(self
-                .state
-                .verified_accepted_record()?
-                .map(|record| record.cert().hash()));
-        }
-        Ok(None)
-    }
-
-    /// An empty enumeration has no record page to qualify its ending. Its
-    /// own directory must cover the known account history and pending upload.
-    async fn current_directory_head(
-        &mut self,
-        head: SignedHead,
-        upload: Option<FeedPosition>,
-    ) -> Result<bool, AppError> {
-        self.current_at(head, None).await?;
-        if upload.is_some_and(|at| !self.covers_upload(position(head.generation, head.seq), at)) {
-            return Ok(false);
-        }
-        let mut tx = self.tx()?;
-        let Some(chain) = self.state.chain.as_mut() else {
-            return Ok(false);
-        };
-        if chain.newest != Some(head) || chain.verified_seq() > head.seq {
-            return Ok(false);
-        }
-        chain.write(&mut tx)?;
-        self.commit(tx).await?;
-        Ok(true)
-    }
-
-    /// [`App::follow_page_reader`] for a listing that asked for no page. `None` when the
-    /// service holds the app's certificate as its reader, so the listing can end.
-    pub(super) async fn follow_reader_without_a_page(
-        &mut self,
-        progress: &ListProgress,
-        upload: Option<FeedPosition>,
-        budget: Option<&CallBudget>,
-    ) -> Result<Option<bool>, AppError> {
-        let Some(own) = self.unconfirmed_page_reader(None, progress, upload).await? else {
-            return Ok(None);
-        };
-        Box::pin(self.follow_page_reader(own, budget))
-            .await
-            .map(Some)
     }
 
     /// Acquire only the listed account-signed certificate, even when every
@@ -182,7 +222,11 @@ impl App {
     /// after a new freeze, which the next read follows first.
     pub(in crate::app) async fn look_at_next_page(&mut self) -> Result<Option<Look>, AppError> {
         let me = self.app_id();
-        let Some(cert) = self.state.other_listed_cert() else {
+        let Some(cert) = crate::app::renewal::other_listed_cert(
+            &self.state.own_doc,
+            &self.state.meta.app_id,
+            &self.state.cert,
+        ) else {
             return Ok(Some(Look::NotThere));
         };
         let generation = self.state.meta.generation;
@@ -268,7 +312,15 @@ impl App {
                 && target_app_id == &me
                 && signed.doc_hash()? == cert
             {
-                found = Some((self.renewal_from_feed(signed), item.seq));
+                found = Some((
+                    crate::app::renewal::KeptRenewal::from_feed(
+                        &self.state.meta.identity,
+                        &self.state.cert,
+                        self.kept_renewal(),
+                        signed,
+                    ),
+                    item.seq,
+                ));
                 break;
             }
         }
@@ -306,5 +358,28 @@ impl App {
         } else {
             Look::NotThere
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_record_directory_cache_pacing_and_reset() {
+        let mut cache = RecordDirectoryCache::default();
+        let cert = [4; 32];
+        cache.directory_asked.push(cert);
+        cache.note_directory_result(false, 1_000);
+
+        assert!(cache.directory_asked.contains(&cert));
+        assert!(cache.directory_failed());
+        assert!(cache.directory_paced(1_500, 1_000));
+        assert!(!cache.directory_paced(2_000, 1_000));
+
+        cache.reset_on_reload();
+        assert!(cache.directory_asked.is_empty());
+        assert!(!cache.directory_failed());
+        assert!(!cache.directory_paced(1_500, 1_000));
     }
 }

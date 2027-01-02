@@ -11,14 +11,18 @@ use std::ops::Bound::{Excluded, Unbounded};
 
 use pubky_dispatch_core::message::{MessagePlaintext, VerifiedSender};
 use pubky_dispatch_core::records::{AppCert, DAY_MS};
+use pubky_dispatch_core::sig::SignedDoc;
 
+use super::AppError;
 use super::ProtocolSet;
 use super::events::{
     AppEvent, DropReason, Duty, EventId, KeptDuty, ParkReason, StoredMessageIdentity,
 };
+use super::feed::{DutyTarget, FeedState};
+use super::protocol::EntryReceipt;
 use super::protocols::OpaqueBody;
+use super::session::CommitWriter;
 use super::state::{HeldEntry, ParkedEntry, ParkedRound, Reader, RetryEntry, Tx, key};
-use super::{App, AppError};
 use serde::{Deserialize, Serialize};
 
 /// How long an input waiting on sender standing, a key or protocol admission
@@ -117,6 +121,72 @@ pub(crate) fn over_bounds(entries: &[Counted], verified_ms: Option<u64>) -> Vec<
     drops
 }
 
+/// Narrow context required to construct and stage a [`WaitingChange`] without `&App`.
+#[derive(Clone, Copy)]
+pub(super) struct WaitingContext<'a> {
+    pub(super) own_identity: &'a [u8; 32],
+    pub(super) ns: &'a str,
+    pub(super) duty: DutyTarget<'a>,
+}
+
+/// Narrow inputs describing a feed or stored entry entering or updating the bounded waiting pool.
+pub(super) struct WaitingEntryInput<'a> {
+    pub(super) stored: Option<u64>,
+    pub(super) receipt: EntryReceipt,
+    pub(super) seq: u64,
+    pub(super) generation: u64,
+    pub(super) sender: [u8; 32],
+    pub(super) cert: &'a SignedDoc,
+    pub(super) accepted_at_ms: u64,
+    pub(super) plaintext: &'a MessagePlaintext,
+    pub(super) reason: ParkReason,
+    pub(super) keys_at: Option<u64>,
+    pub(super) local: &'a [super::LocalWrite],
+}
+
+/// Assemble the incoming waiting candidate, compute over-bounds drops at `verified_ms`, and
+/// build a sized [`WaitingChange`] (including owner-local writes) without `&App`.
+pub(super) fn prepare_waiting_change(
+    feed: &FeedState,
+    ctx: WaitingContext<'_>,
+    base_next_duty: u64,
+    input: WaitingEntryInput<'_>,
+    verified_ms: Option<u64>,
+) -> Result<(u64, WaitingChange), AppError> {
+    let id = input.stored.unwrap_or(feed.next_stored_id());
+    let candidate = match input.stored.and_then(|stored| feed.parked().get(&stored)) {
+        Some(stored) => ParkedEntry {
+            reason: input.reason,
+            keys_at: input.keys_at,
+            ..stored.clone()
+        },
+        None => ParkedEntry {
+            receipt: input.receipt,
+            seq: input.seq,
+            generation: input.generation,
+            sender: input.sender,
+            cert: input.cert.clone(),
+            accepted_at_ms: input.accepted_at_ms,
+            plaintext: input.plaintext.encode(),
+            reason: input.reason,
+            round: feed.parked_round().number,
+            released: false,
+            keys_at: input.keys_at,
+        },
+    };
+    let drops = waiting_drops_at(feed, Some((id, &candidate)), verified_ms);
+    let mut change = WaitingChange::build(
+        feed,
+        ctx,
+        base_next_duty,
+        Some((id, candidate)),
+        input.stored.is_none().then_some(input.seq),
+        &drops,
+    )?;
+    change.keep_local(input.local)?;
+    Ok((id, change))
+}
+
 /// A complete custody change, sized before it changes the app's in-memory state.
 pub(crate) struct WaitingChange {
     tx: Tx,
@@ -129,208 +199,51 @@ pub(crate) struct WaitingChange {
 }
 
 impl WaitingChange {
-    /// Include the owner's designated local writes before sizing the whole change.
-    pub(super) fn keep_local(&mut self, writes: &[super::LocalWrite]) -> Result<(), AppError> {
-        self.tx.local(writes)
-    }
-
-    pub(crate) fn size(&self) -> u64 {
-        self.tx.size()
-    }
-
-    pub(crate) fn retained(&self, id: u64) -> bool {
-        self.candidate.as_ref().is_some_and(|(kept, _)| *kept == id)
-    }
-
-    /// The writes fit before any matching in-memory change takes effect.
-    pub(crate) fn stage(self, app: &mut App, tx: &mut Tx) -> Result<(), AppError> {
-        tx.append(self.tx)?;
-        for id in self.removed {
-            app.state.parked.remove(&id);
-        }
-        for id in self.retry_remove {
-            app.state.stored_retries.remove(&id);
-        }
-        if let Some(seq) = self.feed {
-            app.state.retries.remove(&seq);
-        }
-        if let Some((id, retry)) = self.retry_move {
-            app.state.stored_retries.insert(id, retry);
-        }
-        if let Some((id, stored)) = self.candidate {
-            app.state.parked.insert(id, stored);
-        }
-        app.state.next_stored_id = self.next_stored_id;
-        Ok(())
-    }
-}
-
-/// The inputs subject to the waiting bounds, shared by eviction and backup. A pending
-/// effect keeps its input even when its stored reason would put it in the pool
-/// (Dispatch spec 8.2, 11).
-struct WaitingPool<'a> {
-    parked: &'a BTreeMap<u64, ParkedEntry>,
-    protected: Option<u64>,
-}
-
-impl<'a> WaitingPool<'a> {
-    fn of(state: &'a super::AppState) -> Self {
-        Self {
-            parked: &state.parked,
-            protected: state
-                .pending_effect
-                .as_ref()
-                .and_then(|effect| effect.stored),
-        }
-    }
-
-    fn includes(&self, id: u64, reason: ParkReason) -> bool {
-        self.protected != Some(id) && reason.bounded()
-    }
-
-    fn entries(&self) -> impl Iterator<Item = (u64, &ParkedEntry)> {
-        self.parked
-            .iter()
-            .filter(|(id, stored)| self.includes(**id, stored.reason))
-            .map(|(id, stored)| (*id, stored))
-    }
-}
-
-impl App {
-    pub(super) fn validate_waiting_state(&self) -> Result<(), AppError> {
-        for held in self.state.held.values() {
-            held.validate()?;
-        }
-        for stored in self
-            .state
-            .parked
-            .values()
-            .filter(|stored| stored.reason.bounded())
-        {
-            if stored.seq == 0
-                || stored.generation == 0
-                || stored.accepted_at_ms > stored.receipt.read_at_ms
-                || (stored.reason.awaited_epoch().is_none() && stored.keys_at.is_some())
-            {
-                return Err(super::corrupt());
-            }
-            self.waiting_identity(stored)?;
-        }
-        Ok(())
-    }
-
-    /// Apply the shared sender/key/admission bounds before retry or backup. A pending
-    /// effect's input is protected until its outcome settles (Dispatch spec 8.2, 11).
-    pub(crate) async fn bound_unverified(&mut self) -> Result<(), AppError> {
-        loop {
-            let drops = self.waiting_drops(None);
-            if drops.is_empty() {
-                return Ok(());
-            }
-            let step = &drops[..drops.len().min(UNVERIFIED_DROPS_PER_COMMIT)];
-            let change = self.waiting_change(self.state.next_duty, None, None, step)?;
-            let mut tx = self.tx()?;
-            change.stage(self, &mut tx)?;
-            self.commit(tx).await?;
-        }
-    }
-
-    /// Whether the entry stored at `id` is in the shared waiting custody: stored for a
-    /// bounded reason and not the input of a kept effect, which Dispatch spec 11 protects.
-    pub(crate) fn in_custody(&self, id: u64) -> bool {
-        let pool = WaitingPool::of(&self.state);
-        self.state
-            .parked
-            .get(&id)
-            .is_some_and(|stored| pool.includes(id, stored.reason))
-    }
-
-    /// Drop the input stored at `id` from custody for `reason`, its durable notice in `tx`:
-    /// the same change the bounds stage ([`App::waiting_change`]).
-    pub(crate) fn drop_waiting(
-        &mut self,
-        id: u64,
-        reason: DropReason,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        self.waiting_change(
-            tx.next_duty(self.state.next_duty),
-            None,
-            None,
-            &[(id, reason)],
-        )?
-        .stage(self, tx)
-    }
-
-    /// Count the currently staged pool and the incoming input together. No protected
-    /// pending input is made evictable by a change of its cached waiting reason.
-    pub(crate) fn waiting_drops(
-        &self,
-        candidate: Option<(u64, &ParkedEntry)>,
-    ) -> Vec<(u64, DropReason)> {
-        self.waiting_drops_at(candidate, self.highest_service_time())
-    }
-
-    pub(super) fn waiting_drops_at(
-        &self,
-        candidate: Option<(u64, &ParkedEntry)>,
-        verified_ms: Option<u64>,
-    ) -> Vec<(u64, DropReason)> {
-        let mut counted: Vec<Counted> = WaitingPool::of(&self.state)
-            .entries()
-            .filter(|(id, _)| candidate.is_none_or(|(incoming, _)| incoming != *id))
-            .map(|(id, stored)| counted_entry(id, stored))
-            .collect();
-        if let Some((id, stored)) = candidate {
-            counted.push(counted_entry(id, stored));
-        }
-        over_bounds(&counted, verified_ms)
-    }
-
-    /// Stage one indivisible input-inclusive selection, or an upkeep-only set of drops.
-    /// `feed` is present only for a new local ID taken by an input still on the feed.
-    pub(crate) fn waiting_change(
-        &self,
+    /// Build one indivisible input-inclusive custody selection or upkeep drop batch using only
+    /// `feed` and [`WaitingContext`]. `feed_seq` is present only for a new local ID taken by
+    /// an input still on the feed.
+    pub(super) fn build(
+        feed: &FeedState,
+        ctx: WaitingContext<'_>,
         base_next_duty: u64,
         candidate: Option<(u64, ParkedEntry)>,
-        feed: Option<u64>,
+        feed_seq: Option<u64>,
         drops: &[(u64, DropReason)],
-    ) -> Result<WaitingChange, AppError> {
-        let mut change = WaitingChange {
-            tx: Tx::new(&self.ns),
+    ) -> Result<Self, AppError> {
+        let mut change = Self {
+            tx: Tx::new(ctx.ns),
             candidate,
             removed: Vec::new(),
             retry_remove: Vec::new(),
             retry_move: None,
-            feed,
-            next_stored_id: self.state.next_stored_id,
+            feed: feed_seq,
+            next_stored_id: feed.next_stored_id(),
         };
-        let pool = WaitingPool::of(&self.state);
+        let pool = WaitingPool::from_feed(feed);
         if let Some((id, stored)) = &change.candidate {
             if !pool.includes(*id, stored.reason)
-                || self
-                    .state
-                    .parked
+                || feed
+                    .parked()
                     .get(id)
                     .is_some_and(|old| old.reason == ParkReason::Uncertain)
             {
                 return Err(super::corrupt());
             }
-            self.waiting_identity(stored)?;
-            if let Some(seq) = feed {
-                if *id != self.state.next_stored_id || self.state.parked.contains_key(id) {
+            waiting_identity(stored, ctx.own_identity)?;
+            if let Some(seq) = feed_seq {
+                if *id != feed.next_stored_id() || feed.parked().contains_key(id) {
                     return Err(super::corrupt());
                 }
                 change.next_stored_id = id.checked_add(1).ok_or_else(super::corrupt)?;
                 change.tx.put(key::STORED_NEXT, &change.next_stored_id)?;
                 change.tx.delete(&key::retry(seq))?;
-            } else if !self.state.parked.contains_key(id) {
+            } else if !feed.parked().contains_key(id) {
                 return Err(super::corrupt());
             }
             if !drops.iter().any(|(dropped, _)| dropped == id) {
                 change.tx.put(&key::parked(*id), stored)?;
                 if stored.reason == ParkReason::Unverifiable {
-                    if let Some(retry) = feed.and_then(|seq| self.state.retries.get(&seq)).copied()
+                    if let Some(retry) = feed_seq.and_then(|seq| feed.retries().get(&seq)).copied()
                     {
                         change.tx.put(&key::stored_retry(*id), &retry)?;
                         change.retry_move = Some((*id, retry));
@@ -339,9 +252,8 @@ impl App {
                     change.tx.delete(&key::stored_retry(*id))?;
                     change.retry_remove.push(*id);
                 }
-                if self
-                    .state
-                    .parked
+                if feed
+                    .parked()
                     .get(id)
                     .is_none_or(|old| old.reason != stored.reason)
                 {
@@ -363,13 +275,14 @@ impl App {
                 .as_ref()
                 .filter(|(incoming, _)| incoming == id)
                 .map(|(_, stored)| stored)
-                .or_else(|| self.state.parked.get(id))
+                .or_else(|| feed.parked().get(id))
                 .ok_or_else(super::corrupt)?;
             change
                 .tx
-                .stage_duty_with(base_next_duty, self.state.duty_epoch, false, |event| {
-                    let duty = self.waiting_notice(*id, stored, *reason, event)?;
-                    let to = self.duty_to(&duty);
+                .stage_duty_with(base_next_duty, ctx.duty.duty_epoch, false, |event| {
+                    let identity = waiting_identity(stored, ctx.own_identity)?;
+                    let to = ctx.duty.owners_of_kind(&identity.kind);
+                    let duty = waiting_notice_from(*id, stored, *reason, event, identity)?;
                     Ok((to, duty))
                 })?;
             change.tx.delete(&key::parked(*id))?;
@@ -390,35 +303,179 @@ impl App {
         Ok(change)
     }
 
-    /// Revalidate retained signed bytes without requiring current sender standing.
-    /// A notice carries only the resulting identity, never these bytes (Dispatch spec 8.2).
-    pub(crate) fn waiting_identity(
-        &self,
-        stored: &ParkedEntry,
-    ) -> Result<StoredMessageIdentity, AppError> {
-        waiting_identity(stored, &self.state.meta.identity)
+    /// Include the owner's designated local writes before sizing the whole change.
+    pub(super) fn keep_local(&mut self, writes: &[super::LocalWrite]) -> Result<(), AppError> {
+        self.tx.local(writes)
     }
 
-    pub(crate) fn waiting_notice(
-        &self,
-        id: u64,
-        stored: &ParkedEntry,
-        reason: DropReason,
-        notice_id: EventId,
-    ) -> Result<Duty, AppError> {
-        Ok(Duty::StoredEntryDropped {
-            stored_id: id,
-            seq: stored.seq,
-            generation: stored.generation,
-            sender: stored.sender,
-            accepted_at_ms: stored.accepted_at_ms,
-            reason,
-            waiting: stored.reason.waiting().ok_or_else(super::corrupt)?,
-            message: Box::new(self.waiting_identity(stored)?),
-            sender_verified: stored.reason != ParkReason::Unverifiable,
-            receipt: stored.receipt,
-            notice_id,
-        })
+    pub(crate) fn size(&self) -> u64 {
+        self.tx.size()
+    }
+
+    pub(crate) fn retained(&self, id: u64) -> bool {
+        self.candidate.as_ref().is_some_and(|(kept, _)| *kept == id)
+    }
+
+    /// Stage this change into `tx` and apply its matching update to `feed`.
+    pub(super) fn stage_into(self, feed: &mut FeedState, tx: &mut Tx) -> Result<(), AppError> {
+        tx.append(self.tx)?;
+        tx.arm_reload();
+        feed.apply_waiting_change(
+            &self.removed,
+            &self.retry_remove,
+            self.feed,
+            self.retry_move,
+            self.candidate,
+            self.next_stored_id,
+        );
+        Ok(())
+    }
+}
+
+/// The inputs subject to the waiting bounds, shared by eviction and backup. A pending
+/// effect keeps its input even when its stored reason would put it in the pool
+/// (Dispatch spec 8.2, 11).
+struct WaitingPool<'a> {
+    parked: &'a BTreeMap<u64, ParkedEntry>,
+    protected: Option<u64>,
+}
+
+impl<'a> WaitingPool<'a> {
+    fn from_feed(feed: &'a FeedState) -> Self {
+        Self {
+            parked: feed.parked(),
+            protected: feed.pending_effect().and_then(|effect| effect.stored),
+        }
+    }
+
+    fn includes(&self, id: u64, reason: ParkReason) -> bool {
+        self.protected != Some(id) && reason.bounded()
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (u64, &ParkedEntry)> {
+        self.parked
+            .iter()
+            .filter(|(id, stored)| self.includes(**id, stored.reason))
+            .map(|(id, stored)| (*id, stored))
+    }
+}
+
+/// Validate all held observations and bounded waiting entries in `feed` on load.
+pub(super) fn validate_waiting_state(
+    feed: &FeedState,
+    own_identity: &[u8; 32],
+) -> Result<(), AppError> {
+    feed.validate_held()?;
+    for stored in feed
+        .parked()
+        .values()
+        .filter(|stored| stored.reason.bounded())
+    {
+        if stored.seq == 0
+            || stored.generation == 0
+            || stored.accepted_at_ms > stored.receipt.read_at_ms
+            || (stored.reason.awaited_epoch().is_none() && stored.keys_at.is_some())
+        {
+            return Err(super::corrupt());
+        }
+        waiting_identity(stored, own_identity)?;
+    }
+    Ok(())
+}
+
+/// Whether `id` is currently in the shared bounded waiting pool (not protected by a pending
+/// effect, Dispatch spec 8.2, 11).
+pub(super) fn in_custody(feed: &FeedState, id: u64) -> bool {
+    let pool = WaitingPool::from_feed(feed);
+    feed.parked()
+        .get(&id)
+        .is_some_and(|stored| pool.includes(id, stored.reason))
+}
+
+/// Select entries over bounds given `feed`, an optional incoming `candidate`, and `verified_ms`.
+pub(super) fn waiting_drops_at(
+    feed: &FeedState,
+    candidate: Option<(u64, &ParkedEntry)>,
+    verified_ms: Option<u64>,
+) -> Vec<(u64, DropReason)> {
+    let mut counted: Vec<Counted> = WaitingPool::from_feed(feed)
+        .entries()
+        .filter(|(id, _)| candidate.is_none_or(|(incoming, _)| incoming != *id))
+        .map(|(id, stored)| counted_entry(id, stored))
+        .collect();
+    if let Some((id, stored)) = candidate {
+        counted.push(counted_entry(id, stored));
+    }
+    over_bounds(&counted, verified_ms)
+}
+
+/// Stage dropping the waiting entry at `id` from custody with its durable drop notice in `tx`.
+pub(super) fn stage_drop_waiting(
+    feed: &mut FeedState,
+    ctx: WaitingContext<'_>,
+    id: u64,
+    reason: DropReason,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    WaitingChange::build(
+        feed,
+        ctx,
+        tx.next_duty(ctx.duty.next_duty),
+        None,
+        None,
+        &[(id, reason)],
+    )?
+    .stage_into(feed, tx)
+}
+
+fn waiting_notice_from(
+    id: u64,
+    stored: &ParkedEntry,
+    reason: DropReason,
+    notice_id: EventId,
+    message: StoredMessageIdentity,
+) -> Result<Duty, AppError> {
+    Ok(Duty::StoredEntryDropped {
+        stored_id: id,
+        seq: stored.seq,
+        generation: stored.generation,
+        sender: stored.sender,
+        accepted_at_ms: stored.accepted_at_ms,
+        reason,
+        waiting: stored.reason.waiting().ok_or_else(super::corrupt)?,
+        message: Box::new(message),
+        sender_verified: stored.reason != ParkReason::Unverifiable,
+        receipt: stored.receipt,
+        notice_id,
+    })
+}
+
+/// Apply the shared sender/key/admission bounds before retry or backup using only
+/// `feed`, identity/protocol inputs, and a capability-narrow [`CommitWriter`]. A pending
+/// effect's input is protected until its outcome settles (Dispatch spec 8.2, 11).
+pub(super) async fn bound_unverified(
+    feed: &mut FeedState,
+    own_identity: &[u8; 32],
+    protocols: &ProtocolSet,
+    verified_ms: Option<u64>,
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    loop {
+        let drops = waiting_drops_at(feed, None, verified_ms);
+        if drops.is_empty() {
+            return Ok(());
+        }
+        let step = &drops[..drops.len().min(UNVERIFIED_DROPS_PER_COMMIT)];
+        let next_duty = writer.next_duty();
+        let ctx = WaitingContext {
+            own_identity,
+            ns: writer.ns(),
+            duty: DutyTarget::new(protocols, next_duty, writer.duty_epoch()),
+        };
+        let change = WaitingChange::build(feed, ctx, next_duty, None, None, step)?;
+        let mut tx = writer.tx();
+        change.stage_into(feed, &mut tx)?;
+        writer.commit(tx).await?;
     }
 }
 
@@ -434,21 +491,21 @@ pub(super) struct WaitingOut {
 }
 
 impl WaitingOut {
-    pub(super) fn of(state: &super::AppState) -> Self {
+    pub(super) fn of(feed: &super::feed::FeedState, cursor_seq: u64) -> Self {
         // Look up retries in input order so both lists keep their key order.
         let mut entries = Vec::new();
         let mut retries = Vec::new();
-        for (id, stored) in WaitingPool::of(state).entries() {
+        for (id, stored) in WaitingPool::from_feed(feed).entries() {
             entries.push((id, stored.clone()));
-            if let Some(retry) = state.stored_retries.get(&id) {
+            if let Some(retry) = feed.stored_retries().get(&id) {
                 retries.push((id, *retry));
             }
         }
         let mut held = Vec::new();
         let mut feed_retries = Vec::new();
-        for (&seq, &entry) in state.held.range((Excluded(state.cursor.seq), Unbounded)) {
+        for (&seq, &entry) in feed.held().range((Excluded(cursor_seq), Unbounded)) {
             held.push((seq, entry));
-            if let Some(retry) = state.retries.get(&seq) {
+            if let Some(retry) = feed.retries().get(&seq) {
                 feed_retries.push((seq, *retry));
             }
         }
@@ -456,7 +513,7 @@ impl WaitingOut {
             retries,
             feed_retries,
             entries,
-            round: state.parked_round,
+            round: feed.parked_round(),
             held,
             notices: Vec::new(),
         }
@@ -773,5 +830,616 @@ mod tests {
             vec![DropReason::Age]
         );
         assert!(over_bounds(&entries, Some(MAX_UNVERIFIED_AGE_MS)).is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_waiting_change_build_stage_drop_and_protected_refusal_without_app() {
+        use std::sync::Arc;
+
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+        use pubky_dispatch_core::message::{Message, Sender};
+        use pubky_dispatch_core::records::AppCertBody;
+        use serde_json::Map;
+
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::protocol::EntryReceipt;
+        use crate::app::state::{DutyEpoch, KeptEntry, PendingEffect};
+        use crate::error::StoreError;
+        use crate::store::{MemoryStore, StateStore, StoreHandle};
+        use crate::testing::{ProtocolSpec, TestProtocol};
+
+        let ns = "client/detached-unverified";
+        let memory = Arc::new(MemoryStore::new());
+        let handle = StoreHandle::inline(Arc::clone(&memory) as Arc<dyn StateStore>);
+        let reader = Reader::new(ns, handle.clone());
+
+        let own = IdentityKey::from_secret([50; 32]).public();
+        let sender_key = IdentityKey::from_secret([51; 32]);
+        let sender_app = AppKeys::from_secrets([52; 32], [53; 32]);
+        let cert = AppCert::issue(
+            &sender_key,
+            AppCertBody::new(
+                sender_key.public(),
+                sender_app.signing_public(),
+                sender_app.bundle_public(),
+                vec!["tasks".into()],
+                &[],
+                500,
+                100_000,
+            ),
+        )
+        .unwrap();
+        let pt = Message {
+            kind: "tasks.note".into(),
+            msg_id: "00000000-0000-4000-8000-000000000020".into(),
+            created_at_ms: 1_000,
+            from: Sender {
+                identity: sender_key.public(),
+                app_id: sender_app.app_id_bytes(),
+            },
+            to: own,
+            refs: Vec::new(),
+            body: Map::new(),
+        }
+        .sign(&sender_app)
+        .unwrap();
+
+        let proto = Arc::new(TestProtocol::new(ProtocolSpec {
+            name: "tasks".into(),
+            accepts: vec!["tasks.note".into()],
+            ..ProtocolSpec::default()
+        }));
+        let protocols = ProtocolSet::from(proto);
+        let ctx = WaitingContext {
+            own_identity: &own,
+            ns,
+            duty: DutyTarget::new(
+                &protocols,
+                1,
+                DutyEpoch {
+                    epoch: [4; EPOCH_LEN],
+                },
+            ),
+        };
+        let candidate = ParkedEntry {
+            receipt: EntryReceipt {
+                entry_id: [1; 16],
+                invite_code_hash: None,
+                service_key: [7; 32],
+                read_at_ms: 2_000,
+            },
+            seq: 9,
+            generation: 2,
+            sender: sender_key.public(),
+            cert: cert.signed().clone(),
+            accepted_at_ms: 1_000,
+            plaintext: pt.encode(),
+            reason: ParkReason::Unverifiable,
+            round: 1,
+            released: false,
+            keys_at: None,
+        };
+
+        // Insert candidate from feed, migrating its feed retry counter -> stored_retry.
+        let mut feed = FeedState::for_join();
+        feed.set_retry(
+            9,
+            RetryEntry {
+                reads: 2,
+                since_ms: 1_200,
+            },
+        );
+        let change =
+            WaitingChange::build(&feed, ctx, 1, Some((1, candidate.clone())), Some(9), &[])
+                .unwrap();
+        assert!(change.retained(1));
+        let mut tx = Tx::new(ns);
+        change.stage_into(&mut feed, &mut tx).unwrap();
+        tx.commit(&handle).await.unwrap();
+        assert!(in_custody(&feed, 1));
+        assert!(feed.retries().is_empty());
+        assert_eq!(feed.stored_retries().get(&1).map(|r| r.reads), Some(2));
+        validate_waiting_state(&feed, &own).unwrap();
+
+        // Pending effect protects id 1 from custody membership and rejects dropping it.
+        feed.set_pending_effect(PendingEffect {
+            body: Vec::new(),
+            seq: 9,
+            sender: sender_key.public(),
+            msg_id: "00000000-0000-4000-8000-000000000020".into(),
+            hash: pt.hash(),
+            accepted_at_ms: 1_000,
+            kind: "tasks.note".into(),
+            local: Vec::new(),
+            cursor_to: None,
+            past_held: false,
+            generation: 2,
+            stored: Some(1),
+            deadlines: Vec::new(),
+            kept_ms: 1_500,
+            forget: Vec::new(),
+            entry: KeptEntry {
+                receipt: candidate.receipt,
+                cert: candidate.cert.clone(),
+                plaintext: candidate.plaintext.clone(),
+            },
+        });
+        assert!(!in_custody(&feed, 1));
+        assert!(waiting_drops_at(&feed, None, Some(1_000 + MAX_UNVERIFIED_AGE_MS + 1)).is_empty());
+        assert!(matches!(
+            WaitingChange::build(&feed, ctx, 1, None, None, &[(1, DropReason::Age)]),
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+        feed.clear_pending_effect();
+
+        // Dropping from custody deletes parked/1 + sretry/1 and writes StoredEntryDropped duty.
+        let mut drop_tx = Tx::new(ns);
+        stage_drop_waiting(
+            &mut feed,
+            ctx,
+            1,
+            DropReason::Rules { check: 7 },
+            &mut drop_tx,
+        )
+        .unwrap();
+        drop_tx.commit(&handle).await.unwrap();
+        assert!(!feed.parked().contains_key(&1));
+        assert!(!reader.exists(&key::parked(1)).await.unwrap());
+        let saved: KeptDuty = reader.get(&key::duty(1)).await.unwrap().unwrap();
+        assert_eq!(saved.to, vec!["tasks".to_string()]);
+        assert!(matches!(
+            saved.duty,
+            Duty::StoredEntryDropped {
+                stored_id: 1,
+                reason: DropReason::Rules { check: 7 },
+                ..
+            }
+        ));
+
+        // prepare_waiting_change builds a sized change for both a new feed entry (with local
+        // writes) and an existing stored entry transitioning waiting reason.
+        let mut feed2 = FeedState::for_join();
+        let local = vec![crate::app::LocalWrite::Put {
+            key: b"tasks/held".to_vec(),
+            value: b"yes".to_vec(),
+        }];
+        let (id1, change1) = prepare_waiting_change(
+            &feed2,
+            ctx,
+            1,
+            WaitingEntryInput {
+                stored: None,
+                receipt: candidate.receipt,
+                seq: 11,
+                generation: 2,
+                sender: sender_key.public(),
+                cert: &candidate.cert,
+                accepted_at_ms: 1_000,
+                plaintext: &pt,
+                reason: ParkReason::AwaitingAdmission,
+                keys_at: None,
+                local: &local,
+            },
+            Some(2_000),
+        )
+        .unwrap();
+        assert_eq!(id1, 1);
+        assert!(change1.retained(1));
+        assert!(change1.size() > 0);
+        let mut tx1 = Tx::new(ns);
+        change1.stage_into(&mut feed2, &mut tx1).unwrap();
+        assert_eq!(
+            feed2.parked().get(&1).map(|p| p.reason),
+            Some(ParkReason::AwaitingAdmission)
+        );
+
+        let (id2, change2) = prepare_waiting_change(
+            &feed2,
+            ctx,
+            1,
+            WaitingEntryInput {
+                stored: Some(1),
+                receipt: candidate.receipt,
+                seq: 11,
+                generation: 2,
+                sender: sender_key.public(),
+                cert: &candidate.cert,
+                accepted_at_ms: 1_000,
+                plaintext: &pt,
+                reason: ParkReason::AwaitingKey { data_epoch: 5 },
+                keys_at: Some(9),
+                local: &[],
+            },
+            Some(2_000),
+        )
+        .unwrap();
+        assert_eq!(id2, 1);
+        assert!(change2.retained(1));
+        let mut tx2 = Tx::new(ns);
+        change2.stage_into(&mut feed2, &mut tx2).unwrap();
+        assert_eq!(
+            feed2.parked().get(&1).map(|p| (p.reason, p.keys_at)),
+            Some((ParkReason::AwaitingKey { data_epoch: 5 }, Some(9)))
+        );
+    }
+
+    struct WaitingFixture {
+        own: [u8; 32],
+        sender: [u8; 32],
+        sender_app: pubky_dispatch_core::keys::AppKeys,
+        cert: AppCert,
+        protocols: ProtocolSet,
+    }
+
+    impl WaitingFixture {
+        fn new() -> Self {
+            use std::sync::Arc;
+
+            use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+            use pubky_dispatch_core::records::AppCertBody;
+
+            use crate::testing::{ProtocolSpec, TestProtocol};
+
+            let own = IdentityKey::from_secret([60; 32]).public();
+            let sender_key = IdentityKey::from_secret([61; 32]);
+            let sender_app = AppKeys::from_secrets([62; 32], [63; 32]);
+            let cert = AppCert::issue(
+                &sender_key,
+                AppCertBody::new(
+                    sender_key.public(),
+                    sender_app.signing_public(),
+                    sender_app.bundle_public(),
+                    vec!["tasks".into()],
+                    &[],
+                    500,
+                    100_000,
+                ),
+            )
+            .unwrap();
+            let proto = Arc::new(TestProtocol::new(ProtocolSpec {
+                name: "tasks".into(),
+                accepts: vec!["tasks.note".into()],
+                ..ProtocolSpec::default()
+            }));
+            Self {
+                own,
+                sender: sender_key.public(),
+                sender_app,
+                cert,
+                protocols: ProtocolSet::from(proto),
+            }
+        }
+
+        fn waiting_entry(&self, id: u64, accepted_at_ms: u64) -> (ParkedEntry, String, [u8; 32]) {
+            use pubky_dispatch_core::message::{Message, Sender};
+            use serde_json::Map;
+
+            let msg_id = format!("00000000-0000-4000-8000-{id:012x}");
+            let pt = Message {
+                kind: "tasks.note".into(),
+                msg_id: msg_id.clone(),
+                created_at_ms: accepted_at_ms,
+                from: Sender {
+                    identity: self.sender,
+                    app_id: self.sender_app.app_id_bytes(),
+                },
+                to: self.own,
+                refs: Vec::new(),
+                body: Map::new(),
+            }
+            .sign(&self.sender_app)
+            .unwrap();
+            let entry = ParkedEntry {
+                receipt: EntryReceipt {
+                    entry_id: [u8::try_from(id % 256).unwrap(); 16],
+                    invite_code_hash: None,
+                    service_key: [7; 32],
+                    read_at_ms: accepted_at_ms + 500,
+                },
+                seq: id,
+                generation: 2,
+                sender: self.sender,
+                cert: self.cert.signed().clone(),
+                accepted_at_ms,
+                plaintext: pt.encode(),
+                reason: ParkReason::Unverifiable,
+                round: 1,
+                released: false,
+                keys_at: None,
+            };
+            (entry, msg_id, pt.hash())
+        }
+    }
+
+    #[tokio::test]
+    async fn test_bound_unverified_multi_commit_and_failed_save_recovery_without_app() {
+        use std::collections::BTreeSet;
+        use std::sync::Arc;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::{DutyEpoch, KeptEntry, PendingEffect};
+        use crate::error::StoreError;
+        use crate::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+
+        let ns = "client/bound-unverified-multi";
+        let fx = WaitingFixture::new();
+        let backing = Arc::new(MemoryStore::new());
+        let seed_handle = StoreHandle::inline(Arc::clone(&backing) as Arc<dyn StateStore>);
+        let total_expired = u64::try_from(UNVERIFIED_DROPS_PER_COMMIT + 5).unwrap();
+        let protected_id = total_expired + 1;
+
+        // Seed 69 expired waiting entries (1..=69) plus 1 even older entry (70) protected by
+        // `pending_effect.stored == Some(70)`.
+        let mut seed_tx = Tx::new(ns);
+        for id in 1..=total_expired {
+            let (entry, _, _) = fx.waiting_entry(id, 1_000 + id);
+            seed_tx.put(&key::parked(id), &entry).unwrap();
+            seed_tx
+                .put(
+                    &key::stored_retry(id),
+                    &RetryEntry {
+                        reads: 1,
+                        since_ms: 1_500 + id,
+                    },
+                )
+                .unwrap();
+        }
+        let (protected_entry, protected_msg_id, protected_hash) =
+            fx.waiting_entry(protected_id, 1_000);
+        seed_tx
+            .put(&key::parked(protected_id), &protected_entry)
+            .unwrap();
+        seed_tx
+            .put(
+                key::PENDING_EFFECT,
+                &PendingEffect {
+                    body: Vec::new(),
+                    seq: protected_id,
+                    sender: fx.sender,
+                    msg_id: protected_msg_id,
+                    hash: protected_hash,
+                    accepted_at_ms: 1_000,
+                    kind: "tasks.note".into(),
+                    local: Vec::new(),
+                    cursor_to: None,
+                    past_held: false,
+                    generation: 2,
+                    stored: Some(protected_id),
+                    deadlines: Vec::new(),
+                    kept_ms: 1_500,
+                    forget: Vec::new(),
+                    entry: KeptEntry {
+                        receipt: protected_entry.receipt,
+                        cert: protected_entry.cert.clone(),
+                        plaintext: protected_entry.plaintext.clone(),
+                    },
+                },
+            )
+            .unwrap();
+        seed_tx.put(key::STORED_NEXT, &(protected_id + 1)).unwrap();
+        seed_tx.commit(&seed_handle).await.unwrap();
+
+        // Succeed on chunk 1 (64 drops), fail commit #2 (5 drops) with Unavailable.
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::FailBefore(2),
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut feed = FeedState::load(&session.reader()).await.unwrap();
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [9; EPOCH_LEN],
+        };
+        let verified_ms = Some(2_000 + MAX_UNVERIFIED_AGE_MS);
+
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            bound_unverified(&mut feed, &fx.own, &fx.protocols, verified_ms, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+        assert_eq!(fault.commits(), 2);
+        assert!(session.needs_reload());
+        assert!(session.save_needs_reload());
+        assert_eq!(next_duty, 65);
+        assert_eq!(events.pending().len(), 64);
+
+        let reader = session.reader();
+        for id in 1..=64u64 {
+            assert!(!reader.exists(&key::parked(id)).await.unwrap());
+            assert!(!reader.exists(&key::stored_retry(id)).await.unwrap());
+            assert!(reader.exists(&key::duty(id)).await.unwrap());
+        }
+        for id in 65..=total_expired {
+            assert!(reader.exists(&key::parked(id)).await.unwrap());
+            assert!(reader.exists(&key::stored_retry(id)).await.unwrap());
+            assert!(!reader.exists(&key::duty(id)).await.unwrap());
+        }
+        assert!(reader.exists(&key::parked(protected_id)).await.unwrap());
+        assert_eq!(reader.get::<u64>(key::DUTY_NEXT).await.unwrap(), Some(65));
+
+        // Reload durable state from store and replay `bound_unverified` (commit #3 passes).
+        let mut reloaded_feed = FeedState::load(&reader).await.unwrap();
+        let mut reloaded_next_duty = reader.get::<u64>(key::DUTY_NEXT).await.unwrap().unwrap();
+        assert_eq!(reloaded_next_duty, 65);
+        session.clear_reloaded();
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut reloaded_next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            bound_unverified(
+                &mut reloaded_feed,
+                &fx.own,
+                &fx.protocols,
+                verified_ms,
+                &mut writer,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!session.needs_reload());
+        assert_eq!(reloaded_next_duty, total_expired + 1);
+        assert_eq!(
+            reader.get::<u64>(key::DUTY_NEXT).await.unwrap(),
+            Some(total_expired + 1)
+        );
+        assert_eq!(reloaded_feed.parked().len(), 1);
+        assert!(reloaded_feed.parked().contains_key(&protected_id));
+        assert!(reader.exists(&key::parked(protected_id)).await.unwrap());
+        for id in 1..=total_expired {
+            assert!(!reader.exists(&key::parked(id)).await.unwrap());
+            assert!(!reader.exists(&key::stored_retry(id)).await.unwrap());
+        }
+
+        // Exact 69 unique durable duties and 69 unique queued events, zero duplicates.
+        let durable_duties = reader
+            .scan_numbered::<KeptDuty>(key::DUTY_PREFIX)
+            .await
+            .unwrap();
+        assert_eq!(
+            durable_duties.len(),
+            usize::try_from(total_expired).unwrap()
+        );
+        let durable_ids: BTreeSet<u64> = durable_duties
+            .values()
+            .map(|kept| match &kept.duty {
+                Duty::StoredEntryDropped {
+                    stored_id,
+                    reason: DropReason::Age,
+                    ..
+                } => *stored_id,
+                other => panic!("expected StoredEntryDropped(Age), got {other:?}"),
+            })
+            .collect();
+        assert_eq!(durable_ids, (1..=total_expired).collect());
+
+        let event_ids: BTreeSet<u64> = events
+            .pending()
+            .iter()
+            .map(|event| match event {
+                AppEvent::StoredEntryDropped {
+                    stored_id,
+                    reason: DropReason::Age,
+                    ..
+                } => *stored_id,
+                other => panic!("expected StoredEntryDropped(Age), got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            events.pending().len(),
+            usize::try_from(total_expired).unwrap()
+        );
+        assert_eq!(event_ids, (1..=total_expired).collect());
+    }
+
+    #[tokio::test]
+    async fn test_bound_unverified_dropped_tx_cancellation_arms_reload_and_replays_cleanly() {
+        use std::sync::Arc;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::DutyEpoch;
+        use crate::store::{MemoryStore, StateStore, StoreHandle};
+
+        let ns = "client/bound-unverified-cancel";
+        let fx = WaitingFixture::new();
+        let memory = Arc::new(MemoryStore::new());
+        let handle = StoreHandle::inline(Arc::clone(&memory) as Arc<dyn StateStore>);
+        let (entry, _, _) = fx.waiting_entry(1, 1_000);
+        let mut seed_tx = Tx::new(ns);
+        seed_tx.put(&key::parked(1), &entry).unwrap();
+        seed_tx.put(key::STORED_NEXT, &2u64).unwrap();
+        seed_tx.commit(&handle).await.unwrap();
+
+        let mut session = StoreSession::new(handle, ns.to_owned());
+        let mut feed = FeedState::load(&session.reader()).await.unwrap();
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [10; EPOCH_LEN],
+        };
+        let verified_ms = Some(2_000 + MAX_UNVERIFIED_AGE_MS);
+
+        // Stage a drop into a writer transaction, then drop it uncommitted (cancellation).
+        {
+            let writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            let drops = waiting_drops_at(&feed, None, verified_ms);
+            assert_eq!(drops, vec![(1, DropReason::Age)]);
+            let ctx = WaitingContext {
+                own_identity: &fx.own,
+                ns: writer.ns(),
+                duty: DutyTarget::new(&fx.protocols, writer.next_duty(), writer.duty_epoch()),
+            };
+            let change =
+                WaitingChange::build(&feed, ctx, writer.next_duty(), None, None, &drops).unwrap();
+            let mut tx = writer.tx();
+            change.stage_into(&mut feed, &mut tx).unwrap();
+            drop(tx);
+        }
+        assert!(session.needs_reload());
+        assert!(!session.save_needs_reload());
+        assert_eq!(next_duty, 1);
+        assert!(events.pending().is_empty());
+        assert!(session.reader().exists(&key::parked(1)).await.unwrap());
+        assert!(!session.reader().exists(&key::duty(1)).await.unwrap());
+
+        // Reload from durable storage, clear reload, and replay `bound_unverified`.
+        let mut reloaded_feed = FeedState::load(&session.reader()).await.unwrap();
+        assert!(reloaded_feed.parked().contains_key(&1));
+        session.clear_reloaded();
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(2, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            bound_unverified(
+                &mut reloaded_feed,
+                &fx.own,
+                &fx.protocols,
+                verified_ms,
+                &mut writer,
+            )
+            .await
+            .unwrap();
+        }
+        assert!(!session.needs_reload());
+        assert_eq!(next_duty, 2);
+        assert!(reloaded_feed.parked().is_empty());
+        assert!(!session.reader().exists(&key::parked(1)).await.unwrap());
+        assert!(session.reader().exists(&key::duty(1)).await.unwrap());
+        assert_eq!(events.pending().len(), 1);
+        assert!(matches!(
+            events.pending()[0],
+            AppEvent::StoredEntryDropped {
+                stored_id: 1,
+                reason: DropReason::Age,
+                ..
+            }
+        ));
     }
 }

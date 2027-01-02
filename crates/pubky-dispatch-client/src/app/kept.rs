@@ -21,11 +21,11 @@ use super::batch::{PendingBatch, pending_key};
 use super::events::ClaimAttempt;
 use super::provider::attempts_in;
 use super::send::{Delivery, SENT_RETENTION_MS};
-use super::state::{Tx, key};
+use super::state::{Cursor, Reader, Tx, key};
 use super::{App, AppError};
 use crate::client::Batch;
 use crate::clock::Clock;
-use crate::store::StateStore;
+use crate::store::ReadOnly;
 
 /// The prefix of the ends of kept batches, by batch ID.
 const END_PREFIX: &str = "kb/";
@@ -196,7 +196,7 @@ fn ended_status(bytes: &[u8], now_ms: u64) -> Result<Option<KeptBatchStatus>, Ap
 
 /// The same known-ID status for a synchronous delivery decision, without writes or scans.
 pub(crate) fn read_kept_batch(
-    store: &dyn StateStore,
+    store: ReadOnly<'_>,
     ns: &str,
     clock: &dyn Clock,
     batch_id: [u8; 16],
@@ -235,89 +235,120 @@ pub(crate) fn forget_delivery(tx: &mut Tx, msg_id: &str) -> Result<(), AppError>
     tx.delete(&message_key(msg_id))
 }
 
-impl App {
-    /// End the batch kept under `batch_id` in `tx`: it is no longer kept, and its end is
-    /// written in the same commit, at the app's clock.
-    pub(crate) fn end_kept_batch(
-        &mut self,
-        batch_id: &[u8; 16],
-        pending: &PendingBatch,
-        ended: Ended,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        // A cursor move the batch may have made stays known once the batch goes: applied,
-        // or of unknown outcome, the service may hold the cursor there; refused or never
-        // sent, it didn't move it (Dispatch spec 8.3).
-        let batch = Batch::from_body(pending.body.clone())?;
-        if let Some(seq) = pending.cursor_seq
-            && matches!(
-                ended,
-                Ended::Applied | Ended::Dropped(KeptBatchDrop::Uncertain)
-            )
-            && batch
-                .ops()
-                .first()
-                .is_some_and(|op| self.current_sequence(op.body().generation))
-        {
-            let cursor = match &mut tx.renewal {
-                Some(renewal) => renewal.advance_cursor_sent(seq),
-                None => {
-                    self.state.cursor.sent = self.state.cursor.sent.max(seq);
-                    self.state.cursor
-                }
-            };
-            tx.put(super::state::key::CURSOR, &cursor)?;
-        }
-        let at_ms = self.now();
-        let end = KeptBatchEnd {
-            at_ms,
+/// Stage ending the batch kept under `batch_id` into `tx`, advancing `cursor.sent` when an
+/// applied or uncertain batch carried a cursor move in the current sequence (Dispatch spec 8.3).
+pub(crate) fn stage_end_kept_batch(
+    cursor: &mut Cursor,
+    recovery_from: Option<u64>,
+    now: u64,
+    batch_id: &[u8; 16],
+    pending: &PendingBatch,
+    ended: Ended,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    // A cursor move the batch may have made stays known once the batch goes: applied,
+    // or of unknown outcome, the service may hold the cursor there; refused or never
+    // sent, it didn't move it (Dispatch spec 8.3).
+    let batch = Batch::from_body(pending.body.clone())?;
+    if let Some(seq) = pending.cursor_seq
+        && matches!(
             ended,
-            msg_ids: pending
-                .queued
-                .iter()
-                .map(|item| item.msg_id().to_owned())
-                .collect(),
-            attempts: attempts_in(&batch),
-        };
-        tx.delete(&pending_key(batch_id))?;
-        tx.delete(&super::batch::move_key(batch_id))?;
-        tx.put(&end_key(batch_id), &end)?;
-        tx.put(&end_time_key(at_ms, batch_id), &())
+            Ended::Applied | Ended::Dropped(KeptBatchDrop::Uncertain)
+        )
+        && batch
+            .ops()
+            .first()
+            .is_some_and(|op| recovery_from.is_none_or(|lost| op.body().generation > lost))
+    {
+        cursor.sent = cursor.sent.max(seq);
+        tx.put(key::CURSOR, cursor)?;
+        tx.arm_reload();
     }
+    let end = KeptBatchEnd {
+        at_ms: now,
+        ended,
+        msg_ids: pending
+            .queued
+            .iter()
+            .map(|item| item.msg_id().to_owned())
+            .collect(),
+        attempts: attempts_in(&batch),
+    };
+    tx.delete(&pending_key(batch_id))?;
+    tx.delete(&super::batch::move_key(batch_id))?;
+    tx.put(&end_key(batch_id), &end)?;
+    tx.put(&end_time_key(now, batch_id), &())
+}
 
-    /// Carry a known end when a restore also finds an older unanswered replacement
-    /// (Dispatch spec 8.3, 12.5). Its first send may have moved the service cursor.
-    pub(super) async fn restore_replacement_end(
-        &mut self,
-        previous: Option<&super::state::Reader>,
-        id: &[u8; 16],
-        cursor: Option<(u64, u64)>,
-        tx: &mut Tx,
-    ) -> Result<bool, AppError> {
-        let key = end_key(id);
-        let end = match tx.pending_get::<KeptBatchEnd>(&key)? {
-            Some(Some(end)) => Some(end),
-            _ => match previous {
-                Some(reader) => reader.get(&key).await?,
-                None => None,
-            },
+/// Stage carrying a known end when a restore also finds an older unanswered replacement,
+/// advancing `cursor.sent` if its first send may have moved the service cursor.
+pub(super) async fn stage_restore_replacement_end(
+    previous: Option<&Reader>,
+    cursor: &mut Cursor,
+    is_current_sequence: bool,
+    id: &[u8; 16],
+    seq: Option<u64>,
+    tx: &mut Tx,
+) -> Result<bool, AppError> {
+    let end_slot = end_key(id);
+    let end = match tx.pending_get::<KeptBatchEnd>(&end_slot)? {
+        Some(Some(end)) => Some(end),
+        Some(None) | None => match previous {
+            Some(reader) => reader.get(&end_slot).await?,
+            None => None,
+        },
+    };
+    let Some(end) = end else { return Ok(false) };
+    if let Some(seq) = seq
+        && is_current_sequence
+        && matches!(
+            end.ended,
+            Ended::Applied | Ended::Dropped(KeptBatchDrop::Uncertain)
+        )
+    {
+        cursor.sent = cursor.sent.max(seq);
+        tx.put(key::CURSOR, cursor)?;
+    }
+    tx.put(&end_slot, &end)?;
+    tx.put(&end_time_key(end.at_ms, id), &())?;
+    Ok(true)
+}
+
+/// Stage forgetting ends of kept batches past their retention, oldest first, along with
+/// message/attempt index entries that still point to those ended batches.
+pub(crate) async fn stage_prune_kept_ends(
+    reader: &Reader,
+    now: u64,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let cutoff = retention_cutoff(now);
+    for (at_ms, id) in reader.scan_until(END_TIME_PREFIX, cutoff).await? {
+        let Ok(batch_id) = pubky_dispatch_core::enc::unb64_array::<16>(&id) else {
+            continue;
         };
-        let Some(end) = end else { return Ok(false) };
-        if let Some((generation, seq)) = cursor
-            && self.current_sequence(generation)
-            && matches!(
-                end.ended,
-                Ended::Applied | Ended::Dropped(KeptBatchDrop::Uncertain)
-            )
-        {
-            self.state.cursor.sent = self.state.cursor.sent.max(seq);
-            tx.put(super::state::key::CURSOR, &self.state.cursor)?;
+        if let Some(end) = reader.get::<KeptBatchEnd>(&end_key(&batch_id)).await? {
+            let names =
+                |index: Option<KeptIndex>| index.is_some_and(|index| index.batch_id == batch_id);
+            for msg_id in &end.msg_ids {
+                let slot = message_key(msg_id);
+                if names(reader.get(&slot).await?) {
+                    tx.delete(&slot)?;
+                }
+            }
+            for attempt in &end.attempts {
+                let slot = attempt_key(attempt);
+                if names(reader.get(&slot).await?) {
+                    tx.delete(&slot)?;
+                }
+            }
+            tx.delete(&end_key(&batch_id))?;
         }
-        tx.put(&key, &end)?;
-        tx.put(&end_time_key(end.at_ms, id), &())?;
-        Ok(true)
+        tx.delete(&end_time_key(at_ms, &batch_id))?;
     }
+    Ok(())
+}
 
+impl App {
     /// What became of the batch kept under `batch_id`, the ID [`super::AppError::Kept`],
     /// [`super::AppEvent::BatchRefused`], [`super::AppEvent::KeptBatchDropped`],
     /// [`super::AppEvent::KeptBatchApplied`] and [`super::AppEvent::KeptBatchSignedAgain`]
@@ -408,40 +439,179 @@ impl App {
             KeptBatchStatus::Applied { .. } => None,
         })
     }
+}
 
-    /// Forget the ends of kept batches past their retention, oldest first, with the index
-    /// entries that still name them, in one commit.
-    pub(crate) async fn prune_kept_ends(&mut self) -> Result<(), AppError> {
-        let cutoff = retention_cutoff(self.now());
-        let reader = self.reader();
-        let mut tx = self.tx()?;
-        for (at_ms, id) in reader.scan_until(END_TIME_PREFIX, cutoff).await? {
-            let Ok(batch_id) = pubky_dispatch_core::enc::unb64_array::<16>(&id) else {
-                continue;
-            };
-            if let Some(end) = reader.get::<KeptBatchEnd>(&end_key(&batch_id)).await? {
-                let names = |index: Option<KeptIndex>| {
-                    index.is_some_and(|index| index.batch_id == batch_id)
-                };
-                for msg_id in &end.msg_ids {
-                    let key = message_key(msg_id);
-                    if names(reader.get(&key).await?) {
-                        tx.delete(&key)?;
-                    }
-                }
-                for attempt in &end.attempts {
-                    let key = attempt_key(attempt);
-                    if names(reader.get(&key).await?) {
-                        tx.delete(&key)?;
-                    }
-                }
-                tx.delete(&end_key(&batch_id))?;
-            }
-            tx.delete(&end_time_key(at_ms, &batch_id))?;
-        }
-        if !tx.is_empty() {
-            self.commit(tx).await?;
-        }
-        Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::{MemoryStore, StoreHandle};
+    use pubky_dispatch_core::admission::PeerReason;
+    use pubky_dispatch_core::keys::AppKeys;
+    use pubky_dispatch_core::ops::{BatchRef, OpBody, OpKind, SignedOp};
+    use std::sync::Arc;
+
+    fn sample_signed_batch(id: [u8; 16], generation: u64) -> Batch {
+        let app = AppKeys::from_secrets([51; 32], [52; 32]);
+        let op = SignedOp::sign(
+            &app,
+            OpBody {
+                identity: [53; 32],
+                app_id: Some(app.app_id_bytes()),
+                generation,
+                batch: BatchRef { id, count: 1 },
+                conditions: Vec::new(),
+                kind: OpKind::AllowPut {
+                    pubky: [54; 32],
+                    reason: PeerReason::Kept,
+                },
+            },
+        )
+        .unwrap();
+        Batch::new(vec![op], None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_stage_end_kept_batch_advances_cursor_only_for_applied_or_uncertain_current() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/kept-test", store.clone());
+        let id1 = [1; 16];
+        let id2 = [2; 16];
+        let id3 = [3; 16];
+        let batch_curr = sample_signed_batch(id1, 2);
+        let batch_old = sample_signed_batch(id2, 1);
+
+        let pending_curr = PendingBatch {
+            body: batch_curr.body().to_vec(),
+            cursor_seq: Some(42),
+            ..PendingBatch::default()
+        };
+        let pending_old = PendingBatch {
+            body: batch_old.body().to_vec(),
+            cursor_seq: Some(99),
+            ..PendingBatch::default()
+        };
+
+        // Refused batch never advances cursor.sent.
+        let mut cursor = Cursor::default();
+        let mut tx = Tx::new("client/kept-test");
+        stage_end_kept_batch(
+            &mut cursor,
+            Some(1),
+            1_000,
+            &id3,
+            &pending_curr,
+            Ended::Dropped(KeptBatchDrop::Refused {
+                code: "conflict".into(),
+            }),
+            &mut tx,
+        )
+        .unwrap();
+        assert_eq!(cursor.sent, 0);
+
+        // Applied batch from an older sequence does not advance cursor.sent.
+        stage_end_kept_batch(
+            &mut cursor,
+            Some(1),
+            1_000,
+            &id2,
+            &pending_old,
+            Ended::Applied,
+            &mut tx,
+        )
+        .unwrap();
+        assert_eq!(cursor.sent, 0);
+
+        // Applied batch in current sequence advances cursor.sent and writes kb/ + kbt/.
+        stage_end_kept_batch(
+            &mut cursor,
+            Some(1),
+            2_000,
+            &id1,
+            &pending_curr,
+            Ended::Applied,
+            &mut tx,
+        )
+        .unwrap();
+        assert_eq!(cursor.sent, 42);
+        tx.commit(&store).await.unwrap();
+
+        assert_eq!(
+            reader
+                .get::<Cursor>(key::CURSOR)
+                .await
+                .unwrap()
+                .unwrap()
+                .sent,
+            42
+        );
+        assert!(reader.exists(&end_key(&id1)).await.unwrap());
+        assert!(reader.exists(&end_time_key(2_000, &id1)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn test_stage_prune_kept_ends_and_restore_replacement_end_preserve_reindexed_entries() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/kept-test2", store.clone());
+        let old_id = [10; 16];
+        let newer_id = [11; 16];
+        let attempt_a = ClaimAttempt {
+            claim_key: [1; 32],
+            attempt_id: [2; 16],
+        };
+        let end = KeptBatchEnd {
+            at_ms: 1_000,
+            ended: Ended::Dropped(KeptBatchDrop::Uncertain),
+            msg_ids: vec!["kept-old".into(), "taken-over".into()],
+            attempts: vec![attempt_a],
+        };
+        let mut tx = Tx::new("client/kept-test2");
+        tx.put(&end_key(&old_id), &end).unwrap();
+        tx.put(&end_time_key(1_000, &old_id), &()).unwrap();
+        tx.put(&message_key("kept-old"), &KeptIndex { batch_id: old_id })
+            .unwrap();
+        tx.put(
+            &message_key("taken-over"),
+            &KeptIndex { batch_id: newer_id },
+        )
+        .unwrap();
+        tx.put(&attempt_key(&attempt_a), &KeptIndex { batch_id: old_id })
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        // restore_replacement_end copies an uncertain end and advances cursor.sent in current sequence.
+        let mut cursor = Cursor::default();
+        let mut tx = Tx::new("client/kept-test2");
+        assert!(
+            stage_restore_replacement_end(
+                Some(&reader),
+                &mut cursor,
+                true,
+                &old_id,
+                Some(77),
+                &mut tx
+            )
+            .await
+            .unwrap()
+        );
+        assert_eq!(cursor.sent, 77);
+
+        // Pruning past SENT_RETENTION_MS deletes old end & matching indexes, but keeps re-indexed msg.
+        let mut tx = Tx::new("client/kept-test2");
+        stage_prune_kept_ends(&reader, 1_000 + SENT_RETENTION_MS, &mut tx)
+            .await
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+
+        assert!(!reader.exists(&end_key(&old_id)).await.unwrap());
+        assert!(!reader.exists(&end_time_key(1_000, &old_id)).await.unwrap());
+        assert!(!reader.exists(&message_key("kept-old")).await.unwrap());
+        assert!(!reader.exists(&attempt_key(&attempt_a)).await.unwrap());
+        assert_eq!(
+            reader
+                .get::<KeptIndex>(&message_key("taken-over"))
+                .await
+                .unwrap(),
+            Some(KeptIndex { batch_id: newer_id })
+        );
     }
 }

@@ -6,8 +6,8 @@ use super::App;
 use super::display::{self, DisplayRead};
 use super::error::{Alarm, AppError, Refusal};
 use super::events::Duty;
-use super::state::{JoinStep, Meta, Reader, Tx};
-use crate::client::{Absence, OwnAnswer};
+use super::state::{DutyEpoch, JoinStep, Meta, Reader, Tx};
+use crate::client::{Absence, DispatchClient, OwnAnswer};
 
 pub use crate::client::own::RecoveryNotice;
 
@@ -208,6 +208,30 @@ impl DurableHealth {
         self.display_read = Some(staged.read);
     }
 
+    /// Stage transitioning durable health to `next` (plus clearing `display::PENDING` and
+    /// staging any recovery notice duty) into `tx`. Returns `Ok(false)` when `next` equals the
+    /// currently committed state.
+    fn stage_transition(
+        &self,
+        next: ServiceHealth,
+        next_duty: u64,
+        duty_epoch: DutyEpoch,
+        protocol_names: &[String],
+        tx: &mut Tx,
+    ) -> Result<bool, AppError> {
+        let Some(transition) = health_transition(self.state, next) else {
+            return Ok(false);
+        };
+        next.write(tx)?;
+        if transition.clear_display {
+            tx.delete(display::PENDING)?;
+        }
+        if let Some(duty) = transition.duty {
+            tx.stage_duty(next_duty, duty_epoch, protocol_names.to_vec(), duty)?;
+        }
+        Ok(true)
+    }
+
     /// Apply a committed `ServiceHealth` transition, clearing `display_read` whenever
     /// `display_id` is cleared.
     fn apply_committed(&mut self, next: ServiceHealth) {
@@ -303,6 +327,97 @@ impl HealthRuntime {
     }
 }
 
+/// Provider-document check requested by [`health_after`] before finalizing health.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProviderCheck {
+    /// Read the own `identity.json` after observing a later generation from the service.
+    CheckGeneration(u64),
+    /// Confirm whether the own `identity.json` still names this service after `not_hosted`.
+    ConfirmService,
+}
+
+/// Pure result of advancing [`ServiceHealth`] for one [`OwnAnswer`].
+///
+/// When [`Self::provider_check`] is `Some(`[`ProviderCheck::ConfirmService`]`)`, `absence.named`
+/// has already been set to `Some(false)` so a failed lookup confirms nothing and the try
+/// performs at most one lookup; the caller folds the lookup result back in via
+/// [`Self::finish_confirm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct HealthStep {
+    next: ServiceHealth,
+    provider_check: Option<ProviderCheck>,
+}
+
+impl HealthStep {
+    /// The provider-document check required before committing this health step, if any.
+    pub(super) fn provider_check(self) -> Option<ProviderCheck> {
+        self.provider_check
+    }
+
+    /// The resulting health state when no service-confirmation result needs to be applied.
+    pub(super) fn into_health(self) -> ServiceHealth {
+        self.next
+    }
+
+    /// Fold the outcome of [`ProviderCheck::ConfirmService`] into this step.
+    pub(super) fn finish_confirm(
+        mut self,
+        named: bool,
+        absence: &mut Absence,
+        now: u64,
+    ) -> ServiceHealth {
+        if self.provider_check == Some(ProviderCheck::ConfirmService) {
+            absence.named = Some(named);
+            if named {
+                self.next.count_failure(absence, now);
+            }
+        }
+        self.next
+    }
+}
+
+/// Pure health transition after `answer` at `generation`, one of the answers to the try of
+/// `absence`. Returns a [`HealthStep`] describing any provider-document lookup the caller
+/// must execute so `health.rs` never calls into `provider.rs`.
+pub(super) fn health_after(
+    current: ServiceHealth,
+    generation: u64,
+    answer: OwnAnswer,
+    absence: &mut Absence,
+    now: u64,
+) -> HealthStep {
+    let mut next = current;
+    let provider_check = match outage_action(answer, generation) {
+        OutageAction::CheckGeneration(seen) => Some(ProviderCheck::CheckGeneration(seen)),
+        OutageAction::ConfirmService => match absence.named {
+            Some(true) => {
+                next.count_failure(absence, now);
+                None
+            }
+            Some(false) => None,
+            None => {
+                // A look that fails confirms nothing, and the try makes no other.
+                absence.named = Some(false);
+                Some(ProviderCheck::ConfirmService)
+            }
+        },
+        OutageAction::Keep => None,
+        OutageAction::Clear => {
+            next.outage = None;
+            absence.counted = false;
+            None
+        }
+        OutageAction::Count => {
+            next.count_failure(absence, now);
+            None
+        }
+    };
+    HealthStep {
+        next,
+        provider_check,
+    }
+}
+
 /// Pure store and duty effects of committing `next` over `current`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HealthTransition {
@@ -331,32 +446,75 @@ fn health_transition(current: ServiceHealth, next: ServiceHealth) -> Option<Heal
     })
 }
 
-impl App {
-    fn detached_recovery_notice(&self) -> Option<RecoveryNotice> {
-        self.client
-            .own_reads
-            .as_ref()
-            .and_then(|reads| reads.notice())
-    }
+/// Recovery notice observed on detached own reads, if any.
+fn detached_recovery_notice(client: &DispatchClient) -> Option<RecoveryNotice> {
+    client.own_reads.as_ref().and_then(|reads| reads.notice())
+}
 
+/// Inputs for staging the transition away from a superseded or lost generation.
+struct FollowedGeneration<'a> {
+    generation: u64,
+    alarm: Option<Alarm>,
+    join: &'a JoinStep,
+    health: &'a DurableHealth,
+    next_duty: u64,
+    duty_epoch: DutyEpoch,
+    protocol_names: &'a [String],
+}
+
+/// Stage ending what held the app at the generation left: an active alarm, an unanswered
+/// initial registration, a recovery notice, and durable service health (Dispatch spec 10.1,
+/// 12.5 step 4, 12.6). Returns whether an unanswered initial registration was completed.
+fn stage_followed_generation(input: FollowedGeneration<'_>, tx: &mut Tx) -> Result<bool, AppError> {
+    if let Some(alarm) = input.alarm {
+        tx.delete(super::key::ALARM)?;
+        tx.stage_duty(
+            input.next_duty,
+            input.duty_epoch,
+            input.protocol_names.to_vec(),
+            Duty::AlarmEnded {
+                alarm,
+                generation: input.generation,
+            },
+        )?;
+    }
+    let unanswered = matches!(input.join, JoinStep::Registering { .. });
+    if unanswered {
+        tx.put(super::key::JOIN, &JoinStep::Done)?;
+    }
+    if let Some(old) = input.health.notice() {
+        tx.stage_duty(
+            input.next_duty,
+            input.duty_epoch,
+            input.protocol_names.to_vec(),
+            Duty::RecoveryNoticeCleared {
+                generation: old.generation,
+            },
+        )?;
+    }
+    input.health.stage_clear_followed(tx)?;
+    Ok(unanswered)
+}
+
+impl App {
     /// This installation's verified notice, held across a restart (Dispatch spec 12.6).
     pub fn recovery_required(&self) -> Option<RecoveryNotice> {
-        self.health_runtime
-            .recovery_required(&self.state.health, self.detached_recovery_notice())
+        self.health
+            .recovery_required(&self.state.health, detached_recovery_notice(&self.client))
     }
 
     /// Set how long three or more unsuccessful calls to this installation's service
     /// must span before the host sees it as unreachable. Defaults to 15 minutes on
     /// join, reopen and restore (Dispatch spec 12.6).
     pub fn set_unreachable_after_ms(&mut self, duration_ms: u64) {
-        self.health_runtime.set_unreachable_after_ms(duration_ms);
+        self.health.set_unreachable_after_ms(duration_ms);
     }
 
     /// Whether the followed service answered, is unreachable, or requires recovery.
     pub fn provider_health(&self) -> ProviderHealth {
-        self.health_runtime.provider_health(
+        self.health.provider_health(
             &self.state.health,
-            self.detached_recovery_notice(),
+            detached_recovery_notice(&self.client),
             || self.now(),
         )
     }
@@ -389,21 +547,27 @@ impl App {
         Ok(())
     }
 
+    /// Stage `next` as pending health and commit it durably with any host duty.
+    pub(super) async fn commit_health(&mut self, next: ServiceHealth) -> Result<(), AppError> {
+        self.health.stage_pending(next);
+        self.keep_health().await
+    }
+
     /// The durable notice and its host duty share a commit. On an unknown result a
     /// reload compares the desired state with what actually committed before retrying.
     pub(super) async fn keep_health(&mut self) -> Result<(), AppError> {
-        let Some(next) = self.health_runtime.pending() else {
+        let Some(next) = self.health.pending() else {
             return Ok(());
         };
-        if let Some(transition) = health_transition(self.state.health.state(), next) {
-            let mut tx = self.tx()?;
-            next.write(&mut tx)?;
-            if transition.clear_display {
-                tx.delete(display::PENDING)?;
-            }
-            if let Some(duty) = transition.duty {
-                self.keep_duty(&mut tx, duty)?;
-            }
+        let protocol_names = self.protocols.names();
+        let mut tx = self.tx()?;
+        if self.state.health.stage_transition(
+            next,
+            self.state.commit.next_duty,
+            self.state.commit.duty_epoch,
+            &protocol_names,
+            &mut tx,
+        )? {
             self.commit(tx).await?;
             self.state.health.apply_committed(next);
         }
@@ -412,7 +576,7 @@ impl App {
         if let Some(reads) = &self.client.own_reads {
             reads.stored_display(next.display_id.is_some(), next.notice);
         }
-        self.health_runtime.clear_pending();
+        self.health.clear_pending();
         Ok(())
     }
 
@@ -423,10 +587,10 @@ impl App {
             return Ok(());
         };
         while let Some(decision) = reads.first() {
-            if !self.provider_superseded() {
+            if !self.state.provider_superseded() {
                 match decision {
                     crate::client::own::Decision::Notice(notice) => {
-                        self.health_runtime.stage_pending(ServiceHealth {
+                        self.health.stage_pending(ServiceHealth {
                             notice,
                             outage: None,
                             ..self.state.health.state()
@@ -434,9 +598,9 @@ impl App {
                         self.keep_health().await?;
                     }
                     crate::client::own::Decision::Rollback => {
-                        if self.state.alarm.is_none() || self.alarm_dirty {
+                        if self.state.commit.alarm.is_none() || self.session.alarm_dirty() {
                             let error = self.recovery_rollback().await;
-                            if !self.alarm_dirty {
+                            if !self.session.alarm_dirty() {
                                 reads.committed();
                             }
                             return Err(error);
@@ -456,105 +620,32 @@ impl App {
         .await
     }
 
-    /// A later head requires a verified identity change before the caller can use its answer
-    /// (Dispatch wire 7.1). The own directory can supply that identity itself.
-    pub(super) async fn observe_own_answer(&mut self) -> Result<Option<u64>, AppError> {
-        let Some(answer) = self.client.take_own_answer() else {
-            return Ok(None);
-        };
-        let together = self.client.answered_together();
-        self.keep_read_decisions().await?;
-        let mut absence = together.as_ref().map(|shared| shared.absence());
-        let next = self
-            .health_after(answer, absence.get_or_insert_default(), self.now())
-            .await;
-        if let (Some(shared), Some(absence)) = (together, absence) {
-            shared.keep_absence(absence);
-        }
-        let next = next?;
-        if let OwnAnswer::Success(Some(generation)) = answer
-            && generation > self.state.meta.generation
-        {
-            return Ok(Some(generation));
-        }
-        self.health_runtime.stage_pending(next);
-        self.keep_health().await?;
-        Ok(None)
-    }
-
-    /// The health after `answer`, one of those to the try of `absence`.
-    pub(super) async fn health_after(
-        &mut self,
-        answer: OwnAnswer,
-        absence: &mut Absence,
-        now: u64,
-    ) -> Result<ServiceHealth, AppError> {
-        // A document read may change the app. The answer belongs to the original state.
-        let mut next = self.state.health.state();
-        match outage_action(answer, self.state.meta.generation) {
-            OutageAction::CheckGeneration(seen) => {
-                Box::pin(self.read_provider_document(Some(seen))).await?;
-            }
-            OutageAction::ConfirmService => {
-                let named = match absence.named {
-                    Some(named) => named,
-                    None => {
-                        // A look that fails confirms nothing, and the try makes no other.
-                        absence.named = Some(false);
-                        Box::pin(self.read_provider_document(None)).await?
-                    }
-                };
-                absence.named = Some(named);
-                if named {
-                    next.count_failure(absence, now);
-                }
-            }
-            OutageAction::Keep => {}
-            OutageAction::Clear => {
-                next.outage = None;
-                absence.counted = false;
-            }
-            OutageAction::Count => next.count_failure(absence, now),
-        }
-        Ok(next)
-    }
-
     /// Commit the step in which the app follows a later generation. It ends what held the
     /// app at the generation left: a recovery notice (Dispatch spec 12.6) and an alarm
     /// (Dispatch spec 10.1), each told in the same commit, and a first registration never
     /// answered there, which the registration at the generation followed replaces (Dispatch
     /// spec 12.5 step 4, 12.6 step 1).
     pub(super) async fn commit_followed_generation(&mut self, mut tx: Tx) -> Result<(), AppError> {
-        if let Some(alarm) = self.state.alarm.clone() {
-            tx.delete(super::key::ALARM)?;
-            self.keep_duty(
-                &mut tx,
-                Duty::AlarmEnded {
-                    alarm,
-                    generation: self.state.meta.generation,
-                },
-            )?;
-        }
-        let unanswered = matches!(self.state.join, JoinStep::Registering { .. });
-        if unanswered {
-            tx.put(super::key::JOIN, &JoinStep::Done)?;
-        }
-        if let Some(old) = self.state.health.notice() {
-            self.keep_duty(
-                &mut tx,
-                Duty::RecoveryNoticeCleared {
-                    generation: old.generation,
-                },
-            )?;
-        }
-        self.state.health.stage_clear_followed(&mut tx)?;
-        self.commit(tx).await?;
-        self.state.alarm = None;
+        let protocol_names = self.protocols.names();
+        let unanswered = stage_followed_generation(
+            FollowedGeneration {
+                generation: self.state.meta.generation,
+                alarm: self.state.commit.alarm.clone(),
+                join: &self.state.join,
+                health: &self.state.health,
+                next_duty: self.state.commit.next_duty,
+                duty_epoch: self.state.commit.duty_epoch,
+                protocol_names: &protocol_names,
+            },
+            &mut tx,
+        )?;
+        self.commit_with_scopes(tx).await?;
+        self.state.commit.alarm = None;
         if unanswered {
             self.state.join = JoinStep::Done;
         }
         self.state.health.clear();
-        self.health_runtime.clear_pending();
+        self.health.clear_pending();
         self.client
             .follow_own_reads(self.state.meta.generation, None, None);
         self.client.hold_own_writes(None);
@@ -715,7 +806,7 @@ mod tests {
             tries: 1,
         };
         assert_eq!(failed.outage, Some(first));
-        app.health_runtime.stage_pending(failed);
+        app.health.stage_pending(failed);
         app.keep_health().await.unwrap();
 
         let second = Outage { tries: 2, ..first };
@@ -780,14 +871,14 @@ mod tests {
                 1,
             ),
         ] {
-            app.health_runtime.stage_pending(before);
+            app.health.stage_pending(before);
             app.keep_health().await.unwrap();
             w.homeserver.set_down(down);
             let reads = w.homeserver.identity_reads(&identity);
             let mut absence = Absence::default();
             for (answer, tries) in &answers {
                 let next = app.health_after(*answer, &mut absence, now + 1).await;
-                app.health_runtime.stage_pending(next.unwrap());
+                app.health.stage_pending(next.unwrap());
                 app.keep_health().await.unwrap();
                 let counted = app
                     .state
@@ -1078,7 +1169,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), before);
 
         // Fewer than 3 tries: no clock read.
-        app.health_runtime.stage_pending(ServiceHealth {
+        app.health.stage_pending(ServiceHealth {
             outage: Some(Outage {
                 since_ms: now,
                 tries: 2,
@@ -1098,7 +1189,7 @@ mod tests {
             first_seen_ms: now,
             service_time_ms: now,
         };
-        app.health_runtime.stage_pending(ServiceHealth {
+        app.health.stage_pending(ServiceHealth {
             notice: Some(notice),
             outage: Some(Outage {
                 since_ms: now,
@@ -1115,7 +1206,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), before);
 
         // Without a recovery notice and with 3 tries, the clock is read lazily once.
-        app.health_runtime.stage_pending(ServiceHealth {
+        app.health.stage_pending(ServiceHealth {
             notice: None,
             outage: Some(Outage {
                 since_ms: now,
@@ -1233,7 +1324,7 @@ mod tests {
             first_seen_ms: now,
             service_time_ms: now,
         };
-        app.health_runtime.stage_pending(ServiceHealth {
+        app.health.stage_pending(ServiceHealth {
             notice: Some(notice),
             outage: Some(Outage {
                 since_ms: now,
@@ -1253,8 +1344,8 @@ mod tests {
 
         // Duty staging failure returns Corrupt without committing or mutating health/display.
         store.take_batches();
-        let saved_next_duty = app.state.next_duty;
-        app.state.next_duty = u64::MAX;
+        let saved_next_duty = app.state.commit.next_duty;
+        app.state.commit.next_duty = u64::MAX;
         let tx = app.tx().unwrap();
         let err = app.commit_followed_generation(tx).await.unwrap_err();
         assert!(
@@ -1284,7 +1375,7 @@ mod tests {
 
         // Normal followed generation stages RecoveryNoticeCleared duty strictly before
         // resetting HEALTH and deleting display::PENDING in the same committed batch.
-        app.state.next_duty = saved_next_duty;
+        app.state.commit.next_duty = saved_next_duty;
         store.take_batches();
         let tx = app.tx().unwrap();
         app.commit_followed_generation(tx).await.unwrap();
@@ -1332,5 +1423,410 @@ mod tests {
             crate::app::AppEvent::RecoveryNoticeCleared { generation, .. }
                 if *generation == notice.generation
         )));
+    }
+
+    #[test]
+    fn test_health_step_plan_and_confirm_without_app() {
+        let notice = RecoveryNotice {
+            generation: 2,
+            reason: Some(NoticeReason::Behind),
+            permanent: false,
+            first_seen_ms: 10,
+            service_time_ms: 20,
+        };
+        let initial = ServiceHealth {
+            notice: Some(notice),
+            outage: Some(Outage {
+                since_ms: 100,
+                tries: 1,
+            }),
+            display_id: Some([9; 16]),
+        };
+
+        // Later generation requests CheckGeneration without mutating absence or outage.
+        let mut absence = Absence::default();
+        let step = health_after(initial, 2, OwnAnswer::Success(Some(4)), &mut absence, 200);
+        assert_eq!(
+            step.provider_check(),
+            Some(ProviderCheck::CheckGeneration(4))
+        );
+        assert_eq!(step.into_health(), initial);
+        assert_eq!(absence, Absence::default());
+
+        let notice_later = OwnAnswer::Notice {
+            notice: Some(http::RecoveryNotice {
+                generation: 5,
+                reason: NoticeReason::Behind,
+                permanent: true,
+            }),
+            time_ms: 200,
+        };
+        let step = health_after(initial, 2, notice_later, &mut absence, 200);
+        assert_eq!(
+            step.provider_check(),
+            Some(ProviderCheck::CheckGeneration(5))
+        );
+        assert_eq!(step.into_health(), initial);
+        assert_eq!(absence, Absence::default());
+
+        // First NotHosted pre-sets absence.named = Some(false) before requesting confirmation.
+        let mut absence = Absence::default();
+        let step = health_after(initial, 2, OwnAnswer::NotHosted, &mut absence, 200);
+        assert_eq!(step.provider_check(), Some(ProviderCheck::ConfirmService));
+        assert_eq!(absence.named, Some(false));
+        assert!(!absence.counted);
+        // Confirming false leaves outage unchanged and keeps absence.named = Some(false).
+        let unconfirmed = step.finish_confirm(false, &mut absence, 200);
+        assert_eq!(unconfirmed, initial);
+        assert_eq!(absence.named, Some(false));
+        assert!(!absence.counted);
+
+        // Confirming true increments tries, preserves since_ms/notice/display_id, and marks counted.
+        let mut absence = Absence::default();
+        let step = health_after(initial, 2, OwnAnswer::NotHosted, &mut absence, 250);
+        assert_eq!(step.provider_check(), Some(ProviderCheck::ConfirmService));
+        assert_eq!(absence.named, Some(false));
+        let confirmed = step.finish_confirm(true, &mut absence, 250);
+        assert_eq!(confirmed.notice, initial.notice);
+        assert_eq!(confirmed.display_id, initial.display_id);
+        assert_eq!(
+            confirmed.outage,
+            Some(Outage {
+                since_ms: 100,
+                tries: 2,
+            })
+        );
+        assert_eq!(absence.named, Some(true));
+        assert!(absence.counted);
+
+        // Cached absence.named avoids a second provider check.
+        let mut cached_false = Absence {
+            named: Some(false),
+            counted: false,
+        };
+        let step = health_after(initial, 2, OwnAnswer::NotHosted, &mut cached_false, 300);
+        assert_eq!(step.provider_check(), None);
+        assert_eq!(step.into_health(), initial);
+        assert!(!cached_false.counted);
+
+        let mut cached_true = Absence {
+            named: Some(true),
+            counted: false,
+        };
+        let step = health_after(initial, 2, OwnAnswer::NotHosted, &mut cached_true, 300);
+        assert_eq!(step.provider_check(), None);
+        assert_eq!(
+            step.into_health().outage,
+            Some(Outage {
+                since_ms: 100,
+                tries: 2,
+            })
+        );
+        assert!(cached_true.counted);
+
+        // Keep preserves outage; Clear resets outage and absence.counted; Count saturates at 3.
+        let mut absence = Absence {
+            named: Some(true),
+            counted: true,
+        };
+        let kept = health_after(initial, 2, OwnAnswer::Success(Some(1)), &mut absence, 300);
+        assert_eq!(kept.provider_check(), None);
+        assert_eq!(kept.into_health(), initial);
+        assert!(absence.counted);
+
+        let cleared = health_after(initial, 2, OwnAnswer::Answered, &mut absence, 300);
+        assert_eq!(cleared.provider_check(), None);
+        assert_eq!(cleared.into_health().outage, None);
+        assert_eq!(cleared.into_health().notice, initial.notice);
+        assert_eq!(cleared.into_health().display_id, initial.display_id);
+        assert!(!absence.counted);
+
+        let mut state = ServiceHealth::default();
+        for (tick, expected_tries) in [(10, 1), (20, 2), (30, 3), (40, 3)] {
+            let mut try_absence = Absence::default();
+            let step = health_after(state, 2, OwnAnswer::Unavailable, &mut try_absence, tick);
+            assert_eq!(step.provider_check(), None);
+            state = step.into_health();
+            assert_eq!(
+                state.outage,
+                Some(Outage {
+                    since_ms: 10,
+                    tries: expected_tries,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn test_health_step_same_try_sequence_counts_once_without_app() {
+        let mut state = ServiceHealth {
+            outage: Some(Outage {
+                since_ms: 100,
+                tries: 1,
+            }),
+            ..ServiceHealth::default()
+        };
+        let mut absence = Absence::default();
+        let mut lookups = 0usize;
+
+        // Unavailable counts once; subsequent NotHosted checks once but does not double-count;
+        // Answered clears both outage and absence.counted; next NotHosted reuses cached named=true
+        // and counts a fresh outage starting at its timestamp without another lookup.
+        for (answer, now, confirm, expected_tries) in [
+            (OwnAnswer::Unavailable, 200, None, 2),
+            (OwnAnswer::NotHosted, 201, Some(true), 2),
+            (OwnAnswer::Success(Some(2)), 202, None, 0),
+            (OwnAnswer::NotHosted, 203, None, 1),
+            (OwnAnswer::Unavailable, 204, None, 1),
+        ] {
+            let step = health_after(state, 2, answer, &mut absence, now);
+            state = match step.provider_check() {
+                None | Some(ProviderCheck::CheckGeneration(_)) => step.into_health(),
+                Some(ProviderCheck::ConfirmService) => {
+                    lookups += 1;
+                    step.finish_confirm(confirm.unwrap(), &mut absence, now)
+                }
+            };
+            assert_eq!(state.outage.map_or(0, |o| o.tries), expected_tries);
+        }
+        assert_eq!(lookups, 1);
+        assert_eq!(
+            state.outage,
+            Some(Outage {
+                since_ms: 203,
+                tries: 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_stage_followed_generation_orders_duties_and_fails_closed_without_app() {
+        use std::sync::Arc;
+
+        use crate::app::events::KeptDuty;
+        use crate::app::state::key;
+        use crate::error::StoreError;
+        use crate::store::{MemoryStore, StoreHandle, Write};
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/health-stage", store.clone());
+        let notice = RecoveryNotice {
+            generation: 2,
+            reason: Some(NoticeReason::Behind),
+            permanent: false,
+            first_seen_ms: 100,
+            service_time_ms: 120,
+        };
+        let health = DurableHealth {
+            state: ServiceHealth {
+                notice: Some(notice),
+                outage: Some(Outage {
+                    since_ms: 90,
+                    tries: 2,
+                }),
+                display_id: Some([7; 16]),
+            },
+            display_read: None,
+        };
+        let alarm = Alarm::Rollback {
+            reason: "test rollback".into(),
+        };
+        let join = JoinStep::Registering {
+            body: b"{}".to_vec(),
+        };
+        let protocols = vec!["chat".to_owned()];
+        let epoch = DutyEpoch { epoch: [3; 16] };
+
+        // Seed durable keys that stage_followed_generation must clear/update.
+        let mut seed = Tx::new("client/health-stage");
+        seed.put(key::ALARM, &alarm).unwrap();
+        seed.put(key::JOIN, &join).unwrap();
+        health.state().write(&mut seed).unwrap();
+        seed.put_raw(display::PENDING, b"pending".to_vec()).unwrap();
+        seed.commit(&store).await.unwrap();
+
+        // Overflowing next_duty fails closed before deleting HEALTH or display::PENDING.
+        let mut overflow_tx = Tx::new("client/health-stage");
+        assert!(matches!(
+            stage_followed_generation(
+                FollowedGeneration {
+                    generation: 3,
+                    alarm: Some(alarm.clone()),
+                    join: &join,
+                    health: &health,
+                    next_duty: u64::MAX,
+                    duty_epoch: epoch,
+                    protocol_names: &protocols,
+                },
+                &mut overflow_tx,
+            ),
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+        assert!(
+            !overflow_tx
+                .pending_writes()
+                .iter()
+                .any(|w| matches!(w, Write::Delete { key, .. } if key.as_slice() == HEALTH.as_bytes() || key.as_slice() == display::PENDING.as_bytes()))
+        );
+
+        // Normal staging writes both duties before deleting HEALTH and display::PENDING.
+        let mut tx = Tx::new("client/health-stage");
+        let unanswered = stage_followed_generation(
+            FollowedGeneration {
+                generation: 3,
+                alarm: Some(alarm.clone()),
+                join: &join,
+                health: &health,
+                next_duty: 1,
+                duty_epoch: epoch,
+                protocol_names: &protocols,
+            },
+            &mut tx,
+        )
+        .unwrap();
+        assert!(unanswered);
+        let duty_pos = tx
+            .pending_writes()
+            .iter()
+            .rposition(|w| matches!(w, Write::Put { key, .. } if key.starts_with(key::DUTY_PREFIX.as_bytes())))
+            .unwrap();
+        let health_del_pos = tx
+            .pending_writes()
+            .iter()
+            .position(
+                |w| matches!(w, Write::Delete { key, .. } if key.as_slice() == HEALTH.as_bytes()),
+            )
+            .unwrap();
+        assert!(duty_pos < health_del_pos);
+
+        tx.commit(&store).await.unwrap();
+        assert!(!reader.exists(key::ALARM).await.unwrap());
+        assert_eq!(
+            reader.get::<JoinStep>(key::JOIN).await.unwrap(),
+            Some(JoinStep::Done)
+        );
+        assert_eq!(
+            ServiceHealth::read(&reader, 3).await.unwrap(),
+            ServiceHealth::default()
+        );
+        assert!(!reader.exists(display::PENDING).await.unwrap());
+        assert_eq!(reader.get::<u64>(key::DUTY_NEXT).await.unwrap(), Some(3));
+        assert_eq!(
+            reader.get::<KeptDuty>(&key::duty(1)).await.unwrap(),
+            Some(KeptDuty {
+                to: protocols.clone(),
+                duty: Duty::AlarmEnded {
+                    alarm,
+                    generation: 3,
+                },
+            })
+        );
+        assert_eq!(
+            reader.get::<KeptDuty>(&key::duty(2)).await.unwrap(),
+            Some(KeptDuty {
+                to: protocols,
+                duty: Duty::RecoveryNoticeCleared { generation: 2 },
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn test_durable_health_stage_transition_and_overflow_rollback_without_app() {
+        use std::sync::Arc;
+
+        use crate::app::events::KeptDuty;
+        use crate::app::state::key;
+        use crate::error::StoreError;
+        use crate::store::{MemoryStore, StoreHandle};
+
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/health-trans", store.clone());
+        let protocols = vec!["chat".to_owned()];
+        let epoch = DutyEpoch { epoch: [5; 16] };
+
+        let mut health = DurableHealth::default();
+
+        // Equal state stages nothing.
+        let mut noop_tx = Tx::new("client/health-trans");
+        assert!(
+            !health
+                .stage_transition(ServiceHealth::default(), 1, epoch, &protocols, &mut noop_tx)
+                .unwrap()
+        );
+        assert!(noop_tx.pending_writes().is_empty());
+
+        // Temporary recovery notice + display_id stages HEALTH and Duty::RecoveryRequired.
+        let temp_notice = RecoveryNotice {
+            generation: 2,
+            reason: Some(NoticeReason::Behind),
+            permanent: false,
+            first_seen_ms: 100,
+            service_time_ms: 110,
+        };
+        let with_temp = ServiceHealth {
+            notice: Some(temp_notice),
+            outage: None,
+            display_id: Some([9; 16]),
+        };
+        let mut seed_display = Tx::new("client/health-trans");
+        seed_display
+            .put_raw(display::PENDING, b"reserved".to_vec())
+            .unwrap();
+        seed_display.commit(&store).await.unwrap();
+
+        let mut tx = Tx::new("client/health-trans");
+        assert!(
+            health
+                .stage_transition(with_temp, 1, epoch, &protocols, &mut tx)
+                .unwrap()
+        );
+        tx.commit(&store).await.unwrap();
+        health.apply_committed(with_temp);
+        assert_eq!(ServiceHealth::read(&reader, 2).await.unwrap(), with_temp);
+        assert_eq!(
+            reader.get::<KeptDuty>(&key::duty(1)).await.unwrap(),
+            Some(KeptDuty {
+                to: protocols.clone(),
+                duty: Duty::RecoveryRequired {
+                    notice: temp_notice,
+                },
+            })
+        );
+
+        // Overflowing next_duty on permanent upgrade fails closed without mutating health.
+        let perm_notice = RecoveryNotice {
+            permanent: true,
+            ..temp_notice
+        };
+        let with_perm = ServiceHealth {
+            notice: Some(perm_notice),
+            ..with_temp
+        };
+        let mut overflow_tx = Tx::new("client/health-trans");
+        assert!(matches!(
+            health.stage_transition(with_perm, u64::MAX, epoch, &protocols, &mut overflow_tx),
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+        assert_eq!(health.state(), with_temp);
+
+        // Clearing notice and display_id deletes HEALTH + display::PENDING and stages RecoveryNoticeCleared.
+        let cleared = ServiceHealth::default();
+        let mut clear_tx = Tx::new("client/health-trans");
+        assert!(
+            health
+                .stage_transition(cleared, 2, epoch, &protocols, &mut clear_tx)
+                .unwrap()
+        );
+        clear_tx.commit(&store).await.unwrap();
+        health.apply_committed(cleared);
+        assert_eq!(ServiceHealth::read(&reader, 2).await.unwrap(), cleared);
+        assert!(!reader.exists(display::PENDING).await.unwrap());
+        assert_eq!(
+            reader.get::<KeptDuty>(&key::duty(2)).await.unwrap(),
+            Some(KeptDuty {
+                to: protocols,
+                duty: Duty::RecoveryNoticeCleared { generation: 2 },
+            })
+        );
     }
 }

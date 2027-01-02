@@ -23,6 +23,7 @@ mod ownership;
 #[cfg(feature = "test-support")]
 pub use fault::{Fault, FaultStore};
 pub use handle::StoreHandle;
+pub(crate) use handle::{OwnedReadOnly, ReadOnly};
 pub use memory::MemoryStore;
 pub use owned::{OwnedStoreHandle, StoreOwnership};
 pub use ownership::{AcquireOutcome, CommitOutcome, StoreLease, StoreOwner, check_owned_batch};

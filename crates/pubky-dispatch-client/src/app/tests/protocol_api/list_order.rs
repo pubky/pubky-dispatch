@@ -69,17 +69,31 @@ async fn test_project_kept_peer_writes_against_the_signed_list_position() {
             seq: proof.envelope().seq,
         })
     };
-    let mut projected = Tx::new(&observer.ns);
+    let mut projected = Tx::new(observer.session.ns());
+    let observer_epoch = crate::app::order::FeedEpoch::from_doc(&observer.state.own_doc);
+    let observer_manage = observer
+        .state
+        .cert
+        .has_permission(pubky_dispatch_core::scopes::Permission::ListsManage);
     // A complete read without a position need not hold an older operation that
     // this peer's later authenticated removal already covers.
     let removed = placed(&removal.proofs[0]);
     assert!(
-        !observer
-            .after_list_observations(placed(before), Some(None), removed)
-            .unwrap()
+        !crate::app::list_settlement::after_list_observations(
+            observer_epoch,
+            placed(before),
+            Some(None),
+            removed,
+        )
+        .unwrap()
     );
     assert!(matches!(
-        observer.after_list_observations(removed, Some(None), placed(before)),
+        crate::app::list_settlement::after_list_observations(
+            observer_epoch,
+            removed,
+            Some(None),
+            placed(before),
+        ),
         Err(AppError::Refused(Refusal::NotNow(_)))
     ));
     let ordered = [
@@ -87,23 +101,27 @@ async fn test_project_kept_peer_writes_against_the_signed_list_position() {
         (batch(before), placed(before)),
     ];
     let plan = observer.project_old_list_batches(&ordered).await.unwrap();
-    observer
-        .settle_old_op(
-            operation(before),
-            plan.get(operation(before), 0).unwrap(),
-            &mut projected,
-        )
-        .await
-        .unwrap();
+    crate::app::batch::settle_old_op(
+        &observer.reader(),
+        observer_epoch,
+        observer_manage,
+        operation(before),
+        plan.get(operation(before), 0).unwrap(),
+        &mut projected,
+    )
+    .await
+    .unwrap();
     assert!(projected.pending_writes().is_empty());
-    observer
-        .settle_old_op(
-            operation(after),
-            plan.get(operation(after), 0).unwrap(),
-            &mut projected,
-        )
-        .await
-        .unwrap();
+    crate::app::batch::settle_old_op(
+        &observer.reader(),
+        observer_epoch,
+        observer_manage,
+        operation(after),
+        plan.get(operation(after), 0).unwrap(),
+        &mut projected,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         projected.pending_put_keys("lc/kept/"),
         [pubky_dispatch_core::enc::pubky_id(&later)]
@@ -112,14 +130,20 @@ async fn test_project_kept_peer_writes_against_the_signed_list_position() {
     // Plan both groups before staging either one. An operation without its service
     // placement cannot be compared with the complete read, even on this generation.
     let unresolved = [(batch(after), placed(after)), (batch(before), None)];
-    let mut tx = Tx::new(&observer.ns);
+    let mut tx = Tx::new(observer.session.ns());
     let result: Result<(), AppError> = async {
         let plan = observer.project_old_list_batches(&unresolved).await?;
         for (batch, _) in &unresolved {
             let op = &batch.ops()[0];
-            observer
-                .settle_old_op(op, plan.get(op, 0).unwrap(), &mut tx)
-                .await?;
+            crate::app::batch::settle_old_op(
+                &observer.reader(),
+                observer_epoch,
+                observer_manage,
+                op,
+                plan.get(op, 0).unwrap(),
+                &mut tx,
+            )
+            .await?;
         }
         Ok(())
     }
@@ -361,7 +385,7 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
     let mut shop = App::load(p.env(&p.bob, store), protocol.clone(), config(), id)
         .await
         .unwrap();
-    let effect = shop.state.pending_effect.as_ref().unwrap();
+    let effect = shop.state.feed.pending_effect().unwrap();
     let signed = crate::client::Batch::from_body(effect.body.clone()).unwrap();
     assert!(signed.ops().iter().any(|op| matches!(op.body().kind,
         OpKind::AllowPut { pubky, reason: PeerReason::Kept } if pubky == peer)));
@@ -380,7 +404,7 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
     .await
     .unwrap();
     assert!(restored.kept_batch(removal).await.unwrap().is_none());
-    assert!(restored.state.pending_effect.is_none());
+    assert!(restored.state.feed.pending_effect().is_none());
     assert!(!restored.reader().exists(&marker).await.unwrap());
     shop.flush_outbox().await.unwrap();
     assert!(matches!(
@@ -390,7 +414,7 @@ async fn test_kept_peer_position_is_kept_until_the_batch_and_received_effect_end
     assert_eq!(shop.reader().get(&marker).await.unwrap(), Some(position));
     assert!(shop.admits(&peer).await.unwrap());
     shop.receive_known(None).await.unwrap();
-    assert!(shop.state.pending_effect.is_none());
+    assert!(shop.state.feed.pending_effect().is_none());
     assert!(!shop.reader().exists(&marker).await.unwrap());
     assert!(shop.admits(&peer).await.unwrap());
 }
@@ -423,7 +447,7 @@ async fn test_imported_kept_peer_effect_respects_a_newer_answered_removal() {
         app.receive_known(None).await,
         Err(AppError::Transport(_))
     ));
-    let original = app.state.pending_effect.as_ref().unwrap();
+    let original = app.state.feed.pending_effect().unwrap();
     assert_eq!(original.msg_id, message.msg_id);
     let batch = crate::client::Batch::from_body(original.body.clone()).unwrap();
     let id = batch.id().unwrap();
@@ -444,7 +468,7 @@ async fn test_imported_kept_peer_effect_respects_a_newer_answered_removal() {
     app.refresh_identity().await.unwrap();
     app.follow_provider().await.unwrap();
     assert_eq!(
-        app.state.pending_effect.as_ref().unwrap().msg_id,
+        app.state.feed.pending_effect().unwrap().msg_id,
         message.msg_id
     );
     let removal = app
@@ -467,7 +491,7 @@ async fn test_imported_kept_peer_effect_respects_a_newer_answered_removal() {
     assert_eq!(app.list_cutoff().await.unwrap(), Some(Some(full)));
     let read = app.receive_known(None).await.unwrap();
     assert!(read.events.iter().any(|e| matches!(e, AppEvent::MessageReceived {seq: seen, msg_id, ..} if *seen == seq && *msg_id == message.msg_id)));
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert!(!app.admits(&peer).await.unwrap());
     assert!(
         !app.reader()
@@ -515,7 +539,7 @@ async fn test_project_deny_changes_from_a_kept_verified_batch_after_reopen() {
     app.receive(None).await.unwrap();
     let own_id = app.app_id();
     drop(app);
-    let mut app = App::load(p.env(&p.bob, store), protocol, config(), own_id)
+    let app = App::load(p.env(&p.bob, store), protocol, config(), own_id)
         .await
         .unwrap();
     assert!(matches!(
@@ -532,11 +556,23 @@ async fn test_project_deny_changes_from_a_kept_verified_batch_after_reopen() {
         .find(|(key, _)| key == &id)
         .unwrap();
     let signed = crate::client::Batch::from_body(pending.body).unwrap();
-    let mut tx = Tx::new(&app.ns);
+    let mut tx = Tx::new(app.session.ns());
+    let epoch = crate::app::order::FeedEpoch::from_doc(&app.state.own_doc);
+    let lists_manage = app
+        .state
+        .cert
+        .has_permission(pubky_dispatch_core::scopes::Permission::ListsManage);
     for (i, op) in signed.ops().iter().enumerate() {
-        app.settle_old_op(op, plan.get(op, i).unwrap(), &mut tx)
-            .await
-            .unwrap();
+        crate::app::batch::settle_old_op(
+            &app.reader(),
+            epoch,
+            lists_manage,
+            op,
+            plan.get(op, i).unwrap(),
+            &mut tx,
+        )
+        .await
+        .unwrap();
     }
     assert_eq!(tx.pending_state(&deny_key(&who)), Some(false));
     assert_eq!(tx.pending_state(&deny_key(&other)), Some(true));

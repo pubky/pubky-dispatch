@@ -32,20 +32,24 @@ use pubky_dispatch_core::claims::{
 use pubky_dispatch_core::enc::{b64, serde_b64, unb64_array};
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::ops::{Condition, OpKind, SignedOp};
-use pubky_dispatch_core::records::{AppCert, Standing};
+use pubky_dispatch_core::records::{AppCert, IdentityDoc, Standing};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::batch::OpBatch;
+use super::checked::CheckedWrites;
 use super::error::{Alarm, Refusal};
 use super::events::AppEvent;
 use super::records::KeptOp;
-use super::state::{Tx, key};
+use super::records::store::RecordStore;
+use super::session::CommitWriter;
+use super::state::{Meta, Reader, ServiceTime, Tx, key};
 use super::writer_certs::WriterCertCache;
 use super::{App, AppError};
 use crate::client::answers::{ClaimAnswer, ClaimEntryItem, ClaimPage};
+use crate::clock::Clock;
 use crate::error::ClientError;
 
 const CLAIM_PREFIX: &str = "claim/";
@@ -87,6 +91,10 @@ pub(crate) fn claim_key_of(claim_key: &[u8; 32]) -> String {
 
 pub(super) fn reread_key(claim_key: &[u8; 32]) -> String {
     format!("{REREAD_PREFIX}{}", b64(claim_key))
+}
+
+fn decode_claim_key(rest: &str) -> Result<[u8; 32], AppError> {
+    unb64_array::<32>(rest).map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))
 }
 
 fn seen_key(claim_key: &[u8; 32]) -> String {
@@ -863,55 +871,838 @@ fn finished_or_failed(view: &ClaimView) -> bool {
     !view.attempts.is_empty() && resolved
 }
 
-impl App {
-    /// What the app keeps of a claim.
-    pub(crate) async fn kept_claim(
-        &self,
-        claim_key: &[u8; 32],
-    ) -> Result<Option<KeptClaim>, AppError> {
-        self.reader().get(&claim_key_of(claim_key)).await
-    }
+/// What the app keeps of a claim.
+pub(crate) async fn read_kept_claim(
+    reader: &Reader,
+    claim_key: &[u8; 32],
+) -> Result<Option<KeptClaim>, AppError> {
+    reader.get(&claim_key_of(claim_key)).await
+}
 
-    /// Where the app saw a claim, against the newest provider loss it took, as `tx` leaves it;
-    /// `None` before one.
-    async fn since_loss(
-        &self,
-        claim_key: &[u8; 32],
-        tx: Option<&Tx>,
-    ) -> Result<Option<SinceLoss>, AppError> {
-        let Some(lost) = self.reader().get(LAST_LOSS).await? else {
+/// Where the app saw a claim, against the newest provider loss it took, as `tx` leaves it;
+/// `None` before one.
+async fn read_since_loss(
+    reader: &Reader,
+    claim_key: &[u8; 32],
+    tx: Option<&Tx>,
+) -> Result<Option<SinceLoss>, AppError> {
+    let Some(lost) = reader.get(LAST_LOSS).await? else {
+        return Ok(None);
+    };
+    let key = seen_key(claim_key);
+    let seen = match tx {
+        Some(tx) => reader.get_in_tx(&key, tx).await?,
+        None => reader.get(&key).await?,
+    };
+    let mut loss = SinceLoss {
+        lost,
+        seen: seen.unwrap_or_default(),
+    };
+    if loss.claim_lost() {
+        // The service that showed it is lost too.
+        loss.seen.beside = None;
+    }
+    Ok(Some(loss))
+}
+
+/// Write what the app keeps of a claim, and where it saw it.
+fn stage_claim(
+    tx: &mut Tx,
+    claim_key: &[u8; 32],
+    kept: &KeptClaim,
+    loss: Option<&SinceLoss>,
+) -> Result<(), AppError> {
+    tx.put(&claim_key_of(claim_key), kept)?;
+    if let Some(loss) = loss {
+        tx.put(&seen_key(claim_key), &loss.seen)?;
+    }
+    Ok(())
+}
+
+/// The highest service time verified, or the device clock without one.
+fn effective_service_time(service_time: Option<ServiceTime>, now: u64) -> u64 {
+    service_time.map_or(now, |time| time.highest_ms)
+}
+
+/// Read the service key for `generation`: the followed one's, one the app left, or one the
+/// own `identity.json` lists (Dispatch wire 3.3).
+async fn read_service_key(
+    reader: &Reader,
+    meta: &Meta,
+    own_doc: &IdentityDoc,
+    generation: u64,
+) -> Result<Option<[u8; 32]>, AppError> {
+    if generation == meta.generation {
+        return Ok(Some(meta.service_key));
+    }
+    let kept = reader
+        .get::<super::provider::GenerationRecord>(&super::provider::keys::generation(generation))
+        .await?;
+    Ok(kept
+        .map(|record| record.service_key)
+        .or_else(|| own_doc.service_key_of(generation)))
+}
+
+/// Verified certificates kept for one of the identity's own apps (`ocert/<app_id>/`).
+async fn read_own_app_certs(
+    reader: &Reader,
+    checked: &CheckedWrites,
+    identity: [u8; 32],
+    app_id: &[u8; 16],
+) -> Result<Vec<AppCert>, AppError> {
+    let prefix = format!(
+        "ocert/{}/",
+        pubky_dispatch_core::enc::zbase32_encode(app_id)
+    );
+    Ok(reader
+        .scan::<SignedDoc>(&prefix)
+        .await?
+        .into_iter()
+        .filter_map(|(_, signed)| checked.cert(&signed, &identity).ok())
+        .collect())
+}
+
+/// A certificate the app knows for `app_id`: its own, or one kept from its own apps.
+async fn cert_of_writer(
+    reader: &Reader,
+    checked: &CheckedWrites,
+    meta: &Meta,
+    own_cert: &AppCert,
+    app_id: &[u8; 16],
+) -> Result<Option<AppCert>, AppError> {
+    if *app_id == meta.app_id {
+        return Ok(Some(own_cert.clone()));
+    }
+    Ok(read_own_app_certs(reader, checked, meta.identity, app_id)
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// Read the evidence kept locally for `claim_key`.
+async fn read_claim_evidence(
+    reader: &Reader,
+    claim_key: &[u8; 32],
+) -> Result<Option<ClaimEvidence>, AppError> {
+    let Some(kept) = read_kept_claim(reader, claim_key).await? else {
+        return Ok(None);
+    };
+    let view = kept.view()?;
+    let loss = read_since_loss(reader, claim_key, None).await?;
+    let keep_until_ms = kept.keep_until(&view, loss.as_ref());
+    Ok(Some(ClaimEvidence {
+        view,
+        gone: kept.gone(loss.as_ref()),
+        view_lost: loss.is_some_and(|loss| loss.view_lost()),
+        settled_proof: kept.settled_proof,
+        own_deadline: kept.own_deadline,
+        keep_until_ms,
+    }))
+}
+
+/// The outcome of the app's own earlier entry at the step `entry` asked for, when
+/// `error` is the Dispatch's `409 conflict` whose claim shows that step taken by it
+/// ([`App::write_claim`]).
+async fn find_repeated_entry(
+    reader: &Reader,
+    meta: &Meta,
+    own_doc: &IdentityDoc,
+    signing: &[u8; 32],
+    entry: &ClaimEntry,
+    error: &AppError,
+) -> Result<Option<ClaimWritten>, AppError> {
+    let Some(view) = claim_conflict(error) else {
+        return Ok(None);
+    };
+    if view.claim_key != entry.claim_key || Some(view.step) != entry.expected_step.checked_add(1) {
+        return Ok(None);
+    }
+    let me = meta.app_id;
+    let identity = meta.identity;
+    // Of any generation since the newest provider loss, the newest first: a claim keeps its
+    // entries and steps through a move or a key change. The same attempt: an own entry under
+    // another attempt ID, another device's or an effect's, is not this call's to carry out
+    // (Dispatch spec 3.1 "Several devices").
+    let lost: Option<u64> = reader.get(LAST_LOSS).await?;
+    let entries = reader
+        .scan::<KeptEntry>(&entries_prefix(&entry.claim_key))
+        .await?;
+    let own = entries.into_iter().rev().find_map(|(_, kept)| {
+        let op = SignedOp::verify(&kept.op, signing, &identity, Some(&me)).ok()?;
+        let OpKind::Claim(fields) = &op.body().kind else {
+            return None;
+        };
+        let held = fields.check().ok()?;
+        let same = lost.is_none_or(|lost| op.body().generation > lost)
+            && held.claim_key == entry.claim_key
+            && held.expected_step == entry.expected_step
+            && held.attempt_id == entry.attempt_id;
+        same.then_some((kept, op, held))
+    });
+    let Some((kept, op, held)) = own else {
+        return Ok(None);
+    };
+    let Some(service_key) = read_service_key(reader, meta, own_doc, op.body().generation).await?
+    else {
+        return Ok(None);
+    };
+    let Ok(proof) = TransitionProof::verify(&kept.proof, &service_key, &identity) else {
+        return Ok(None);
+    };
+    if proof.check_binds(&op).is_err() {
+        return Ok(None);
+    }
+    let resolved_by_me = |outcome: Outcome| {
+        view.attempt(&entry.attempt_id)
+            .is_some_and(|a| a.outcome == outcome && a.resolved_by == Some(me))
+    };
+    let holds = match (&entry.kind, &held.kind) {
+        // An orphaned attempt may be resolved `unknown` by any app (Dispatch spec 10.2):
+        // the caller doesn't hold it any more.
+        (EntryKind::Attempt { .. }, EntryKind::Attempt { .. }) => {
+            view.status == ClaimStatus::Attempting
+                && view.owner == Some(me)
+                && view.attempt_id == Some(held.attempt_id)
+                && view
+                    .attempt(&held.attempt_id)
+                    .is_some_and(|a| a.outcome == Outcome::Open && !a.orphaned)
+                && check_attempt_proof(&proof, &held, &me, own_doc.generation()).is_ok()
+        }
+        (EntryKind::Done { .. }, EntryKind::Done { .. }) => {
+            view.status == ClaimStatus::Settled && resolved_by_me(Outcome::Done)
+        }
+        (EntryKind::Failed, EntryKind::Failed) => resolved_by_me(Outcome::Failed),
+        (EntryKind::Unknown, EntryKind::Unknown) => resolved_by_me(Outcome::Unknown),
+        (
+            EntryKind::Attempt { .. }
+            | EntryKind::Done { .. }
+            | EntryKind::Failed
+            | EntryKind::Unknown,
+            EntryKind::Attempt { .. }
+            | EntryKind::Done { .. }
+            | EntryKind::Failed
+            | EntryKind::Unknown,
+        ) => false,
+    };
+    Ok(holds.then_some(ClaimWritten {
+        view,
+        proof,
+        attempt_id: held.attempt_id,
+        repeated: true,
+    }))
+}
+
+/// The checks of a claim answer; `Err` names the contradiction (Dispatch wire 7.4.8).
+async fn verify_claim_answer(
+    reader: &Reader,
+    checked: &CheckedWrites,
+    meta: &Meta,
+    own_doc: &IdentityDoc,
+    own_cert: &AppCert,
+    claim_key: &[u8; 32],
+    answer: &ClaimAnswer,
+) -> Result<Result<ClaimRead, String>, AppError> {
+    let identity = meta.identity;
+    let generation = meta.generation;
+    if answer.claim.claim_key != *claim_key {
+        return Ok(Err("Dispatch wire 7.4.8: a claim of another key".into()));
+    }
+    if let Err(reason) = check_tombstone(&answer.claim) {
+        return Ok(Err(reason.into()));
+    }
+    let mut entries = Vec::new();
+    let mut next = None;
+    for item in &answer.entries {
+        let Ok(op) = SignedOp::peek(&item.op) else {
+            return Ok(Err("Dispatch wire 7.4.8: an entry that doesn't read".into()));
+        };
+        let OpKind::Claim(fields) = &op.body().kind else {
+            return Ok(Err(
+                "Dispatch wire 7.4.8: an entry that isn't a claim".into()
+            ));
+        };
+        let Ok(entry) = fields.check() else {
+            return Ok(Err("Dispatch wire 7.4.8: a malformed entry".into()));
+        };
+        if entry.claim_key != *claim_key || entry.expected_step != item.step {
+            return Ok(Err(
+                "Dispatch wire 7.4.8: an entry of another claim or step".into(),
+            ));
+        }
+        let Ok(peeked) = TransitionProof::peek(&item.proof) else {
+            return Ok(Err("Dispatch wire 7.4.8: a proof that doesn't read".into()));
+        };
+        let of = peeked.envelope().generation;
+        let key = read_service_key(reader, meta, own_doc, of).await?;
+        let verified =
+            key.and_then(|key| TransitionProof::verify(&item.proof, &key, &identity).ok());
+        match &verified {
+            Some(proof) => {
+                if proof.check_binds(&op).is_err()
+                    || proof.body().step != item.step.checked_add(1)
+                    || (of == generation && proof.envelope().seq != item.seq)
+                {
+                    return Ok(Err(
+                        "Dispatch wire 7.4.8: a proof that doesn't name its entry".into(),
+                    ));
+                }
+            }
+            None if of == generation => {
+                return Ok(Err(
+                    "Dispatch wire 7.4.8: a proof that doesn't verify".into()
+                ));
+            }
+            None => {}
+        }
+        if let Some(writer) = op.body().app_id
+            && let Some(cert) = cert_of_writer(reader, checked, meta, own_cert, &writer).await?
+            && SignedOp::verify(&item.op, &cert.signing_key(), &identity, Some(&writer)).is_err()
+        {
+            return Ok(Err(
+                "Dispatch wire 7.4.8: an entry its writer didn't sign".into()
+            ));
+        }
+        next = item.step.checked_add(1);
+        entries.push(ClaimEntryRead {
+            step: item.step,
+            seq: item.seq,
+            writer: op.body().app_id,
+            entry,
+            at_ms: verified.as_ref().unwrap_or(&peeked).envelope().server_time,
+        });
+    }
+    if let Some(next) = next
+        && next != answer.claim.step
+    {
+        // A claim rebuilt from uploads after a provider loss lists the entries written
+        // here: an upload's step has none, so the claim's step may be past the last
+        // entry's, never before it. Only on a claim the view says is rebuilt, for an
+        // identity whose identity.json carries `recovery_from`, which it keeps from
+        // then on, whatever the app's own history (Dispatch wire 7.4.8, 7.4.14, 10.5).
+        let after_loss = next < answer.claim.step
+            && answer.claim.rebuilt
+            && own_doc.body().recovery_from.is_some();
+        if !after_loss {
+            return Ok(Err(
+                "Dispatch wire 7.4.8: the claim's step doesn't follow its last entry".into(),
+            ));
+        }
+    }
+    Ok(Ok(ClaimRead {
+        view: answer.claim.clone(),
+        entries,
+    }))
+}
+
+/// What a read of the claim of `view`, just listed, would answer, from the store: `None`
+/// unless `view` equals the held one in every member and the app holds the entry of each of
+/// its steps, so that nothing was written on the claim since (Dispatch wire 7.4.8).
+async fn read_held_claim_answer(
+    reader: &Reader,
+    checked: &CheckedWrites,
+    meta: &Meta,
+    own_doc: &IdentityDoc,
+    own_cert: &AppCert,
+    view: &ClaimView,
+) -> Result<Option<(ClaimRead, Vec<ClaimEntryItem>)>, AppError> {
+    let claim_key = &view.claim_key;
+    let Some(kept) = read_kept_claim(reader, claim_key).await? else {
+        return Ok(None);
+    };
+    let loss = read_since_loss(reader, claim_key, None).await?;
+    let same = !kept.shown.deleted
+        && loss.is_none_or(|loss| !loss.view_lost())
+        && kept.view().is_ok_and(|held| held == *view);
+    if !same || view.rebuilt || view.divergent {
+        return Ok(None);
+    }
+    // By step, the one of the newest generation: a scan gives the oldest first.
+    let mut held = BTreeMap::new();
+    let prefix = entries_prefix(claim_key);
+    for (_, kept) in reader.scan::<KeptEntry>(&prefix).await? {
+        let Ok(proof) = TransitionProof::peek(&kept.proof) else {
             return Ok(None);
         };
-        let key = seen_key(claim_key);
-        let seen = match tx {
-            Some(tx) => self.read_in(&key, tx).await?,
-            None => self.reader().get(&key).await?,
+        let Some(step) = proof.body().step.and_then(|next| next.checked_sub(1)) else {
+            return Ok(None);
         };
-        let mut loss = SinceLoss {
-            lost,
-            seen: seen.unwrap_or_default(),
+        held.insert(step, (kept, ClaimView::from_value(&proof.body().state)));
+    }
+    let mut entries = Vec::new();
+    for step in 0..view.step {
+        let Some((kept, Ok(state))) = held.remove(&step) else {
+            return Ok(None);
         };
-        if loss.claim_lost() {
-            // The service that showed it is lost too.
-            loss.seen.beside = None;
+        if lacks_attempt_of(view, &state) {
+            return Ok(None);
         }
-        Ok(Some(loss))
+        entries.push(ClaimEntryItem {
+            step,
+            seq: kept.seq,
+            op: kept.op,
+            proof: kept.proof,
+        });
     }
+    let answer = ClaimAnswer {
+        claim: view.clone(),
+        entries,
+    };
+    // Held entries that don't pass the checks of an answer aren't the service's fault: the
+    // claim is read.
+    let read =
+        verify_claim_answer(reader, checked, meta, own_doc, own_cert, claim_key, &answer).await?;
+    Ok(read.ok().map(|read| (read, answer.entries)))
+}
 
-    /// Write what the app keeps of a claim, and where it saw it.
-    fn put_claim(
-        tx: &mut Tx,
-        claim_key: &[u8; 32],
-        kept: &KeptClaim,
-        loss: Option<&SinceLoss>,
-    ) -> Result<(), AppError> {
-        tx.put(&claim_key_of(claim_key), kept)?;
-        if let Some(loss) = loss {
-            tx.put(&seen_key(claim_key), &loss.seen)?;
+/// Stage pruning every claim whose retention bound lies strictly before `horizon`.
+async fn stage_prune_claim_evidence(
+    reader: &Reader,
+    horizon: u64,
+    tx: &mut Tx,
+) -> Result<u64, AppError> {
+    let mut dropped = 0u64;
+    for (rest, kept) in reader.scan::<KeptClaim>(CLAIM_PREFIX).await? {
+        let Ok(view) = kept.view() else {
+            continue;
+        };
+        let past = |loss: Option<&SinceLoss>| {
+            kept.keep_until(&view, loss)
+                .is_some_and(|until| until < horizon)
+        };
+        if past(None) {
+            let claim_key = unb64_array::<32>(&rest)
+                .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+            let loss = read_since_loss(reader, &claim_key, None).await?;
+            if !past(loss.as_ref()) {
+                continue;
+            }
+            tx.delete(&seen_key(&claim_key))?;
+            tx.delete(&claim_key_of(&claim_key))?;
+            tx.delete_prefix(&entries_prefix(&claim_key))?;
+            tx.delete(&reread_key(&claim_key))?;
+            dropped = dropped.saturating_add(1);
         }
-        Ok(())
     }
+    Ok(dropped)
+}
 
+/// Compute the doubtful and orphaned rules for `claim_key` from kept local state.
+async fn read_claim_doubt(
+    reader: &Reader,
+    doc: &IdentityDoc,
+    service_time: Option<ServiceTime>,
+    clock: &dyn Clock,
+    claim_key: &[u8; 32],
+) -> Result<Option<ClaimDoubt>, AppError> {
+    let Some(kept) = read_kept_claim(reader, claim_key).await? else {
+        return Ok(None);
+    };
+    let view = kept.view()?;
+    let current = |owner: &[u8; 16]| doc.listed_cert(owner).is_some() && !doc.lists_removed(owner);
+    let mut doubt = ClaimDoubt {
+        next_possibly_duplicate: view.next_possibly_duplicate,
+        divergent: view.divergent,
+        ..ClaimDoubt::default()
+    };
+    let loss = read_since_loss(reader, claim_key, None).await?;
+    let lost = loss.is_some_and(|loss| loss.view_lost());
+    // An attempt a claim before left open is an orphan, as the service after a loss takes it
+    // from an upload (Dispatch spec 12.6 step 3), until the claim is SETTLED.
+    if kept.unresolved(&view)
+        && let Some(earlier) = kept.earlier
+    {
+        doubt.next_possibly_duplicate |= earlier.possibly_duplicate;
+        for attempt in earlier.attempts {
+            if attempt.unknown {
+                doubt.unknown.push(attempt.attempt_id);
+            } else {
+                doubt.orphaned.push(attempt.attempt_id);
+            }
+        }
+    }
+    let now = effective_service_time(service_time, clock.now_ms());
+    for attempt in &view.attempts {
+        match attempt.outcome {
+            Outcome::Unknown => doubt.unknown.push(attempt.attempt_id),
+            Outcome::Open => {
+                let aged = now
+                    >= attempt
+                        .opened_at
+                        .saturating_add(attempt.orphan_after.saturating_mul(1000));
+                if lost
+                    || attempt.orphaned
+                    || aged
+                    || kept.shown.deleted
+                    || !current(&attempt.owner)
+                {
+                    doubt.orphaned.push(attempt.attempt_id);
+                }
+            }
+            Outcome::Done | Outcome::Failed => {}
+        }
+    }
+    let prefix = entries_prefix(claim_key);
+    for (_, entry) in reader.scan::<KeptEntry>(&prefix).await? {
+        let (Ok(op), Ok(proof)) = (
+            SignedOp::peek(&entry.op),
+            TransitionProof::peek(&entry.proof),
+        ) else {
+            continue;
+        };
+        // A claim entry uses only the app's removal cutoff (Dispatch wire 7.4.14).
+        if let Some(writer) = op.body().app_id
+            && let Standing::Removed { distrust_from, .. } = doc.standing(&writer, &[0; 32])
+            && proof.envelope().server_time > distrust_from
+        {
+            doubt.after_distrust = true;
+        }
+    }
+    doubt.early_pin = match (pin_of(&view), kept.own_deadline) {
+        (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned < own,
+        (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
+        (Some(Some(_)), ObligationDeadline::NotKnown)
+        | (
+            Some(None) | None,
+            ObligationDeadline::At(_)
+            | ObligationDeadline::NoDeadline
+            | ObligationDeadline::NotKnown,
+        ) => false,
+    };
+    Ok(Some(doubt))
+}
+
+/// Outcome of judging a `404` for a claim the app may hold evidence of (Dispatch spec 6.3,
+/// 12.6 step 5).
+enum MissingClaimOutcome {
+    /// Service dropped a claim it was not allowed to delete yet: caller must raise rollback.
+    Rollback,
+    /// Service honestly deleted the claim past its bound; `tx` now marks it deleted.
+    MarkDeleted { pin_differs: bool },
+    /// No local evidence, already marked deleted, or missing only due to a provider loss.
+    Unchanged,
+}
+
+/// Judge a `404` on `claim_key` at verified service time `at` and stage marking the claim
+/// deleted into `tx` when the deletion is honest and newly observed.
+async fn stage_missing_claim(
+    reader: &Reader,
+    claim_key: &[u8; 32],
+    at: u64,
+    tx: &mut Tx,
+) -> Result<MissingClaimOutcome, AppError> {
+    let Some(mut kept) = read_kept_claim(reader, claim_key).await? else {
+        return Ok(MissingClaimOutcome::Unchanged);
+    };
+    let mut loss = read_since_loss(reader, claim_key, None).await?;
+    let lost = loss.as_ref().is_some_and(SinceLoss::claim_lost);
+    let shown = kept.current(loss.as_mut());
+    let Ok(view) = shown.view() else {
+        return Ok(MissingClaimOutcome::Unchanged);
+    };
+    let honest = shown.may_have_deleted(&view, at);
+    if !honest && !lost {
+        return Ok(MissingClaimOutcome::Rollback);
+    }
+    // Once: a claim held unresolved is read again after every stub. One missing only for the
+    // loss isn't deleted: its pin is judged from the deletion time on.
+    if honest && !shown.deleted {
+        shown.deleted = true;
+        stage_claim(tx, claim_key, &kept, loss.as_ref())?;
+        return Ok(MissingClaimOutcome::MarkDeleted {
+            pin_differs: pin_differs(&view, kept.own_deadline),
+        });
+    }
+    Ok(MissingClaimOutcome::Unchanged)
+}
+
+/// Verify a feed claim entry's transition proof against its service key and chain stub.
+/// Returns `Ok(None)` if the signature does not verify, `Err` if a verified proof contradicts
+/// the op or stub (rollback), or `Ok(Some(proof))` if bound.
+fn verify_feed_claim_proof(
+    op: &SignedOp,
+    signed_proof: &SignedDoc,
+    envelope: &ChainEnvelope,
+    service_key: &[u8; 32],
+    identity: &[u8; 32],
+) -> Result<Option<TransitionProof>, &'static str> {
+    let Ok(proof) = TransitionProof::verify(signed_proof, service_key, identity) else {
+        return Ok(None);
+    };
+    if proof.check_binds(op).is_err()
+        || proof.envelope().seq != envelope.seq
+        || proof.body().chain.chain_hash
+            != pubky_dispatch_core::chain::Stub::of(envelope).chain_hash
+    {
+        return Err("Dispatch wire 6.5: a claim entry's proof isn't its stub's");
+    }
+    Ok(Some(proof))
+}
+
+/// Stage one verified claim entry and its proof into `tx`. Returns `None` if `proof` carries
+/// no readable claim view, or `Some(changed)` indicating whether the kept claim view or
+/// settled proof changed (so the caller should emit [`AppEvent::ClaimChanged`]).
+async fn stage_claim_entry(
+    reader: &Reader,
+    entry: &ClaimEntry,
+    op: &SignedDoc,
+    proof: &TransitionProof,
+    deadline: Option<ObligationDeadline>,
+    tx: &mut Tx,
+) -> Result<Option<bool>, AppError> {
+    let Ok(view) = ClaimView::from_value(&proof.body().state) else {
+        return Ok(None);
+    };
+    let claim_key = entry.claim_key;
+    // Through `tx`: an earlier entry of the claim may be in the same commit.
+    let mut kept: KeptClaim = reader
+        .get_in_tx(&claim_key_of(&claim_key), tx)
+        .await?
+        .unwrap_or_default();
+    let held = (kept.shown.view.clone(), kept.settled_proof.clone());
+    let mut loss = read_since_loss(reader, &claim_key, Some(tx)).await?;
+    // A kept SETTLED view keeps its `last_entry_ms` and proof too, while the entry,
+    // `own_deadline` and the writer are recorded either way.
+    let (generation, at) = (proof.envelope().generation, proof.envelope().server_time);
+    if let Some(shown) = kept.take(&view, at, false, generation, loss.as_mut()) {
+        shown.note_entry(at);
+        if view.status == ClaimStatus::Settled {
+            kept.keep_settled_proof(proof);
+        }
+    }
+    // Raised when what the app holds changed: an entry it already kept, met again (a
+    // kept batch's answer, then its item in the feed), changes nothing.
+    let changed = held != (kept.shown.view.clone(), kept.settled_proof.clone());
+    if let Some(deadline) = deadline {
+        kept.own_deadline = deadline;
+    }
+    stage_claim(tx, &claim_key, &kept, loss.as_ref())?;
+    // A claim started again has the steps of the one before: the newer entry stays.
+    let key = entry_key(&claim_key, generation, entry.expected_step);
+    let seq = proof.envelope().seq;
+    let at_step: Option<KeptEntry> = reader.get_in_tx(&key, tx).await?;
+    if at_step.is_none_or(|kept| kept.seq <= seq) {
+        let (op, proof) = (op.clone(), proof.signed().clone());
+        tx.put(&key, &KeptEntry { op, proof, seq })?;
+    }
+    Ok(Some(changed))
+}
+
+/// Set the deadline the app computes itself for the obligation of `claim_key` through
+/// `writer` (Dispatch wire 6.8), reporting [`AppEvent::ClaimPinDiffers`] post-commit when a
+/// read already found the claim deleted and the pin differs from `deadline`.
+pub(super) async fn set_obligation_deadline(
+    claim_key: &[u8; 32],
+    deadline: ObligationDeadline,
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    let reader = writer.reader();
+    let Some(mut kept) = read_kept_claim(&reader, claim_key).await? else {
+        return Ok(());
+    };
+    // The read that found the claim gone judged its pin beside the earlier one.
+    let changed = deadline != kept.own_deadline;
+    let mut loss = read_since_loss(&reader, claim_key, None).await?;
+    let shown = kept.current(loss.as_mut());
+    let differs =
+        shown.deleted && changed && shown.view().is_ok_and(|view| pin_differs(&view, deadline));
+    kept.own_deadline = deadline;
+    let mut tx = writer.tx();
+    tx.put(&claim_key_of(claim_key), &kept)?;
+    if differs {
+        tx.report(AppEvent::ClaimPinDiffers {
+            claim_key: *claim_key,
+        });
+    }
+    writer.commit(tx).await
+}
+
+/// Drop claim evidence whose retention has passed using only `service_time`, `now_ms`, and
+/// `writer` (Dispatch wire 6.8). Without a verified service time nothing goes.
+pub(super) async fn prune_claim_evidence(
+    service_time: Option<ServiceTime>,
+    now_ms: u64,
+    writer: &mut CommitWriter<'_>,
+) -> Result<u64, AppError> {
+    let Some(service) = service_time.map(|t| t.highest_ms) else {
+        return Ok(0);
+    };
+    let horizon = service.min(now_ms.saturating_add(SERVICE_AHEAD_BOUND_MS));
+    let reader = writer.reader();
+    let mut tx = writer.tx();
+    let dropped = stage_prune_claim_evidence(&reader, horizon, &mut tx).await?;
+    writer.commit(tx).await?;
+    Ok(dropped)
+}
+
+/// Keep a checked read of a claim, answered `at` that service time, with the signed `entries`
+/// it came with.
+async fn keep_claim_read(
+    records: &RecordStore<'_>,
+    renewal: Option<&AppCert>,
+    claim_key: &[u8; 32],
+    (read, at): (&ClaimRead, u64),
+    entries: &[ClaimEntryItem],
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let reader = records.reader;
+    let mut kept = read_kept_claim(reader, claim_key)
+        .await?
+        .unwrap_or_default();
+    let mut loss = read_since_loss(reader, claim_key, None).await?;
+    // A kept SETTLED view keeps its times and proof too, while the returned entries and
+    // writers are kept either way.
+    let generation = records.meta.generation;
+    let shown = kept.take(&read.view, at, true, generation, loss.as_mut());
+    let taken = shown.map(|shown| shown.note_read(read, at)).is_some();
+    for (entry, item) in read.entries.iter().zip(entries) {
+        // Read before, by the checks of the answer.
+        let proof = TransitionProof::peek(&item.proof)?;
+        let key = entry_key(claim_key, proof.envelope().generation, entry.step);
+        let row = KeptEntry {
+            op: item.op.clone(),
+            proof: item.proof.clone(),
+            seq: item.seq,
+        };
+        if reader.get(&key).await?.as_ref() != Some(&row) {
+            tx.put(&key, &row)?;
+        }
+        super::writer_certs::note_entry_writer(records, renewal, &item.op, tx).await?;
+        let state = ClaimView::from_value(&proof.body().state).ok();
+        if taken && state.is_some_and(|s| s.status == ClaimStatus::Settled) {
+            kept.keep_settled_proof(&proof);
+        }
+    }
+    stage_claim(tx, claim_key, &kept, loss.as_ref())?;
+    // Any read of the claim is the read again a stub asked for (Dispatch wire 7.5).
+    tx.delete(&reread_key(claim_key))
+}
+
+/// The kept `entry` as evidence, with a certificate of its writer that verifies it; `None`
+/// where the app holds none.
+async fn entry_op(
+    records: &RecordStore<'_>,
+    renewal: Option<&AppCert>,
+    entry: &KeptEntry,
+    cache: &mut WriterCertCache,
+) -> Result<Option<KeptOp>, AppError> {
+    let writer = SignedOp::peek(&entry.op)
+        .ok()
+        .and_then(|op| op.body().app_id);
+    let Some(writer) = writer else {
+        return Ok(None);
+    };
+    let cert = super::writer_certs::entry_writer_cert(
+        records,
+        renewal,
+        &entry.op,
+        &entry.proof,
+        &writer,
+        cache,
+    )
+    .await?;
+    Ok(cert.map(|cert| KeptOp {
+        op: entry.op.clone(),
+        cert: cert.signed().clone(),
+        proof: Some(entry.proof.clone()),
+    }))
+}
+
+/// The entries kept for `claim_key`, each paired with a verifying writer certificate.
+pub(super) async fn kept_claim_ops(
+    records: &RecordStore<'_>,
+    renewal: Option<&AppCert>,
+    claim_key: &[u8; 32],
+) -> Result<Vec<KeptOp>, AppError> {
+    let mut cache = WriterCertCache::default();
+    let mut ops = Vec::new();
+    let prefix = entries_prefix(claim_key);
+    for (_, entry) in records.reader.scan::<KeptEntry>(&prefix).await? {
+        ops.extend(entry_op(records, renewal, &entry, &mut cache).await?);
+    }
+    Ok(ops)
+}
+
+/// The claim entries kept across all claims with verifying writer certificates, SETTLED/
+/// tombstone proofs, and count of uncertifiable omitted entries (Dispatch spec 6.3, 12.5, 12.6).
+pub(super) async fn claim_evidence_items(
+    records: &RecordStore<'_>,
+    renewal: Option<&AppCert>,
+    mut details: Option<&mut super::LossInventoryDetails>,
+) -> Result<(Vec<KeptOp>, Vec<SignedDoc>, u64), AppError> {
+    let mut cache = WriterCertCache::default();
+    let mut ops = Vec::new();
+    let mut left_out = 0u64;
+    let mut omit = |entry: KeptEntry| {
+        left_out = left_out.saturating_add(1);
+        if let Some(details) = details.as_deref_mut() {
+            details.omitted.push(super::OmittedClaimEntry {
+                op: entry.op,
+                proof: entry.proof,
+            });
+        }
+    };
+    for (_, entry) in records.reader.scan::<KeptEntry>(ENTRY_PREFIX).await? {
+        match entry_op(records, renewal, &entry, &mut cache).await? {
+            Some(op) => ops.push(op),
+            None => omit(entry),
+        }
+    }
+    let proofs = records
+        .reader
+        .scan::<KeptClaim>(CLAIM_PREFIX)
+        .await?
+        .into_iter()
+        .filter_map(|(_, kept)| kept.settled_proof)
+        .collect();
+    Ok((ops, proofs, left_out))
+}
+
+/// Every claim kept in `reader` that a rule makes doubtful at the current effective service time.
+pub(super) async fn doubtful_claims(
+    reader: &Reader,
+    own_doc: &IdentityDoc,
+    service_time: Option<ServiceTime>,
+    clock: &dyn Clock,
+) -> Result<Vec<([u8; 32], ClaimDoubt)>, AppError> {
+    let mut out = Vec::new();
+    for (rest, _) in reader.scan_raw(CLAIM_PREFIX).await? {
+        let claim_key = decode_claim_key(&rest)?;
+        if let Some(doubt) =
+            read_claim_doubt(reader, own_doc, service_time, clock, &claim_key).await?
+            && doubt.doubtful()
+        {
+            out.push((claim_key, doubt));
+        }
+    }
+    Ok(out)
+}
+
+/// Stage an answered claim entry's proof, view, and writer certificate note into `tx`,
+/// returning `Some(claim_key)` when the stored view or proof changed.
+pub(super) async fn keep_claim_proof(
+    records: &RecordStore<'_>,
+    renewal: Option<&AppCert>,
+    op: &SignedOp,
+    proof: &TransitionProof,
+    deadline: Option<ObligationDeadline>,
+    tx: &mut Tx,
+) -> Result<Option<[u8; 32]>, AppError> {
+    let OpKind::Claim(fields) = &op.body().kind else {
+        return Ok(None);
+    };
+    let Ok(entry) = fields.check() else {
+        return Ok(None);
+    };
+    if let Some(changed) =
+        stage_claim_entry(records.reader, &entry, op.signed(), proof, deadline, tx).await?
+    {
+        super::writer_certs::note_entry_writer(records, renewal, op.signed(), tx).await?;
+        return Ok(changed.then_some(entry.claim_key));
+    }
+    Ok(None)
+}
+
+impl App {
     /// The evidence the app keeps for `claim_key`.
     ///
     /// # Errors
@@ -921,20 +1712,7 @@ impl App {
         &self,
         claim_key: &[u8; 32],
     ) -> Result<Option<ClaimEvidence>, AppError> {
-        let Some(kept) = self.kept_claim(claim_key).await? else {
-            return Ok(None);
-        };
-        let view = kept.view()?;
-        let loss = self.since_loss(claim_key, None).await?;
-        let keep_until_ms = kept.keep_until(&view, loss.as_ref());
-        Ok(Some(ClaimEvidence {
-            view,
-            gone: kept.gone(loss.as_ref()),
-            view_lost: loss.is_some_and(|loss| loss.view_lost()),
-            settled_proof: kept.settled_proof,
-            own_deadline: kept.own_deadline,
-            keep_until_ms,
-        }))
+        read_claim_evidence(&self.reader(), claim_key).await
     }
 
     /// Set the deadline the app computes itself for the obligation of `claim_key` (Dispatch
@@ -951,26 +1729,8 @@ impl App {
     ) -> Result<(), AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let Some(mut kept) = self.kept_claim(claim_key).await? else {
-                return Ok(());
-            };
-            // The read that found the claim gone judged its pin beside the earlier one.
-            let changed = deadline != kept.own_deadline;
-            let mut loss = self.since_loss(claim_key, None).await?;
-            let shown = kept.current(loss.as_mut());
-            let differs = shown.deleted
-                && changed
-                && shown.view().is_ok_and(|view| pin_differs(&view, deadline));
-            kept.own_deadline = deadline;
-            let mut tx = self.tx()?;
-            tx.put(&claim_key_of(claim_key), &kept)?;
-            self.commit(tx).await?;
-            if differs {
-                self.events.push(AppEvent::ClaimPinDiffers {
-                    claim_key: *claim_key,
-                });
-            }
-            Ok(())
+            let mut writer = self.commit_writer();
+            set_obligation_deadline(claim_key, deadline, &mut writer).await
         })
         .await
     }
@@ -1016,7 +1776,16 @@ impl App {
             let (submitted, views) = match self.submit_checked(batch, false).await {
                 Ok(answered) => answered,
                 Err(error) => {
-                    return match self.repeated_entry(&op.entry, &error).await? {
+                    return match find_repeated_entry(
+                        &self.reader(),
+                        &self.state.meta,
+                        &self.state.own_doc,
+                        &self.state.keys.signing_public(),
+                        &op.entry,
+                        &error,
+                    )
+                    .await?
+                    {
                         Some(written) => Ok(written),
                         None => Err(error),
                     };
@@ -1040,95 +1809,6 @@ impl App {
             })
         })
         .await
-    }
-
-    /// The outcome of the app's own earlier entry at the step `entry` asked for, when
-    /// `error` is the Dispatch's `409 conflict` whose claim shows that step taken by it
-    /// ([`App::write_claim`]): the entry the app keeps at that step (`clent/`) is its own,
-    /// of the same type and attempt, signed by its key and bound by a proof of the service
-    /// key of its generation; for an `attempt`, the claim shows that attempt open, not
-    /// orphaned, current and the app's, and its proof passes the checks of an own attempt
-    /// (Dispatch wire 6.5 "Binding"); for an outcome, the claim shows the attempt resolved so
-    /// by the app. `None` otherwise: the conflict stands.
-    async fn repeated_entry(
-        &self,
-        entry: &ClaimEntry,
-        error: &AppError,
-    ) -> Result<Option<ClaimWritten>, AppError> {
-        let Some(view) = claim_conflict(error) else {
-            return Ok(None);
-        };
-        if view.claim_key != entry.claim_key
-            || Some(view.step) != entry.expected_step.checked_add(1)
-        {
-            return Ok(None);
-        }
-        let me = self.state.meta.app_id;
-        let identity = self.state.meta.identity;
-        let signing = self.state.keys.signing_public();
-        // Of any generation since the newest provider loss, the newest first: a claim keeps its
-        // entries and steps through a move or a key change. The same attempt: an own entry under
-        // another attempt ID, another device's or an effect's, is not this call's to carry out
-        // (Dispatch spec 3.1 "Several devices").
-        let lost: Option<u64> = self.reader().get(LAST_LOSS).await?;
-        let entries = self
-            .reader()
-            .scan::<KeptEntry>(&entries_prefix(&entry.claim_key))
-            .await?;
-        let own = entries.into_iter().rev().find_map(|(_, kept)| {
-            let op = SignedOp::verify(&kept.op, &signing, &identity, Some(&me)).ok()?;
-            let OpKind::Claim(fields) = &op.body().kind else {
-                return None;
-            };
-            let held = fields.check().ok()?;
-            let same = lost.is_none_or(|lost| op.body().generation > lost)
-                && held.claim_key == entry.claim_key
-                && held.expected_step == entry.expected_step
-                && held.attempt_id == entry.attempt_id;
-            same.then_some((kept, op, held))
-        });
-        let Some((kept, op, held)) = own else {
-            return Ok(None);
-        };
-        let Some(service_key) = self.service_key_of(op.body().generation).await? else {
-            return Ok(None);
-        };
-        let Ok(proof) = TransitionProof::verify(&kept.proof, &service_key, &identity) else {
-            return Ok(None);
-        };
-        if proof.check_binds(&op).is_err() {
-            return Ok(None);
-        }
-        let resolved_by_me = |outcome: Outcome| {
-            view.attempt(&entry.attempt_id)
-                .is_some_and(|a| a.outcome == outcome && a.resolved_by == Some(me))
-        };
-        let holds = match (&entry.kind, &held.kind) {
-            // An orphaned attempt may be resolved `unknown` by any app (Dispatch spec 10.2):
-            // the caller doesn't hold it any more.
-            (EntryKind::Attempt { .. }, EntryKind::Attempt { .. }) => {
-                view.status == ClaimStatus::Attempting
-                    && view.owner == Some(me)
-                    && view.attempt_id == Some(held.attempt_id)
-                    && view
-                        .attempt(&held.attempt_id)
-                        .is_some_and(|a| a.outcome == Outcome::Open && !a.orphaned)
-                    && check_attempt_proof(&proof, &held, &me, self.state.own_doc.generation())
-                        .is_ok()
-            }
-            (EntryKind::Done { .. }, EntryKind::Done { .. }) => {
-                view.status == ClaimStatus::Settled && resolved_by_me(Outcome::Done)
-            }
-            (EntryKind::Failed, EntryKind::Failed) => resolved_by_me(Outcome::Failed),
-            (EntryKind::Unknown, EntryKind::Unknown) => resolved_by_me(Outcome::Unknown),
-            _ => false,
-        };
-        Ok(holds.then_some(ClaimWritten {
-            view,
-            proof,
-            attempt_id: held.attempt_id,
-            repeated: true,
-        }))
     }
 
     /// The checks of the proof of an own attempt the Dispatch applied (Dispatch wire 6.5
@@ -1186,16 +1866,7 @@ impl App {
         &mut self,
         claim_key: &[u8; 32],
     ) -> Result<Option<ClaimRead>, AppError> {
-        Ok(Box::pin(self.read_claim_inner(claim_key))
-            .await?
-            .into_read())
-    }
-
-    pub(crate) async fn read_claim_inner(
-        &mut self,
-        claim_key: &[u8; 32],
-    ) -> Result<ClaimLookup, AppError> {
-        Box::pin(self.read_claim_with_evidence(claim_key)).await
+        Ok(self.read_claim_with_evidence(claim_key).await?.into_read())
     }
 
     /// A fresh claim and the signed entries and proofs from that same checked service answer
@@ -1212,11 +1883,14 @@ impl App {
         &mut self,
         claim_key: &[u8; 32],
     ) -> Result<ClaimLookup, AppError> {
-        self.ready_local().await?;
-        self.refuse_when_stopped()?;
-        let answer = self.client.claim(claim_key).await;
-        let time = self.client.latest_compared_time();
-        self.take_claim_answer(claim_key, answer, time).await
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let answer = self.client.claim(claim_key).await;
+            let time = self.client.latest_compared_time();
+            self.take_claim_answer(claim_key, answer, time).await
+        })
+        .await
     }
 
     /// Take `answer`, the Dispatch's to `GET /claims/{claim_key}`
@@ -1233,7 +1907,8 @@ impl App {
         time: Option<u64>,
     ) -> Result<ClaimLookup, AppError> {
         let taken = self.take(answer).await;
-        let at = time.unwrap_or_else(|| self.service_now());
+        let at = time
+            .unwrap_or_else(|| effective_service_time(self.state.commit.service_time, self.now()));
         let answer = match taken {
             Ok(answer) => answer,
             // Without the account the service says nothing of the claim: it is unreachable
@@ -1242,9 +1917,32 @@ impl App {
                 if error.code() == Some(ErrorCode::NotFound)
                     && !matches!(&error, AppError::Dispatch(answer) if answer.is_not_hosted()) =>
             {
-                let deleted = self.check_missing_claim(claim_key, at).await?;
+                let reader = self.reader();
+                let mut tx = self.tx()?;
+                match stage_missing_claim(&reader, claim_key, at, &mut tx).await? {
+                    MissingClaimOutcome::Rollback => {
+                        return Err(self
+                            .raise(Alarm::Rollback {
+                                reason:
+                                    "Dispatch spec 6.3: the Dispatch shows nothing for a claim \
+                                         the app holds evidence of"
+                                        .into(),
+                            })
+                            .await);
+                    }
+                    MissingClaimOutcome::MarkDeleted { pin_differs } => {
+                        self.commit(tx).await?;
+                        if pin_differs {
+                            self.events.push(AppEvent::ClaimPinDiffers {
+                                claim_key: *claim_key,
+                            });
+                        }
+                    }
+                    MissingClaimOutcome::Unchanged => {}
+                }
+                let deleted = read_claim_evidence(&reader, claim_key).await?;
                 // Nothing more to read of it: a mark to read it again goes.
-                if self.reader().exists(&reread_key(claim_key)).await? {
+                if reader.exists(&reread_key(claim_key)).await? {
                     let mut tx = self.tx()?;
                     tx.delete(&reread_key(claim_key))?;
                     self.commit(tx).await?;
@@ -1256,13 +1954,30 @@ impl App {
             }
             Err(error) => return Err(error),
         };
-        let read = match self.check_claim_answer(claim_key, &answer).await? {
+        let read = match verify_claim_answer(
+            &self.reader(),
+            &self.state.checked,
+            &self.state.meta,
+            &self.state.own_doc,
+            &self.state.cert,
+            claim_key,
+            &answer,
+        )
+        .await?
+        {
             Ok(read) => read,
             Err(reason) => return Err(self.raise(Alarm::Rollback { reason }).await),
         };
         let mut tx = self.tx()?;
-        self.keep_claim_read(claim_key, (&read, at), &answer.entries, &mut tx)
-            .await?;
+        keep_claim_read(
+            &self.records(),
+            self.kept_renewal(),
+            claim_key,
+            (&read, at),
+            &answer.entries,
+            &mut tx,
+        )
+        .await?;
         self.commit(tx).await?;
         Ok(ClaimLookup::Found {
             read,
@@ -1270,48 +1985,9 @@ impl App {
         })
     }
 
-    /// Keep a checked read of a claim, answered `at` that service time, with the signed `entries`
-    /// it came with.
-    async fn keep_claim_read(
-        &self,
-        claim_key: &[u8; 32],
-        (read, at): (&ClaimRead, u64),
-        entries: &[ClaimEntryItem],
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let mut kept = self.kept_claim(claim_key).await?.unwrap_or_default();
-        let mut loss = self.since_loss(claim_key, None).await?;
-        // A kept SETTLED view keeps its times and proof too, while the returned entries and
-        // writers are kept either way.
-        let generation = self.state.meta.generation;
-        let shown = kept.take(&read.view, at, true, generation, loss.as_mut());
-        let taken = shown.map(|shown| shown.note_read(read, at)).is_some();
-        for (entry, item) in read.entries.iter().zip(entries) {
-            // Read before, by the checks of the answer.
-            let proof = TransitionProof::peek(&item.proof)?;
-            let key = entry_key(claim_key, proof.envelope().generation, entry.step);
-            let row = KeptEntry {
-                op: item.op.clone(),
-                proof: item.proof.clone(),
-                seq: item.seq,
-            };
-            if self.reader().get(&key).await?.as_ref() != Some(&row) {
-                tx.put(&key, &row)?;
-            }
-            self.note_entry_writer(&item.op, tx).await?;
-            let state = ClaimView::from_value(&proof.body().state).ok();
-            if taken && state.is_some_and(|s| s.status == ClaimStatus::Settled) {
-                kept.keep_settled_proof(&proof);
-            }
-        }
-        Self::put_claim(tx, claim_key, &kept, loss.as_ref())?;
-        // Any read of the claim is the read again a stub asked for (Dispatch wire 7.5).
-        tx.delete(&reread_key(claim_key))
-    }
-
     /// Take `view`, which a page of the list of claims shows, as a read of that claim, where it
     /// says all that `GET /claims/{claim_key}` would: a tombstone has no entries, and nothing
-    /// was written on a claim the app holds as listed ([`Self::held_read`]; Dispatch wire
+    /// was written on a claim the app holds as listed ([`read_held_claim_answer`]; Dispatch wire
     /// 7.4.8). `None` for any other: only a read of the claim tells what was written on it.
     async fn take_listed(
         &mut self,
@@ -1328,82 +2004,37 @@ impl App {
                 Vec::new(),
             )
         } else {
-            match self.held_read(view).await? {
+            match read_held_claim_answer(
+                &self.reader(),
+                &self.state.checked,
+                &self.state.meta,
+                &self.state.own_doc,
+                &self.state.cert,
+                view,
+            )
+            .await?
+            {
                 Some(held) => held,
                 None => return Ok(None),
             }
         };
         // One commit a page, but for a page whose claims don't fit one.
         if tx.size() > crate::store::MAX_BATCH_BYTES / 2 {
-            let full = std::mem::replace(tx, self.tx()?);
+            let full = self.replace_tx(tx);
             self.commit(full).await?;
         }
         // The page was asked for alone, so the highest time is that of its answer.
-        let at = self.service_now();
-        self.keep_claim_read(&view.claim_key, (&read, at), &entries, tx)
-            .await?;
+        let at = effective_service_time(self.state.commit.service_time, self.now());
+        keep_claim_read(
+            &self.records(),
+            self.kept_renewal(),
+            &view.claim_key,
+            (&read, at),
+            &entries,
+            tx,
+        )
+        .await?;
         Ok(Some(ClaimLookup::Found { read, entries }))
-    }
-
-    /// What a read of the claim of `view`, just listed, would answer, from the store: `None`
-    /// unless `view` equals the held one in every member and the app holds the entry of each of
-    /// its steps, so that nothing was written on the claim since (Dispatch wire 7.4.8).
-    ///
-    /// Every entry of a claim takes a step, so an equal view is of the same entries. A claim
-    /// rebuilt from uploads, or divergent, has steps without one. The held view doesn't count
-    /// once a read found its claim deleted, nor when only a service lost since showed it. An
-    /// entry held from a claim before this one, deleted or lost, isn't of this claim: its proof
-    /// shows an attempt that `view` lacks.
-    async fn held_read(
-        &mut self,
-        view: &ClaimView,
-    ) -> Result<Option<(ClaimRead, Vec<ClaimEntryItem>)>, AppError> {
-        let claim_key = &view.claim_key;
-        let Some(kept) = self.kept_claim(claim_key).await? else {
-            return Ok(None);
-        };
-        let loss = self.since_loss(claim_key, None).await?;
-        let same = !kept.shown.deleted
-            && loss.is_none_or(|loss| !loss.view_lost())
-            && kept.view().is_ok_and(|held| held == *view);
-        if !same || view.rebuilt || view.divergent {
-            return Ok(None);
-        }
-        // By step, the one of the newest generation: a scan gives the oldest first.
-        let mut held = BTreeMap::new();
-        let prefix = entries_prefix(claim_key);
-        for (_, kept) in self.reader().scan::<KeptEntry>(&prefix).await? {
-            let Ok(proof) = TransitionProof::peek(&kept.proof) else {
-                return Ok(None);
-            };
-            let Some(step) = proof.body().step.and_then(|next| next.checked_sub(1)) else {
-                return Ok(None);
-            };
-            held.insert(step, (kept, ClaimView::from_value(&proof.body().state)));
-        }
-        let mut entries = Vec::new();
-        for step in 0..view.step {
-            let Some((kept, Ok(state))) = held.remove(&step) else {
-                return Ok(None);
-            };
-            if lacks_attempt_of(view, &state) {
-                return Ok(None);
-            }
-            entries.push(ClaimEntryItem {
-                step,
-                seq: kept.seq,
-                op: kept.op,
-                proof: kept.proof,
-            });
-        }
-        let answer = ClaimAnswer {
-            claim: view.clone(),
-            entries,
-        };
-        // Held entries that don't pass the checks of an answer aren't the service's fault: the
-        // claim is read.
-        let read = self.check_claim_answer(claim_key, &answer).await?;
-        Ok(read.ok().map(|read| (read, answer.entries)))
     }
 
     /// The page of the list of claims after `before`, or the first one (`GET /claims`, Dispatch
@@ -1478,72 +2109,67 @@ impl App {
         &mut self,
         claim_keys: &[[u8; 32]],
     ) -> Result<BTreeMap<[u8; 32], ClaimLookup>, AppError> {
-        Box::pin(self.read_claims_inner(claim_keys)).await
-    }
-
-    async fn read_claims_inner(
-        &mut self,
-        claim_keys: &[[u8; 32]],
-    ) -> Result<BTreeMap<[u8; 32], ClaimLookup>, AppError> {
-        self.ready_local().await?;
-        self.refuse_when_stopped()?;
-        let budget = self.begin_budget();
-        let asked: BTreeSet<_> = claim_keys.iter().copied().collect();
-        let mut found = BTreeMap::new();
-        // What is read one by one: the claims the app keeps evidence of, and those the list
-        // shows unfinished, but for those the list answers for.
-        let mut singly = BTreeSet::new();
-        for (rest, _) in self.reader().scan_raw(CLAIM_PREFIX).await? {
-            let claim_key = unb64_array::<32>(&rest)
-                .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-            singly.insert(claim_key);
-        }
-        if asked.is_empty() && singly.is_empty() {
-            return Ok(found);
-        }
-        let mut before: Option<ClaimPage> = None;
-        loop {
-            if before.is_some() && self.spent(&budget) {
+        Box::pin(async move {
+            self.ready_local().await?;
+            self.refuse_when_stopped()?;
+            let budget = self.begin_budget();
+            let asked: BTreeSet<_> = claim_keys.iter().copied().collect();
+            let mut found = BTreeMap::new();
+            // What is read one by one: the claims the app keeps evidence of, and those the list
+            // shows unfinished, but for those the list answers for.
+            let mut singly = BTreeSet::new();
+            for (rest, _) in self.reader().scan_raw(CLAIM_PREFIX).await? {
+                singly.insert(decode_claim_key(&rest)?);
+            }
+            if asked.is_empty() && singly.is_empty() {
                 return Ok(found);
             }
-            let Some((page, mut tx)) = self.claim_page(before.as_ref()).await? else {
-                return Err(Refusal::NotNow(
-                    "a page of claims isn't of the state the app has seen".into(),
-                )
-                .into());
-            };
-            for view in &page.claims {
-                let claim_key = view.claim_key;
-                if !asked.contains(&claim_key) && !singly.contains(&claim_key) {
-                    continue;
+            let mut before: Option<ClaimPage> = None;
+            loop {
+                if before.is_some() && self.spent(&budget) {
+                    return Ok(found);
                 }
-                if let Some(lookup) = self.take_listed(view, &mut tx).await? {
-                    singly.remove(&claim_key);
-                    found.insert(claim_key, lookup);
-                } else {
-                    singly.insert(claim_key);
+                let Some((page, mut tx)) = self.claim_page(before.as_ref()).await? else {
+                    return Err(Refusal::NotNow(
+                        "a page of claims isn't of the state the app has seen".into(),
+                    )
+                    .into());
+                };
+                for view in &page.claims {
+                    let claim_key = view.claim_key;
+                    if !asked.contains(&claim_key) && !singly.contains(&claim_key) {
+                        continue;
+                    }
+                    if let Some(lookup) = self.take_listed(view, &mut tx).await? {
+                        singly.remove(&claim_key);
+                        found.insert(claim_key, lookup);
+                    } else {
+                        singly.insert(claim_key);
+                    }
+                }
+                self.commit(tx).await?;
+                if page.next.is_none() {
+                    break;
+                }
+                before = Some(page);
+            }
+            for claim_key in &asked {
+                if !found.contains_key(claim_key) && !singly.contains(claim_key) {
+                    found.insert(*claim_key, ClaimLookup::Absent);
                 }
             }
-            self.commit(tx).await?;
-            if page.next.is_none() {
-                break;
+            let (first, others): (Vec<_>, Vec<_>) =
+                singly.iter().partition(|key| asked.contains(*key));
+            for claim_key in first.into_iter().chain(others) {
+                if self.spent(&budget) {
+                    break;
+                }
+                let lookup = self.read_claim_with_evidence(claim_key).await?;
+                found.insert(*claim_key, lookup);
             }
-            before = Some(page);
-        }
-        for claim_key in &asked {
-            if !found.contains_key(claim_key) && !singly.contains(claim_key) {
-                found.insert(*claim_key, ClaimLookup::Absent);
-            }
-        }
-        let (first, others): (Vec<_>, Vec<_>) = singly.iter().partition(|key| asked.contains(*key));
-        for claim_key in first.into_iter().chain(others) {
-            if self.spent(&budget) {
-                break;
-            }
-            let lookup = self.read_claim_inner(claim_key).await?;
-            found.insert(*claim_key, lookup);
-        }
-        Ok(found)
+            Ok(found)
+        })
+        .await
     }
 
     /// At the end of a read: read again the claims the app follows, after its feed showed
@@ -1574,10 +2200,10 @@ impl App {
         if !self.state.cert.has_permission(Permission::ClaimsRead) {
             return Ok(false);
         }
-        if self.reader().exists(STUB_SEEN).await? {
-            let now = self.service_now();
-            let marked: std::collections::BTreeSet<String> = self
-                .reader()
+        let reader = self.reader();
+        if reader.exists(STUB_SEEN).await? {
+            let now = effective_service_time(self.state.commit.service_time, self.now());
+            let marked: std::collections::BTreeSet<String> = reader
                 .scan_raw(REREAD_PREFIX)
                 .await?
                 .into_iter()
@@ -1585,7 +2211,7 @@ impl App {
                 .collect();
             let at = self.now();
             let mut tx = self.tx()?;
-            for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
+            for (rest, kept) in reader.scan::<KeptClaim>(CLAIM_PREFIX).await? {
                 if !marked.contains(&rest) && followed(&kept, now) {
                     tx.put(&format!("{REREAD_PREFIX}{rest}"), &at)?;
                 }
@@ -1593,14 +2219,14 @@ impl App {
             tx.delete(STUB_SEEN)?;
             self.commit(tx).await?;
         }
-        let mut marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
+        let mut marks = reader.scan::<u64>(REREAD_PREFIX).await?;
         if marks.len() >= CLAIMS_PER_LISTED_PAGE && !budget.is_some_and(|b| self.spent(b)) {
             match self.reread_from_list(&marks, budget).await {
                 Ok(()) => {}
                 Err(error) if error.refused_or_failed() => {}
                 Err(error) => return Err(error),
             }
-            marks = self.reader().scan::<u64>(REREAD_PREFIX).await?;
+            marks = reader.scan::<u64>(REREAD_PREFIX).await?;
         }
         marks.sort_by(|(a_key, a_at), (b_key, b_at)| a_at.cmp(b_at).then(a_key.cmp(b_key)));
         let left = marks.len() > CLAIM_REREADS_PER_READ;
@@ -1608,11 +2234,10 @@ impl App {
             if index > 0 && budget.is_some_and(|budget| self.spent(budget)) {
                 return Ok(true);
             }
-            let claim_key = unb64_array::<32>(&rest)
-                .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
+            let claim_key = decode_claim_key(&rest)?;
             let held =
                 |kept: Option<KeptClaim>| kept.map(|kept| (kept.shown.view, kept.settled_proof));
-            let before = held(self.kept_claim(&claim_key).await?);
+            let before = held(read_kept_claim(&reader, &claim_key).await?);
             if before.is_none() {
                 // No longer held: its evidence went.
                 let mut tx = self.tx()?;
@@ -1620,12 +2245,12 @@ impl App {
                 self.commit(tx).await?;
                 continue;
             }
-            match self.read_claim_inner(&claim_key).await {
+            match self.read_claim_with_evidence(&claim_key).await {
                 Ok(_) => {}
                 Err(error) if error.refused_or_failed() => return Ok(false),
                 Err(error) => return Err(error),
             }
-            if held(self.kept_claim(&claim_key).await?) != before {
+            if held(read_kept_claim(&reader, &claim_key).await?) != before {
                 self.events.push(AppEvent::ClaimChanged { claim_key });
             }
         }
@@ -1645,9 +2270,7 @@ impl App {
     ) -> Result<(), AppError> {
         let mut left = BTreeSet::new();
         for (rest, _) in marks {
-            let claim_key = unb64_array::<32>(rest)
-                .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-            left.insert(claim_key);
+            left.insert(decode_claim_key(rest)?);
         }
         let held = |kept: KeptClaim| (kept.shown.view, kept.settled_proof);
         let mut before: Option<ClaimPage> = None;
@@ -1663,13 +2286,17 @@ impl App {
                 }
                 shown = shown.saturating_add(1);
                 // The mark of one no longer held goes with the reads one by one.
-                let Some(kept) = self.kept_claim(&claim_key).await?.map(held) else {
+                let Some(kept) = read_kept_claim(&self.reader(), &claim_key).await?.map(held)
+                else {
                     continue;
                 };
                 if self.take_listed(view, &mut tx).await?.is_none() {
                     continue;
                 }
-                let now: Option<KeptClaim> = self.read_in(&claim_key_of(&claim_key), &tx).await?;
+                let now: Option<KeptClaim> = self
+                    .reader()
+                    .get_in_tx(&claim_key_of(&claim_key), &tx)
+                    .await?;
                 if now.map(held) != Some(kept) {
                     self.events.push(AppEvent::ClaimChanged { claim_key });
                 }
@@ -1686,191 +2313,6 @@ impl App {
         }
     }
 
-    /// The checks of a claim answer; `Err` names the contradiction (Dispatch wire 7.4.8).
-    ///
-    /// Each proof is checked with the service key of its own generation, from the own
-    /// `identity.json` and the generations the app followed: after a move or a key change
-    /// the entries carry earlier services' proofs. A proof of the current generation that
-    /// doesn't verify contradicts the signed answer. One of an earlier generation whose key
-    /// the app doesn't know, or that doesn't verify with it, can't be checked: it is skipped,
-    /// never an alarm on its own.
-    async fn check_claim_answer(
-        &mut self,
-        claim_key: &[u8; 32],
-        answer: &ClaimAnswer,
-    ) -> Result<Result<ClaimRead, String>, AppError> {
-        let identity = self.state.meta.identity;
-        let generation = self.state.meta.generation;
-        if answer.claim.claim_key != *claim_key {
-            return Ok(Err("Dispatch wire 7.4.8: a claim of another key".into()));
-        }
-        if let Err(reason) = check_tombstone(&answer.claim) {
-            return Ok(Err(reason.into()));
-        }
-        let mut entries = Vec::new();
-        let mut next = None;
-        for item in &answer.entries {
-            let Ok(op) = SignedOp::peek(&item.op) else {
-                return Ok(Err("Dispatch wire 7.4.8: an entry that doesn't read".into()));
-            };
-            let OpKind::Claim(fields) = &op.body().kind else {
-                return Ok(Err(
-                    "Dispatch wire 7.4.8: an entry that isn't a claim".into()
-                ));
-            };
-            let Ok(entry) = fields.check() else {
-                return Ok(Err("Dispatch wire 7.4.8: a malformed entry".into()));
-            };
-            if entry.claim_key != *claim_key || entry.expected_step != item.step {
-                return Ok(Err(
-                    "Dispatch wire 7.4.8: an entry of another claim or step".into(),
-                ));
-            }
-            let Ok(peeked) = TransitionProof::peek(&item.proof) else {
-                return Ok(Err("Dispatch wire 7.4.8: a proof that doesn't read".into()));
-            };
-            let of = peeked.envelope().generation;
-            let key = self.service_key_of(of).await?;
-            let verified =
-                key.and_then(|key| TransitionProof::verify(&item.proof, &key, &identity).ok());
-            match &verified {
-                Some(proof) => {
-                    if proof.check_binds(&op).is_err()
-                        || proof.body().step != item.step.checked_add(1)
-                        || (of == generation && proof.envelope().seq != item.seq)
-                    {
-                        return Ok(Err(
-                            "Dispatch wire 7.4.8: a proof that doesn't name its entry".into(),
-                        ));
-                    }
-                }
-                None if of == generation => {
-                    return Ok(Err(
-                        "Dispatch wire 7.4.8: a proof that doesn't verify".into()
-                    ));
-                }
-                None => {}
-            }
-            if let Some(writer) = op.body().app_id
-                && let Some(cert) = self.cert_of(&writer).await?
-                && SignedOp::verify(&item.op, &cert.signing_key(), &identity, Some(&writer))
-                    .is_err()
-            {
-                return Ok(Err(
-                    "Dispatch wire 7.4.8: an entry its writer didn't sign".into()
-                ));
-            }
-            next = item.step.checked_add(1);
-            entries.push(ClaimEntryRead {
-                step: item.step,
-                seq: item.seq,
-                writer: op.body().app_id,
-                entry,
-                at_ms: verified.as_ref().unwrap_or(&peeked).envelope().server_time,
-            });
-        }
-        if let Some(next) = next
-            && next != answer.claim.step
-        {
-            // A claim rebuilt from uploads after a provider loss lists the entries written
-            // here: an upload's step has none, so the claim's step may be past the last
-            // entry's, never before it. Only on a claim the view says is rebuilt, for an
-            // identity whose identity.json carries `recovery_from`, which it keeps from
-            // then on, whatever the app's own history (Dispatch wire 7.4.8, 7.4.14, 10.5).
-            let after_loss = next < answer.claim.step
-                && answer.claim.rebuilt
-                && self.state.own_doc.body().recovery_from.is_some();
-            if !after_loss {
-                return Ok(Err(
-                    "Dispatch wire 7.4.8: the claim's step doesn't follow its last entry".into(),
-                ));
-            }
-        }
-        Ok(Ok(ClaimRead {
-            view: answer.claim.clone(),
-            entries,
-        }))
-    }
-
-    /// A certificate the app knows for `app_id`: its own, or one kept from its own apps.
-    async fn cert_of(&self, app_id: &[u8; 16]) -> Result<Option<AppCert>, AppError> {
-        if *app_id == self.state.meta.app_id {
-            return Ok(Some(self.state.cert.clone()));
-        }
-        Ok(self.own_app_certs(app_id).await?.into_iter().next())
-    }
-
-    async fn own_app_certs(&self, app_id: &[u8; 16]) -> Result<Vec<AppCert>, AppError> {
-        let prefix = format!(
-            "ocert/{}/",
-            pubky_dispatch_core::enc::zbase32_encode(app_id)
-        );
-        let identity = self.state.meta.identity;
-        Ok(self
-            .reader()
-            .scan::<SignedDoc>(&prefix)
-            .await?
-            .into_iter()
-            .filter_map(|(_, signed)| self.state.checked.cert(&signed, &identity).ok())
-            .collect())
-    }
-
-    /// The Dispatch showed nothing for a claim in its answer of `at`: a rollback while the app
-    /// holds evidence and the service may not have deleted the claim by then (Dispatch spec 6.3,
-    /// 10.2; Dispatch wire 6.8). When the service may have deleted the claim honestly, returns the
-    /// kept [`ClaimEvidence`] and leaves it in the store until its own retention bound. A view
-    /// that shows an attempt unresolved proves nothing from then on either: an app that was
-    /// closed, or reads the claim before its feed, hasn't seen the attempt's outcome. Nor does
-    /// any view of a claim no service showed since a provider loss; one that showed it is held
-    /// to what it showed itself (Dispatch spec 12.6 step 5).
-    async fn check_missing_claim(
-        &mut self,
-        claim_key: &[u8; 32],
-        at: u64,
-    ) -> Result<Option<ClaimEvidence>, AppError> {
-        let Some(mut kept) = self.kept_claim(claim_key).await? else {
-            return Ok(None);
-        };
-        let mut loss = self.since_loss(claim_key, None).await?;
-        let lost = loss.as_ref().is_some_and(SinceLoss::claim_lost);
-        let shown = kept.current(loss.as_mut());
-        let Ok(view) = shown.view() else {
-            return Ok(None);
-        };
-        let honest = shown.may_have_deleted(&view, at);
-        if !honest && !lost {
-            return Err(self
-                .raise(Alarm::Rollback {
-                    reason:
-                        "Dispatch spec 6.3: the Dispatch shows nothing for a claim the app holds \
-                             evidence of"
-                            .into(),
-                })
-                .await);
-        }
-        // Once: a claim held unresolved is read again after every stub. One missing only for the
-        // loss isn't deleted: its pin is judged from the deletion time on.
-        if honest && !shown.deleted {
-            shown.deleted = true;
-            let mut tx = self.tx()?;
-            Self::put_claim(&mut tx, claim_key, &kept, loss.as_ref())?;
-            self.commit(tx).await?;
-            if pin_differs(&view, kept.own_deadline) {
-                self.events.push(AppEvent::ClaimPinDiffers {
-                    claim_key: *claim_key,
-                });
-            }
-        }
-        self.claim_evidence(claim_key).await
-    }
-
-    /// The highest service time verified, or the device clock without one.
-    fn service_now(&self) -> u64 {
-        self.state
-            .service_time
-            .map_or(self.now(), |time| time.highest_ms)
-    }
-
     /// Drop the evidence whose retention has passed (Dispatch wire 6.8): every bound lies
     /// before the earlier of the highest verified service time and the device clock plus 24
     /// hours. Returns how many claims' evidence went. Without a verified service time
@@ -1882,36 +2324,10 @@ impl App {
     pub async fn prune_claim_evidence(&mut self) -> Result<u64, AppError> {
         Box::pin(async move {
             self.ready_local().await?;
-            let Some(service) = self.state.service_time.map(|t| t.highest_ms) else {
-                return Ok(0);
-            };
-            let horizon = service.min(self.now().saturating_add(SERVICE_AHEAD_BOUND_MS));
-            let mut tx = self.tx()?;
-            let mut dropped = 0u64;
-            for (rest, kept) in self.reader().scan::<KeptClaim>(CLAIM_PREFIX).await? {
-                let Ok(view) = kept.view() else {
-                    continue;
-                };
-                let past = |loss: Option<&SinceLoss>| {
-                    kept.keep_until(&view, loss)
-                        .is_some_and(|until| until < horizon)
-                };
-                if past(None) {
-                    let claim_key = unb64_array::<32>(&rest)
-                        .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-                    let loss = self.since_loss(&claim_key, None).await?;
-                    if !past(loss.as_ref()) {
-                        continue;
-                    }
-                    tx.delete(&seen_key(&claim_key))?;
-                    tx.delete(&claim_key_of(&claim_key))?;
-                    tx.delete_prefix(&entries_prefix(&claim_key))?;
-                    tx.delete(&reread_key(&claim_key))?;
-                    dropped = dropped.saturating_add(1);
-                }
-            }
-            self.commit(tx).await?;
-            Ok(dropped)
+            let service_time = self.state.commit.service_time;
+            let now = self.now();
+            let mut writer = self.commit_writer();
+            prune_claim_evidence(service_time, now, &mut writer).await
         })
         .await
     }
@@ -1924,77 +2340,14 @@ impl App {
     ///
     /// A store failure, or a kept view that doesn't read.
     pub async fn claim_doubt(&self, claim_key: &[u8; 32]) -> Result<Option<ClaimDoubt>, AppError> {
-        let Some(kept) = self.kept_claim(claim_key).await? else {
-            return Ok(None);
-        };
-        let view = kept.view()?;
-        let now = self.service_now();
-        let doc = &self.state.own_doc;
-        let current =
-            |owner: &[u8; 16]| doc.listed_cert(owner).is_some() && !doc.lists_removed(owner);
-        let mut doubt = ClaimDoubt {
-            next_possibly_duplicate: view.next_possibly_duplicate,
-            divergent: view.divergent,
-            ..ClaimDoubt::default()
-        };
-        let loss = self.since_loss(claim_key, None).await?;
-        let lost = loss.is_some_and(|loss| loss.view_lost());
-        // An attempt a claim before left open is an orphan, as the service after a loss takes it
-        // from an upload (Dispatch spec 12.6 step 3), until the claim is SETTLED.
-        if kept.unresolved(&view)
-            && let Some(earlier) = kept.earlier
-        {
-            doubt.next_possibly_duplicate |= earlier.possibly_duplicate;
-            for attempt in earlier.attempts {
-                if attempt.unknown {
-                    doubt.unknown.push(attempt.attempt_id);
-                } else {
-                    doubt.orphaned.push(attempt.attempt_id);
-                }
-            }
-        }
-        for attempt in &view.attempts {
-            match attempt.outcome {
-                Outcome::Unknown => doubt.unknown.push(attempt.attempt_id),
-                Outcome::Open => {
-                    let aged = now
-                        >= attempt
-                            .opened_at
-                            .saturating_add(attempt.orphan_after.saturating_mul(1000));
-                    if lost
-                        || attempt.orphaned
-                        || aged
-                        || kept.shown.deleted
-                        || !current(&attempt.owner)
-                    {
-                        doubt.orphaned.push(attempt.attempt_id);
-                    }
-                }
-                _ => {}
-            }
-        }
-        let prefix = entries_prefix(claim_key);
-        for (_, entry) in self.reader().scan::<KeptEntry>(&prefix).await? {
-            let (Ok(op), Ok(proof)) = (
-                SignedOp::peek(&entry.op),
-                TransitionProof::peek(&entry.proof),
-            ) else {
-                continue;
-            };
-            // A claim entry uses only the app's removal cutoff (Dispatch wire 7.4.14).
-            if let Some(writer) = op.body().app_id
-                && let Standing::Removed { distrust_from, .. } = doc.standing(&writer, &[0; 32])
-                && proof.envelope().server_time > distrust_from
-            {
-                doubt.after_distrust = true;
-            }
-        }
-        doubt.early_pin = match (pin_of(&view), kept.own_deadline) {
-            (Some(Some(pinned)), ObligationDeadline::At(own)) => pinned < own,
-            (Some(Some(_)), ObligationDeadline::NoDeadline) => true,
-            _ => false,
-        };
-        Ok(Some(doubt))
+        read_claim_doubt(
+            &self.reader(),
+            &self.state.own_doc,
+            self.state.commit.service_time,
+            self.env.clock.as_ref(),
+            claim_key,
+        )
+        .await
     }
 
     /// The entries the app keeps of the claim `claim_key`, each with a certificate of its
@@ -2006,72 +2359,7 @@ impl App {
     ///
     /// A store failure.
     pub async fn kept_claim_ops(&self, claim_key: &[u8; 32]) -> Result<Vec<KeptOp>, AppError> {
-        let mut cache = WriterCertCache::default();
-        let mut ops = Vec::new();
-        let prefix = entries_prefix(claim_key);
-        for (_, entry) in self.reader().scan::<KeptEntry>(&prefix).await? {
-            ops.extend(self.entry_op(&entry, &mut cache).await?);
-        }
-        Ok(ops)
-    }
-
-    /// The kept `entry` as evidence, with a certificate of its writer that verifies it; `None`
-    /// where the app holds none.
-    async fn entry_op(
-        &self,
-        entry: &KeptEntry,
-        cache: &mut WriterCertCache,
-    ) -> Result<Option<KeptOp>, AppError> {
-        let writer = SignedOp::peek(&entry.op)
-            .ok()
-            .and_then(|op| op.body().app_id);
-        let Some(writer) = writer else {
-            return Ok(None);
-        };
-        let cert = self
-            .entry_writer_cert(&entry.op, &entry.proof, &writer, cache)
-            .await?;
-        Ok(cert.map(|cert| KeptOp {
-            op: entry.op.clone(),
-            cert: cert.signed().clone(),
-            proof: Some(entry.proof.clone()),
-        }))
-    }
-
-    /// The claim entries the app keeps, each with a certificate of its writer that verifies
-    /// it, and the SETTLED and tombstone proofs: evidence for the uploads of a move or a
-    /// recovery (Dispatch spec 6.3, 12.5, 12.6); and how many entries it keeps without one,
-    /// which an upload can't carry (Dispatch wire 7.4.14).
-    pub(crate) async fn claim_evidence_items(
-        &self,
-        mut details: Option<&mut super::LossInventoryDetails>,
-    ) -> Result<(Vec<KeptOp>, Vec<SignedDoc>, u64), AppError> {
-        let mut cache = WriterCertCache::default();
-        let mut ops = Vec::new();
-        let mut left_out = 0u64;
-        let mut omit = |entry: KeptEntry| {
-            left_out = left_out.saturating_add(1);
-            if let Some(details) = details.as_deref_mut() {
-                details.omitted.push(super::OmittedClaimEntry {
-                    op: entry.op,
-                    proof: entry.proof,
-                });
-            }
-        };
-        for (_, entry) in self.reader().scan::<KeptEntry>(ENTRY_PREFIX).await? {
-            match self.entry_op(&entry, &mut cache).await? {
-                Some(op) => ops.push(op),
-                None => omit(entry),
-            }
-        }
-        let proofs = self
-            .reader()
-            .scan::<KeptClaim>(CLAIM_PREFIX)
-            .await?
-            .into_iter()
-            .filter_map(|(_, kept)| kept.settled_proof)
-            .collect();
-        Ok((ops, proofs, left_out))
+        kept_claim_ops(&self.records(), self.kept_renewal(), claim_key).await
     }
 
     /// Every claim the app keeps that a rule makes doubtful.
@@ -2080,35 +2368,13 @@ impl App {
     ///
     /// A store failure.
     pub async fn doubtful_claims(&self) -> Result<Vec<([u8; 32], ClaimDoubt)>, AppError> {
-        let mut out = Vec::new();
-        for (rest, _) in self.reader().scan_raw(CLAIM_PREFIX).await? {
-            let claim_key = unb64_array::<32>(&rest)
-                .map_err(|_| AppError::Store(crate::error::StoreError::Corrupt))?;
-            if let Some(doubt) = self.claim_doubt(&claim_key).await?
-                && doubt.doubtful()
-            {
-                out.push((claim_key, doubt));
-            }
-        }
-        Ok(out)
-    }
-
-    /// An own claim entry the Dispatch answered: its proof and view kept.
-    pub(crate) async fn keep_claim_proof(
-        &mut self,
-        op: &SignedOp,
-        proof: &TransitionProof,
-        deadline: Option<ObligationDeadline>,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let OpKind::Claim(fields) = &op.body().kind else {
-            return Ok(());
-        };
-        let Ok(entry) = fields.check() else {
-            return Ok(());
-        };
-        self.keep_entry(&entry, op.signed(), proof, deadline, tx)
-            .await
+        doubtful_claims(
+            &self.reader(),
+            &self.state.own_doc,
+            self.state.commit.service_time,
+            self.env.clock.as_ref(),
+        )
+        .await
     }
 
     /// A `claim` chain item from the feed (Dispatch spec 8.3): checked against its stub and
@@ -2123,9 +2389,9 @@ impl App {
         let OpKind::Claim(fields) = &op.body().kind else {
             return Ok(());
         };
-        let Ok(entry) = fields.check() else {
+        if fields.check().is_err() {
             return Ok(());
-        };
+        }
         let Some(signed) = proof else {
             return Ok(());
         };
@@ -2135,68 +2401,20 @@ impl App {
         let Some(service_key) = self.service_key_of(envelope.generation).await? else {
             return Ok(());
         };
-        let Ok(proof) = TransitionProof::verify(signed, &service_key, &identity) else {
-            return Ok(());
-        };
-        if proof.check_binds(op).is_err()
-            || proof.envelope().seq != envelope.seq
-            || proof.body().chain.chain_hash
-                != pubky_dispatch_core::chain::Stub::of(envelope).chain_hash
-        {
-            return Err(self
-                .raise(Alarm::Rollback {
-                    reason: "Dispatch wire 6.5: a claim entry's proof isn't its stub's".into(),
-                })
-                .await);
-        }
-        self.keep_entry(&entry, op.signed(), &proof, None, tx).await
-    }
-
-    async fn keep_entry(
-        &mut self,
-        entry: &ClaimEntry,
-        op: &SignedDoc,
-        proof: &TransitionProof,
-        deadline: Option<ObligationDeadline>,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let Ok(view) = ClaimView::from_value(&proof.body().state) else {
-            return Ok(());
-        };
-        let claim_key = entry.claim_key;
-        // Through `tx`: an earlier entry of the claim may be in the same commit.
-        let mut kept: KeptClaim = self
-            .read_in(&claim_key_of(&claim_key), tx)
-            .await?
-            .unwrap_or_default();
-        let held = (kept.shown.view.clone(), kept.settled_proof.clone());
-        let mut loss = self.since_loss(&claim_key, Some(tx)).await?;
-        // A kept SETTLED view keeps its `last_entry_ms` and proof too, while the entry,
-        // `own_deadline` and the writer are recorded either way.
-        let (generation, at) = (proof.envelope().generation, proof.envelope().server_time);
-        if let Some(shown) = kept.take(&view, at, false, generation, loss.as_mut()) {
-            shown.note_entry(at);
-            if view.status == ClaimStatus::Settled {
-                kept.keep_settled_proof(proof);
+        let proof = match verify_feed_claim_proof(op, signed, envelope, &service_key, &identity) {
+            Ok(Some(proof)) => proof,
+            Ok(None) => return Ok(()),
+            Err(reason) => {
+                return Err(self
+                    .raise(Alarm::Rollback {
+                        reason: reason.into(),
+                    })
+                    .await);
             }
-        }
-        // Raised when what the app holds changed: an entry it already kept, met again (a
-        // kept batch's answer, then its item in the feed), changes nothing.
-        let changed = held != (kept.shown.view.clone(), kept.settled_proof.clone());
-        if let Some(deadline) = deadline {
-            kept.own_deadline = deadline;
-        }
-        Self::put_claim(tx, &claim_key, &kept, loss.as_ref())?;
-        // A claim started again has the steps of the one before: the newer entry stays.
-        let key = entry_key(&claim_key, generation, entry.expected_step);
-        let seq = proof.envelope().seq;
-        let at_step: Option<KeptEntry> = self.read_in(&key, tx).await?;
-        if at_step.is_none_or(|kept| kept.seq <= seq) {
-            let (op, proof) = (op.clone(), proof.signed().clone());
-            tx.put(&key, &KeptEntry { op, proof, seq })?;
-        }
-        self.note_entry_writer(op, tx).await?;
-        if changed {
+        };
+        if let Some(claim_key) =
+            keep_claim_proof(&self.records(), self.kept_renewal(), op, &proof, None, tx).await?
+        {
             self.events.push(AppEvent::ClaimChanged { claim_key });
         }
         Ok(())
@@ -2498,5 +2716,608 @@ mod tests {
             ..ClaimDoubt::default()
         };
         assert!(orphaned.doubtful());
+    }
+
+    fn claim_store() -> (Reader, crate::store::StoreHandle) {
+        let store = crate::store::StoreHandle::inline(std::sync::Arc::new(
+            crate::store::MemoryStore::new(),
+        ));
+        (Reader::new("client/claim-test", store.clone()), store)
+    }
+
+    fn claim_identity_and_doc() -> (
+        pubky_dispatch_core::keys::IdentityKey,
+        AppCert,
+        Meta,
+        IdentityDoc,
+    ) {
+        use crate::testing::{AppSpec, issue_cert};
+        use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
+        use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox, ListedApp};
+
+        let id = IdentityKey::from_secret([81; 32]);
+        let app = AppKeys::from_secrets([82; 32], [83; 32]);
+        let cert = issue_cert(&id, &app, &AppSpec::new(&["notes"]), 1_000).unwrap();
+        let mut body = IdentityBody::first(
+            id.public(),
+            [0; 16],
+            Inbox::new("https://own.example", [84; 32]),
+            IdentityPolicy::default(),
+        );
+        body.apps.push(ListedApp {
+            app_id: cert.app_id(),
+            cert: cert.hash(),
+        });
+        let doc = IdentityDoc::sign(&id, body).unwrap();
+        let meta = Meta {
+            identity: id.public(),
+            app_id: cert.app_id(),
+            origin: "https://own.example".into(),
+            service_key: [84; 32],
+            generation: 1,
+        };
+        (id, cert, meta, doc)
+    }
+
+    #[tokio::test]
+    async fn test_verify_claim_answer_rejects_contradictions_and_accepts_tombstone() {
+        let (reader, _store) = claim_store();
+        let checked = CheckedWrites::default();
+        let (_, cert, meta, doc) = claim_identity_and_doc();
+        let claim_key = [1; 32];
+
+        // Valid finished tombstone with no entries passes verification.
+        let good = ClaimAnswer {
+            claim: view(Some(10 * DAY), ClaimStatus::Settled, Outcome::Done),
+            entries: Vec::new(),
+        };
+        let verified =
+            verify_claim_answer(&reader, &checked, &meta, &doc, &cert, &claim_key, &good)
+                .await
+                .unwrap();
+        assert!(verified.is_ok());
+
+        // Wrong claim_key is rejected as a contradiction.
+        let wrong_key = verify_claim_answer(&reader, &checked, &meta, &doc, &cert, &[9; 32], &good)
+            .await
+            .unwrap();
+        assert!(wrong_key.is_err());
+
+        // Tombstone with an open attempt is rejected.
+        let bad_tomb = ClaimAnswer {
+            claim: view(Some(10 * DAY), ClaimStatus::Attempting, Outcome::Open),
+            entries: Vec::new(),
+        };
+        let bad_tomb_res =
+            verify_claim_answer(&reader, &checked, &meta, &doc, &cert, &claim_key, &bad_tomb)
+                .await
+                .unwrap();
+        assert!(bad_tomb_res.is_err());
+
+        // Entry with unreadable op is rejected.
+        let corrupt_entry = ClaimAnswer {
+            claim: ClaimView {
+                tombstone: false,
+                ..view(Some(10 * DAY), ClaimStatus::Settled, Outcome::Done)
+            },
+            entries: vec![ClaimEntryItem {
+                step: 0,
+                seq: 1,
+                op: SignedDoc {
+                    body: "not-base64!".into(),
+                    sig: "bad".into(),
+                },
+                proof: SignedDoc {
+                    body: "bad".into(),
+                    sig: "bad".into(),
+                },
+            }],
+        };
+        let corrupt_res = verify_claim_answer(
+            &reader,
+            &checked,
+            &meta,
+            &doc,
+            &cert,
+            &claim_key,
+            &corrupt_entry,
+        )
+        .await
+        .unwrap();
+        assert!(corrupt_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn test_claim_evidence_doubt_held_read_and_prune_without_app() {
+        let (reader, store) = claim_store();
+        let checked = CheckedWrites::default();
+        let (_, cert, meta, doc) = claim_identity_and_doc();
+        let key_open = [1; 32];
+        let key_settled = [2; 32];
+
+        // Store an open claim with an early pin (pinned < own deadline) and an aged open attempt.
+        let open_view = ClaimView {
+            claim_key: key_open,
+            tombstone: false,
+            ..view(Some(5 * DAY), ClaimStatus::Attempting, Outcome::Open)
+        };
+        let open_kept = KeptClaim {
+            shown: Shown {
+                view: open_view.to_value(),
+                last_entry_ms: Some(DAY),
+                ..Shown::default()
+            },
+            settled_proof: None,
+            own_deadline: ObligationDeadline::At(10 * DAY),
+            earlier: None,
+        };
+        // Store a settled claim whose retention expires at 10 * DAY + RECONCILIATION_MS.
+        let settled_view = ClaimView {
+            claim_key: key_settled,
+            ..view(Some(10 * DAY), ClaimStatus::Settled, Outcome::Done)
+        };
+        let settled_kept = KeptClaim {
+            shown: Shown {
+                view: settled_view.to_value(),
+                last_entry_ms: Some(DAY),
+                ..Shown::default()
+            },
+            settled_proof: None,
+            own_deadline: ObligationDeadline::NotKnown,
+            earlier: None,
+        };
+
+        let mut tx = Tx::new("client/claim-test");
+        stage_claim(&mut tx, &key_open, &open_kept, None).unwrap();
+        stage_claim(&mut tx, &key_settled, &settled_kept, None).unwrap();
+        tx.put(&reread_key(&key_settled), &1_000u64).unwrap();
+        tx.commit(&store).await.unwrap();
+
+        // read_claim_evidence returns the stored view and retention bound.
+        let ev = read_claim_evidence(&reader, &key_settled)
+            .await
+            .unwrap()
+            .unwrap();
+        let retention = 10 * DAY + RECONCILIATION_MS;
+        assert_eq!(ev.keep_until_ms, Some(retention));
+
+        // read_claim_doubt detects orphaned attempt (unlisted owner + aged) and early_pin.
+        let doubt = read_claim_doubt(
+            &reader,
+            &doc,
+            None,
+            &crate::clock::TestClock::new(2 * DAY),
+            &key_open,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(doubt.doubtful());
+        assert!(doubt.early_pin);
+        assert_eq!(doubt.orphaned, vec![[2; 16]]);
+
+        // read_held_claim_answer returns None when step entries are missing or view is rebuilt/divergent.
+        assert!(
+            read_held_claim_answer(&reader, &checked, &meta, &doc, &cert, &open_view)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let rebuilt = ClaimView {
+            rebuilt: true,
+            ..open_view
+        };
+        assert!(
+            read_held_claim_answer(&reader, &checked, &meta, &doc, &cert, &rebuilt)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // Pruning at exact retention boundary keeps the settled claim; 1 ms past prunes it + reread mark.
+        let mut tx = Tx::new("client/claim-test");
+        assert_eq!(
+            stage_prune_claim_evidence(&reader, retention, &mut tx)
+                .await
+                .unwrap(),
+            0
+        );
+        let mut tx = Tx::new("client/claim-test");
+        assert_eq!(
+            stage_prune_claim_evidence(&reader, retention + 1, &mut tx)
+                .await
+                .unwrap(),
+            1
+        );
+        tx.commit(&store).await.unwrap();
+        assert!(
+            read_kept_claim(&reader, &key_settled)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(!reader.exists(&reread_key(&key_settled)).await.unwrap());
+        assert!(read_kept_claim(&reader, &key_open).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn test_stage_missing_claim_enforces_rollback_loss_and_pin_differs_without_app() {
+        let (reader, store) = claim_store();
+        let claim_key = [14; 32];
+        let settled_view = ClaimView {
+            claim_key,
+            ..view(Some(10 * DAY), ClaimStatus::Settled, Outcome::Done)
+        };
+        let kept = KeptClaim {
+            shown: Shown {
+                view: settled_view.to_value(),
+                last_entry_ms: Some(DAY),
+                ..Shown::default()
+            },
+            settled_proof: None,
+            // Differs from pinned 10 * DAY so honest deletion reports pin_differs.
+            own_deadline: ObligationDeadline::At(12 * DAY),
+            earlier: None,
+        };
+        let mut tx = Tx::new("client/claim-test");
+        stage_claim(&mut tx, &claim_key, &kept, None).unwrap();
+        tx.commit(&store).await.unwrap();
+
+        let deletable = 10 * DAY + RECONCILIATION_MS;
+        // Missing before the service may delete it triggers Rollback.
+        let mut tx = Tx::new("client/claim-test");
+        assert!(matches!(
+            stage_missing_claim(&reader, &claim_key, deletable - 1, &mut tx)
+                .await
+                .unwrap(),
+            MissingClaimOutcome::Rollback
+        ));
+
+        // After a provider loss not yet showing the claim, premature disappearance is Unchanged.
+        let mut tx = Tx::new("client/claim-test");
+        tx.put(LAST_LOSS, &2u64).unwrap();
+        tx.commit(&store).await.unwrap();
+        let mut tx = Tx::new("client/claim-test");
+        assert!(matches!(
+            stage_missing_claim(&reader, &claim_key, deletable - 1, &mut tx)
+                .await
+                .unwrap(),
+            MissingClaimOutcome::Unchanged
+        ));
+
+        // Honest deletion at/past deletable marks deleted once and flags pin_differs.
+        let mut tx = Tx::new("client/claim-test");
+        tx.delete(LAST_LOSS).unwrap();
+        tx.commit(&store).await.unwrap();
+        let mut tx = Tx::new("client/claim-test");
+        assert!(matches!(
+            stage_missing_claim(&reader, &claim_key, deletable, &mut tx)
+                .await
+                .unwrap(),
+            MissingClaimOutcome::MarkDeleted { pin_differs: true }
+        ));
+        tx.commit(&store).await.unwrap();
+        assert!(
+            read_kept_claim(&reader, &claim_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .shown
+                .deleted
+        );
+
+        // Repeat check on an already-deleted claim is idempotent Unchanged.
+        let mut tx = Tx::new("client/claim-test");
+        assert!(matches!(
+            stage_missing_claim(&reader, &claim_key, deletable + DAY, &mut tx)
+                .await
+                .unwrap(),
+            MissingClaimOutcome::Unchanged
+        ));
+    }
+
+    #[tokio::test]
+    async fn test_set_obligation_deadline_reports_pin_differs_only_after_commit_and_recovers_on_failure()
+     {
+        use std::sync::Arc;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::StoreSession;
+        use crate::app::state::DutyEpoch;
+        use crate::error::StoreError;
+        use crate::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+
+        let ns = "client/claim-deadline-test";
+        let backing = Arc::new(MemoryStore::new());
+        let claim_key = [21; 32];
+        let deleted_view = ClaimView {
+            claim_key,
+            ..view(Some(10 * DAY), ClaimStatus::Settled, Outcome::Done)
+        };
+        let initial = KeptClaim {
+            shown: Shown {
+                view: deleted_view.to_value(),
+                deleted: true,
+                last_entry_ms: Some(DAY),
+                ..Shown::default()
+            },
+            settled_proof: None,
+            own_deadline: ObligationDeadline::NotKnown,
+            earlier: None,
+        };
+        let mut seed_tx = Tx::new(ns);
+        stage_claim(&mut seed_tx, &claim_key, &initial, None).unwrap();
+        seed_tx
+            .commit(&StoreHandle::inline(
+                Arc::clone(&backing) as Arc<dyn StateStore>
+            ))
+            .await
+            .unwrap();
+
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::FailBefore(1),
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [3; EPOCH_LEN],
+        };
+        let new_deadline = ObligationDeadline::At(12 * DAY);
+
+        // Failing commit emits zero ClaimPinDiffers and leaves KeptClaim unchanged.
+        let err = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            set_obligation_deadline(&claim_key, new_deadline, &mut writer)
+                .await
+                .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+        assert!(session.needs_reload());
+        assert!(events.pending().is_empty());
+        assert_eq!(
+            read_kept_claim(&session.reader(), &claim_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .own_deadline,
+            ObligationDeadline::NotKnown
+        );
+
+        // Replay after reload persists `own_deadline` and delivers ClaimPinDiffers post-commit.
+        session.clear_reloaded();
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            set_obligation_deadline(&claim_key, new_deadline, &mut writer)
+                .await
+                .unwrap();
+        }
+        assert!(!session.needs_reload());
+        assert_eq!(
+            read_kept_claim(&session.reader(), &claim_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .own_deadline,
+            new_deadline
+        );
+        assert_eq!(
+            events.take_report(),
+            vec![AppEvent::ClaimPinDiffers { claim_key }]
+        );
+
+        // Setting the same deadline again emits no duplicate ClaimPinDiffers.
+        {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            set_obligation_deadline(&claim_key, new_deadline, &mut writer)
+                .await
+                .unwrap();
+        }
+        assert!(events.pending().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_prune_claim_evidence_commits_and_recovers_from_failed_save_without_app() {
+        use std::sync::Arc;
+
+        use crate::app::duty_delivery::EventDelivery;
+        use crate::app::events::EPOCH_LEN;
+        use crate::app::order::FeedEpoch;
+        use crate::app::session::{CommitMeta, StoreSession};
+        use crate::app::state::DutyEpoch;
+        use crate::error::StoreError;
+        use crate::store::{Fault, FaultStore, MemoryStore, StateStore, StoreHandle};
+
+        let ns = "client/claim-prune-test";
+        let backing = Arc::new(MemoryStore::new());
+        let claim_key = [22; 32];
+        let settled_view = ClaimView {
+            claim_key,
+            ..view(Some(10 * DAY), ClaimStatus::Settled, Outcome::Done)
+        };
+        let retention = 10 * DAY + RECONCILIATION_MS;
+        let kept = KeptClaim {
+            shown: Shown {
+                view: settled_view.to_value(),
+                last_entry_ms: Some(DAY),
+                ..Shown::default()
+            },
+            settled_proof: None,
+            own_deadline: ObligationDeadline::NotKnown,
+            earlier: None,
+        };
+        let mut seed_tx = Tx::new(ns);
+        stage_claim(&mut seed_tx, &claim_key, &kept, None).unwrap();
+        seed_tx.put(&reread_key(&claim_key), &1_000u64).unwrap();
+        seed_tx
+            .commit(&StoreHandle::inline(
+                Arc::clone(&backing) as Arc<dyn StateStore>
+            ))
+            .await
+            .unwrap();
+
+        let fault = Arc::new(FaultStore::new(
+            Arc::clone(&backing) as Arc<dyn StateStore>,
+            Fault::FailBefore(1),
+        ));
+        let mut session = StoreSession::new(
+            StoreHandle::inline(Arc::clone(&fault) as Arc<dyn StateStore>),
+            ns.to_owned(),
+        );
+        let mut events = EventDelivery::default();
+        let mut next_duty = 1u64;
+        let duty_epoch = DutyEpoch {
+            epoch: [4; EPOCH_LEN],
+        };
+
+        // 1. Without a verified service time, nothing is pruned.
+        let pruned_none = {
+            let mut writer = session.test_writer(
+                FeedEpoch::new(1, None),
+                &mut next_duty,
+                duty_epoch,
+                &mut events,
+            );
+            prune_claim_evidence(None, retention + 10 * DAY, &mut writer)
+                .await
+                .unwrap()
+        };
+        assert_eq!(pruned_none, 0);
+        assert_eq!(fault.commits(), 0);
+        assert!(
+            read_kept_claim(&session.reader(), &claim_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 2. Service time far ahead is clamped by `now + SERVICE_AHEAD_BOUND_MS`, so a device
+        // clock below `retention - SERVICE_AHEAD_BOUND_MS` keeps the evidence.
+        let far_service = Some(ServiceTime {
+            key: [1; 32],
+            highest_ms: retention + 10 * DAY,
+            offset_ms: Some(0),
+        });
+        let pruned_clamped = {
+            let mut writer = session.writer(
+                CommitMeta {
+                    epoch: FeedEpoch::new(1, None),
+                    service_time: far_service.as_ref(),
+                    alarm: None,
+                    next_duty: &mut next_duty,
+                    duty_epoch,
+                },
+                &mut events,
+                None,
+            );
+            prune_claim_evidence(far_service, retention - SERVICE_AHEAD_BOUND_MS, &mut writer)
+                .await
+                .unwrap()
+        };
+        assert_eq!(pruned_clamped, 0);
+        assert_eq!(fault.commits(), 0);
+        assert!(
+            read_kept_claim(&session.reader(), &claim_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. Past horizon: failing commit #1 leaves evidence intact and marks reload needed.
+        let err = {
+            let mut writer = session.writer(
+                CommitMeta {
+                    epoch: FeedEpoch::new(1, None),
+                    service_time: far_service.as_ref(),
+                    alarm: None,
+                    next_duty: &mut next_duty,
+                    duty_epoch,
+                },
+                &mut events,
+                None,
+            );
+            prune_claim_evidence(
+                far_service,
+                retention - SERVICE_AHEAD_BOUND_MS + 1,
+                &mut writer,
+            )
+            .await
+            .unwrap_err()
+        };
+        assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+        assert_eq!(fault.commits(), 1);
+        assert!(session.needs_reload());
+        assert!(
+            read_kept_claim(&session.reader(), &claim_key)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            session
+                .reader()
+                .exists(&reread_key(&claim_key))
+                .await
+                .unwrap()
+        );
+
+        // 4. Reload and replay prunes the claim and its reread mark cleanly.
+        session.clear_reloaded();
+        let pruned = {
+            let mut writer = session.writer(
+                CommitMeta {
+                    epoch: FeedEpoch::new(1, None),
+                    service_time: far_service.as_ref(),
+                    alarm: None,
+                    next_duty: &mut next_duty,
+                    duty_epoch,
+                },
+                &mut events,
+                None,
+            );
+            prune_claim_evidence(
+                far_service,
+                retention - SERVICE_AHEAD_BOUND_MS + 1,
+                &mut writer,
+            )
+            .await
+            .unwrap()
+        };
+        assert_eq!(pruned, 1);
+        assert!(!session.needs_reload());
+        assert!(
+            read_kept_claim(&session.reader(), &claim_key)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !session
+                .reader()
+                .exists(&reread_key(&claim_key))
+                .await
+                .unwrap()
+        );
     }
 }

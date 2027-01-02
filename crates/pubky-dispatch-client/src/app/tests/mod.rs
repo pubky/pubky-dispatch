@@ -155,10 +155,11 @@ pub(crate) fn elsewhere(events: &[super::AppEvent]) -> Vec<(u64, Option<u64>)> {
 /// The numbers of the registrations a restore took as the app's own.
 pub(crate) fn taken(app: &App) -> Vec<u64> {
     app.state
+        .receive
         .registrations
         .iter()
         .filter(|(_, r)| r.status == super::state::RegStatus::Own)
-        .filter(|(_, r)| !app.state.known_kids.contains_key(&r.kid))
+        .filter(|(_, r)| !app.state.receive.known_kids.contains_key(&r.kid))
         .map(|(n, _)| *n)
         .collect()
 }
@@ -603,19 +604,38 @@ impl App {
         }
         Ok(())
     }
+
+    /// Test helper reading kept batches under `opq/`.
+    pub(crate) async fn kept_batches(
+        &self,
+    ) -> Result<Vec<([u8; 16], super::batch::PendingBatch)>, super::AppError> {
+        super::batch::read_kept_batches(&self.reader(), &self.state.meta, &self.state.cert).await
+    }
+
+    /// Test helper reading kept batches under `opq/` in send order.
+    pub(crate) async fn kept_in_order(
+        &self,
+    ) -> Result<Vec<([u8; 16], super::batch::PendingBatch)>, super::AppError> {
+        super::batch::read_kept_in_order(&self.reader(), &self.state.meta, &self.state.cert).await
+    }
 }
 
 /// What the tests read of the entries stored locally, by the `seq` each was read at.
 impl App {
     /// The entry stored locally that was read at `seq`.
     pub(crate) fn stored_at(&self, seq: u64) -> Option<&crate::app::state::ParkedEntry> {
-        self.state.parked.values().find(|entry| entry.seq == seq)
+        self.state
+            .feed
+            .parked()
+            .values()
+            .find(|entry| entry.seq == seq)
     }
 
     /// The local ID of the entry stored locally that was read at `seq`.
     pub(crate) fn stored_id_at(&self, seq: u64) -> Option<u64> {
         self.state
-            .parked
+            .feed
+            .parked()
             .iter()
             .find(|(_, entry)| entry.seq == seq)
             .map(|(id, _)| *id)
@@ -623,7 +643,12 @@ impl App {
 
     /// The `seq`s the entries stored locally were read at, in local ID order.
     pub(crate) fn stored_seqs(&self) -> Vec<u64> {
-        self.state.parked.values().map(|entry| entry.seq).collect()
+        self.state
+            .feed
+            .parked()
+            .values()
+            .map(|entry| entry.seq)
+            .collect()
     }
 
     /// The reads in a row the store kept the entry read at `seq` from finishing, whether it
@@ -631,14 +656,14 @@ impl App {
     pub(crate) fn retry_reads_at(&self, seq: u64) -> Option<u32> {
         let stored = self
             .stored_id_at(seq)
-            .and_then(|id| self.state.stored_retries.get(&id));
+            .and_then(|id| self.state.feed.stored_retries().get(&id));
         stored
-            .or_else(|| self.state.retries.get(&seq))
+            .or_else(|| self.state.feed.retries().get(&seq))
             .map(|retry| retry.reads)
     }
 
     /// Whether no count of the store's retries is kept, for entries on the feed or stored.
     pub(crate) fn no_retries(&self) -> bool {
-        self.state.retries.is_empty() && self.state.stored_retries.is_empty()
+        self.state.feed.retries().is_empty() && self.state.feed.stored_retries().is_empty()
     }
 }

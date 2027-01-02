@@ -1583,7 +1583,7 @@ async fn test_send_reply_grant_not_applied_goes_by_what_holds_the_message_then()
             matches!(&delivery, Delivery::Queued { last_error: Some(why), .. } if !why.contains("kept")),
             "{delivery:?}"
         );
-        assert!(shop.kept_ahead().await.unwrap().is_none());
+        assert!(!shop.keeps_batches().await.unwrap());
         if withdrawn {
             assert!(shop.withdraw_message("sample", &waiting).await.unwrap());
         } else {
@@ -6782,7 +6782,7 @@ async fn test_backup_replay_deadline_advances_during_preparation_on_a_lagging_de
         assert_eq!(p.clock.now_ms(), deadline - 1 + elapsed);
         assert_eq!(restored.now(), deadline - 1 + elapsed - 2 * MINUTE);
         assert_eq!(
-            restored.state.service_time.unwrap().highest_ms,
+            restored.state.commit.service_time.unwrap().highest_ms,
             deadline - 1
         );
         let appends = p
@@ -7237,7 +7237,7 @@ async fn test_backup_layered_clock_existing_deadline_and_no_fresh_time() {
     running_clock.set_ms(live_time + 4 * MINUTE);
     running.check_for_move().await.unwrap();
     assert_eq!(running.highest_service_time(), Some(live_time));
-    assert!(running.service_time_dirty);
+    assert!(running.session.service_time_dirty());
     assert_eq!(
         running
             .reader()
@@ -9659,7 +9659,7 @@ async fn test_backup_outbox_restore_onto_another_store_wipes_its_delivery_state(
     let store = Arc::new(MemoryStore::new());
     let mut left = crate::store::WriteBatch::new();
     for key in ["out/left", "sent/left", "sentt/1/left", "outgone/left"] {
-        left.put(&wallet.ns, key.as_bytes().to_vec(), b"{}".to_vec())
+        left.put(wallet.session.ns(), key.as_bytes().to_vec(), b"{}".to_vec())
             .unwrap();
     }
     store.commit(left).unwrap();

@@ -143,7 +143,7 @@ pub(super) async fn joined_on(s: &Setup, name: &str, store: &Arc<Asked>) -> App 
     let env = s.env_on(store.clone());
     let app = App::join(env, s.protocol.clone(), World::config(), request);
     let mut app = app.await.unwrap();
-    app.env.store = StoreHandle::blocking(store.clone());
+    app.set_store(StoreHandle::blocking(store.clone()));
     app
 }
 

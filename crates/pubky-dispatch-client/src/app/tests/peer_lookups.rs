@@ -756,3 +756,260 @@ async fn test_peer_lookups_directory_asked_for_before_it_was_dropped_is_not_kept
     app.take_peer_directory(later.ask().await).await.unwrap();
     assert_eq!(l.certificates(&app).await.len(), 1);
 }
+
+#[tokio::test]
+async fn test_peer_certificates_samples_clock_after_directory_read() {
+    use crate::error::StoreError;
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StoreHandle, StoreOwner, WriteBatch,
+    };
+
+    struct AdvanceOnDirGetStore {
+        inner: Arc<dyn StateStore>,
+        clock: Arc<crate::clock::TestClock>,
+        advance_ms: u64,
+    }
+
+    impl StateStore for AdvanceOnDirGetStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            let value = self.inner.get(ns, key)?;
+            if key.starts_with(b"dir/") {
+                self.clock.advance_ms(self.advance_ms);
+            }
+            Ok(value)
+        }
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.inner.commit(batch)
+        }
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    let (l, mut app) = Lookups::new().await;
+    app.identity_of(&l.bob, false).await.unwrap();
+    let dir = app.ask_peer_directory(&l.bob).await.unwrap().ask().await;
+    app.take_peer_directory(dir).await.unwrap();
+    let certs = app.peer_certificates(&l.bob).await.unwrap();
+    assert_eq!(certs.len(), 1);
+    let expires_at = certs[0].expires_at();
+    let clock = &l.pair().clock;
+    clock.advance_ms(expires_at.saturating_sub(1).saturating_sub(clock.now_ms()));
+    assert_eq!(clock.now_ms(), expires_at - 1);
+
+    app.set_store(StoreHandle::inline(Arc::new(AdvanceOnDirGetStore {
+        inner: Arc::clone(&l.store) as Arc<dyn StateStore>,
+        clock: Arc::clone(clock),
+        advance_ms: 2,
+    })));
+    assert!(app.peer_certificates(&l.bob).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_take_dispatch_answer_commits_unavailable_before_ident_doc_read() {
+    use crate::error::StoreError;
+    use crate::store::{Fault as StoreFault, FaultStore, StoreHandle};
+
+    // Subcase A: one-shot `ident_doc` read error after committing DispatchCopy::Unavailable
+    // still leaves Unavailable durable so a subsequent ordinary lookup returns MayAct::No.
+    let (l, mut app) = Lookups::new().await;
+    let first = app.identity_of(&l.bob, false).await.unwrap();
+    assert_eq!(first.dispatch_copy, DispatchCopy::Read);
+    assert_eq!(
+        first.may_act(l.pair().clock.now_ms(), Initiator::Automatic, 0),
+        MayAct::Now
+    );
+
+    l.pair().bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let refresh = homeserver_half(&mut app, &l.bob, true).await;
+    let answer = ask(&refresh).await;
+    let fault = Arc::new(FaultStore::new(
+        Arc::clone(&l.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    fault.fail_get(crate::app::state::key::ident_doc(&l.bob).as_bytes(), 0);
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+
+    let err = app.continue_identity_lookup(answer).await.unwrap_err();
+    assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
+
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&l.store) as Arc<dyn StateStore>
+    ));
+    let after = app.identity_of(&l.bob, false).await.unwrap();
+    assert_eq!(after.dispatch_copy, DispatchCopy::Unavailable);
+    assert_eq!(
+        after.may_act(l.pair().clock.now_ms(), Initiator::Automatic, 0),
+        MayAct::No
+    );
+
+    // Subcase C: an older lookup answer (`Read`) arriving after a newer committed
+    // (`Unavailable`) outcome does not overwrite `dispatch_read` and preserves `Unavailable`.
+    let older_lookup = homeserver_half(&mut app, &l.bob, true).await;
+    let older_ans = ask(&older_lookup).await;
+    drop(older_lookup);
+    l.pair().bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let newer_lookup = homeserver_half(&mut app, &l.bob, true).await;
+    let newer_ans = ask(&newer_lookup).await;
+    let newer_done = take_answer(&mut app, newer_ans).await;
+    assert_eq!(newer_done.dispatch_copy, DispatchCopy::Unavailable);
+
+    let dispatch_read_key = format!(
+        "ident/{}/dispatch_read",
+        pubky_dispatch_core::enc::pubky_id(&l.bob)
+    );
+    let before_dispatch_read = app
+        .reader()
+        .get_raw(dispatch_read_key.as_bytes())
+        .await
+        .unwrap();
+    let counting = Arc::new(FaultStore::new(
+        Arc::clone(&l.store) as Arc<dyn StateStore>,
+        StoreFault::None,
+    ));
+    counting.fail_put_once(dispatch_read_key.as_bytes());
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&counting) as Arc<dyn StateStore>
+    ));
+    let late = take_answer(&mut app, older_ans).await;
+    assert_eq!(
+        app.reader()
+            .get_raw(dispatch_read_key.as_bytes())
+            .await
+            .unwrap(),
+        before_dispatch_read
+    );
+    assert_eq!(late.dispatch_copy, DispatchCopy::Unavailable);
+    assert_eq!(
+        late.may_act(l.pair().clock.now_ms(), Initiator::Automatic, 0),
+        MayAct::No
+    );
+}
+
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_take_dispatch_answer_commits_unavailable_before_ident_doc_cancel() {
+    use crate::error::StoreError;
+    use crate::store::{
+        AcquireOutcome, CommitOutcome, KeyValue, StoreHandle, StoreOwner, WriteBatch,
+    };
+
+    struct GateOnIdentDocGetStore {
+        inner: Arc<dyn StateStore>,
+        target: Vec<u8>,
+        armed: AtomicBool,
+        entered: Arc<tokio::sync::Notify>,
+        release: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    }
+
+    impl StateStore for GateOnIdentDocGetStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+            if key == self.target.as_slice() && self.armed.swap(false, Ordering::AcqRel) {
+                self.entered.notify_one();
+                let (lock, cvar) = &*self.release;
+                let mut open = lock.lock().unwrap();
+                while !*open {
+                    open = cvar.wait(open).unwrap();
+                }
+            }
+            self.inner.get(ns, key)
+        }
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<KeyValue>, StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+        fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
+            self.inner.commit(batch)
+        }
+        fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: StoreOwner,
+            batch: WriteBatch,
+        ) -> Result<CommitOutcome, StoreError> {
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    // Subcase B: cancelling `continue_identity_lookup` while blocked in the `ident_doc` read
+    // after `DispatchRead` committed still preserves `DispatchCopy::Unavailable` / `MayAct::No`.
+    let (l, mut app) = Lookups::new().await;
+    let first = app.identity_of(&l.bob, false).await.unwrap();
+    assert_eq!(first.dispatch_copy, DispatchCopy::Read);
+
+    l.pair().bob.dispatch().fail_next(Fault::Unreachable {
+        path: "/identity".into(),
+        after: 0,
+    });
+    let refresh = homeserver_half(&mut app, &l.bob, true).await;
+    let answer = ask(&refresh).await;
+
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let gated = Arc::new(GateOnIdentDocGetStore {
+        inner: Arc::clone(&l.store) as Arc<dyn StateStore>,
+        target: crate::app::state::key::ident_doc(&l.bob).into_bytes(),
+        armed: AtomicBool::new(true),
+        entered: Arc::clone(&entered),
+        release: Arc::clone(&release),
+    });
+    app.set_store(StoreHandle::blocking(gated as Arc<dyn StateStore>));
+
+    {
+        let fut = app.continue_identity_lookup(answer);
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            () = entered.notified() => {}
+            res = &mut fut => panic!("expected cancellation at ident_doc get, got {res:?}"),
+        }
+    }
+    {
+        let (lock, cvar) = &*release;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&l.store) as Arc<dyn StateStore>
+    ));
+    let after = app.identity_of(&l.bob, false).await.unwrap();
+    assert_eq!(after.dispatch_copy, DispatchCopy::Unavailable);
+    assert_eq!(
+        after.may_act(l.pair().clock.now_ms(), Initiator::Automatic, 0),
+        MayAct::No
+    );
+}

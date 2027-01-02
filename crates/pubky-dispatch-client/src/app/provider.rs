@@ -32,30 +32,38 @@
 //!   gone. The app keeps that, stops and reports it; an erased account seen alive again
 //!   comes back.
 
+mod runtime;
 mod transitions;
+
+pub(super) use runtime::stage_attempts_dropped;
+pub(crate) use runtime::{ProviderState, generation_doc, read_lists_copy};
 
 use pubky_dispatch_core::claims::ClaimType;
 use pubky_dispatch_core::enc::{b64, pubky_key, serde_b64, serde_b64_vec};
 use pubky_dispatch_core::http::ErrorCode;
+use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpBody, OpKind, Position};
-use pubky_dispatch_core::records::{DAY_MS, Freeze, IdentityDoc, Inbox, VersionOrder};
+use pubky_dispatch_core::records::{AppCert, DAY_MS, Freeze, IdentityDoc, Inbox};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
+use super::batch::{KeptDropContext, read_kept_batches, stage_kept_batch_dropped};
 use super::error::AppError;
 use super::events::{AppEvent, Duty};
 use super::feed::ReceiveReport;
-use super::kept::{Ended, KeptBatchDrop};
-use super::recovery::ListUpload;
-use super::state::{Tx, key};
-use super::{App, OpBatch, push};
+use super::list_settlement::{ListKey, ListPlacement, apply_list_change};
+use super::order::FeedEpoch;
+use super::recovery::{ListUpload, LossRecord, lists as recovery_lists};
+use super::state::{Meta, Tx, key};
+use super::{App, OpBatch};
 use crate::client::answers::{FeedQuery, OwnEntry, RecoveryUpload};
 use crate::client::{Batch, Credentials, DispatchClient};
+use crate::clock::Clock;
 use crate::error::{ClientError, StoreError};
+use crate::transport::Transport;
 use transitions::{
-    FreezeAction, KeptBatchDecision, KeptBatchInputs, ListDiffInputs, PendingEffectAction,
-    PushOnGone,
+    GenerationFollow, KeptBatchDecision, KeptBatchInputs, ListDiffInputs, PendingEffectAction,
 };
 
 /// The keys of this part's records (`STATE.md`, "Moves, recovery and push").
@@ -103,6 +111,13 @@ pub(crate) enum MoveStep {
     Switched,
     /// Re-registered; the checks after the move are left.
     Registered,
+}
+
+impl MoveStep {
+    /// Whether a move standing at this step has local/remote work due now without waiting.
+    fn change_due(self) -> bool {
+        self < MoveStep::Uploaded || self >= MoveStep::Switched
+    }
 }
 
 /// `mv`: a move in progress (Dispatch spec 12.5).
@@ -206,6 +221,20 @@ pub enum ProviderStatus {
     Gone,
 }
 
+impl ProviderStatus {
+    /// Whether this status stops an ordinary feed read before fetching pages.
+    fn stops_receive(self) -> bool {
+        match self {
+            ProviderStatus::RecoveryRequired { .. }
+            | ProviderStatus::AwaitingMove { .. }
+            | ProviderStatus::Gone => true,
+            ProviderStatus::Current
+            | ProviderStatus::Followed { .. }
+            | ProviderStatus::MoveCancelled => false,
+        }
+    }
+}
+
 /// What a look for the own `identity.json` came to ([`App::read_feed`]).
 pub(crate) enum Looked {
     Found(Box<IdentityDoc>),
@@ -300,6 +329,7 @@ impl App {
     pub(crate) fn kept_stamp(&self) -> u64 {
         let now = self.now();
         self.state
+            .commit
             .service_time
             .map_or(now, |time| now.min(time.highest_ms))
     }
@@ -327,7 +357,7 @@ impl App {
     pub(crate) async fn stamp_service_time(&mut self) -> Result<(), AppError> {
         let now = self.now();
         let key = self.state.meta.service_key;
-        let recent = self.state.service_time.is_some_and(|held| {
+        let recent = self.state.commit.service_time.is_some_and(|held| {
             held.key == key && now.saturating_sub(held.highest_ms) <= RECENT_SERVICE_TIME_MS
         });
         if recent {
@@ -375,7 +405,7 @@ impl App {
     /// ([`App::fresh_service_time`]), so a device clock set back doesn't hold the window
     /// open (Dispatch spec 12.5 "Kept batches").
     pub(crate) fn kept_window_now(&self) -> u64 {
-        let verified = self.state.service_time.map_or(0, |time| time.highest_ms);
+        let verified = self.state.commit.highest_service_ms();
         self.now().max(verified)
     }
 
@@ -438,6 +468,29 @@ pub(crate) fn ops_of(batch: &Batch) -> Vec<(Vec<Condition>, OpKind)> {
         .collect()
 }
 
+/// A client of the app at another service of its own identity, pinned to `inbox`'s key.
+fn client_at(
+    transport: &std::sync::Arc<dyn Transport>,
+    clock: &std::sync::Arc<dyn Clock>,
+    meta: &Meta,
+    keys: &AppKeys,
+    cert: &AppCert,
+    inbox: &Inbox,
+) -> Result<DispatchClient, AppError> {
+    Ok(DispatchClient::new(
+        &inbox.url,
+        meta.identity,
+        Credentials::App {
+            identity: meta.identity,
+            keys: keys.clone(),
+            cert: cert.clone(),
+        },
+        Some(inbox.service_key),
+        std::sync::Arc::clone(transport),
+        std::sync::Arc::clone(clock),
+    )?)
+}
+
 impl App {
     // ---------------------------------------------------------------------------------
     // Public calls
@@ -457,13 +510,6 @@ impl App {
         self.follow_provider_with(ListUpload::Now).await
     }
 
-    /// [`App::follow_provider`] for a call of the app's own, such as a check for a move: a
-    /// provider loss's list step is left to a read or the host's call, so a waiting upload is
-    /// neither sent before the feed is read nor sent again past its wait.
-    async fn follow_provider_but_lists(&mut self) -> Result<ProviderStatus, AppError> {
-        self.follow_provider_with(ListUpload::AfterFeed).await
-    }
-
     async fn follow_provider_with(
         &mut self,
         lists: ListUpload,
@@ -474,7 +520,11 @@ impl App {
             let guard = self.guard_step();
             let result = self.provider_step(lists).await;
             if let Err(error) = &result
-                && let Some(status) = self.recovery_refusal_status(error)
+                && let Some(status) = transitions::recovery_refusal_status(
+                    error,
+                    self.provider_superseded(),
+                    self.recovery_required(),
+                )
             {
                 guard.done();
                 return Ok(status);
@@ -498,18 +548,22 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             self.refuse_to_follow()?;
-            if self.state.gone.is_some()
-                || self.state.alarm.is_some()
+            if self.state.provider.is_gone()
+                || self.state.commit.alarm.is_some()
                 || self.recovery_required().is_some()
             {
                 // The follow step owns a stopped account, an alarm and a held recovery notice.
-                return self.follow_provider_but_lists().await;
+                return self.follow_provider_with(ListUpload::AfterFeed).await;
             }
             let error = match self.follow_public_read().await {
                 Ok(status) => return Ok(status),
                 Err(error) => error,
             };
-            if let Some(status) = self.recovery_refusal_status(&error) {
+            if let Some(status) = transitions::recovery_refusal_status(
+                &error,
+                self.provider_superseded(),
+                self.recovery_required(),
+            ) {
                 return Ok(status);
             }
             match error {
@@ -519,7 +573,7 @@ impl App {
                     self.reload_now().await?;
                     match self.not_hosted().await? {
                         Unknown::Gone => Ok(ProviderStatus::Gone),
-                        Unknown::Moved => self.follow_provider_but_lists().await,
+                        Unknown::Moved => self.follow_provider_with(ListUpload::AfterFeed).await,
                         Unknown::Waiting(_) | Unknown::Unexplained => {
                             Err(AppError::Dispatch(error))
                         }
@@ -531,7 +585,7 @@ impl App {
                     self.reload_now().await?;
                     match self.unknown_account(status).await? {
                         Unknown::Gone => Ok(ProviderStatus::Gone),
-                        Unknown::Moved => self.follow_provider_but_lists().await,
+                        Unknown::Moved => self.follow_provider_with(ListUpload::AfterFeed).await,
                         Unknown::Waiting(since_ms) => {
                             Err(AppError::NotAnsweringAsAccount { since_ms })
                         }
@@ -544,29 +598,17 @@ impl App {
         .await
     }
 
-    fn recovery_refusal_status(&self, error: &AppError) -> Option<ProviderStatus> {
-        if error.unkept().code() != Some(ErrorCode::RecoveryRequired) || self.provider_superseded()
-        {
-            return None;
-        }
-        self.recovery_required()
-            .map(|notice| ProviderStatus::RecoveryRequired {
-                generation: notice.generation,
-                permanent: notice.permanent,
-            })
-    }
-
     /// Check the own account with a request-bound feed read (Dispatch wire 7.1). A public
     /// read can point to a move or prompt an erasure check. Only the signed feed settles
     /// whether the current service is frozen. A stale public read still allows a move
     /// or recovery already known to the app to progress.
     async fn follow_public_read(&mut self) -> Result<ProviderStatus, AppError> {
         let result = self.client.public_identity().await;
-        let erasing = self.state.erasing.is_some();
+        let erasing = self.state.provider.is_erasing();
         match self.take_unbound(result).await {
             Ok(_) => {}
             Err(AppError::Dispatch(ClientError::StaleAnswer { .. })) => {
-                let status = self.follow_provider_but_lists().await?;
+                let status = self.follow_provider_with(ListUpload::AfterFeed).await?;
                 if status != ProviderStatus::Current {
                     return Ok(status);
                 }
@@ -581,7 +623,7 @@ impl App {
         if let Some(freeze) = self.service_freeze().await? {
             self.note_freeze(&freeze).await?;
         }
-        self.follow_provider_but_lists().await
+        self.follow_provider_with(ListUpload::AfterFeed).await
     }
 
     /// The freeze the own service holds the account under now, `None` when it holds it
@@ -616,20 +658,17 @@ impl App {
         &mut self,
     ) -> crate::transport::BoxFuture<'_, Result<Option<ReceiveReport>, AppError>> {
         // Boxed, as `App::receive_inner` says.
-        Box::pin(self.follow_provider_change_body())
-    }
-
-    async fn follow_provider_change_body(&mut self) -> Result<Option<ReceiveReport>, AppError> {
-        match self.provider_step(ListUpload::AfterFeed).await? {
-            ProviderStatus::RecoveryRequired { .. }
-            | ProviderStatus::AwaitingMove { .. }
-            | ProviderStatus::Gone => Ok(Some(ReceiveReport {
-                stopped: true,
-                cursor: self.cursor(),
-                ..ReceiveReport::default()
-            })),
-            _ => Ok(None),
-        }
+        Box::pin(async move {
+            if self
+                .provider_step(ListUpload::AfterFeed)
+                .await?
+                .stops_receive()
+            {
+                Ok(Some(self.stopped_report()))
+            } else {
+                Ok(None)
+            }
+        })
     }
 
     /// After a read: follow what stopped it, once. Before following an error, reload the
@@ -641,134 +680,142 @@ impl App {
         result: Result<ReceiveReport, AppError>,
         looked: Option<Looked>,
     ) -> TakeOver {
-        match self.take_over_inner(result, looked).await {
-            Ok(over) => over,
-            Err(error) => TakeOver::Done(Err(error)),
-        }
-    }
-
-    async fn take_over_inner(
-        &mut self,
-        result: Result<ReceiveReport, AppError>,
-        looked: Option<Looked>,
-    ) -> Result<TakeOver, AppError> {
-        let error = match result {
-            Ok(report) => {
-                if report.stopped && self.provider_change_due().await? {
+        let step: Result<TakeOver, AppError> = async {
+            let error = match result {
+                Ok(report) => {
+                    if report.stopped
+                        && runtime::provider_change_due(
+                            &self.reader(),
+                            &self.state.meta,
+                            &self.state.own_doc,
+                            self.state.commit.alarm.is_some() || self.state.pause.is_some(),
+                        )
+                        .await?
+                    {
+                        return Ok(TakeOver::ReadAgain);
+                    }
+                    return Ok(TakeOver::Done(Ok(report)));
+                }
+                Err(error) => error,
+            };
+            // Before the error is read, which may ask the Homeserver again and get another answer.
+            // The document held already says nothing new, but that it is published starts an erasure
+            // wait over (Dispatch spec 12.7).
+            let no_answer = matches!(looked, Some(Looked::NoAnswer));
+            let counts =
+                |doc: &IdentityDoc| *doc != self.state.own_doc || self.state.provider.is_erasing();
+            if let Some(Looked::Found(doc)) = looked
+                && counts(&doc)
+            {
+                self.reload_now().await?;
+                // An alarm the copy raises is kept, and the read's own error decides what is
+                // returned. Where the store failed, nothing says that the document counted, so this
+                // try ends.
+                match self.take_own_copy_in_silence(*doc).await {
+                    Ok(()) if self.provider_superseded() => return Ok(TakeOver::ReadAgain),
+                    Err(error @ AppError::Store(_)) => return Err(error),
+                    _ => {}
+                }
+            }
+            if error.code() == Some(ErrorCode::RecoveryRequired) {
+                self.reload_now().await?;
+                self.read_provider_document(None).await?;
+                if self.provider_superseded() {
                     return Ok(TakeOver::ReadAgain);
                 }
-                return Ok(TakeOver::Done(Ok(report)));
-            }
-            Err(error) => error,
-        };
-        // Before the error is read, which may ask the Homeserver again and get another answer.
-        // The document held already says nothing new, but that it is published starts an erasure
-        // wait over (Dispatch spec 12.7).
-        let no_answer = matches!(looked, Some(Looked::NoAnswer));
-        let counts = |doc: &IdentityDoc| *doc != self.state.own_doc || self.state.erasing.is_some();
-        if let Some(Looked::Found(doc)) = looked
-            && counts(&doc)
-        {
-            self.reload_now().await?;
-            // An alarm the copy raises is kept, and the read's own error decides what is
-            // returned. Where the store failed, nothing says that the document counted, so this
-            // try ends.
-            match self.take_own_copy_in_silence(*doc).await {
-                Ok(()) if self.provider_superseded() => return Ok(TakeOver::ReadAgain),
-                Err(error @ AppError::Store(_)) => return Err(error),
-                _ => {}
-            }
-        }
-        if error.code() == Some(ErrorCode::RecoveryRequired) {
-            self.reload_now().await?;
-            self.read_provider_document(None).await?;
-            if self.provider_superseded() {
-                return Ok(TakeOver::ReadAgain);
-            }
-            if self.recovery_required().is_some() {
-                return Ok(TakeOver::Done(Ok(self.stopped_report())));
-            }
-        }
-        match &error {
-            AppError::Refused(super::Refusal::NotNow(_)) if self.provider_superseded() => {
-                self.reload_now().await?;
-                Ok(TakeOver::ReadAgain)
-            }
-            AppError::Dispatch(ClientError::Dispatch {
-                code: ErrorCode::Moved,
-                current,
-                ..
-            }) => {
-                // Dispatch wire 7.6: `410 moved` carries the signed freeze.
-                let freeze = self.freeze_in(current)?;
-                self.reload_now().await?;
-                self.note_freeze(&freeze).await?;
-                Ok(TakeOver::ReadAgain)
-            }
-            AppError::Dispatch(ClientError::Dispatch {
-                code: ErrorCode::NotCurrent,
-                ..
-            }) => {
-                // Before the next call replaces it: the generation the refusal's head names. An
-                // app never registered there gets it without the head, and so does one purged
-                // after its revocation or departure.
-                let refused_at = self.client.refused_at();
-                self.reload_now().await?;
-                if self.state.leave.is_some() {
-                    return Ok(TakeOver::Done(Err(error)));
+                if self.recovery_required().is_some() {
+                    return Ok(TakeOver::Done(Ok(self.stopped_report())));
                 }
-                // Without the newest identity.json the answer stands for now.
-                let Some(doc) = self.newest_own_doc(refused_at.is_some()).await? else {
-                    return Ok(TakeOver::Done(Err(error)));
-                };
-                let headed = refused_at == Some(doc.generation());
-                match self.read_not_current(&doc, headed) {
-                    NotCurrent::Elsewhere => return Ok(TakeOver::ReadAgain),
-                    NotCurrent::Renewed => {
-                        // The refusal says the Dispatch holds a record under the listed
-                        // certificate now: the next read looks for it in the directory,
-                        // whenever it last looked.
-                        self.renewal_looked_ms = None;
+            }
+            match &error {
+                AppError::Refused(super::Refusal::NotNow(_)) if self.provider_superseded() => {
+                    self.reload_now().await?;
+                    Ok(TakeOver::ReadAgain)
+                }
+                AppError::Dispatch(ClientError::Dispatch {
+                    code: ErrorCode::Moved,
+                    current,
+                    ..
+                }) => {
+                    // Dispatch wire 7.6: `410 moved` carries the signed freeze.
+                    let freeze =
+                        transitions::verify_moved_freeze(current, &self.state.meta.identity)?;
+                    self.reload_now().await?;
+                    self.note_freeze(&freeze).await?;
+                    Ok(TakeOver::ReadAgain)
+                }
+                AppError::Dispatch(ClientError::Dispatch {
+                    code: ErrorCode::NotCurrent,
+                    ..
+                }) => {
+                    // Before the next call replaces it: the generation the refusal's head names. An
+                    // app never registered there gets it without the head, and so does one purged
+                    // after its revocation or departure.
+                    let refused_at = self.client.refused_at();
+                    self.reload_now().await?;
+                    if self.state.leave.is_some() {
                         return Ok(TakeOver::Done(Err(error)));
                     }
-                    NotCurrent::Unexplained => return Ok(TakeOver::Done(Err(error))),
-                    NotCurrent::Out => {}
-                }
-                self.mark_gone(GoneReason::NotCurrent).await?;
-                Ok(TakeOver::Done(Ok(self.stopped_report())))
-            }
-            AppError::Dispatch(not_hosted) if not_hosted.is_not_hosted() => {
-                // The service's signed word that it doesn't host the identity: the account is
-                // gone, or the identity went elsewhere. The own identity.json tells.
-                self.reload_now().await?;
-                match self.not_hosted().await? {
-                    Unknown::Gone => Ok(TakeOver::Done(Ok(self.stopped_report()))),
-                    Unknown::Moved => Ok(TakeOver::ReadAgain),
-                    Unknown::Waiting(_) | Unknown::Unexplained => Ok(TakeOver::Done(Err(error))),
-                }
-            }
-            // Without the Homeserver's answer this one says nothing. It just gave the look none, so
-            // the read waits for no second one.
-            AppError::Dispatch(ClientError::BadServiceSignature { .. }) if no_answer => {
-                Ok(TakeOver::Done(Err(error)))
-            }
-            AppError::Dispatch(ClientError::BadServiceSignature { status }) => {
-                // An answer the pinned key didn't sign: the pinned service key changed, or the
-                // account is gone. The own identity.json tells.
-                let status = *status;
-                self.reload_now().await?;
-                match self.unknown_account(status).await? {
-                    Unknown::Gone => Ok(TakeOver::Done(Ok(self.stopped_report()))),
-                    Unknown::Moved => Ok(TakeOver::ReadAgain),
-                    Unknown::Waiting(since_ms) => {
-                        Ok(TakeOver::Done(Err(AppError::NotAnsweringAsAccount {
-                            since_ms,
-                        })))
+                    // Without the newest identity.json the answer stands for now.
+                    let Some(doc) = self.newest_own_doc(refused_at.is_some()).await? else {
+                        return Ok(TakeOver::Done(Err(error)));
+                    };
+                    let headed = refused_at == Some(doc.generation());
+                    match self.read_not_current(&doc, headed) {
+                        NotCurrent::Elsewhere => return Ok(TakeOver::ReadAgain),
+                        NotCurrent::Renewed => {
+                            // The refusal says the Dispatch holds a record under the listed
+                            // certificate now: the next read looks for it in the directory,
+                            // whenever it last looked.
+                            self.renewal_looked_ms = None;
+                            return Ok(TakeOver::Done(Err(error)));
+                        }
+                        NotCurrent::Unexplained => return Ok(TakeOver::Done(Err(error))),
+                        NotCurrent::Out => {}
                     }
-                    Unknown::Unexplained => Ok(TakeOver::Done(Err(error))),
+                    self.mark_gone(GoneReason::NotCurrent).await?;
+                    Ok(TakeOver::Done(Ok(self.stopped_report())))
                 }
+                AppError::Dispatch(not_hosted) if not_hosted.is_not_hosted() => {
+                    // The service's signed word that it doesn't host the identity: the account is
+                    // gone, or the identity went elsewhere. The own identity.json tells.
+                    self.reload_now().await?;
+                    match self.not_hosted().await? {
+                        Unknown::Gone => Ok(TakeOver::Done(Ok(self.stopped_report()))),
+                        Unknown::Moved => Ok(TakeOver::ReadAgain),
+                        Unknown::Waiting(_) | Unknown::Unexplained => {
+                            Ok(TakeOver::Done(Err(error)))
+                        }
+                    }
+                }
+                // Without the Homeserver's answer this one says nothing. It just gave the look none, so
+                // the read waits for no second one.
+                AppError::Dispatch(ClientError::BadServiceSignature { .. }) if no_answer => {
+                    Ok(TakeOver::Done(Err(error)))
+                }
+                AppError::Dispatch(ClientError::BadServiceSignature { status }) => {
+                    // An answer the pinned key didn't sign: the pinned service key changed, or the
+                    // account is gone. The own identity.json tells.
+                    let status = *status;
+                    self.reload_now().await?;
+                    match self.unknown_account(status).await? {
+                        Unknown::Gone => Ok(TakeOver::Done(Ok(self.stopped_report()))),
+                        Unknown::Moved => Ok(TakeOver::ReadAgain),
+                        Unknown::Waiting(since_ms) => {
+                            Ok(TakeOver::Done(Err(AppError::NotAnsweringAsAccount {
+                                since_ms,
+                            })))
+                        }
+                        Unknown::Unexplained => Ok(TakeOver::Done(Err(error))),
+                    }
+                }
+                _ => Ok(TakeOver::Done(Err(error))),
             }
-            _ => Ok(TakeOver::Done(Err(error))),
+        }
+        .await;
+        match step {
+            Ok(over) => over,
+            Err(error) => TakeOver::Done(Err(error)),
         }
     }
 
@@ -796,7 +843,7 @@ impl App {
             Ok(None) | Err(_) => return Ok(None),
         }
         if !headed
-            || self.identity_elsewhere(&newest)
+            || transitions::identity_elsewhere(&newest, &self.state.meta)
             || newest.listed_cert(&self.state.meta.app_id) != Some(self.state.cert.hash())
         {
             return Ok(Some(newest));
@@ -824,12 +871,7 @@ impl App {
             newest.clone_from(&self.state.own_doc);
             return Ok(true);
         }
-        match newest.compare(&doc) {
-            VersionOrder::Newer if newest.check_successor(&doc).is_ok() => *newest = doc,
-            VersionOrder::Newer | VersionOrder::Equivocation => return Ok(false),
-            VersionOrder::Older | VersionOrder::Same | VersionOrder::SameBody => {}
-        }
-        Ok(true)
+        Ok(transitions::compare_own_doc_during_leave(newest, doc))
     }
 
     /// What a `403 not_current` says about the app by `doc`, the newest own `identity.json`
@@ -838,12 +880,6 @@ impl App {
     /// every generation.
     pub(super) fn read_not_current(&self, doc: &IdentityDoc, headed: bool) -> NotCurrent {
         transitions::classify_not_current(doc, self.state.cert.hash(), &self.state.meta, headed)
-    }
-
-    /// Whether `doc`, the newest own `identity.json`, names a later generation, or another
-    /// service, than the app follows.
-    fn identity_elsewhere(&self, doc: &IdentityDoc) -> bool {
-        transitions::identity_elsewhere(doc, &self.state.meta)
     }
 
     pub(super) fn stopped_report(&self) -> ReceiveReport {
@@ -857,25 +893,6 @@ impl App {
     pub(crate) async fn reload_now(&mut self) -> Result<(), AppError> {
         self.request_reload();
         self.ready_local().await
-    }
-
-    /// Whether a stopped read has something to follow now, without waiting on anyone.
-    async fn provider_change_due(&self) -> Result<bool, AppError> {
-        let me = self.state.meta.app_id;
-        if self.state.alarm.is_some() || self.state.pause.is_some() {
-            return Ok(false);
-        }
-        if Self::own_unlisted_in(&self.state.own_doc, &me) {
-            return Ok(!self.reader().exists(keys::GONE).await?);
-        }
-        if self.state.own_doc.generation() > self.state.meta.generation {
-            return Ok(true);
-        }
-        let reader = self.reader();
-        if let Some(mv) = reader.get::<MoveRecord>(keys::MOVE).await? {
-            return Ok(mv.step < MoveStep::Uploaded || mv.step >= MoveStep::Switched);
-        }
-        Ok(self.loss_record().await?.is_some_and(|loss| !loss.done()))
     }
 
     // ---------------------------------------------------------------------------------
@@ -897,7 +914,7 @@ impl App {
         }
         // A stopped app reads its own `identity.json` and asks its service nothing (Dispatch
         // spec 10.1).
-        let stopped = self.state.alarm.is_some();
+        let stopped = self.state.commit.alarm.is_some();
         if stopped {
             self.read_provider_document(None).await?;
         }
@@ -910,7 +927,10 @@ impl App {
             if !self.provider_superseded() {
                 return Err(super::Refusal::Stopped.into());
             }
-            self.forget_unfollowed_move().await?;
+            let mut tx = self.tx()?;
+            if runtime::stage_forget_unfollowed_move(&self.reader(), &mut tx).await? {
+                self.commit(tx).await?;
+            }
         } else if self.recovery_required().is_some() {
             self.read_provider_document(None).await?;
             if !self.provider_superseded() {
@@ -950,7 +970,7 @@ impl App {
                 && let Some(status) = self.run_move(mv).await?
             {
                 if matches!(status, ProviderStatus::Followed { .. })
-                    && self.loss_runs_now(lists).await?
+                    && LossRecord::runs_now_in(&reader, lists).await?
                 {
                     followed = Some(self.state.meta.generation);
                     continue;
@@ -975,7 +995,7 @@ impl App {
                 // followed before anything reads its feed: its registration and upload come
                 // first (Dispatch spec 12.5; wire 7.4.14). The next pass runs it.
                 if matches!(status, ProviderStatus::Followed { .. })
-                    && self.loss_runs_now(lists).await?
+                    && LossRecord::runs_now_in(&reader, lists).await?
                 {
                     followed = Some(self.state.meta.generation);
                     continue;
@@ -987,7 +1007,7 @@ impl App {
         // The passes ran out right after a follow: the loss still runs before the step ends.
         if passes_ran_out
             && !self.provider_superseded()
-            && self.loss_runs_now(lists).await?
+            && LossRecord::runs_now_in(&reader, lists).await?
             && let Some(loss) = self.loss_record().await?
             && self.run_loss(loss, lists).await?
         {
@@ -999,15 +1019,9 @@ impl App {
         })
     }
 
-    /// Whether a provider loss can take its next step now ([`LossRecord::runs_now`]).
-    async fn loss_runs_now(&self, lists: ListUpload) -> Result<bool, AppError> {
-        let loss = self.loss_record().await?;
-        Ok(loss.is_some_and(|loss| loss.runs_now(lists)))
-    }
-
     /// Whether the newest own `identity.json` names a later generation than the app follows.
     pub(crate) fn provider_superseded(&self) -> bool {
-        self.state.own_doc.generation() > self.state.meta.generation
+        self.state.provider_superseded()
     }
 
     /// After a step of a move or a loss failed at a service: read the own `identity.json`
@@ -1056,67 +1070,42 @@ impl App {
     async fn follow_generation(&mut self, lists: ListUpload) -> Result<ProviderStatus, AppError> {
         let doc = self.state.own_doc.clone();
         let generation = self.state.meta.generation;
-        if doc
-            .body()
-            .recovery_from
-            .is_some_and(|lost| lost >= generation)
-        {
-            // Dispatch spec 8.1, 12.6: the document records a loss of the generation followed.
-            self.start_loss(&doc).await?;
-            if let Some(loss) = self.loss_record().await? {
-                self.run_loss(loss, lists).await?;
+        match transitions::classify_generation_follow(&doc, generation) {
+            GenerationFollow::Loss => {
+                // Dispatch spec 8.1, 12.6: the document records a loss of the generation followed.
+                self.start_loss(&doc).await?;
+                if let Some(loss) = self.loss_record().await? {
+                    self.run_loss(loss, lists).await?;
+                }
+                Ok(ProviderStatus::Followed {
+                    generation: self.state.meta.generation,
+                })
             }
-            return Ok(ProviderStatus::Followed {
-                generation: self.state.meta.generation,
-            });
+            GenerationFollow::Move(mv) => {
+                Ok(self.run_move(mv).await?.unwrap_or(ProviderStatus::Current))
+            }
         }
-        let mv = MoveRecord {
-            freeze: None,
-            from_generation: generation,
-            step: MoveStep::Uploaded,
-            batch: Vec::new(),
-        };
-        Ok(self.run_move(mv).await?.unwrap_or(ProviderStatus::Current))
     }
 
     /// A freeze from a feed page or a `410 moved`, verified with the identity key by whoever
     /// read it (Dispatch wire 3.6): kept, so the move is followed. A freeze the app followed
     /// already is ignored; one that skips a generation is refused.
     pub(crate) async fn note_freeze(&mut self, freeze: &Freeze) -> Result<(), AppError> {
-        if !transitions::check_freeze_eligibility(
+        let mut tx = self.tx()?;
+        if !runtime::stage_note_freeze(
+            &self.reader(),
+            &self.state.meta,
+            &self.state.own_doc,
             freeze,
-            &self.state.meta.identity,
-            self.state.meta.generation,
-        )? {
+            &mut tx,
+        )
+        .await?
+        {
             return Ok(());
         }
-        let held = self.reader().get::<MoveRecord>(keys::MOVE).await?;
-        let mv = match transitions::accept_freeze(freeze, self.state.meta.generation, held.as_ref())
-        {
-            FreezeAction::Ignore => return Ok(()),
-            FreezeAction::Accept(mv) => mv,
-        };
-        let mut tx = self.tx()?;
-        tx.put(keys::MOVE, &mv)?;
-        let doc = self.state.own_doc.clone();
-        self.keep_generation(&doc, &mut tx)?;
         self.commit(tx).await?;
         self.events.push(AppEvent::Moved);
         Ok(())
-    }
-
-    /// The freeze a `410 moved` answer carries, verified with the identity key.
-    fn freeze_in(&self, current: &serde_json::Value) -> Result<Freeze, AppError> {
-        current
-            .get("freeze")
-            .and_then(|value| SignedDoc::from_strict_value(value).ok())
-            .and_then(|signed| Freeze::verify(&signed, &self.state.meta.identity).ok())
-            .ok_or_else(|| {
-                AppError::InvalidData(
-                    "Dispatch wire 3.6: a 410 moved whose freeze doesn't verify with the identity key"
-                        .into(),
-                )
-            })
     }
 
     /// Run a move's steps from where they stand. `None` when the identity went to another
@@ -1125,91 +1114,57 @@ impl App {
     /// change is followed instead (Dispatch spec 12.5 "Abort").
     fn run_move(
         &mut self,
-        mv: MoveRecord,
+        mut mv: MoveRecord,
     ) -> crate::transport::BoxFuture<'_, Result<Option<ProviderStatus>, AppError>> {
         // Boxed, as `App::receive_inner` says.
-        Box::pin(self.run_move_body(mv))
-    }
-
-    async fn run_move_body(
-        &mut self,
-        mut mv: MoveRecord,
-    ) -> Result<Option<ProviderStatus>, AppError> {
-        let freeze = match &mv.freeze {
-            None => None,
-            Some(signed) => {
-                Some(Freeze::verify(signed, &self.state.meta.identity).map_err(|_| corrupt())?)
-            }
-        };
-        loop {
-            if self.move_superseded(&mv, freeze.as_ref()) {
-                self.give_up_move(&mv, freeze.as_ref()).await?;
-                return Ok(None);
-            }
-            // A newer own document that removes or drops the app, as the next service's
-            // directory brings it: the pass ends, and the read stops at it (`STATE.md`,
-            // "The provider change's loops").
-            if Self::own_unlisted_in(&self.state.own_doc, &self.state.meta.app_id) {
-                return Ok(None);
-            }
-            match self.move_step(&mut mv, freeze.as_ref()).await {
-                Ok(None) => {}
-                Ok(Some(status)) => return Ok(Some(status)),
-                Err(error) => {
-                    self.look_for_newer_doc(&error).await?;
-                    if !self.move_superseded(&mv, freeze.as_ref()) {
-                        return Err(error);
+        Box::pin(async move {
+            let freeze = match &mv.freeze {
+                None => None,
+                Some(signed) => {
+                    Some(Freeze::verify(signed, &self.state.meta.identity).map_err(|_| corrupt())?)
+                }
+            };
+            loop {
+                if transitions::move_superseded(&mv, freeze.as_ref(), &self.state.own_doc, || {
+                    self.provider_superseded()
+                }) {
+                    let mut tx = self.tx()?;
+                    let event = runtime::stage_give_up_move(
+                        &mv,
+                        freeze.as_ref(),
+                        self.state.meta.generation,
+                        self.state.own_doc.generation(),
+                        &mut tx,
+                    )?;
+                    self.commit(tx).await?;
+                    if let Some(event) = event {
+                        self.events.push(event);
+                    }
+                    return Ok(None);
+                }
+                // A newer own document that removes or drops the app, as the next service's
+                // directory brings it: the pass ends, and the read stops at it (`STATE.md`,
+                // "The provider change's loops").
+                if Self::own_unlisted_in(&self.state.own_doc, &self.state.meta.app_id) {
+                    return Ok(None);
+                }
+                match self.move_step(&mut mv, freeze.as_ref()).await {
+                    Ok(None) => {}
+                    Ok(Some(status)) => return Ok(Some(status)),
+                    Err(error) => {
+                        self.look_for_newer_doc(&error).await?;
+                        if !transitions::move_superseded(
+                            &mv,
+                            freeze.as_ref(),
+                            &self.state.own_doc,
+                            || self.provider_superseded(),
+                        ) {
+                            return Err(error);
+                        }
                     }
                 }
             }
-        }
-    }
-
-    /// The generation a move goes to: the freeze's next one, or the one after the
-    /// generation followed for a move the app never saw frozen.
-    fn move_target(&self, mv: &MoveRecord, freeze: Option<&Freeze>) -> u64 {
-        transitions::move_target(mv, freeze, self.state.meta.generation)
-    }
-
-    /// Whether the newest own `identity.json` supersedes the move: it records a loss of
-    /// the generation moved from, names another service than the freeze at the next
-    /// generation, or names a later generation than the move goes to. A move the app never
-    /// saw frozen follows whatever generation the newest document names.
-    fn move_superseded(&self, mv: &MoveRecord, freeze: Option<&Freeze>) -> bool {
-        transitions::move_superseded(mv, freeze, &self.state.own_doc, || {
-            self.provider_superseded()
         })
-    }
-
-    /// The steps a move still owes at the service the app stopped at aren't made: the app
-    /// follows the later generation as a move it never saw frozen, so the answer at the next
-    /// service decides each kept batch (Dispatch spec 10.1, 12.5 "Kept batches").
-    async fn forget_unfollowed_move(&mut self) -> Result<(), AppError> {
-        let held = self.reader().get::<MoveRecord>(keys::MOVE).await?;
-        if held.is_some_and(|mv| mv.step < MoveStep::Switched) {
-            let mut tx = self.tx()?;
-            tx.delete(keys::MOVE)?;
-            self.commit(tx).await?;
-        }
-        Ok(())
-    }
-
-    /// Give the move up for the newer document: the record goes, and the host is told.
-    async fn give_up_move(
-        &mut self,
-        mv: &MoveRecord,
-        freeze: Option<&Freeze>,
-    ) -> Result<(), AppError> {
-        let generation = self.move_target(mv, freeze);
-        let mut tx = self.tx()?;
-        tx.delete(keys::MOVE)?;
-        self.commit(tx).await?;
-        let newer = self.state.own_doc.generation();
-        if newer > generation {
-            self.events
-                .push(AppEvent::ProviderChangeSuperseded { generation, newer });
-        }
-        Ok(())
     }
 
     /// One step of a move: `Some` ends the pass with that status.
@@ -1238,7 +1193,8 @@ impl App {
                 self.save_move(mv).await?;
             }
             MoveStep::Uploaded => {
-                let next_generation = self.move_target(mv, freeze);
+                let next_generation =
+                    transitions::move_target(mv, freeze, self.state.meta.generation);
                 if !self.move_published(freeze, next_generation).await? {
                     if let Some(freeze) = freeze
                         && self.move_cancelled(freeze).await?
@@ -1249,7 +1205,9 @@ impl App {
                 }
                 // A document that names another service, a loss or a later generation is
                 // followed instead: the next pass gives the move up.
-                if !self.move_superseded(mv, freeze) {
+                if !transitions::move_superseded(mv, freeze, &self.state.own_doc, || {
+                    self.provider_superseded()
+                }) {
                     let doc = self.state.own_doc.clone();
                     self.switch_over(&doc, mv).await?;
                 }
@@ -1355,29 +1313,19 @@ impl App {
         }
     }
 
-    /// A client of the app at another service of its own identity, pinned to `inbox`'s key.
-    pub(crate) fn client_at(&self, inbox: &Inbox) -> Result<DispatchClient, AppError> {
-        let meta = &self.state.meta;
-        Ok(DispatchClient::new(
-            &inbox.url,
-            meta.identity,
-            Credentials::App {
-                identity: meta.identity,
-                keys: self.state.keys.clone(),
-                cert: self.state.cert.clone(),
-            },
-            Some(inbox.service_key),
-            std::sync::Arc::clone(&self.env.transport),
-            std::sync::Arc::clone(&self.env.clock),
-        )?)
-    }
-
     /// Upload the newest head and the evidence kept to the staged next service, with the
     /// app's certificate (Dispatch spec 12.5 step 3; Dispatch wire 7.2, 7.4.14). An app whose
     /// continuity is unverified uploads no head. Only the old service's proofs go: the next
     /// service checks each with that key. A refusal is reported and the move goes on.
     async fn upload_to_next(&mut self, freeze: &Freeze) -> Result<(), AppError> {
-        let next = self.client_at(freeze.next())?;
+        let next = client_at(
+            &self.env.transport,
+            &self.env.clock,
+            &self.state.meta,
+            &self.state.keys,
+            &self.state.cert,
+            freeze.next(),
+        )?;
         let heads = self
             .state
             .chain
@@ -1402,23 +1350,8 @@ impl App {
         &mut self,
         answer: Result<(Option<u64>, Option<u64>), ClientError>,
     ) -> Result<(), AppError> {
-        let code = match answer {
-            Ok((heads, proofs)) => {
-                self.events.push(AppEvent::EvidenceUploaded {
-                    heads: heads.unwrap_or(0),
-                    proofs: proofs.unwrap_or(0),
-                });
-                return Ok(());
-            }
-            Err(ClientError::Dispatch { code, .. }) => code,
-            // The same bytes can never be sent; report the refusal and keep the evidence
-            // as after an authenticated too_large answer (Dispatch wire 7.1, 7.4.14).
-            Err(ClientError::BodyOverCap { .. }) => ErrorCode::TooLarge,
-            Err(error) => return Err(error.into()),
-        };
-        self.events.push(AppEvent::EvidenceRefused {
-            code: code.as_str().to_owned(),
-        });
+        self.events
+            .push(transitions::classify_upload_outcome(answer)?);
         Ok(())
     }
 
@@ -1434,7 +1367,14 @@ impl App {
             return Ok(true);
         }
         if let Some(freeze) = freeze {
-            let next = self.client_at(freeze.next())?;
+            let next = client_at(
+                &self.env.transport,
+                &self.env.clock,
+                &self.state.meta,
+                &self.state.keys,
+                &self.state.cert,
+                freeze.next(),
+            )?;
             if let Ok(public) = next.public_identity().await
                 && public.identity.generation() >= next_generation
             {
@@ -1488,6 +1428,7 @@ impl App {
         doc: &IdentityDoc,
         mv: &mut MoveRecord,
     ) -> Result<(), AppError> {
+        let guard = self.guard_step();
         let lists = self.old_list_writes().await?;
         self.complete_applied_effect(&lists).await?;
         let old = self.state.meta.clone();
@@ -1512,7 +1453,7 @@ impl App {
             chain.switch_service();
             chain.write(&mut tx)?;
         }
-        for (n, held) in self.state.receive_keys.iter_mut() {
+        for (n, held) in self.state.receive.keys.iter_mut() {
             if !held.pending.is_empty() {
                 held.pending.clear();
                 tx.put(&key::receive_key(*n), held)?;
@@ -1551,6 +1492,7 @@ impl App {
         tx.put(key::CURSOR, &self.state.cursor)?;
         tx.put(keys::MOVE, &*mv)?;
         self.commit_followed_generation(tx).await?;
+        guard.done();
         self.events.extend(events);
         Ok(())
     }
@@ -1563,14 +1505,16 @@ impl App {
         &mut self,
         lists: &super::list_settlement::OldListWrites,
     ) -> Result<(), AppError> {
-        let Some(pending) = self.state.pending_effect.clone() else {
+        let Some(pending) = self.state.feed.pending_effect().cloned() else {
             return Ok(());
         };
         let batch = Batch::from_body(pending.body.clone())?;
-        if !batch
-            .id()
-            .is_some_and(|id| self.applied_by_old_service(&id))
-        {
+        if !batch.id().is_some_and(|id| {
+            self.state
+                .chain
+                .as_ref()
+                .is_some_and(|chain| chain.holds_batch(&id))
+        }) {
             return Ok(());
         }
         // The applied batch carried this cursor move. No new request is sent here.
@@ -1615,22 +1559,33 @@ impl App {
         let window_now = self.kept_window_now();
         // Known-applied effects were completed before this lifecycle transaction began.
         // An unknown effect keeps the existing resend/loss behavior (Dispatch spec 12.5, 12.6).
-        if let Some(pending) = self.state.pending_effect.clone()
+        if let Some(pending) = self.state.feed.pending_effect().cloned()
             && let PendingEffectAction::Drop { report_attempts } =
                 transitions::decide_pending_effect(carry)
         {
             tx.delete(key::PENDING_EFFECT)?;
-            self.state.pending_effect = None;
+            self.state.feed.clear_pending_effect();
             if report_attempts {
                 let to = self.owners_of_kind(&pending.kind);
-                self.attempts_dropped(&Batch::from_body(pending.body.clone())?, to, tx)?;
+                runtime::stage_attempts_dropped(
+                    &Batch::from_body(pending.body.clone())?,
+                    self.state.commit.next_duty,
+                    self.state.commit.duty_epoch,
+                    &to,
+                    tx,
+                )?;
             }
         }
-        for (id, pending) in self.kept_batches().await? {
+        for (id, pending) in
+            read_kept_batches(&self.reader(), &self.state.meta, &self.state.cert).await?
+        {
             let kept = Batch::from_body(pending.body.clone())?;
-            let applied_by_old_service = kept
-                .id()
-                .is_some_and(|wire| self.applied_by_old_service(&wire));
+            let applied_by_old_service = kept.id().is_some_and(|wire| {
+                self.state
+                    .chain
+                    .as_ref()
+                    .is_some_and(|chain| chain.holds_batch(&wire))
+            });
             let mut decoded_ops = None;
             let decision = transitions::decide_kept_batch(
                 KeptBatchInputs {
@@ -1658,7 +1613,25 @@ impl App {
                 }
                 KeptBatchDecision::KeepAsIs => {}
                 KeptBatchDecision::Drop => {
-                    self.kept_batch_dropped(&id, &pending, &kept, tx).await?;
+                    let reader = self.reader();
+                    let state = &mut *self.state;
+                    stage_kept_batch_dropped(
+                        &reader,
+                        KeptDropContext {
+                            meta: &state.meta,
+                            cert: &state.cert,
+                            protocols: &self.protocols,
+                            recovery_from: state.own_doc.body().recovery_from,
+                            clock: self.env.clock.as_ref(),
+                        },
+                        (state.commit.next_duty, state.commit.duty_epoch),
+                        &mut state.cursor,
+                        &id,
+                        &pending,
+                        &kept,
+                        tx,
+                    )
+                    .await?;
                 }
                 KeptBatchDecision::ReSign => {
                     let ops = decoded_ops.unwrap_or_else(|| ops_of(&kept));
@@ -1673,60 +1646,6 @@ impl App {
             }
         }
         Ok(events)
-    }
-
-    /// A kept batch dropped unsent, never to go again: no longer kept, its end written
-    /// ([`App::kept_batch`]), and reported, with each `attempt` in it, so the protocol treats
-    /// those obligations as uncertain (Dispatch spec 12.5 "Kept batches", 12.6 step 5). Duty
-    /// events, kept in `tx`, the commit that drops the batch. One whose first send never
-    /// left was never applied; once sent, whether it was can't be told.
-    pub(crate) async fn kept_batch_dropped(
-        &mut self,
-        id: &[u8; 16],
-        pending: &super::batch::PendingBatch,
-        batch: &Batch,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        self.end_dropped_holds(id, pending, tx).await?;
-        let reason = if pending.kept_ms.is_some() {
-            KeptBatchDrop::Uncertain
-        } else {
-            KeptBatchDrop::Unsent
-        };
-        self.end_kept_batch(id, pending, Ended::Dropped(reason), tx)?;
-        let to = self.batch_owners(pending);
-        self.keep_duty_for(tx, to.clone(), Duty::KeptBatchDropped { batch_id: *id })?;
-        self.attempts_dropped(batch, to, tx)
-    }
-
-    /// Each `attempt` of a batch the app drops unsent, reported in `tx` to the protocols
-    /// `to`, the batch's, so they treat its obligation as uncertain (Dispatch spec 12.5 "Kept
-    /// batches", 12.6 step 5).
-    fn attempts_dropped(
-        &mut self,
-        batch: &Batch,
-        to: Vec<String>,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        for attempt in attempts_in(batch) {
-            self.keep_duty_for(
-                tx,
-                to.clone(),
-                Duty::AttemptDropped {
-                    claim_key: attempt.claim_key,
-                    attempt_id: attempt.attempt_id,
-                },
-            )?;
-        }
-        Ok(())
-    }
-
-    /// Whether the old service's chain, as the app verified it, holds batch `id`.
-    fn applied_by_old_service(&self, id: &[u8; 16]) -> bool {
-        self.state
-            .chain
-            .as_ref()
-            .is_some_and(|chain| chain.holds_batch(id))
     }
 
     /// After a restore, before the registration kept for the service a move or a loss took
@@ -1782,25 +1701,9 @@ impl App {
         // another, or after a restart that came before the batch signed for it was kept.
         // Once it carries the record held, the same bytes go at every try.
         let kept = Batch::from_body(batch.clone())?;
-        let carries_held = ops_of(&kept).iter().all(|(_, op)| match op {
-            OpKind::AppPut { record } => record == &self.state.record,
-            _ => true,
-        });
-        if carries_held {
+        let Some(ops) = transitions::refresh_registration_ops(&kept, &self.state.record) else {
             return Ok(Registering::AsKept);
-        }
-        let ops = ops_of(&kept)
-            .into_iter()
-            .map(|(conditions, op)| match op {
-                OpKind::AppPut { .. } => (
-                    conditions,
-                    OpKind::AppPut {
-                        record: self.state.record.clone(),
-                    },
-                ),
-                op => (conditions, op),
-            })
-            .collect();
+        };
         *batch = self.sign_ops(ops, None)?.body().to_vec();
         Ok(Registering::SignedAgain)
     }
@@ -1815,7 +1718,8 @@ impl App {
     pub(crate) fn reregistration_batch(&self) -> Result<Batch, AppError> {
         let record = self
             .state
-            .receive_keys
+            .receive
+            .keys
             .values()
             .next_back()
             .map(|held| held.record.clone())
@@ -1845,7 +1749,8 @@ impl App {
     async fn reregister(&mut self, mv: &MoveRecord) -> Result<bool, AppError> {
         let current = self
             .state
-            .receive_keys
+            .receive
+            .keys
             .values()
             .next_back()
             .map(|held| (held.key.n, held.key.kid));
@@ -1881,7 +1786,7 @@ impl App {
         }
         let batch = Batch::from_body(mv.batch.clone())?;
         // The key it registers, which a rotation since may have followed.
-        let carried = self.state.receive_keys.values().find(|held| {
+        let carried = self.state.receive.keys.values().find(|held| {
             batch.ops().iter().any(|op| {
                 matches!(&op.body().kind, OpKind::ReceiveKeyPut { record } if *record == held.record)
             })
@@ -1899,7 +1804,7 @@ impl App {
                     self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
                 }
                 self.commit(tx).await?;
-                accepted.apply(&mut self.state);
+                accepted.apply(&mut self.state.pending_record, &mut self.state.publication);
                 submitted.proofs
             }
             // A registration the service refuses as it stands, an older own key current
@@ -1923,7 +1828,8 @@ impl App {
                     // A key registered before stays: the one named only shows whether
                     // another copy went above it.
                     Some(_) => {
-                        if let Some(named) = self.named_receive_key(&answer) {
+                        let cert = &self.state.cert;
+                        if let Some(named) = super::rotation::named_receive_key(cert, &answer) {
                             self.judge_directory_key(&named).await?;
                         }
                     }
@@ -1952,50 +1858,50 @@ impl App {
         from_generation: u64,
     ) -> crate::transport::BoxFuture<'_, Result<(), AppError>> {
         // Boxed, as `App::receive_inner` says.
-        Box::pin(self.after_switch_body(from_generation))
-    }
-
-    async fn after_switch_body(&mut self, from_generation: u64) -> Result<(), AppError> {
-        let old_key = self
-            .reader()
-            .get::<GenerationRecord>(&keys::generation(from_generation))
-            .await?
-            .map(|record| record.service_key);
-        if let Some(old_key) = old_key {
-            let proofs = self.kept_proofs(Some(&old_key)).await?;
-            if !proofs.is_empty() {
-                let upload = RecoveryUpload {
-                    proofs,
-                    ..RecoveryUpload::default()
-                };
-                self.check_own_key().await?;
-                let result = self.client.recovery_upload(&upload, false).await;
-                let answer = self.take(result).await;
-                match answer {
-                    Ok(answer) => {
-                        if let Some(head) = answer.head
-                            && let Err(alarm) = self.note_answer_head(head, &[])
-                        {
-                            return Err(self.raise(alarm).await);
+        Box::pin(async move {
+            let old_key = self
+                .reader()
+                .get::<GenerationRecord>(&keys::generation(from_generation))
+                .await?
+                .map(|record| record.service_key);
+            if let Some(old_key) = old_key {
+                let proofs = self.kept_proofs(Some(&old_key)).await?;
+                if !proofs.is_empty() {
+                    let upload = RecoveryUpload {
+                        proofs,
+                        ..RecoveryUpload::default()
+                    };
+                    self.check_own_key().await?;
+                    let result = self.client.recovery_upload(&upload, false).await;
+                    let answer = self.take(result).await;
+                    match answer {
+                        Ok(answer) => {
+                            if let Some(head) = answer.head
+                                && let Err(alarm) = self.note_answer_head(head, &[])
+                            {
+                                return Err(self.raise(alarm).await);
+                            }
+                            self.uploaded(Ok((answer.heads, answer.proofs)))?;
                         }
-                        self.uploaded(Ok((answer.heads, answer.proofs)))?;
+                        Err(AppError::Dispatch(error)) => self.uploaded(Err(error))?,
+                        Err(error) => return Err(error),
                     }
-                    Err(AppError::Dispatch(error)) => self.uploaded(Err(error))?,
-                    Err(error) => return Err(error),
                 }
             }
-        }
-        // A loss followed before a key change in place brings the lists back by its own list
-        // step, after its evidence (Dispatch spec 12.6 steps 2 and 3): until that step is
-        // done, the switch adds nothing back, which that upload does, but still compares,
-        // before any read of the lists takes the next service's as the copy (Dispatch spec
-        // 12.5 step 4).
-        let loss_lists_owed = self
-            .loss_record()
-            .await?
-            .is_some_and(|loss| loss.step <= super::recovery::RecoveryStep::Lists);
-        self.compare_lists(!loss_lists_owed).await?;
-        self.push_after_provider_change().await
+            // A loss followed before a key change in place brings the lists back by its own list
+            // step, after its evidence (Dispatch spec 12.6 steps 2 and 3): until that step is
+            // done, the switch adds nothing back, which that upload does, but still compares,
+            // before any read of the lists takes the next service's as the copy (Dispatch spec
+            // 12.5 step 4).
+            let loss_lists_owed = self
+                .loss_record()
+                .await?
+                .is_some_and(|loss| loss.step <= super::recovery::RecoveryStep::Lists);
+            self.compare_lists(!loss_lists_owed).await?;
+            let service_key = self.state.meta.service_key;
+            super::push::clear_push_after_provider_change(service_key, &mut self.commit_writer())
+                .await
+        })
     }
 
     /// Compare the next service's admission lists with the app's copy (Dispatch spec 12.5
@@ -2039,7 +1945,8 @@ impl App {
             }
             // Those the loss's own owed upload carries are the app's, not unfamiliar.
             if !add_back {
-                owed_contributed_kept = self.owed_contributed_kept().await?;
+                owed_contributed_kept =
+                    recovery_lists::owed_contributed_kept(&self.reader()).await?;
             }
         }
         let diff = transitions::plan_list_diff(ListDiffInputs {
@@ -2087,15 +1994,19 @@ impl App {
         position: super::FeedPosition,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        if let Some((key, present)) = super::list_settlement::ListKey::change(&body.kind) {
-            return self
-                .apply_list_change(
-                    key,
-                    present,
-                    super::list_settlement::ListPlacement::At(position),
-                    tx,
-                )
-                .await;
+        if let Some((key, present)) = ListKey::change(&body.kind) {
+            let epoch = FeedEpoch::from_doc(&self.state.own_doc);
+            let manage = self.state.cert.has_permission(Permission::ListsManage);
+            return apply_list_change(
+                &self.reader(),
+                epoch,
+                manage,
+                key,
+                present,
+                ListPlacement::At(position),
+                tx,
+            )
+            .await;
         }
         match &body.kind {
             OpKind::InviteCodePut(put) if body.app_id == Some(self.state.meta.app_id) => {
@@ -2108,31 +2019,7 @@ impl App {
 
     /// The app's copy of the lists.
     pub(crate) async fn lists_copy(&self) -> Result<ListsCopy, AppError> {
-        let reader = self.reader();
-        let pubkys = |rows: Vec<(String, Vec<u8>)>| {
-            rows.into_iter()
-                .map(|(rest, _)| pubky_key(&rest).map_err(|_| corrupt()))
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let codes = reader
-            .scan_raw("lc/code/")
-            .await?
-            .into_iter()
-            .map(|(rest, _)| {
-                pubky_dispatch_core::enc::unb64_array::<32>(&rest).map_err(|_| corrupt())
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        // A provider loss's own deny entries deny too, before the new service's list is read
-        // again after their upload: a read of it from before the upload lacks them.
-        let mut deny = pubkys(reader.scan_raw("lc/deny/").await?)?;
-        deny.extend(self.owed_contributed_denies().await?);
-        deny.sort_unstable();
-        deny.dedup();
-        Ok(ListsCopy {
-            kept: pubkys(reader.scan_raw("lc/kept/").await?)?,
-            deny,
-            codes,
-        })
+        read_lists_copy(&self.reader()).await
     }
 
     // ---------------------------------------------------------------------------------
@@ -2140,14 +2027,7 @@ impl App {
 
     /// Keep the service and the last own copy of the generation the app leaves.
     pub(crate) fn keep_generation(&self, doc: &IdentityDoc, tx: &mut Tx) -> Result<(), AppError> {
-        tx.put(
-            &keys::generation(doc.generation()),
-            &GenerationRecord {
-                origin: doc.inbox().url.clone(),
-                service_key: doc.inbox().service_key,
-                doc: Some(doc.signed().clone()),
-            },
-        )
+        runtime::stage_keep_generation(doc, tx)
     }
 
     /// The service key of `generation`: the followed one's, one the app left, or one the
@@ -2168,18 +2048,6 @@ impl App {
             .or_else(|| self.state.own_doc.service_key_of(generation)))
     }
 
-    /// The last own `identity.json` the app took at `generation`.
-    pub(crate) async fn generation_doc(
-        &self,
-        generation: u64,
-    ) -> Result<Option<SignedDoc>, AppError> {
-        Ok(self
-            .reader()
-            .get::<GenerationRecord>(&keys::generation(generation))
-            .await?
-            .and_then(|record| record.doc))
-    }
-
     // ---------------------------------------------------------------------------------
     // Revocation and erasure (Dispatch spec 12.2, 12.7)
 
@@ -2189,31 +2057,25 @@ impl App {
     /// ([`App::revive_erased`]), so its setting is kept, only no longer set, for
     /// [`App::reregister_push`].
     pub(crate) async fn mark_gone(&mut self, reason: GoneReason) -> Result<(), AppError> {
-        let gone = GoneRecord {
-            reason,
-            at_ms: self.now(),
-        };
+        let protocol_names = self.protocols.names();
         let mut tx = self.tx()?;
-        tx.put(keys::GONE, &gone)?;
-        tx.delete(keys::ERASING)?;
-        // An erasure is told to the protocol as a duty event, in this commit; a removal is
-        // told at every call (`provider_step`).
-        if reason == GoneReason::Erased {
-            self.keep_duty(&mut tx, Duty::AccountGone)?;
-        }
-        let held = self.push_record().await?;
-        let had_push = held.is_some();
-        match transitions::push_on_gone(reason, held) {
-            PushOnGone::ClearSession(record) => tx.put(push::KEY, &record)?,
-            PushOnGone::KeepUnchanged => {}
-            PushOnGone::DeleteAll => {
-                tx.delete(push::KEY)?;
-                tx.delete(push::DEVICES_KEY)?;
-            }
-        }
+        let (gone, had_push) = self
+            .state
+            .provider
+            .stage_mark_gone_commit(
+                &self.reader(),
+                runtime::MarkGoneInput {
+                    reason,
+                    now_ms: self.now(),
+                    next_duty: self.state.commit.next_duty,
+                    duty_epoch: self.state.commit.duty_epoch,
+                    protocol_names: &protocol_names,
+                },
+                &mut tx,
+            )
+            .await?;
         self.commit(tx).await?;
-        self.state.gone = Some(gone);
-        self.state.erasing = None;
+        self.state.provider.apply_marked_gone(gone);
         if had_push {
             self.events.push(AppEvent::PushRemoved);
         }
@@ -2257,7 +2119,7 @@ impl App {
             Ok(())
         })
         .await?;
-        self.state.gone = None;
+        self.state.provider.apply_revived();
         self.events.push(AppEvent::AccountBack);
         Ok(true)
     }
@@ -2275,9 +2137,16 @@ impl App {
         match self.read_own_doc().await {
             Ok(None) if status == 404 && self.provider_superseded() => Ok(Unknown::Moved),
             Ok(None) if status == 404 => {
-                if !self.erasure_held().await? {
-                    let since = self.state.erasing.map_or(self.now(), |e| e.since_ms);
-                    return Ok(Unknown::Waiting(since));
+                let now = self.now();
+                let plan = self.state.provider.plan_erasure_step(now);
+                if plan.changed() {
+                    let mut tx = self.tx()?;
+                    self.state.provider.stage_erasure_step(plan, &mut tx)?;
+                    self.commit(tx).await?;
+                    self.state.provider.apply_erasure_step(plan);
+                }
+                if !plan.reached_threshold() {
+                    return Ok(Unknown::Waiting(self.state.provider.erasing_since_or(now)));
                 }
                 self.mark_gone(GoneReason::Erased).await?;
                 Ok(Unknown::Gone)
@@ -2324,31 +2193,17 @@ impl App {
         }
     }
 
-    /// Note an unsigned `404` with no `identity.json` published, and say whether both have
-    /// held at [`ERASURE_TRIES`] tries spaced [`ERASURE_TRY_SPACING_MS`] apart, over at
-    /// least [`ERASURE_WAIT_MS`] (Dispatch spec 12.7). A try sooner after the last one counted
-    /// adds nothing; a clock gone back starts the wait over.
-    async fn erasure_held(&mut self) -> Result<bool, AppError> {
-        let step = transitions::erasure_step(self.state.erasing, self.now());
-        if self.state.erasing != Some(step.record) {
-            let mut tx = self.tx()?;
-            tx.put(keys::ERASING, &step.record)?;
-            self.commit(tx).await?;
-            self.state.erasing = Some(step.record);
-        }
-        Ok(step.reached_threshold)
-    }
-
     /// A try that met something other than an erased account, an answer verified with the
     /// pinned key or a published `identity.json`, starts the wait over.
     pub(crate) async fn clear_erasing(&mut self) -> Result<(), AppError> {
-        if self.state.erasing.is_none() {
+        if !self.state.provider.is_erasing() {
             return Ok(());
         }
         let mut tx = self.tx()?;
-        tx.delete(keys::ERASING)?;
-        self.commit(tx).await?;
-        self.state.erasing = None;
+        if self.state.provider.stage_clear_erasing(&mut tx)? {
+            self.commit(tx).await?;
+            self.state.provider.apply_cleared_erasing();
+        }
         Ok(())
     }
 }

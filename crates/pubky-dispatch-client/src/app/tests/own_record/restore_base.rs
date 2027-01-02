@@ -888,7 +888,7 @@ async fn test_restore_keeps_a_registered_key_when_an_earlier_one_is_named() {
         pubky_dispatch_core::records::ReceiveKeyBody::new(restored.cert(), &key),
     )
     .unwrap();
-    let kept = restored.state.receive_keys[&1].key.kid;
+    let kept = restored.state.receive.keys[&1].key.kid;
     w.dispatch.fail_next(crate::testing::Fault::Error {
         path: "ops".into(),
         code: ErrorCode::Conflict,
@@ -896,7 +896,7 @@ async fn test_restore_keeps_a_registered_key_when_an_earlier_one_is_named() {
     });
     assert!(restored.receive(None).await.is_err());
     assert!(restored.restore_key_open());
-    assert_eq!(restored.state.receive_keys[&1].key.kid, kept);
+    assert_eq!(restored.state.receive.keys[&1].key.kid, kept);
     restored.receive(None).await.unwrap();
     assert_eq!(w.dispatch.app(&app.app_id()).receive_n, Some(2));
     assert_eq!(restored.receive_key_numbers().last(), Some(&2));
@@ -919,7 +919,7 @@ async fn test_restore_drops_the_registration_its_backup_had_still_to_send() {
     restored.receive(None).await.unwrap();
     // Number 1 was free at the service, so the key that takes it is the restore's.
     assert_eq!(restored.receive_key_numbers().last(), Some(&1));
-    assert_ne!(restored.state.receive_keys[&1].key.kid, kept.key.kid);
+    assert_ne!(restored.state.receive.keys[&1].key.kid, kept.key.kid);
     assert!(!restored.restore_key_open());
     // The copy the backup came from sends its own at last, and pauses.
     assert!(matches!(

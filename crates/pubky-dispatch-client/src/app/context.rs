@@ -36,23 +36,86 @@
 
 use pubky_dispatch_core::claims::{ClaimView, EntryKind};
 use pubky_dispatch_core::ident::{NamingKey, Policy};
+use pubky_dispatch_core::keys::ScopeKeys;
 use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind};
-use pubky_dispatch_core::records::AppCert;
+use pubky_dispatch_core::records::{AppCert, IdentityDoc};
 
 use super::admission::{LISTS_AT, SenderDisposition, deny_key, flag_key};
+use super::checked::CheckedWrites;
 use super::claims::{ClaimOp, ClaimRead, KeptClaim, ObligationDeadline, claim_key_of};
 use super::error::Refusal;
-use super::history::Absences;
-use super::order::{Positions, Told, told_key};
+use super::feed::FeedState;
+use super::history::{Absences, HistoryCache};
+use super::order::{FeedEpoch, Positions, Told, told_key};
 use super::protocol::{LocalWrite, MAX_STEP_LOCAL_BYTES, local_writes_bytes};
 use super::protocols::{ProtocolSet, qualified_key, unqualify};
+use super::records::store::RecordStore;
 use super::records::{
-    Collection, HeldRecord, RecordTarget, SeenMark, SharedRecord, record_key_of, record_put,
-    seen_key,
+    Collection, HeldRecord, RecordTarget, SealCtx, SeenMark, SharedRecord, record_key_of,
+    record_put, seen_key,
 };
-use super::state::{Cursor, PROTOCOL_PREFIX, decode, key};
-use super::{AppError, AppState, FeedPosition};
-use crate::store::{KeyValue, StateStore, Write};
+use super::state::{Cursor, Meta, PROTOCOL_PREFIX, Reader, ServiceTime, decode, key};
+use super::{AppError, FeedPosition};
+use crate::store::{KeyValue, ReadOnly, Write};
+
+/// Narrow read-only state view shared by [`ReceiveContext`] and [`RecordView`], excluding
+/// private signing keys, holds, receive-key rotation, record delivery, alarms, and provider state.
+#[derive(Clone, Copy)]
+pub(super) struct ContextState<'a> {
+    pub(super) meta: &'a Meta,
+    pub(super) cert: &'a AppCert,
+    pub(super) own_doc: &'a IdentityDoc,
+    pub(super) naming: &'a NamingKey,
+    pub(super) scope_keys: &'a ScopeKeys,
+    pub(super) checked: &'a CheckedWrites,
+    pub(super) cursor: &'a Cursor,
+    pub(super) service_time: Option<&'a ServiceTime>,
+    pub(super) feed: &'a FeedState,
+    pub(super) history: &'a HistoryCache,
+    pub(super) restore_active: bool,
+    pub(super) chain_gap: bool,
+    pub(super) keys_deleted: bool,
+}
+
+impl<'a> ContextState<'a> {
+    pub(super) fn feed_epoch(self) -> FeedEpoch {
+        FeedEpoch::from_doc(self.own_doc)
+    }
+
+    pub(super) fn received_order(
+        self,
+        a: FeedPosition,
+        b: FeedPosition,
+    ) -> Option<std::cmp::Ordering> {
+        self.feed_epoch().received_order(a, b)
+    }
+
+    pub(in crate::app) fn record_store(
+        &self,
+        reader: &'a Reader,
+        protocols: &'a ProtocolSet,
+    ) -> RecordStore<'a> {
+        RecordStore::new(
+            reader,
+            self.meta,
+            self.own_doc,
+            self.naming,
+            self.cert,
+            self.checked,
+            protocols,
+        )
+    }
+
+    fn seal_ctx(self) -> SealCtx<'a> {
+        SealCtx {
+            identity: self.meta.identity,
+            generation: self.meta.generation,
+            data_epoch: self.own_doc.data_epoch(),
+            cert: self.cert,
+            scope_keys: self.scope_keys,
+        }
+    }
+}
 
 /// The most entries one store scan returns; scans page through larger sets.
 const SCAN_PAGE: u32 = 256;
@@ -106,11 +169,11 @@ pub enum ClaimFetch {
 /// Dispatch through [`super::Outcome::Need`]; writes go into the batch that carries the cursor
 /// move, at most 7 operations beside it (Dispatch wire 6.4).
 pub struct ReceiveContext<'a> {
-    state: &'a AppState,
+    state: ContextState<'a>,
     protocols: &'a ProtocolSet,
     /// The protocol whose receive step it serves.
     name: &'a str,
-    store: &'a dyn StateStore,
+    store: ReadOnly<'a>,
     ns: &'a str,
     may_attempt: bool,
     fetched: &'a [([u8; 32], ClaimFetch)],
@@ -139,7 +202,7 @@ fn store_error(error: crate::error::StoreError) -> AppError {
 }
 
 fn local_get(
-    store: &dyn StateStore,
+    store: ReadOnly<'_>,
     ns: &str,
     name: &str,
     key: &[u8],
@@ -176,8 +239,8 @@ fn pending_app_get(pending: &[Write], ns: &str, key: &[u8]) -> Option<Option<Vec
 }
 
 /// Read a committed app row, ignoring any writes in the current step.
-fn read_committed<T: serde::de::DeserializeOwned>(
-    store: &dyn StateStore,
+pub(super) fn read_committed<T: serde::de::DeserializeOwned>(
+    store: ReadOnly<'_>,
     ns: &str,
     key: &str,
 ) -> Result<Option<T>, AppError> {
@@ -190,7 +253,7 @@ fn read_committed<T: serde::de::DeserializeOwned>(
 
 /// Read the newest pending write for the app key, falling back to the store.
 fn read_with_pending(
-    store: &dyn StateStore,
+    store: ReadOnly<'_>,
     ns: &str,
     pending: &[Write],
     key: &str,
@@ -224,7 +287,7 @@ fn pending_scan(committed: Vec<KeyValue>, pending: &[LocalWrite], prefix: &[u8])
 }
 
 fn local_scan(
-    store: &dyn StateStore,
+    store: ReadOnly<'_>,
     ns: &str,
     name: &str,
     prefix: &[u8],
@@ -234,8 +297,8 @@ fn local_scan(
 }
 
 /// Every committed key under `prefix`, without its first `cut` bytes, with its value.
-fn scan(
-    store: &dyn StateStore,
+pub(super) fn scan(
+    store: ReadOnly<'_>,
     ns: &str,
     prefix: &[u8],
     cut: usize,
@@ -251,8 +314,8 @@ fn scan(
 
 /// Give `each` every committed key under `prefix` with its value, one page of the store in
 /// memory at a time.
-fn scan_each(
-    store: &dyn StateStore,
+pub(super) fn scan_each(
+    store: ReadOnly<'_>,
     ns: &str,
     prefix: &[u8],
     mut each: impl FnMut(&[u8], Vec<u8>),
@@ -280,7 +343,7 @@ fn scan_each(
 pub struct LocalView<'a> {
     identity: [u8; 32],
     app_id: [u8; 16],
-    store: &'a dyn StateStore,
+    store: ReadOnly<'a>,
     ns: &'a str,
     /// The protocol whose state it reads.
     name: &'a str,
@@ -296,7 +359,7 @@ impl<'a> LocalView<'a> {
     pub(crate) fn new(
         identity: [u8; 32],
         app_id: [u8; 16],
-        store: &'a dyn StateStore,
+        store: ReadOnly<'a>,
         ns: &'a str,
         name: &'a str,
     ) -> Self {
@@ -491,9 +554,9 @@ impl<'a> RestoreContext<'a> {
 
 /// The records visible to a history lookup (Dispatch spec 8.3, 10.4).
 pub(super) struct RecordView<'a> {
-    pub(super) state: &'a AppState,
+    pub(super) state: ContextState<'a>,
     pub(super) protocols: &'a ProtocolSet,
-    store: &'a dyn StateStore,
+    store: ReadOnly<'a>,
     ns: &'a str,
     source: Source<'a>,
 }
@@ -511,9 +574,9 @@ enum Source<'a> {
 
 impl<'a> RecordView<'a> {
     pub(super) fn for_history(
-        state: &'a AppState,
+        state: ContextState<'a>,
         protocols: &'a ProtocolSet,
-        store: &'a dyn StateStore,
+        store: ReadOnly<'a>,
         ns: &'a str,
         absences: &'a Absences,
     ) -> Self {
@@ -566,23 +629,23 @@ impl<'a> RecordView<'a> {
             self.record_data(&record_key_of(key))?,
             key,
             &self.state.meta.identity,
-            &self.state.naming,
+            self.state.naming,
             self.protocols,
             natural,
-            &self.state.checked,
+            self.state.checked,
         )
     }
 
     pub(super) fn collection_id(&self, name: &str) -> [u8; 32] {
         pubky_dispatch_core::ident::collection_id(
             &self.state.meta.identity,
-            &self.state.naming,
+            self.state.naming,
             name,
         )
     }
 
     pub(super) fn record(&self, target: &RecordTarget) -> Result<Option<SharedRecord>, AppError> {
-        let key = target.key_with(&self.state.meta.identity, &self.state.naming)?;
+        let key = target.key_with(&self.state.meta.identity, self.state.naming)?;
         self.record_with(&key, Some(&target.natural_key))
     }
 
@@ -609,8 +672,9 @@ impl<'a> RecordView<'a> {
     /// Where a read ahead of the feed found that the Dispatch has no record at `key` of
     /// `collection`, of which the app holds nothing.
     pub(super) fn found_absent(&self, collection: &str, key: &[u8; 32]) -> Option<FeedPosition> {
-        self.absences()
-            .and_then(|absences| absences.of(self.state, collection, key))
+        self.absences().and_then(|absences| {
+            absences.of(collection, key, |a, b| self.state.received_order(a, b))
+        })
     }
 
     /// Where a read of `key` alone found that, as [`Self::found_absent`].
@@ -628,7 +692,7 @@ impl<'a> RecordView<'a> {
             told: Some(told), ..
         } = self.source
         {
-            told.at(owner.map(|owner| owner.name.as_str()), &self.state.cursor)
+            told.at(owner.map(|owner| owner.name.as_str()), self.state.cursor)
         } else {
             let told = match owner {
                 Some(owner) => self.committed::<Told>(&told_key(&owner.name))?,
@@ -644,19 +708,14 @@ impl<'a> RecordView<'a> {
         Ok(FeedPosition { generation, seq })
     }
 
+    /// Read-only view scoped strictly to `hist/` and `histp/` keys in this app namespace.
+    pub(super) fn history_index_reader(&self) -> super::history::HistoryIndexReader<'_> {
+        super::history::HistoryIndexReader::new(self.store, self.ns)
+    }
+
     /// The app's committed keys under `prefix`, the rest of each after it, with their values.
     pub(super) fn committed_under(&self, prefix: &str) -> Result<Vec<KeyValue>, AppError> {
         scan(self.store, self.ns, prefix.as_bytes(), prefix.len())
-    }
-
-    /// The app's committed keys under `prefix`, the rest of each after it, without keeping their
-    /// values in memory.
-    pub(super) fn committed_keys_under(&self, prefix: &str) -> Result<Vec<Vec<u8>>, AppError> {
-        let mut keys = Vec::new();
-        scan_each(self.store, self.ns, prefix.as_bytes(), |key, _| {
-            keys.extend(key.get(prefix.len()..).map(<[u8]>::to_vec));
-        })?;
-        Ok(keys)
     }
 }
 
@@ -664,11 +723,11 @@ impl<'a> ReceiveContext<'a> {
     // Each argument is a borrow or a flag the context reads on its own; a struct of them
     // would only be built here.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        state: &'a AppState,
+    pub(super) fn new(
+        state: ContextState<'a>,
         protocols: &'a ProtocolSet,
         name: &'a str,
-        store: &'a dyn StateStore,
+        store: ReadOnly<'a>,
         ns: &'a str,
         may_attempt: bool,
         fetched: &'a [([u8; 32], ClaimFetch)],
@@ -723,7 +782,7 @@ impl<'a> ReceiveContext<'a> {
 
     /// The certificate the app presents.
     pub fn cert(&self) -> &AppCert {
-        &self.state.cert
+        self.state.cert
     }
 
     /// The data epoch of the newest own `identity.json`, the one writes are sealed at.
@@ -767,13 +826,13 @@ impl<'a> ReceiveContext<'a> {
     /// Whether the app is in reconcile mode: after a restore, or with continuity unverified
     /// (Dispatch spec 8.3, 12.4), as [`super::App::reconcile_mode`].
     pub fn reconcile_mode(&self) -> bool {
-        self.state.restore.is_some() || self.chain_gap()
+        self.state.restore_active || self.chain_gap()
     }
 
     /// Whether the app's verified chain currently has a continuity gap (Dispatch spec 8.3), as
     /// [`super::App::chain_gap`].
     pub fn chain_gap(&self) -> bool {
-        self.state.chain.as_ref().is_some_and(|c| c.gap.is_some())
+        self.state.chain_gap
     }
 
     /// Compare two feed positions in feed order, `None` where the app can't tell, as
@@ -830,7 +889,7 @@ impl<'a> ReceiveContext<'a> {
     ///
     /// [`AppError::InvalidData`] for a policy whose write scopes aren't sorted and unique.
     pub fn record_key(&self, target: &RecordTarget) -> Result<[u8; 32], AppError> {
-        target.key_with(&self.state.meta.identity, &self.state.naming)
+        target.key_with(&self.state.meta.identity, self.state.naming)
     }
 
     /// The record the app holds at `target`: the newest write it accepted, its version and
@@ -1104,7 +1163,7 @@ impl<'a> ReceiveContext<'a> {
         let member = &target.collection;
         let held = self.records().held(&key, Some(&target.natural_key))?;
         let natural = self.state.naming.record_blind(
-            &member.id(&self.state.meta.identity, &self.state.naming),
+            &member.id(&self.state.meta.identity, self.state.naming),
             &target.natural_key,
         );
         let blind = super::records::write_blind(held.as_ref(), Some(natural))?;
@@ -1131,7 +1190,8 @@ impl<'a> ReceiveContext<'a> {
             let seen = self.record_seen(&key)?;
             super::records::refuse_unmarkable(
                 self.protocols,
-                self.state,
+                self.state.meta.identity,
+                self.state.naming,
                 key,
                 member,
                 value,
@@ -1143,7 +1203,15 @@ impl<'a> ReceiveContext<'a> {
                 Refusal::Usage("Dispatch wire 6.2: one write per record per batch".into()).into(),
             );
         }
-        let (put, named) = match record_put(self.state, member, blind, value, held) {
+        let (put, named) = match record_put(
+            self.state.seal_ctx(),
+            self.state.naming,
+            self.state.own_doc.body().recovery_from,
+            member,
+            blind,
+            value,
+            held,
+        ) {
             Ok(built) => built,
             Err(AppError::Refused(Refusal::NotNow(why))) => {
                 self.writes.not_now = Some(why.clone());
@@ -1258,7 +1326,8 @@ impl<'a> ReceiveContext<'a> {
             .map(|bytes| super::state::decode::<super::state::Processed>(&bytes))
             .transpose()?;
         super::forget::check_owner(self.protocols, self.name, processed.as_ref())?;
-        let Some(keys) = super::forget::held_pair(self.state, &sender, msg_id, processed)? else {
+        let Some(keys) = super::forget::held_pair(self.state.feed, &sender, msg_id, processed)?
+        else {
             return Ok(false);
         };
         let new: Vec<String> = keys
@@ -1306,18 +1375,20 @@ mod tests {
             seq: app.state.cursor.seq,
         };
         let key = [7; 32];
-        app.note_absence(key, working);
-        let mut tx = Tx::new(&app.ns);
+        let state = &app.state;
+        app.history_index
+            .note_absence(key, working, |a, b| state.received_order(a, b));
+        let mut tx = Tx::new(app.session.ns());
         tx.put(key::CURSOR, &app.state.cursor).unwrap();
         // An undecodable pending claim must not shadow a committed claim read.
         tx.put(&claim_key_of(&key), &false).unwrap();
         tx.put(&deny_key(&key), &true).unwrap();
         let step = ReceiveContext::new(
-            &app.state,
+            app.context_state(),
             &app.protocols,
             "sample",
-            app.env.store.store().as_ref(),
-            &app.ns,
+            app.session.read_only(),
+            app.session.ns(),
             false,
             &[],
             tx.pending_local(),

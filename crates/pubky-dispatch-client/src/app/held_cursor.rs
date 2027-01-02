@@ -25,9 +25,12 @@
 //! What the app does with ahead is the host's and the protocol's: the client reports it
 //! ([`super::AppEvent::HeldCursorAhead`]) and never leaves on the service's word.
 
+use pubky_dispatch_core::records::IdentityDoc;
 use serde::{Deserialize, Serialize};
 
-use super::state::{Tx, key};
+use super::duty_delivery::EventDelivery;
+use super::feed::FeedRuntime;
+use super::state::{Cursor, Reader, Tx};
 use super::{App, AppError, AppEvent};
 use crate::client::Batch;
 
@@ -86,7 +89,8 @@ pub(crate) struct RestoreCursor {
 /// is handed once, across loads and the generations a sequence continues through.
 pub(super) const GAP_HANDED: &str = "hgap";
 
-/// What comparing a page's `cursor` came to ([`App::compare_held_cursor`]).
+/// What comparing a page's `cursor` came to ([`compare_held_cursor_in`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Compared {
     /// This page's contribution to [`super::ReceiveReport::held_cursor`].
     pub(crate) verdict: HeldCursor,
@@ -99,7 +103,289 @@ pub(crate) struct Compared {
     pub(crate) restore: Option<RestoreCursor>,
 }
 
+/// Whether a position of `generation` is of the current sequence (Dispatch spec 8.3).
+pub(crate) fn is_current_sequence(own_doc: &IdentityDoc, generation: u64) -> bool {
+    own_doc
+        .body()
+        .recovery_from
+        .is_none_or(|lost| generation > lost)
+}
+
+/// The current sequence, as the generation the newest own `identity.json`'s `recovery_from`
+/// names, 0 before any provider loss (Dispatch spec 8.3).
+pub(crate) fn sequence_of(own_doc: &IdentityDoc) -> u64 {
+    own_doc.body().recovery_from.unwrap_or(0)
+}
+
+/// Resolve the held-cursor verdict for a restore check against `own_doc`.
+pub(crate) fn restore_verdict(
+    restore_cursor: Option<RestoreCursor>,
+    own_doc: &IdentityDoc,
+) -> Option<HeldCursor> {
+    let check = restore_cursor?;
+    let verdict = check.verdict?;
+    Some(if is_current_sequence(own_doc, check.generation) {
+        verdict
+    } else {
+        HeldCursor::Unknown
+    })
+}
+
+/// Compute the furthest position of the current sequence the app committed or sent a move to.
+pub(super) async fn furthest_sent_in(
+    cursor: Cursor,
+    own_doc: &IdentityDoc,
+    put_back_holds: impl IntoIterator<Item = (Option<u64>, u64)>,
+    reader: &Reader,
+) -> Result<u64, AppError> {
+    let held = put_back_holds
+        .into_iter()
+        .filter(|(generation, _)| {
+            generation.is_some_and(|generation| is_current_sequence(own_doc, generation))
+        })
+        .map(|(_, seq)| seq)
+        .max()
+        .unwrap_or(0);
+    let kept = reader
+        .scan::<u64>(super::batch::MOVE_PREFIX)
+        .await?
+        .into_iter()
+        .map(|(_, seq)| seq)
+        .max()
+        .unwrap_or(0);
+    // A move it may have made counts no further than one past the committed cursor:
+    // where it was sent from. After a restore in place of an older backup, the cursor
+    // is the backup's, and a move sent from further on is a gap to tell (Dispatch spec 8.3,
+    // 12.4).
+    let speculative = cursor
+        .sent
+        .max(held)
+        .max(kept)
+        .min(cursor.seq.saturating_add(1));
+    Ok(cursor.seq.max(cursor.at_service).max(speculative))
+}
+
+/// Narrow inputs to [`compare_held_cursor_in`] and [`evaluate_held_cursor`].
+pub(crate) struct CompareHeldCursorInput<'a> {
+    pub(crate) reported: u64,
+    pub(crate) cursor: Cursor,
+    pub(crate) own_doc: &'a IdentityDoc,
+    pub(crate) multi_device: bool,
+    pub(crate) restore_cursor: Option<RestoreCursor>,
+    pub(crate) identity_confirmed_at: Option<u64>,
+    pub(crate) restore_key_current: bool,
+}
+
+impl<'a> CompareHeldCursorInput<'a> {
+    /// Project the read-only durable state needed to compare `reported` against the app's
+    /// furthest committed or sent cursor position (Dispatch spec 8.3, 12.4).
+    pub(crate) fn from_state(
+        reported: u64,
+        state: &'a super::AppState,
+        identity_confirmed_at: Option<u64>,
+    ) -> Self {
+        Self {
+            reported,
+            cursor: state.cursor,
+            own_doc: &state.own_doc,
+            multi_device: state.device.multi_device,
+            restore_cursor: state.restore_cursor,
+            identity_confirmed_at,
+            restore_key_current: state
+                .restore
+                .as_ref()
+                .is_some_and(|restore| restore.key_current),
+        }
+    }
+}
+
+struct PreliminaryComparison {
+    verdict: HeldCursor,
+    restore: Option<RestoreCursor>,
+    settles: bool,
+    restoring: bool,
+}
+
+fn judge_held_cursor(
+    input: &CompareHeldCursorInput<'_>,
+    furthest_sent: u64,
+) -> PreliminaryComparison {
+    let shared = input.multi_device;
+    let judge = |held: u64, position: u64, current: bool| match held {
+        _ if !current => HeldCursor::Unknown,
+        held if held <= position => HeldCursor::Clean,
+        // Another device's move is ordinary for an app whose devices share its cursor.
+        _ if shared => HeldCursor::Unknown,
+        held => HeldCursor::Ahead { held, position },
+    };
+    let current = is_current_sequence(input.own_doc, input.cursor.generation);
+    // A restore whose verdict isn't settled: the host knows of it, so ahead isn't told.
+    let restoring = input
+        .restore_cursor
+        .is_some_and(|check| check.verdict.is_none());
+    let verdict = judge(input.reported, furthest_sent, current);
+    // The restore's check: settled at the first page read once the newest own
+    // `identity.json` was confirmed after the restore; a later ahead ends a clean one.
+    let mut restore = None;
+    let mut settles = false;
+    if let Some(mut check) = input.restore_cursor {
+        let confirmed = input
+            .identity_confirmed_at
+            .is_some_and(|at| at >= check.restored_at_ms);
+        match check.verdict {
+            None if confirmed => {
+                let current = is_current_sequence(input.own_doc, check.generation);
+                check.verdict = Some(match judge(input.reported, check.seq, current) {
+                    HeldCursor::Clean if !input.restore_key_current => HeldCursor::Unknown,
+                    other => other,
+                });
+                settles = true;
+                restore = Some(check);
+            }
+            Some(HeldCursor::Clean) if matches!(verdict, HeldCursor::Ahead { .. }) => {
+                check.verdict = Some(verdict);
+                restore = Some(check);
+            }
+            _ => {}
+        }
+    }
+    PreliminaryComparison {
+        verdict,
+        restore,
+        settles,
+        restoring,
+    }
+}
+
+fn finish_held_cursor_evaluation(
+    preliminary: PreliminaryComparison,
+    sequence: u64,
+    last_gap_handed: Option<(u64, u64)>,
+    feed: &mut FeedRuntime,
+    events: &mut EventDelivery,
+) -> Compared {
+    let HeldCursor::Ahead { held, position } = preliminary.verdict else {
+        feed.clear_held_ahead_told();
+        return Compared {
+            verdict: preliminary.verdict,
+            gap: None,
+            restore: preliminary.restore,
+        };
+    };
+    let told = feed.held_ahead_already_told(sequence, held);
+    if !told {
+        if preliminary.settles {
+            feed.note_held_ahead_told(sequence, held);
+        } else if !preliminary.restoring {
+            feed.note_held_ahead_told(sequence, held);
+            events.push(AppEvent::HeldCursorAhead { held, position });
+        }
+    }
+    let gap = last_gap_handed
+        .is_none_or(|(s, last)| s != sequence || held > last)
+        .then_some((held, position));
+    Compared {
+        verdict: preliminary.verdict,
+        gap,
+        restore: preliminary.restore,
+    }
+}
+
+/// Pure sync evaluation of a page's held cursor report against `furthest_sent` and
+/// `last_gap_handed`, updating [`FeedRuntime`] dedup state and [`EventDelivery`].
+#[cfg(test)]
+pub(crate) fn evaluate_held_cursor(
+    input: &CompareHeldCursorInput<'_>,
+    furthest_sent: u64,
+    last_gap_handed: Option<(u64, u64)>,
+    feed: &mut FeedRuntime,
+    events: &mut EventDelivery,
+) -> Compared {
+    let preliminary = judge_held_cursor(input, furthest_sent);
+    finish_held_cursor_evaluation(
+        preliminary,
+        sequence_of(input.own_doc),
+        last_gap_handed,
+        feed,
+        events,
+    )
+}
+
+/// Compare a page's reported `cursor` against durable state using only narrow borrows
+/// (`Reader`, `FeedRuntime`, `EventDelivery`), reading `GAP_HANDED` lazily only when ahead.
+pub(crate) async fn compare_held_cursor_in(
+    input: CompareHeldCursorInput<'_>,
+    put_back_holds: impl IntoIterator<Item = (Option<u64>, u64)>,
+    reader: &Reader,
+    feed: &mut FeedRuntime,
+    events: &mut EventDelivery,
+) -> Result<Compared, AppError> {
+    let furthest_sent =
+        furthest_sent_in(input.cursor, input.own_doc, put_back_holds, reader).await?;
+    let preliminary = judge_held_cursor(&input, furthest_sent);
+    let handed = if matches!(preliminary.verdict, HeldCursor::Ahead { .. }) {
+        reader.get::<(u64, u64)>(GAP_HANDED).await?
+    } else {
+        None
+    };
+    Ok(finish_held_cursor_evaluation(
+        preliminary,
+        sequence_of(input.own_doc),
+        handed,
+        feed,
+        events,
+    ))
+}
+
+/// Stage recording that a held-cursor gap at `held` in `own_doc`'s current sequence was handed.
+pub(crate) fn stage_gap_handed(
+    own_doc: &IdentityDoc,
+    held: u64,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    tx.put(GAP_HANDED, &(sequence_of(own_doc), held))
+}
+
+/// Decide whether sending `batch` invalidates an unsettled restore held-cursor check to
+/// [`HeldCursor::Unknown`] (Dispatch spec 12.4 condition 1).
+pub(crate) fn plan_cursor_sent(
+    restore_cursor: Option<RestoreCursor>,
+    own_doc: &IdentityDoc,
+    batch: &Batch,
+) -> Option<RestoreCursor> {
+    let (mut check, position) = (restore_cursor?, batch.cursor()?);
+    let hides_nothing = position.seq <= check.seq
+        && is_current_sequence(own_doc, position.generation)
+        && is_current_sequence(own_doc, check.generation);
+    if check.verdict.is_some() || hides_nothing {
+        return None;
+    }
+    check.verdict = Some(HeldCursor::Unknown);
+    Some(check)
+}
+
 impl App {
+    /// Compare a verified feed page's reported `cursor` against durable state and update
+    /// held-cursor reporting deduplication (Dispatch spec 8.3, 12.4).
+    pub(super) async fn compare_page_held_cursor(
+        &mut self,
+        reported: u64,
+    ) -> Result<Compared, AppError> {
+        let reader = self.reader();
+        let identity_confirmed_at = self.identity_confirmed_at();
+        compare_held_cursor_in(
+            CompareHeldCursorInput::from_state(reported, &self.state, identity_confirmed_at),
+            self.state
+                .holds
+                .put_backs()
+                .map(|hold| (hold.cursor_generation, hold.observation.seq)),
+            &reader,
+            &mut self.feed,
+            &mut self.events,
+        )
+        .await
+    }
+
     /// The held cursor's verdict on the last restore (Dispatch spec 12.4 "The held cursor"):
     /// `None` without a restore in reconcile mode, or before a page settled it.
     ///
@@ -133,13 +419,7 @@ impl App {
     /// that may be lost; whether it does is the protocol's. The verdict goes when the
     /// restore's reconcile mode ends with its checks done.
     pub fn restore_held_cursor(&self) -> Option<HeldCursor> {
-        let check = self.state.restore_cursor?;
-        let verdict = check.verdict?;
-        Some(if self.current_sequence(check.generation) {
-            verdict
-        } else {
-            HeldCursor::Unknown
-        })
+        restore_verdict(self.state.restore_cursor, &self.state.own_doc)
     }
 
     /// The furthest position of the current sequence the app committed or sent a move
@@ -150,170 +430,308 @@ impl App {
     /// kept batch while that is kept ([`super::batch::PendingBatch::cursor_seq`]), and with
     /// the cursor once that batch ended applied or of unknown outcome
     /// ([`super::state::Cursor::sent`]).
+    #[cfg(test)]
     pub(super) async fn furthest_sent(&self) -> Result<u64, AppError> {
-        let cursor = self.state.cursor;
-        let held = self
+        let holds = self
             .state
-            .put_backs
-            .values()
-            .filter(|hold| {
-                hold.cursor_generation
-                    .is_some_and(|generation| self.current_sequence(generation))
-            })
-            .map(|hold| hold.observation.seq)
-            .max()
-            .unwrap_or(0);
-        let kept = self
-            .reader()
-            .scan::<u64>(super::batch::MOVE_PREFIX)
-            .await?
-            .into_iter()
-            .map(|(_, seq)| seq)
-            .max()
-            .unwrap_or(0);
-        // A move it may have made counts no further than one past the committed cursor:
-        // where it was sent from. After a restore in place of an older backup, the cursor
-        // is the backup's, and a move sent from further on is a gap to tell (Dispatch spec 8.3,
-        // 12.4).
-        let speculative = cursor
-            .sent
-            .max(held)
-            .max(kept)
-            .min(cursor.seq.saturating_add(1));
-        Ok(cursor.seq.max(cursor.at_service).max(speculative))
+            .holds
+            .put_backs()
+            .map(|hold| (hold.cursor_generation, hold.observation.seq));
+        furthest_sent_in(
+            self.state.cursor,
+            &self.state.own_doc,
+            holds,
+            &self.reader(),
+        )
+        .await
     }
 
     /// Whether a position of `generation` is of the current sequence (Dispatch spec 8.3).
     pub(crate) fn current_sequence(&self, generation: u64) -> bool {
-        self.state
-            .own_doc
-            .body()
-            .recovery_from
-            .is_none_or(|lost| generation > lost)
+        is_current_sequence(&self.state.own_doc, generation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::keys::IdentityKey;
+    use pubky_dispatch_core::ops::Position;
+    use pubky_dispatch_core::records::{IdentityBody, IdentityPolicy, Inbox};
+
+    use super::*;
+    use crate::store::{MemoryStore, StateStore, StoreHandle};
+
+    fn own_doc(generation: u64, recovery_from: Option<u64>) -> IdentityDoc {
+        let id = IdentityKey::from_secret([60; 32]);
+        let mut body = IdentityBody::first(
+            id.public(),
+            [1; 16],
+            Inbox::new("https://dispatch.example", [2; 32]),
+            IdentityPolicy::default(),
+        );
+        body.generation = generation;
+        body.recovery_from = recovery_from;
+        IdentityDoc::sign(&id, body).unwrap()
     }
 
-    /// Compare a page's `cursor` with the app's position: the page's verdict,
-    /// a gap ahead to hand over, and the restore's check as the page settles it.
-    pub(crate) async fn compare_held_cursor(
-        &mut self,
-        reported: u64,
-    ) -> Result<Compared, AppError> {
-        let shared = self.state.device.multi_device;
-        let judge = |held: u64, position: u64, current: bool| match held {
-            _ if !current => HeldCursor::Unknown,
-            held if held <= position => HeldCursor::Clean,
-            // Another device's move is ordinary for an app whose devices share its cursor.
-            _ if shared => HeldCursor::Unknown,
-            held => HeldCursor::Ahead { held, position },
+    #[test]
+    fn test_evaluate_held_cursor_and_plan_cursor_sent_without_app() {
+        let doc = own_doc(4, Some(2));
+        let mut feed = FeedRuntime::default();
+        let mut events = EventDelivery::default();
+        let base_cursor = Cursor {
+            generation: 4,
+            seq: 10,
+            ..Cursor::default()
         };
-        let generation = self.state.cursor.generation;
-        let current = self.current_sequence(generation);
-        // A restore whose verdict isn't settled: the host knows of it, so ahead isn't told.
-        let restoring = self
-            .state
-            .restore_cursor
-            .is_some_and(|check| check.verdict.is_none());
-        let verdict = judge(reported, self.furthest_sent().await?, current);
-        // The restore's check: settled at the first page read once the newest own
-        // `identity.json` was confirmed after the restore; a later ahead ends a clean one.
-        let mut restore = None;
-        let mut settles = false;
-        if let Some(mut check) = self.state.restore_cursor {
-            let confirmed = self
-                .identity_confirmed_at()
-                .is_some_and(|at| at >= check.restored_at_ms);
-            match check.verdict {
-                None if confirmed => {
-                    let key_current = self
-                        .state
-                        .restore
-                        .as_ref()
-                        .is_some_and(|restore| restore.key_current);
-                    let current = self.current_sequence(check.generation);
-                    check.verdict = Some(match judge(reported, check.seq, current) {
-                        HeldCursor::Clean if !key_current => HeldCursor::Unknown,
-                        other => other,
-                    });
-                    settles = true;
-                    restore = Some(check);
-                }
-                Some(HeldCursor::Clean) if matches!(verdict, HeldCursor::Ahead { .. }) => {
-                    check.verdict = Some(verdict);
-                    restore = Some(check);
-                }
-                _ => {}
+
+        // Ahead report emits HeldCursorAhead once, suppresses lower/equal reports, and clears on clean.
+        let ahead = evaluate_held_cursor(
+            &CompareHeldCursorInput {
+                reported: 15,
+                cursor: base_cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: None,
+                identity_confirmed_at: None,
+                restore_key_current: false,
+            },
+            10,
+            None,
+            &mut feed,
+            &mut events,
+        );
+        assert_eq!(
+            ahead,
+            Compared {
+                verdict: HeldCursor::Ahead {
+                    held: 15,
+                    position: 10,
+                },
+                gap: Some((15, 10)),
+                restore: None,
             }
-        }
-        let HeldCursor::Ahead { held, position } = verdict else {
-            self.held_ahead_told = None;
-            return Ok(Compared {
-                verdict,
-                gap: None,
-                restore,
-            });
+        );
+        assert_eq!(
+            events.take_report(),
+            vec![AppEvent::HeldCursorAhead {
+                held: 15,
+                position: 10,
+            }]
+        );
+
+        // Repeat at 15 with gap already handed emits no duplicate event and no gap.
+        let repeat = evaluate_held_cursor(
+            &CompareHeldCursorInput {
+                reported: 15,
+                cursor: base_cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: None,
+                identity_confirmed_at: None,
+                restore_key_current: false,
+            },
+            10,
+            Some((2, 15)),
+            &mut feed,
+            &mut events,
+        );
+        assert_eq!(repeat.gap, None);
+        assert!(events.take_report().is_empty());
+
+        // Multi-device ahead yields Unknown and resets ahead dedup state.
+        let multi = evaluate_held_cursor(
+            &CompareHeldCursorInput {
+                reported: 15,
+                cursor: base_cursor,
+                own_doc: &doc,
+                multi_device: true,
+                restore_cursor: None,
+                identity_confirmed_at: None,
+                restore_key_current: false,
+            },
+            10,
+            None,
+            &mut feed,
+            &mut events,
+        );
+        assert_eq!(multi.verdict, HeldCursor::Unknown);
+        assert_eq!(multi.gap, None);
+
+        // Settling restore check requires identity confirmation after restore and current key.
+        let restore_check = RestoreCursor {
+            generation: 3,
+            seq: 10,
+            restored_at_ms: 5_000,
+            verdict: None,
         };
-        // Told once for each higher report in a sequence while the app runs. A cooperative
-        // move or a key change in place continues the sequence, so only a provider loss
-        // starts the count again. The restore's own ahead isn't told: the host knows of the
-        // restore (Dispatch spec 8.3, "at a read other than a restore's"). While its verdict is
-        // open nothing is told or marked, so a report seen then is told once it settles.
-        let sequence = self.sequence();
-        let told = self
-            .held_ahead_told
-            .is_some_and(|(s, told)| s == sequence && told >= held);
-        if !told {
-            if settles {
-                self.held_ahead_told = Some((sequence, held));
-            } else if !restoring {
-                self.held_ahead_told = Some((sequence, held));
-                self.events
-                    .push(AppEvent::HeldCursorAhead { held, position });
+        let unconfirmed = evaluate_held_cursor(
+            &CompareHeldCursorInput {
+                reported: 10,
+                cursor: base_cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: Some(restore_check),
+                identity_confirmed_at: Some(4_999),
+                restore_key_current: true,
+            },
+            10,
+            None,
+            &mut feed,
+            &mut events,
+        );
+        assert_eq!(unconfirmed.restore, None);
+
+        let non_current_key = evaluate_held_cursor(
+            &CompareHeldCursorInput {
+                reported: 10,
+                cursor: base_cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: Some(restore_check),
+                identity_confirmed_at: Some(5_000),
+                restore_key_current: false,
+            },
+            10,
+            None,
+            &mut feed,
+            &mut events,
+        );
+        assert_eq!(
+            non_current_key.restore.and_then(|r| r.verdict),
+            Some(HeldCursor::Unknown)
+        );
+
+        let settled_clean = evaluate_held_cursor(
+            &CompareHeldCursorInput {
+                reported: 10,
+                cursor: base_cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: Some(restore_check),
+                identity_confirmed_at: Some(5_000),
+                restore_key_current: true,
+            },
+            10,
+            None,
+            &mut feed,
+            &mut events,
+        );
+        let clean = settled_clean.restore.unwrap();
+        assert_eq!(clean.verdict, Some(HeldCursor::Clean));
+        assert_eq!(restore_verdict(Some(clean), &doc), Some(HeldCursor::Clean));
+
+        // Later ahead invalidates a clean restore verdict.
+        let invalidated = evaluate_held_cursor(
+            &CompareHeldCursorInput {
+                reported: 14,
+                cursor: base_cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: Some(clean),
+                identity_confirmed_at: Some(5_000),
+                restore_key_current: true,
+            },
+            10,
+            None,
+            &mut feed,
+            &mut events,
+        );
+        assert_eq!(
+            invalidated.restore.and_then(|r| r.verdict),
+            Some(HeldCursor::Ahead {
+                held: 14,
+                position: 10,
+            })
+        );
+
+        // Sending a cursor move at or behind restore check hides nothing; past it forces Unknown.
+        let behind_batch = Batch::cursor_only(Position {
+            generation: 4,
+            seq: 10,
+        });
+        assert_eq!(
+            plan_cursor_sent(Some(restore_check), &doc, &behind_batch),
+            None
+        );
+        let past_batch = Batch::cursor_only(Position {
+            generation: 4,
+            seq: 11,
+        });
+        assert_eq!(
+            plan_cursor_sent(Some(restore_check), &doc, &past_batch).and_then(|c| c.verdict),
+            Some(HeldCursor::Unknown)
+        );
+    }
+
+    #[tokio::test]
+    async fn test_compare_held_cursor_in_and_stage_gap_handed_with_store() {
+        let ns = "client/detached-held-cursor";
+        let memory = Arc::new(MemoryStore::new());
+        let handle = StoreHandle::inline(Arc::clone(&memory) as Arc<dyn StateStore>);
+        let reader = Reader::new(ns, handle.clone());
+        let doc = own_doc(4, Some(2));
+        let cursor = Cursor {
+            generation: 4,
+            seq: 10,
+            at_service: 10,
+            deferred_since_ms: None,
+            time_ms: 1_000,
+            sent: 10,
+        };
+        let mut feed = FeedRuntime::default();
+        let mut events = EventDelivery::default();
+
+        // A current-sequence put-back hold at seq 11 raises furthest_sent to 11 (clamped at seq+1).
+        let compared = compare_held_cursor_in(
+            CompareHeldCursorInput {
+                reported: 12,
+                cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: None,
+                identity_confirmed_at: None,
+                restore_key_current: false,
+            },
+            [(Some(4), 15)],
+            &reader,
+            &mut feed,
+            &mut events,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            compared.verdict,
+            HeldCursor::Ahead {
+                held: 12,
+                position: 11,
             }
-        }
-        let handed: Option<(u64, u64)> = self.reader().get(GAP_HANDED).await?;
-        let gap = handed
-            .is_none_or(|(s, last)| s != sequence || held > last)
-            .then_some((held, position));
-        Ok(Compared {
-            verdict,
-            gap,
-            restore,
-        })
-    }
+        );
+        assert_eq!(compared.gap, Some((12, 11)));
 
-    /// The current sequence, as the generation the newest own `identity.json`'s
-    /// `recovery_from` names, 0 before any provider loss (Dispatch spec 8.3): a cooperative
-    /// move or a key change in place continues it.
-    fn sequence(&self) -> u64 {
-        self.state.own_doc.body().recovery_from.unwrap_or(0)
-    }
-
-    /// Note a gap ahead handed to the protocol, in `tx`.
-    pub(crate) fn gap_handed(&self, held: u64, tx: &mut Tx) -> Result<(), AppError> {
-        tx.put(GAP_HANDED, &(self.sequence(), held))
-    }
-
-    /// `batch` is about to be sent. A cursor move in it past the backup's position leaves a
-    /// restore whose verdict isn't settled yet unknown: the service's report can't tell it
-    /// from an earlier instance's. One at or behind that position, both of the current
-    /// sequence, leaves the verdict to the first page: the service's cursor only moves
-    /// forward (Dispatch wire 6.2), so the page still reports an instance that went further
-    /// (Dispatch spec 12.4 "The held cursor" condition 1).
-    pub(crate) async fn note_cursor_sent(&mut self, batch: &Batch) -> Result<(), AppError> {
-        let (Some(mut check), Some(position)) = (self.state.restore_cursor, batch.cursor()) else {
-            return Ok(());
-        };
-        let hides_nothing = position.seq <= check.seq
-            && self.current_sequence(position.generation)
-            && self.current_sequence(check.generation);
-        if check.verdict.is_some() || hides_nothing {
-            return Ok(());
-        }
-        check.verdict = Some(HeldCursor::Unknown);
-        let mut tx = self.tx()?;
-        tx.put(key::RESTORE_CURSOR, &check)?;
-        self.commit(tx).await?;
-        self.state.restore_cursor = Some(check);
-        Ok(())
+        // Staging GAP_HANDED suppresses subsequent gap reports at or below 12 in sequence 2.
+        let mut tx = Tx::new(ns);
+        stage_gap_handed(&doc, 12, &mut tx).unwrap();
+        tx.commit(&handle).await.unwrap();
+        let again = compare_held_cursor_in(
+            CompareHeldCursorInput {
+                reported: 12,
+                cursor,
+                own_doc: &doc,
+                multi_device: false,
+                restore_cursor: None,
+                identity_confirmed_at: None,
+                restore_key_current: false,
+            },
+            [(Some(4), 15)],
+            &reader,
+            &mut feed,
+            &mut events,
+        )
+        .await
+        .unwrap();
+        assert_eq!(again.gap, None);
     }
 }

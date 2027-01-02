@@ -272,7 +272,7 @@ async fn test_restore_duties_fresh_store_tells_every_carried_kind_once() {
         // Each is a duty event of the new store, delivered and acknowledged there.
         let events = restored.unacknowledged_events().await.unwrap();
         assert_eq!(events.len(), carried_duties().len());
-        let epoch = restored.state.duty_epoch.epoch;
+        let epoch = restored.state.commit.duty_epoch.epoch;
         for event in &events {
             assert_eq!(event.id().unwrap().epoch(), epoch);
         }
@@ -350,7 +350,7 @@ async fn test_restore_duties_count_what_does_not_read_or_has_no_owner() {
         }],
     )
     .await;
-    let damaged = app.state.next_duty;
+    let damaged = app.state.commit.next_duty;
     let mut tx = app.tx().unwrap();
     tx.put(
         &key::duty(damaged),
@@ -438,7 +438,7 @@ async fn test_restore_duties_named_stored_ids_are_never_given_out_again() {
     let backup = app.backup().await.unwrap();
     assert!(backup.stored_next <= 900);
     let restored = restore_fresh(&w, &backup).await;
-    assert!(restored.state.next_stored_id > 900);
+    assert!(restored.state.feed.next_stored_id() > 900);
 }
 
 #[tokio::test]
@@ -568,7 +568,7 @@ async fn test_restore_duties_in_place_counts_one_unreadable_duty_once() {
     // store a restore in place carries: one loss, told as one.
     let w = World::new();
     let mut app = w.join("wallet").await;
-    let damaged = app.state.next_duty;
+    let damaged = app.state.commit.next_duty;
     let mut tx = app.tx().unwrap();
     tx.put(
         &key::duty(damaged),

@@ -10,9 +10,10 @@ use pubky_dispatch_core::history::{
     HistoryFile, Index, IndexPage, IndexRoot, ListedFile, StoredKind,
 };
 
-use super::super::{App, AppError};
+use super::super::AppError;
 use super::Place;
 use super::files::{Closed, Opened};
+use super::index::HistoryIndexReader;
 use super::run::{At, FilesFor, Reads, Work, read_missing};
 
 /// What a run knows of an index the Homeserver lost a part of.
@@ -97,27 +98,98 @@ pub(super) fn find_unlisted(kept: &BTreeMap<[u8; 32], IndexPage>, at: &At) -> Op
     read_missing(Reads::Files(FilesFor::Unlisted), missing, at)
 }
 
-impl App {
-    /// Note that the roots and pages `gone` aren't at the Homeserver. One the device has is lost
-    /// there and nowhere else, so the run goes on with it.
-    pub(super) fn miss(
-        &self,
-        place: &Place,
-        gone: Vec<[u8; 32]>,
-        at: &mut At,
-    ) -> Result<(), AppError> {
-        let kept = self.kept_page_names(place)?;
-        let root = self.kept_root(place)?;
-        for name in gone {
-            if let Some((_, root)) = root.as_ref().filter(|(held, _)| *held == name) {
-                at.roots.insert(name, root.clone());
-                at.lost.parts.insert(name);
-            } else if kept.contains(&name) {
-                at.lost.parts.insert(name);
-            } else {
-                at.gone.insert(name);
-            }
+/// Note that the roots and pages `gone` aren't at the Homeserver. One the device has is lost
+/// there and nowhere else, so the run goes on with it.
+pub(super) fn miss(
+    reader: HistoryIndexReader<'_>,
+    place: &Place,
+    gone: Vec<[u8; 32]>,
+    at: &mut At,
+) -> Result<(), AppError> {
+    let kept = reader.page_names(place)?;
+    let root = reader.kept_root(place)?;
+    for name in gone {
+        if let Some((_, root)) = root.as_ref().filter(|(held, _)| *held == name) {
+            at.roots.insert(name, root.clone());
+            at.lost.parts.insert(name);
+        } else if kept.contains(&name) {
+            at.lost.parts.insert(name);
+        } else {
+            at.gone.insert(name);
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::ident::Policy;
+
+    use super::*;
+    use crate::app::history::index::{IndexRow, KeptRoot, index_key, page_key};
+    use crate::app::records::{Collection, RecordTarget};
+    use crate::app::state::encode;
+    use crate::store::{MemoryStore, StateStore, StoreHandle, WriteBatch};
+
+    #[test]
+    fn test_lost_miss_classifies_kept_root_kept_pages_and_missing_names_via_index_reader() {
+        let ns = "client/detached-lost-miss";
+        let policy = Policy::new("sample-a", &["sample-a"]).permanent(None);
+        let place = Place {
+            target: RecordTarget::new(Collection::new("sample.history", policy), b"h"),
+            key: [0x33; 32],
+            folder: "/priv/sample/history/".into(),
+        };
+        let page_name = [0x44; 32];
+        let root_name = [0x55; 32];
+        let unknown_name = [0x66; 32];
+        let file = ListedFile::new([0x77; 32], [&[0x88; 32]]).unwrap();
+        let update = Index::with_files(None, [&file], None).unwrap().unwrap();
+        let root = update.root(&[page_name]).unwrap();
+        let page = update.pages[0].clone();
+
+        let store = Arc::new(MemoryStore::new());
+        let mut batch = WriteBatch::new();
+        let row = IndexRow {
+            root: Some(KeptRoot {
+                name: root_name,
+                json: String::from_utf8(root.to_json().unwrap()).unwrap(),
+            }),
+            lost_before: None,
+            none_after: None,
+        };
+        batch
+            .put(
+                ns,
+                index_key(&place.key).into_bytes(),
+                encode(&row).unwrap(),
+            )
+            .unwrap();
+        let page_json = String::from_utf8(page.to_json().unwrap()).unwrap();
+        batch
+            .put(
+                ns,
+                page_key(&place.key, &page_name).into_bytes(),
+                encode(&page_json).unwrap(),
+            )
+            .unwrap();
+        store.commit(batch).unwrap();
+
+        let handle = StoreHandle::inline(store);
+        let reader = HistoryIndexReader::new(handle.read_only(), ns);
+        let mut at = At::default();
+        miss(
+            reader,
+            &place,
+            vec![root_name, page_name, unknown_name],
+            &mut at,
+        )
+        .unwrap();
+
+        assert_eq!(at.roots.get(&root_name), Some(&root));
+        assert_eq!(at.lost.parts, BTreeSet::from([root_name, page_name]));
+        assert_eq!(at.gone, BTreeSet::from([unknown_name]));
     }
 }

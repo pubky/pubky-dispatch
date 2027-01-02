@@ -529,8 +529,7 @@ async fn test_writes_at_once_wait_as_long_as_the_longest_asked() {
     let mut s = Setup::new(&Permission::ALL).await;
     s.w.dispatch.fail_next(wait(60));
     s.app.submit_at_once(vec![keep(1)]).await.unwrap();
-    let (from, until, _) = s.app.kept_wait.as_mut().unwrap();
-    (*from, *until) = (*from + 3_600_000, *until + 3_600_000);
+    s.app.kept_wait.shift_ms(3_600_000);
     s.w.dispatch.fail_next(wait(10));
     for asked in [1, 0] {
         s.arrivals.arm(&[]);

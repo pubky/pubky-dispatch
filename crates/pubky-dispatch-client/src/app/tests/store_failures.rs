@@ -340,7 +340,7 @@ async fn test_receive_retry_repeated_raises_store_failing_and_keeps_the_entry() 
     assert_eq!(failure.error(), &StoreError::Unavailable);
     // Still unprocessed: never stored and passed, the inbox keeps it.
     assert!(report.cursor.seq < seq);
-    assert!(app.state.parked.is_empty());
+    assert!(app.state.feed.parked().is_empty());
     app.flush_cursor().await.unwrap();
     assert!(w.dispatch.app(&app.app_id()).cursor < seq);
     assert_eq!(w.effects(), 0);
@@ -413,7 +413,7 @@ async fn test_receive_retry_after_a_conflict_commits_nothing_and_applies_later()
     // Built, refused with a conflict, built again and retried: no batch kept or applied.
     assert_eq!(protocol.calls(), 2);
     assert!(report.cursor.seq < seq);
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert_eq!(w.effects(), 0);
     assert_eq!(app.protocol_get("sample", FAILED_STEP).await.unwrap(), None);
     assert_eq!(note_kept(&app, &message).await, None);
@@ -625,7 +625,7 @@ async fn test_receive_retry_unavailable_is_held_for_the_wait_then_parked_and_pro
             .iter()
             .any(|e| matches!(e, AppEvent::Unparked { seq: s, .. } if *s == seq))
     );
-    assert!(app.state.parked.is_empty());
+    assert!(app.state.feed.parked().is_empty());
     assert!(app.no_retries(), "the count goes once it is processed");
     assert_eq!(w.effects(), 1);
     assert_eq!(protocol.applied(), 1);
@@ -708,7 +708,7 @@ async fn test_receive_retries_a_bounded_number_of_stored_entries_each_read_in_tu
     for _ in 0..2 {
         app.receive_known(None).await.unwrap();
     }
-    assert!(app.state.parked.is_empty());
+    assert!(app.state.feed.parked().is_empty());
     assert_eq!(protocol.applied(), count);
 }
 
@@ -752,11 +752,11 @@ async fn test_receive_retry_count_goes_when_a_resumed_effect_applies_a_stored_en
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     // The next read sends it again: applied once, the entry processed, its count gone.
     app.receive_known(None).await.unwrap();
-    assert!(app.state.parked.is_empty());
-    assert!(app.no_retries(), "{:?}", app.state.retries);
+    assert!(app.state.feed.parked().is_empty());
+    assert!(app.no_retries(), "{:?}", app.state.feed.retries());
     assert_eq!(w.effects(), 1);
     let app = load_flaky(&w, &protocol, app.app_id()).await;
     assert!(app.no_retries(), "and in the store");
@@ -777,7 +777,7 @@ async fn test_receive_retry_count_goes_when_a_stored_entry_is_parked_as_uncertai
     w.dispatch
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     // Past the window it isn't sent again: stored as uncertain, its count gone.
     w.clock
         .advance_ms(crate::app::provider::KEPT_BATCH_ANSWER_MS);
@@ -786,7 +786,7 @@ async fn test_receive_retry_count_goes_when_a_stored_entry_is_parked_as_uncertai
         app.stored_at(seq).map(|p| p.reason),
         Some(ParkReason::Uncertain)
     );
-    assert!(app.no_retries(), "{:?}", app.state.retries);
+    assert!(app.no_retries(), "{:?}", app.state.feed.retries());
     let app = load_flaky(&w, &protocol, app.app_id()).await;
     assert!(app.no_retries(), "and in the store");
 }
@@ -1940,7 +1940,7 @@ async fn restorable(app: &App) -> Restorable {
     (
         app.protocol_scan("sample", b"").await.unwrap(),
         app.cursor(),
-        app.state.seen.clone(),
+        app.state.feed.seen().clone(),
         app.stored_seqs(),
         processed,
     )
@@ -1956,7 +1956,7 @@ async fn test_backup_layered_right_after_a_read_restores_exactly_that_state() {
     w.note(app.app_id(), "past the held one");
     app.receive_known(None).await.unwrap();
     assert!(
-        !app.state.seen.is_empty(),
+        !app.state.feed.seen().is_empty(),
         "a note processed past the held one"
     );
     let before = restorable(&app).await;
@@ -2257,25 +2257,25 @@ async fn test_restore_tells_the_protocol_again_in_steps() {
     let mut app = join_flaky(&w, &protocol, "wallet").await;
     // 151 entries stored for good, as a store may hold, and backed up.
     let first = stored_for_good(&w, &mut app, "refused").await;
-    let model = app.state.parked.get(&first).cloned().unwrap();
+    let model = app.state.feed.parked().get(&first).cloned().unwrap();
     let mut ids = vec![first];
     for chunk in 0..3u64 {
         let mut tx = app.tx().unwrap();
         for n in 0..50u64 {
-            let id = app.state.next_stored_id;
-            app.state.next_stored_id += 1;
+            let id = app.state.feed.next_stored_id();
+            app.state.feed.bump_next_stored_id(id + 1);
             let stored = crate::app::state::ParkedEntry {
                 seq: 1_000 + chunk * 50 + n,
                 ..model.clone()
             };
             tx.put(&crate::app::state::key::parked(id), &stored)
                 .unwrap();
-            app.state.parked.insert(id, stored);
+            app.state.feed.insert_parked(id, stored);
             ids.push(id);
         }
         tx.put(
             crate::app::state::key::STORED_NEXT,
-            &app.state.next_stored_id,
+            &app.state.feed.next_stored_id(),
         )
         .unwrap();
         app.commit(tx).await.unwrap();
@@ -2318,7 +2318,7 @@ async fn test_restore_in_place_carrying_a_parked_event_tells_the_protocol_once()
     let mut restored = App::restore(w.env(), protocol.clone(), flaky_config(), &backup)
         .await
         .unwrap();
-    assert!(restored.state.parked.contains_key(&id));
+    assert!(restored.state.feed.parked().contains_key(&id));
     restored.receive_known(None).await.unwrap();
     let events = restored.unacknowledged_events().await.unwrap();
     assert_eq!(retold(&events, id), 1, "{events:?}");
@@ -3194,8 +3194,8 @@ async fn test_restore_past_31_days_of_a_kept_effect_past_a_held_entry_hands_only
     assert!(app.cursor().seq < held, "held");
     assert!(
         app.state
-            .pending_effect
-            .as_ref()
+            .feed
+            .pending_effect()
             .is_some_and(|p| p.seq == past && p.past_held && p.stored.is_none())
     );
     assert_eq!(w.effects(), 1);
@@ -3208,12 +3208,15 @@ async fn test_restore_past_31_days_of_a_kept_effect_past_a_held_entry_hands_only
     let mut restored = restore_flaky_fresh(&w, again.clone(), &backup)
         .await
         .unwrap();
-    assert!(restored.state.seen.contains(&past));
+    assert!(restored.state.feed.seen().contains(&past));
     let report = restored.receive_known(None).await.unwrap();
     assert_eq!(handed(&again), vec![held_message.msg_id.clone()]);
     assert_eq!(w.effects(), 2, "one effect per message");
     assert!(report.cursor.seq >= past);
-    assert!(restored.state.seen.is_empty(), "seen pruned once passed");
+    assert!(
+        restored.state.feed.seen().is_empty(),
+        "seen pruned once passed"
+    );
     restored.receive_known(None).await.unwrap();
     assert_eq!(handed(&again).len(), 1);
 }
@@ -3284,8 +3287,17 @@ async fn hold_listed_renewal(w: &World, app: &mut App) -> AppCert {
     let renewed = super::flows::renew_listed(w, app);
     app.refresh_identity().await.unwrap();
     let mut tx = app.tx().unwrap();
-    app.note_renewal(renewed.signed(), (1, w.dispatch.tip_seq()), &mut tx)
-        .unwrap();
+    let tip = w.dispatch.tip_seq();
+    let state = &mut *app.state;
+    crate::app::renewal::KeptRenewal::note_from_feed(
+        &mut state.renewal,
+        &state.meta.identity,
+        &state.cert,
+        renewed.signed(),
+        (1, tip),
+        &mut tx,
+    )
+    .unwrap();
     app.commit(tx).await.unwrap();
     renewed
 }
@@ -3322,7 +3334,7 @@ async fn test_reload_after_an_unknown_save_and_a_later_successful_save() {
     let w = World::new();
     let mut app = w.join("wallet").await;
     let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::FailAfter(1)));
-    app.env.store = crate::store::StoreHandle::inline(store);
+    app.set_store(crate::store::StoreHandle::inline(store));
 
     for expected in [Err(AppError::Store(StoreError::Unknown)), Ok(())] {
         let mut tx = app.tx().unwrap();
@@ -3350,7 +3362,7 @@ async fn test_certificate_adoption_failed_save_keeps_old_credentials() {
     let record = app.record().clone();
     let renewed = hold_listed_renewal(&w, &mut app).await;
     let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::None));
-    app.env.store = crate::store::StoreHandle::inline(store.clone());
+    app.set_store(crate::store::StoreHandle::inline(store.clone()));
     store.fail_put_once(crate::app::state::key::PENDING_RECORD.as_bytes());
 
     assert!(matches!(
@@ -3389,7 +3401,7 @@ async fn test_certificate_adoption_unknown_save_reloads_exact_record() {
     let renewed = hold_listed_renewal(&w, &mut app).await;
     app.fresh_service_time().await.unwrap();
     let store = Arc::new(FaultStore::new(w.store.clone(), StoreFault::FailAfter(1)));
-    app.env.store = crate::store::StoreHandle::inline(store);
+    app.set_store(crate::store::StoreHandle::inline(store));
 
     assert!(matches!(
         app.adopt_renewal(None).await,
@@ -3435,7 +3447,7 @@ async fn cut_off_backup(w: &World) -> (AppBackup, [u8; 16]) {
     for expected_n in 1..=3 {
         w.clock.advance_ms(1_000);
         assert!(wallet.rotate().await.unwrap());
-        assert!(wallet.state.receive_keys.contains_key(&expected_n));
+        assert!(wallet.state.receive.keys.contains_key(&expected_n));
     }
 
     // Deliver a scope-removing renewal (`["sample-a", "sample-b"]` -> `["sample-a"]`) and close
@@ -3461,9 +3473,17 @@ async fn cut_off_backup(w: &World) -> (AppBackup, [u8; 16]) {
     // register `n = 4`, and walks `n = 1..3` in the feed afterward.
     wallet.refresh_identity().await.unwrap();
     let mut tx = wallet.tx().unwrap();
-    wallet
-        .note_renewal(renewed.signed(), (1, w.dispatch.tip_seq()), &mut tx)
-        .unwrap();
+    let tip = w.dispatch.tip_seq();
+    let state = &mut *wallet.state;
+    crate::app::renewal::KeptRenewal::note_from_feed(
+        &mut state.renewal,
+        &state.meta.identity,
+        &state.cert,
+        renewed.signed(),
+        (1, tip),
+        &mut tx,
+    )
+    .unwrap();
     wallet.commit(tx).await.unwrap();
     wallet.adopt_renewal(None).await.unwrap();
     assert_eq!(wallet.cert().hash(), renewed.hash());
@@ -3533,7 +3553,7 @@ async fn test_restore_cutoff_registration_store_failure_registers_one_key() {
     .unwrap();
     let mid_restore = reloaded.state.restore.as_ref().expect("restore state");
     assert!(mid_restore.key_checked && mid_restore.key_open && !mid_restore.key_current);
-    assert!(!reloaded.state.receive_keys[&4].pending.is_empty());
+    assert!(!reloaded.state.receive.keys[&4].pending.is_empty());
 
     restored.receive(None).await.unwrap();
     assert_eq!(restored.pause(), None);
@@ -3591,7 +3611,7 @@ async fn test_restore_cut_off_key_holds_reconcile_until_it_is_registered() {
     let mut tx = app.tx().unwrap();
     tx.delete(crate::app::state::key::RESTORE_PAGE).unwrap();
     app.commit(tx).await.unwrap();
-    app.state.restore_page_owed = false;
+    app.state.feed.set_restore_page_owed(false);
     let error = app.end_reconcile_for("sample").await.unwrap_err();
     assert!(
         matches!(error, AppError::Refused(Refusal::NotNow(_))),

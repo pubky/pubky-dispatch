@@ -560,7 +560,7 @@ async fn test_leave_of_an_erased_account_ends_here() {
                 if known {
                     let read = app.receive(None).await;
                     assert_eq!(read.is_ok(), !published, "{read:?}");
-                    assert_eq!(app.state.gone.is_some(), !published);
+                    assert_eq!(app.state.provider.is_gone(), !published);
                     app.take_events();
                 }
                 assert_eq!(

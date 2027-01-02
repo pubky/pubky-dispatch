@@ -886,7 +886,7 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
         let failed = app.receive_known(None).await.is_err();
         assert_eq!(failed, matches!(hold, Hold::KeyFetchFails), "{hold:?}");
         assert!(app.cursor().seq < seq, "{hold:?}: held");
-        let Some(first) = app.state.held.get(&seq).copied() else {
+        let Some(first) = app.state.feed.held().get(&seq).copied() else {
             panic!("{hold:?}: no observation kept")
         };
         p.w.clock.advance_ms(1);
@@ -896,16 +896,16 @@ async fn test_protocol_set_held_entry_keeps_its_first_observation_for_every_hold
         drop(app);
         let mut app = p.load(me).await.unwrap();
         assert_eq!(
-            app.state.held.get(&seq),
+            app.state.feed.held().get(&seq),
             Some(&first),
             "{hold:?}: the first observation stays, through a reload"
         );
         read(&mut app, 2).await;
         assert!(app.cursor().seq >= seq, "{hold:?}: processed");
         assert!(p.tasks.taken.lock().unwrap().contains(&seq), "{hold:?}");
-        assert!(app.state.parked.is_empty(), "{hold:?}: not stored");
+        assert!(app.state.feed.parked().is_empty(), "{hold:?}: not stored");
         assert!(
-            app.state.held.is_empty(),
+            app.state.feed.held().is_empty(),
             "{hold:?}: the observation goes with it"
         );
     }

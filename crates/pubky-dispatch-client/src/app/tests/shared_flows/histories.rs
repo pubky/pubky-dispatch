@@ -14,7 +14,7 @@ use super::*;
 use crate::app::records::record_key_of;
 use crate::app::{
     Found, HistoryAnswer, HistoryHomeserver, HistoryRun, HistoryTask, HomeserverReader,
-    HomeserverWriter, LeaveMode, Moved, ProtocolSet, UserConfirmed, Wanted,
+    HomeserverWriter, LeaveMode, LeaveReport, Moved, ProtocolSet, UserConfirmed, Wanted,
 };
 use crate::error::TransportError;
 use crate::testing::TestHomeserver;
@@ -191,9 +191,9 @@ async fn delete_as_moved(s: &Setup, app: &mut App, natural: &str) {
     app.delete_record(&target, vec![]).await.unwrap();
     s.protocol.has_history.store(true, SeqCst);
     let key = app.record_key(&target).unwrap();
-    let held = app.held_record(&key).await.unwrap().unwrap();
+    let held = app.records().held_for(&key, None).await.unwrap().unwrap();
     let mut tx = app.tx().unwrap();
-    app.put_held(&mut tx, &key, &held).await.unwrap();
+    app.records().put_held(&mut tx, &key, &held).await.unwrap();
     app.commit(tx).await.unwrap();
 }
 
@@ -791,7 +791,7 @@ async fn test_history_run_ends_where_the_store_fails() {
     let s = with_history();
     let (mut phone, asked) = two_histories(&s, 1).await;
     let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
-    phone.env.store = StoreHandle::inline(store.clone());
+    phone.set_store(StoreHandle::inline(store.clone()));
     store.fail_put_once(b"hist/");
     let mut run = HistoryRun::reading();
     let homeserver = s.w.homeserver.as_ref();
@@ -1213,4 +1213,202 @@ async fn test_history_rows_go_when_the_app_leaves() {
     assert_eq!(moved(&s, &phone, "b").await, MOVED_LOST);
     let read = began.read(s.w.homeserver.as_ref()).await;
     assert_eq!(phone.finish_look_up(read).await.unwrap(), [FOUND_LOST]);
+}
+
+/// Runner observations and recorded absences stay intact if key destruction fails during leave,
+/// and clear once key destruction succeeds while preserving the active run lease.
+#[tokio::test]
+async fn test_history_runner_forget_on_leave_keeps_state_on_failed_destroy_and_clears_on_ok() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let me = phone.app_id();
+    name_index_with_a(&s, &mut phone).await;
+
+    let mut run = HistoryRun::reading();
+    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    let absent = s.target("b");
+    let key = phone.record_key(&absent).unwrap();
+    assert!(phone.read_record(&absent).await.unwrap().is_none());
+    let history_key = phone.record_key(&history()).unwrap();
+    phone
+        .history_runner
+        .seed_observations_for_test(history(), history_key);
+    assert_eq!(phone.history_runner.observation_counts(), (1, 1));
+    assert!(phone.history_view().key_found_absent(&key).is_some());
+
+    assert_eq!(
+        phone.leave(LeaveMode::TwoStep).await.unwrap(),
+        LeaveReport::AwaitingRemoval
+    );
+    s.w.next_doc(|body| {
+        body.apps.retain(|a| a.app_id != me);
+        body.removed.push(RemovedApp {
+            app_id: me,
+            distrust_from: START,
+        });
+    });
+    assert!(matches!(
+        phone.finish_leave().await.unwrap(),
+        LeaveReport::Removed { .. }
+    ));
+    s.w.clock.advance_ms(11 * 60_000);
+    assert_eq!(phone.history_runner.observation_counts(), (1, 1));
+
+    let faulty = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
+    faulty.fail_put_once(b"leave");
+    phone.set_store(StoreHandle::inline(faulty));
+    assert_eq!(
+        phone.finish_leave().await.unwrap_err(),
+        AppError::Store(StoreError::Unavailable)
+    );
+    assert_eq!(phone.history_runner.observation_counts(), (1, 1));
+    assert!(phone.history_view().key_found_absent(&key).is_some());
+
+    assert_eq!(phone.finish_leave().await.unwrap(), LeaveReport::Done);
+    assert_eq!(phone.history_runner.observation_counts(), (0, 0));
+    assert_eq!(phone.history_view().key_found_absent(&key), None);
+    assert_eq!(
+        phone.finish_history_task(&mut run, answer).await,
+        Err(AppError::Refused(Refusal::Left))
+    );
+}
+
+/// Reloading local state mid-run preserves the active runner lease and finishes index sync cleanly.
+#[tokio::test]
+async fn test_history_run_reloads_after_armed_reload_mid_run() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let (_, root) = name_index_with_a(&s, &mut phone).await;
+
+    let mut run = HistoryRun::reading();
+    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    phone.request_reload();
+    assert!(phone.needs_reload());
+
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    phone.finish_history_task(&mut run, answer).await.unwrap();
+    assert!(!phone.needs_reload());
+
+    phone.request_reload();
+    assert!(phone.needs_reload());
+    assert_eq!(finish(&s, &mut phone, &mut run).await, 1);
+    assert!(!phone.needs_reload());
+    assert_eq!(kept(&phone).await.0, Some(b64(&root)));
+}
+
+/// Immediate leave clears runner observations and absences while keeping any active lease,
+/// restart starts with fresh runner state, and dropping a run mid-flight frees its lease.
+#[tokio::test]
+async fn test_history_runner_immediate_leave_restart_and_mid_run_cancellation() {
+    let s = with_history();
+    let mut phone = joined(&s, "phone").await;
+    let me = phone.app_id();
+    name_index_with_a(&s, &mut phone).await;
+
+    let absent = s.target("b");
+    let absent_key = phone.record_key(&absent).unwrap();
+    let history_key = phone.record_key(&history()).unwrap();
+    assert!(phone.read_record(&absent).await.unwrap().is_none());
+    phone
+        .history_runner
+        .seed_observations_for_test(history(), history_key);
+    assert_eq!(phone.history_runner.observation_counts(), (1, 1));
+    assert!(phone.history_view().key_found_absent(&absent_key).is_some());
+
+    // Restart (`App::load`) starts with empty in-memory runner observations and absences.
+    let mut phone = restarted(&s, phone).await;
+    assert_eq!(phone.history_runner.observation_counts(), (0, 0));
+    assert_eq!(phone.history_view().key_found_absent(&absent_key), None);
+
+    // Dropping an active run while its task is outstanding releases the weak lease immediately;
+    // the stale task's late answer is ignored by the replacement run.
+    let mut cancelled = HistoryRun::reading();
+    let stale_task = phone
+        .next_history_task(&mut cancelled)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(cancelled);
+
+    let mut run = HistoryRun::reading();
+    let task = phone.next_history_task(&mut run).await.unwrap().unwrap();
+    let stale_answer = stale_task.run(s.w.homeserver.as_ref()).await;
+    phone
+        .finish_history_task(&mut run, stale_answer)
+        .await
+        .unwrap();
+    assert!(phone.next_history_task(&mut run).await.unwrap().is_none());
+
+    // Seed observations and absence, then execute immediate `App::leave`.
+    assert!(phone.read_record(&absent).await.unwrap().is_none());
+    phone
+        .history_runner
+        .seed_observations_for_test(history(), history_key);
+    assert_eq!(phone.history_runner.observation_counts(), (1, 1));
+    assert!(phone.history_view().key_found_absent(&absent_key).is_some());
+
+    let answer = task.run(s.w.homeserver.as_ref()).await;
+    assert_eq!(
+        phone
+            .leave(LeaveMode::Immediate(UserConfirmed::new()))
+            .await
+            .unwrap(),
+        LeaveReport::Done
+    );
+    assert_eq!(phone.history_runner.observation_counts(), (0, 0));
+    assert_eq!(phone.history_view().key_found_absent(&absent_key), None);
+    assert_eq!(
+        phone.finish_history_task(&mut run, answer).await,
+        Err(AppError::Refused(Refusal::Left))
+    );
+
+    drop(phone);
+    let reloaded = App::load(s.env(), s.protocol.clone(), World::config(), me).await;
+    assert_eq!(reloaded.err(), Some(AppError::Refused(Refusal::Left)));
+}
+
+/// Dropping an in-flight `next_history_task` future mid-store-read leaves the run lease active
+/// until `App::leave` destroys keys and clears runner observations and absences.
+#[cfg(feature = "tokio")]
+#[tokio::test]
+async fn test_history_runner_cancelled_next_task_mid_run_then_immediate_leave() {
+    let s = with_history();
+    let store = Arc::new(crate::app::tests::undecided::Asked::default());
+    let mut phone = interrupted::joined_on(&s, "phone", &store).await;
+    phone.receive(None).await.unwrap();
+    name_index_with_a(&s, &mut phone).await;
+
+    let absent = s.target("b");
+    let absent_key = phone.record_key(&absent).unwrap();
+    assert!(phone.read_record(&absent).await.unwrap().is_none());
+    let history_key = phone.record_key(&history()).unwrap();
+    phone
+        .history_runner
+        .seed_observations_for_test(history(), history_key);
+    assert_eq!(phone.history_runner.observation_counts(), (1, 1));
+
+    let mut run = HistoryRun::reading();
+    store
+        .drop_at(record_key_of(&history_key), 0, async {
+            phone.next_history_task(&mut run).await.map(|t| t.is_some())
+        })
+        .await;
+    assert_eq!(phone.history_runner.observation_counts(), (1, 1));
+    assert!(phone.history_view().key_found_absent(&absent_key).is_some());
+    assert_eq!(background(&s, &mut phone).await, 0);
+
+    assert_eq!(
+        phone
+            .leave(LeaveMode::Immediate(UserConfirmed::new()))
+            .await
+            .unwrap(),
+        LeaveReport::Done
+    );
+    assert_eq!(phone.history_runner.observation_counts(), (0, 0));
+    assert_eq!(phone.history_view().key_found_absent(&absent_key), None);
+    assert_eq!(
+        phone.next_history_task(&mut run).await.err(),
+        Some(AppError::Refused(Refusal::Left))
+    );
 }

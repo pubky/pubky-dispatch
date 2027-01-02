@@ -563,7 +563,7 @@ async fn test_records_own_removed_write_selects_a_certificate_within_its_cutoffs
     let until = s.w.clock.now_ms();
     let other = renewal_of(&s, "wallet", &["sample-c"]);
     let mut tx = wallet.tx().unwrap();
-    wallet.keep_cert(&other, &mut tx).unwrap();
+    crate::app::records::store::keep_cert(&other, &mut tx).unwrap();
     wallet.commit(tx).await.unwrap();
     let key = wallet
         .put_record(&target, &value(&["a"]), vec![])
@@ -1181,8 +1181,16 @@ async fn test_records_unnamed_write_follows_the_version_its_proof_gives() {
         .count();
     assert_eq!(told, 1, "the protocol is told once");
     assert!(phone.flagged_writes().await.unwrap().is_empty());
-    let held = phone.held_record(&key).await.unwrap().unwrap();
-    assert_eq!(held.base(&key, &phone.state).0, proven);
+    let held = phone.records().held_for(&key, None).await.unwrap().unwrap();
+    assert_eq!(
+        held.base(
+            &key,
+            phone.state.meta.generation,
+            phone.state.own_doc.body().recovery_from,
+        )
+        .0,
+        proven
+    );
     let shared = phone.shared_record(&key).await.unwrap().unwrap();
     assert_eq!(ids(shared.content.value()), vec!["a"]);
     assert!(!shared.flagged);

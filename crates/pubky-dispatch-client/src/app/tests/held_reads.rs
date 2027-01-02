@@ -237,7 +237,7 @@ async fn test_feed_answered_as_the_operator_again_and_again_only_delays() {
         assert_eq!(app.cursor(), cursor);
         assert_eq!(app.own_identity(), &doc);
         assert!(app.alarm().is_none(), "{:?}", app.alarm());
-        assert!(app.state.erasing.is_none());
+        assert!(!app.state.provider.is_erasing());
     }
     *recording.forge.lock().unwrap() = false;
     let note = w.note(app.app_id(), "after the operator's answers").0;

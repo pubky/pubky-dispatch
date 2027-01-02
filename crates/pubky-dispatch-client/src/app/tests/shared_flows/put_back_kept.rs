@@ -2,6 +2,16 @@
 
 use super::*;
 
+fn take_observation(
+    app: &mut App,
+    hold: crate::app::put_back::RecordHold,
+    tx: &mut crate::app::state::Tx,
+) {
+    let duty = app.duty_cursor();
+    let (view, holds) = app.record_callback_and_holds();
+    crate::app::records::writer::take_put_back_observation(&view, holds, duty, hold, tx).unwrap();
+}
+
 #[tokio::test]
 async fn test_record_put_back_restore_keeps_positions_apart_by_generation() {
     // A hold of the restored generation and an earlier one at the same `seq` belong to two
@@ -32,8 +42,8 @@ async fn test_record_put_back_restore_keeps_positions_apart_by_generation() {
         let restored = restored.unwrap();
         let held: Vec<_> = restored
             .state
-            .put_backs
-            .values()
+            .holds
+            .put_backs()
             .filter(|hold| hold.observation.key == key)
             .map(|hold| (hold.observation.generation, hold.protects))
             .collect();
@@ -86,14 +96,18 @@ async fn test_record_put_back_furthest_sent_counts_a_move_its_hold_or_batch_stil
             .find(|(id, _)| *id == batch_id)
             .unwrap();
         let mut tx = reader.tx().unwrap();
-        reader
-            .end_kept_batch(
-                &batch_id,
-                &pending,
-                crate::app::kept::Ended::Dropped(crate::app::KeptBatchDrop::Uncertain),
-                &mut tx,
-            )
-            .unwrap();
+        let now = reader.now();
+        let recovery_from = reader.state.own_doc.body().recovery_from;
+        crate::app::kept::stage_end_kept_batch(
+            &mut reader.state.cursor,
+            recovery_from,
+            now,
+            &batch_id,
+            &pending,
+            crate::app::kept::Ended::Dropped(crate::app::KeptBatchDrop::Uncertain),
+            &mut tx,
+        )
+        .unwrap();
         reader.commit(tx).await.unwrap();
         assert!(kept_moves(&reader).await.is_empty());
     })
@@ -170,7 +184,7 @@ async fn test_record_put_back_failed_observation_of_an_earlier_generation_tells_
     let key = reader.record_key(&target).unwrap();
     read_on(&mut reader).await;
     let id = replacement_at(&reader, &key).unwrap().observation.id();
-    let held = reader.state.put_backs.get_mut(&id).unwrap();
+    let held = reader.state.holds.put_back_mut(&id).unwrap();
     held.observing = true;
     held.waited = false;
     reader.state.meta.generation += 1;
@@ -183,7 +197,7 @@ async fn test_record_put_back_failed_observation_of_an_earlier_generation_tells_
     s.protocol.observation_unavailable.store(true, SeqCst);
     let hold = replacement_at(&reader, &key).unwrap().clone();
     let mut tx = reader.tx().unwrap();
-    reader.take_put_back_observation(hold, &mut tx).unwrap();
+    take_observation(&mut reader, hold, &mut tx);
     reader.commit(tx).await.unwrap();
     assert!(replacement_at(&reader, &key).unwrap().observing);
     let events = reader.unacknowledged_events_for("sample").await.unwrap();
@@ -193,7 +207,7 @@ async fn test_record_put_back_failed_observation_of_an_earlier_generation_tells_
     s.protocol.hold_deletes.store(true, SeqCst);
     let hold = replacement_at(&reader, &key).unwrap().clone();
     let mut tx = reader.tx().unwrap();
-    reader.take_put_back_observation(hold, &mut tx).unwrap();
+    take_observation(&mut reader, hold, &mut tx);
     reader.commit(tx).await.unwrap();
     assert!(replacement_at(&reader, &key).is_none());
     let events = reader.unacknowledged_events_for("sample").await.unwrap();
@@ -279,7 +293,7 @@ async fn test_record_put_back_hold_of_an_earlier_generation_waiting_for_a_cursor
     let key = reader.record_key(&target).unwrap();
     read_on(&mut reader).await;
     let id = replacement_at(&reader, &key).unwrap().observation.id();
-    reader.state.put_backs.get_mut(&id).unwrap().needs_cursor = true;
+    reader.state.holds.put_back_mut(&id).unwrap().needs_cursor = true;
     reader.state.meta.generation += 1;
     let budget = reader.begin_budget();
     let mut attempted = std::collections::BTreeSet::new();

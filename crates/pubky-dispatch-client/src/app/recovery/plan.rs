@@ -4,11 +4,15 @@
 use std::collections::BTreeSet;
 
 use pubky_dispatch_core::admission::PeerReason;
+use pubky_dispatch_core::chain::TransitionProof;
 use pubky_dispatch_core::enc::pubky_key;
 use pubky_dispatch_core::http::{ErrorCode, Retry};
-use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind};
+use pubky_dispatch_core::ops::{Condition, MAX_BATCH_ENTRIES, OpKind, SignedOp};
+use pubky_dispatch_core::records::AppCert;
+use pubky_dispatch_core::sig::SignedDoc;
 
-use super::lists;
+use super::{Evidence, lists};
+use crate::app::KeptOp;
 use crate::app::error::{AppError, Refusal};
 use crate::client::Batch;
 use crate::error::ClientError;
@@ -24,7 +28,7 @@ pub(crate) struct UploadWait {
 
 impl UploadWait {
     /// Refuse sending a recovery upload while an earlier wait deadline is still in the future.
-    pub(super) fn check_due(&self, now_ms: u64) -> Result<(), AppError> {
+    pub(crate) fn check_due(&self, now_ms: u64) -> Result<(), AppError> {
         if let Some(until) = self.until_ms.filter(|until| now_ms < *until) {
             return Err(AppError::Refused(Refusal::NotNow(format!(
                 "Dispatch wire 7.6: a recovery upload waits {} s more",
@@ -35,13 +39,116 @@ impl UploadWait {
     }
 
     /// Record an explicit wait deadline from an answer's `retry_after`.
-    pub(super) fn note_until(&mut self, end_ms: u64) {
+    pub(crate) fn note_until(&mut self, end_ms: u64) {
         self.until_ms = Some(end_ms);
     }
 
     /// Record the default 60-second backoff from `now_ms`.
-    pub(super) fn note_default(&mut self, now_ms: u64) {
+    pub(crate) fn note_default(&mut self, now_ms: u64) {
         self.until_ms = Some(now_ms.saturating_add(DEFAULT_RATE_LIMIT_WAIT_MS));
+    }
+
+    /// Clear any active backoff deadline (for example when keys are destroyed on leave).
+    pub(crate) fn clear(&mut self) {
+        self.until_ms = None;
+    }
+}
+
+/// Validated evidence item ready to stage into the store under its document hash.
+pub(super) enum ValidatedEvidence {
+    Op { hash: [u8; 32], kept: KeptOp },
+    Proof { hash: [u8; 32], proof: SignedDoc },
+}
+
+/// Validate one host-supplied [`Evidence`] item for `identity` without touching `App` or the
+/// store (Dispatch spec 12.5 step 3, 12.6 step 3).
+pub(super) fn validate_evidence_item(
+    identity: &[u8; 32],
+    item: Evidence,
+) -> Result<ValidatedEvidence, AppError> {
+    match item {
+        Evidence::Op { op, cert, proof } => {
+            let usage = |why: &str| AppError::Refused(Refusal::Usage(why.into()));
+            let signed =
+                SignedOp::peek(&op).map_err(|_| usage("evidence: the operation doesn't read"))?;
+            let body = signed.body();
+            if !matches!(body.kind, OpKind::RecordPut(_) | OpKind::Claim(_))
+                || body.identity != *identity
+            {
+                return Err(usage(
+                    "evidence: only this identity's record.put and claim entries",
+                ));
+            }
+            let writer = AppCert::verify(&cert, identity)
+                .map_err(|_| usage("evidence: the certificate doesn't verify"))?;
+            if body.app_id != Some(writer.app_id()) {
+                return Err(usage("evidence: the certificate isn't the writer's"));
+            }
+            if let Some(proof) = &proof {
+                TransitionProof::peek(proof)
+                    .map_err(|_| usage("evidence: the proof doesn't read"))?;
+            }
+            let hash = op.doc_hash()?;
+            Ok(ValidatedEvidence::Op {
+                hash,
+                kept: KeptOp { op, cert, proof },
+            })
+        }
+        Evidence::Proof(proof) => {
+            TransitionProof::peek(&proof).map_err(|_| {
+                AppError::Refused(Refusal::Usage("evidence: the proof doesn't read".into()))
+            })?;
+            Ok(ValidatedEvidence::Proof {
+                hash: proof.doc_hash()?,
+                proof,
+            })
+        }
+    }
+}
+
+/// Verify that `followed_generation` is at least `loss_generation` (Dispatch wire 7.4.14).
+pub(super) fn recovery_generation(
+    followed_generation: u64,
+    loss_generation: u64,
+) -> Result<u64, AppError> {
+    if followed_generation < loss_generation {
+        return Err(super::corrupt());
+    }
+    Ok(followed_generation)
+}
+
+/// Whether an error from a post-read recovery list step should be deferred rather than
+/// failing the surrounding feed read (Dispatch spec 12.6 step 2, wire 7.4.14).
+pub(super) fn should_defer_list_step_error(error: &AppError) -> bool {
+    match error.unkept() {
+        AppError::Refused(refusal) => match refusal {
+            Refusal::DenyListFull { .. } | Refusal::NotNow(_) => true,
+            Refusal::Stopped
+            | Refusal::Paused
+            | Refusal::Left
+            | Refusal::Gone
+            | Refusal::RecoveryRequired { .. }
+            | Refusal::Approval(_)
+            | Refusal::NotJoined
+            | Refusal::BackupNamingKey
+            | Refusal::Usage(_)
+            | Refusal::Certificate { .. }
+            | Refusal::CarriedTooLarge { .. }
+            | Refusal::DutiesTooLarge { .. }
+            | Refusal::WontDeliver(_)
+            | Refusal::KeptBatchesAhead(_) => false,
+        },
+        AppError::Dispatch(_) => true,
+        AppError::Transport(_) => error.unkept().failed_on_the_way(),
+        AppError::ExpiredUnsent
+        | AppError::PushRelay(_)
+        | AppError::Store(_)
+        | AppError::Protocol(_)
+        | AppError::InvalidData(_)
+        | AppError::Alarm(_)
+        | AppError::NotAnsweringAsAccount { .. }
+        | AppError::Kept { .. }
+        | AppError::Ahead { .. } => false,
     }
 }
 
@@ -87,7 +194,18 @@ pub(super) fn classify_upload_dispatch_error(error: &ClientError) -> UploadError
         },
         ClientError::Dispatch { code, .. } => UploadErrorDisposition::Refused(*code),
         ClientError::BodyOverCap { .. } => UploadErrorDisposition::TooLarge,
-        _ => UploadErrorDisposition::Propagate,
+        ClientError::OwnRecoveryRequired { .. }
+        | ClientError::DisplayReadPending
+        | ClientError::UnknownCode { .. }
+        | ClientError::Transport(_)
+        | ClientError::BadServiceSignature { .. }
+        | ClientError::StaleAnswer { .. }
+        | ClientError::BodyUnread { .. }
+        | ClientError::Unpinned
+        | ClientError::InvalidResponse(_)
+        | ClientError::Chain(_)
+        | ClientError::Core(_)
+        | ClientError::Usage(_) => UploadErrorDisposition::Propagate,
     }
 }
 
@@ -232,6 +350,62 @@ mod tests {
                 .is_err()
         );
         assert!(wait.check_due(10_000 + DEFAULT_RATE_LIMIT_WAIT_MS).is_ok());
+
+        wait.note_default(20_000);
+        assert!(wait.check_due(20_001).is_err());
+        wait.clear();
+        assert!(wait.check_due(20_001).is_ok());
+    }
+
+    #[test]
+    fn test_recovery_generation_evidence_validation_and_list_error_deferral() {
+        use crate::error::TransportError;
+
+        assert_eq!(recovery_generation(3, 2).unwrap(), 3);
+        assert_eq!(recovery_generation(2, 2).unwrap(), 2);
+        assert!(matches!(
+            recovery_generation(1, 2),
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
+
+        // Corrupt evidence proof or op is refused as Refusal::Usage without App.
+        let bogus = SignedDoc::from_parts(b"not-json", &[1; 64]);
+        let Err(err) = validate_evidence_item(&[1; 32], Evidence::Proof(bogus.clone())) else {
+            panic!("expected usage refusal for invalid proof");
+        };
+        assert!(matches!(err, AppError::Refused(Refusal::Usage(_))), "{err}");
+        let Err(err) = validate_evidence_item(
+            &[1; 32],
+            Evidence::Op {
+                op: bogus.clone(),
+                cert: bogus,
+                proof: None,
+            },
+        ) else {
+            panic!("expected usage refusal for invalid op");
+        };
+        assert!(matches!(err, AppError::Refused(Refusal::Usage(_))), "{err}");
+
+        // List step error deferral: DenyListFull, NotNow, Dispatch, and network failures defer;
+        // GaveWay, Store, Alarm, and other Refusal variants do not.
+        assert!(should_defer_list_step_error(&AppError::Refused(
+            Refusal::DenyListFull { over: 1 }
+        )));
+        assert!(should_defer_list_step_error(&AppError::Refused(
+            Refusal::NotNow("later".into())
+        )));
+        assert!(should_defer_list_step_error(&AppError::Transport(
+            TransportError::Timeout
+        )));
+        assert!(!should_defer_list_step_error(&AppError::Transport(
+            TransportError::GaveWay
+        )));
+        assert!(!should_defer_list_step_error(&AppError::Store(
+            StoreError::Unavailable
+        )));
+        assert!(!should_defer_list_step_error(&AppError::Refused(
+            Refusal::Stopped
+        )));
     }
 
     #[test]

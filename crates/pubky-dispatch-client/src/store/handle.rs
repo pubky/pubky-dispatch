@@ -2,7 +2,46 @@
 
 use std::sync::Arc;
 
-use super::{AcquireOutcome, OwnedStoreHandle, StateStore, StoreError, StoreOwner, WriteBatch};
+use super::{
+    AcquireOutcome, KeyValue, OwnedStoreHandle, StateStore, StoreError, StoreOwner, WriteBatch,
+};
+
+/// A read-only borrowed handle to a [`StateStore`]: exposes `get` and `scan` only, never
+/// `commit`, `commit_if`, or `acquire`.
+#[derive(Clone, Copy)]
+pub(crate) struct ReadOnly<'a>(&'a dyn StateStore);
+
+impl<'a> ReadOnly<'a> {
+    #[cfg(test)]
+    pub(crate) fn new(store: &'a dyn StateStore) -> Self {
+        Self(store)
+    }
+
+    pub(crate) fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, StoreError> {
+        self.0.get(ns, key)
+    }
+
+    pub(crate) fn scan(
+        &self,
+        ns: &str,
+        prefix: &[u8],
+        after: Option<&[u8]>,
+        limit: u32,
+    ) -> Result<Vec<KeyValue>, StoreError> {
+        self.0.scan(ns, prefix, after, limit)
+    }
+}
+
+/// An owned read-only handle to a [`StateStore`], for synchronous views built across borrows
+/// of `App` without exposing write capability.
+#[derive(Clone)]
+pub(crate) struct OwnedReadOnly(Arc<dyn StateStore>);
+
+impl OwnedReadOnly {
+    pub(crate) fn as_read_only(&self) -> ReadOnly<'_> {
+        ReadOnly(self.0.as_ref())
+    }
+}
 
 /// How a [`StoreHandle`] runs the store's calls.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +118,16 @@ impl StoreHandle {
     /// The store itself: a call on it runs on the calling thread, whatever the handle.
     pub fn store(&self) -> &Arc<dyn StateStore> {
         &self.store
+    }
+
+    /// A borrowed read-only view of the store (exposing `get` and `scan` only).
+    pub(crate) fn read_only(&self) -> ReadOnly<'_> {
+        ReadOnly(self.store.as_ref())
+    }
+
+    /// An owned read-only handle to the store (exposing `get` and `scan` only).
+    pub(crate) fn owned_read_only(&self) -> OwnedReadOnly {
+        OwnedReadOnly(Arc::clone(&self.store))
     }
 
     /// Acquire one namespace before reading or signing from its state.

@@ -11,7 +11,7 @@ use pubky_dispatch_core::sig::SignedDoc;
 use super::{App, AppError, FeedItem, FeedQuery, LossRecord, keys};
 use crate::app::chain::ChainView;
 use crate::app::error::Alarm;
-use crate::app::state::{Tx, decode, key};
+use crate::app::state::{Reader, Tx, decode, key};
 use crate::client::answers::FeedPage;
 
 const PENDING_ROSTER: &str = "pending-roster/";
@@ -109,157 +109,211 @@ pub(super) fn opening(
     )
 }
 
-impl App {
-    pub(super) async fn keep_recovery_opening(
-        &mut self,
-        doc: &IdentityDoc,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let key = key::ident_body(&doc.identity(), doc.version());
-        let hash = pubky_dispatch_core::enc::b64(&doc.body_hash());
-        if self
-            .reader()
-            .get::<String>(&key)
-            .await?
-            .is_some_and(|seen| seen != hash)
-        {
-            return Err(self
-                .raise(Alarm::Equivocation {
-                    version: doc.version(),
-                })
-                .await);
-        }
-        tx.put(&key, &hash)?;
-        tx.put(keys::OPENING, doc.signed())?;
-        self.index_pending_removals(doc, tx).await?;
-        self.keep_roster_removals(doc, &self.state.own_doc, tx)
-            .await
+/// Stage persisting the verified recovery opening document and linking any pending or
+/// current roster removals into `tx`. Returns `Ok(Err(Alarm::Equivocation { .. }))` if the
+/// store already records a conflicting identity body hash at the opening's version.
+pub(super) async fn stage_recovery_opening(
+    reader: &Reader,
+    doc: &IdentityDoc,
+    own_doc: &IdentityDoc,
+    tx: &mut Tx,
+) -> Result<Result<(), Alarm>, AppError> {
+    let key = key::ident_body(&doc.identity(), doc.version());
+    let hash = pubky_dispatch_core::enc::b64(&doc.body_hash());
+    if reader
+        .get::<String>(&key)
+        .await?
+        .is_some_and(|seen| seen != hash)
+    {
+        return Ok(Err(Alarm::Equivocation {
+            version: doc.version(),
+        }));
     }
+    tx.put(&key, &hash)?;
+    tx.put(keys::OPENING, doc.signed())?;
+    index_pending_removals(reader, doc, tx).await?;
+    keep_roster_removals(reader, doc, own_doc, tx).await?;
+    Ok(Ok(()))
+}
 
-    /// Read one signed document at a time. The opening's commit links original members
-    /// to the durable copies by version (Dispatch spec 12.6).
-    async fn index_pending_removals(
-        &self,
-        opening: &IdentityDoc,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        let reader = self.reader();
-        if !reader.exists(POSSIBLE_MEMBERS).await? {
+/// Read one signed document at a time. The opening's commit links original members
+/// to the durable copies by version (Dispatch spec 12.6).
+async fn index_pending_removals(
+    reader: &Reader,
+    opening: &IdentityDoc,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    if !reader.exists(POSSIBLE_MEMBERS).await? {
+        return Ok(());
+    }
+    let mut after: Option<Vec<u8>> = None;
+    loop {
+        let page = reader
+            .scan_raw_page(PENDING_REMOVALS.as_bytes(), after.as_deref(), 1)
+            .await?;
+        let Some((key, bytes)) = page.into_iter().next() else {
+            break;
+        };
+        let signed = decode::<SignedDoc>(&bytes)?;
+        let removed =
+            IdentityDoc::verify(&signed, &opening.identity()).map_err(|_| super::corrupt())?;
+        let expected = pending_removal_key(removed.version());
+        if key.as_slice() != expected.as_bytes() {
+            return Err(super::corrupt());
+        }
+        if !index_roster_removals(reader, opening, &removed, tx).await? {
+            tx.delete(&expected)?;
+        }
+        after = Some(key);
+    }
+    tx.delete(POSSIBLE_MEMBERS)?;
+    Ok(())
+}
+
+/// Stage roster-removal evidence carried by `doc` into `tx`, indexing directly when the
+/// loss opening is already stored or recording pending removals before it arrives.
+pub(super) async fn stage_roster_removals(
+    reader: &Reader,
+    followed_generation: u64,
+    own_doc: &IdentityDoc,
+    doc: &IdentityDoc,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    let Some(from) = doc.body().recovery_from else {
+        return Ok(());
+    };
+    if own_doc.body().recovery_from != Some(from) {
+        tx.delete_prefix(PENDING_ROSTER)?;
+    }
+    if doc.body().removed.is_empty() {
+        return Ok(());
+    }
+    // A newer loss may already be on the Homeserver before the app follows it.
+    if from < followed_generation {
+        if !reader
+            .get_in_tx::<LossRecord>(keys::LOSS, tx)
+            .await?
+            .is_some_and(|loss| loss.lost_generation <= from && from < loss.generation)
+        {
             return Ok(());
         }
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let page = reader
-                .store
-                .scan(&reader.ns, PENDING_REMOVALS.as_bytes(), after.as_deref(), 1)
-                .await?;
-            let Some((key, bytes)) = page.into_iter().next() else {
-                break;
-            };
-            let signed = decode::<SignedDoc>(&bytes)?;
-            let removed =
-                IdentityDoc::verify(&signed, &opening.identity()).map_err(|_| super::corrupt())?;
-            let expected = pending_removal_key(removed.version());
-            if key.as_slice() != expected.as_bytes() {
-                return Err(super::corrupt());
-            }
-            if !self.index_roster_removals(opening, &removed, tx).await? {
-                tx.delete(&expected)?;
-            }
-            after = Some(key);
+        if let Some(signed) = reader.get_in_tx::<SignedDoc>(keys::OPENING, tx).await? {
+            let opening =
+                IdentityDoc::verify(&signed, &doc.identity()).map_err(|_| super::corrupt())?;
+            return keep_roster_removals(reader, &opening, doc, tx).await;
         }
-        tx.delete(POSSIBLE_MEMBERS)?;
-        Ok(())
     }
+    // A purged App ID never rejoins (Dispatch spec 12.2). Every original member
+    // still removable appears in this first document's apps or removed list.
+    let mut possible = reader
+        .get_in_tx::<BTreeSet<[u8; 16]>>(POSSIBLE_MEMBERS, tx)
+        .await?
+        .unwrap_or_else(|| {
+            doc.body()
+                .apps
+                .iter()
+                .map(|app| app.app_id)
+                .chain(doc.body().removed.iter().map(|app| app.app_id))
+                .collect()
+        });
+    let before = possible.len();
+    for removed in &doc.body().removed {
+        possible.remove(&removed.app_id);
+    }
+    if possible.len() < before {
+        tx.put(POSSIBLE_MEMBERS, &possible)?;
+        tx.put(&pending_removal_key(doc.version()), doc.signed())?;
+    }
+    Ok(())
+}
 
+async fn keep_roster_removals(
+    reader: &Reader,
+    opening: &IdentityDoc,
+    doc: &IdentityDoc,
+    tx: &mut Tx,
+) -> Result<(), AppError> {
+    if index_roster_removals(reader, opening, doc, tx).await? {
+        tx.put(&format!("loss/removal/{}", doc.version()), doc.signed())?;
+    }
+    Ok(())
+}
+
+async fn index_roster_removals(
+    reader: &Reader,
+    opening: &IdentityDoc,
+    doc: &IdentityDoc,
+    tx: &mut Tx,
+) -> Result<bool, AppError> {
+    if opening.body().recovery_from != doc.body().recovery_from
+        || opening.check_successor(doc).is_err()
+    {
+        return Ok(false);
+    }
+    let mut added = false;
+    for removed in &doc.body().removed {
+        let id = &removed.app_id;
+        if opening.listed_cert(id).is_some() {
+            let index = format!("loss/removed/{}", b64(id));
+            if reader.get_in_tx::<u64>(&index, tx).await?.is_none() {
+                tx.put(&index, &doc.version())?;
+                added = true;
+            }
+        }
+    }
+    Ok(added)
+}
+
+/// Read and verify the stored successor document that removed `app_id` from `opening`.
+async fn read_recovery_removal(
+    reader: &Reader,
+    opening: &IdentityDoc,
+    app_id: &[u8; 16],
+) -> Result<Option<IdentityDoc>, AppError> {
+    if opening.listed_cert(app_id).is_none() {
+        return Ok(None);
+    }
+    let Some(version) = reader
+        .get::<u64>(&format!("loss/removed/{}", b64(app_id)))
+        .await?
+    else {
+        return Ok(None);
+    };
+    let signed = match reader
+        .get::<SignedDoc>(&format!("loss/removal/{version}"))
+        .await?
+    {
+        Some(signed) => signed,
+        None => reader
+            .get::<SignedDoc>(&pending_removal_key(version))
+            .await?
+            .ok_or_else(super::corrupt)?,
+    };
+    let doc = IdentityDoc::verify(&signed, &opening.identity()).map_err(|_| super::corrupt())?;
+    if doc.version() != version
+        || doc.body().recovery_from != opening.body().recovery_from
+        || !doc.lists_removed(app_id)
+        || opening.check_successor(&doc).is_err()
+    {
+        return Err(super::corrupt());
+    }
+    Ok(Some(doc))
+}
+
+impl App {
     pub(crate) async fn note_roster_removals(
         &self,
         doc: &IdentityDoc,
         tx: &mut Tx,
     ) -> Result<(), AppError> {
-        let Some(from) = doc.body().recovery_from else {
-            return Ok(());
-        };
-        if self.state.own_doc.body().recovery_from != Some(from) {
-            tx.delete_prefix(PENDING_ROSTER)?;
-        }
-        if doc.body().removed.is_empty() {
-            return Ok(());
-        }
-        // A newer loss may already be on the Homeserver before the app follows it.
-        if from < self.state.meta.generation {
-            if !self
-                .read_in::<LossRecord>(keys::LOSS, tx)
-                .await?
-                .is_some_and(|loss| loss.lost_generation <= from && from < loss.generation)
-            {
-                return Ok(());
-            }
-            if let Some(signed) = self.read_in::<SignedDoc>(keys::OPENING, tx).await? {
-                let opening =
-                    IdentityDoc::verify(&signed, &doc.identity()).map_err(|_| super::corrupt())?;
-                return self.keep_roster_removals(&opening, doc, tx).await;
-            }
-        }
-        // A purged App ID never rejoins (Dispatch spec 12.2). Every original member
-        // still removable appears in this first document's apps or removed list.
-        let mut possible = self
-            .read_in::<BTreeSet<[u8; 16]>>(POSSIBLE_MEMBERS, tx)
-            .await?
-            .unwrap_or_else(|| {
-                doc.body()
-                    .apps
-                    .iter()
-                    .map(|app| app.app_id)
-                    .chain(doc.body().removed.iter().map(|app| app.app_id))
-                    .collect()
-            });
-        let before = possible.len();
-        for removed in &doc.body().removed {
-            possible.remove(&removed.app_id);
-        }
-        if possible.len() < before {
-            tx.put(POSSIBLE_MEMBERS, &possible)?;
-            tx.put(&pending_removal_key(doc.version()), doc.signed())?;
-        }
-        Ok(())
-    }
-
-    async fn keep_roster_removals(
-        &self,
-        opening: &IdentityDoc,
-        doc: &IdentityDoc,
-        tx: &mut Tx,
-    ) -> Result<(), AppError> {
-        if self.index_roster_removals(opening, doc, tx).await? {
-            tx.put(&format!("loss/removal/{}", doc.version()), doc.signed())?;
-        }
-        Ok(())
-    }
-
-    async fn index_roster_removals(
-        &self,
-        opening: &IdentityDoc,
-        doc: &IdentityDoc,
-        tx: &mut Tx,
-    ) -> Result<bool, AppError> {
-        if opening.body().recovery_from != doc.body().recovery_from
-            || opening.check_successor(doc).is_err()
-        {
-            return Ok(false);
-        }
-        let mut added = false;
-        for removed in &doc.body().removed {
-            let id = &removed.app_id;
-            if opening.listed_cert(id).is_some() {
-                let index = format!("loss/removed/{}", b64(id));
-                if self.read_in::<u64>(&index, tx).await?.is_none() {
-                    tx.put(&index, &doc.version())?;
-                    added = true;
-                }
-            }
-        }
-        Ok(added)
+        stage_roster_removals(
+            &self.reader(),
+            self.state.meta.generation,
+            &self.state.own_doc,
+            doc,
+            tx,
+        )
+        .await
     }
 
     /// The accepted identity-signed successor that explicitly removed an app from the
@@ -276,36 +330,7 @@ impl App {
         let Some(opening) = Box::pin(self.recovery_roster()).await? else {
             return Ok(None);
         };
-        if opening.listed_cert(app_id).is_none() {
-            return Ok(None);
-        }
-        let reader = self.reader();
-        let Some(version) = reader
-            .get::<u64>(&format!("loss/removed/{}", b64(app_id)))
-            .await?
-        else {
-            return Ok(None);
-        };
-        let signed = match reader
-            .get::<SignedDoc>(&format!("loss/removal/{version}"))
-            .await?
-        {
-            Some(signed) => signed,
-            None => reader
-                .get::<SignedDoc>(&pending_removal_key(version))
-                .await?
-                .ok_or_else(super::corrupt)?,
-        };
-        let doc =
-            IdentityDoc::verify(&signed, &opening.identity()).map_err(|_| super::corrupt())?;
-        if doc.version() != version
-            || doc.body().recovery_from != opening.body().recovery_from
-            || !doc.lists_removed(app_id)
-            || opening.check_successor(&doc).is_err()
-        {
-            return Err(super::corrupt());
-        }
-        Ok(Some(doc))
+        read_recovery_removal(&self.reader(), &opening, app_id).await
     }
 
     /// The identity-signed document that opened the most recent loss followed by this
@@ -373,7 +398,11 @@ impl App {
             Err(alarm) => return Err(self.raise(alarm).await),
         };
         let mut tx = self.tx()?;
-        self.keep_recovery_opening(&doc, &mut tx).await?;
+        if let Err(alarm) =
+            stage_recovery_opening(&self.reader(), &doc, &self.state.own_doc, &mut tx).await?
+        {
+            return Err(self.raise(alarm).await);
+        }
         self.commit(tx).await?;
         Ok(Some(doc))
     }
@@ -400,5 +429,157 @@ impl App {
             }
         }
         Ok(page)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use pubky_dispatch_core::keys::IdentityKey;
+    use pubky_dispatch_core::records::{
+        IdentityBody, IdentityPolicy, Inbox, ListedApp, RemovedApp,
+    };
+
+    use super::*;
+    use crate::error::StoreError;
+    use crate::store::{MemoryStore, StoreHandle};
+
+    fn make_doc(
+        key: &IdentityKey,
+        generation: u64,
+        version: u64,
+        recovery_from: Option<u64>,
+        apps: &[([u8; 16], [u8; 32])],
+        removed: &[([u8; 16], u64)],
+    ) -> IdentityDoc {
+        let mut body = IdentityBody::first(
+            key.public(),
+            apps[0].0,
+            Inbox::new("https://dispatch.example", [9; 32]),
+            IdentityPolicy::default(),
+        );
+        body.generation = generation;
+        body.version = version;
+        body.recovery_from = recovery_from;
+        body.apps = apps
+            .iter()
+            .map(|(app_id, cert)| ListedApp {
+                app_id: *app_id,
+                cert: *cert,
+            })
+            .collect();
+        body.removed = removed
+            .iter()
+            .map(|(app_id, distrust_from)| RemovedApp {
+                app_id: *app_id,
+                distrust_from: *distrust_from,
+            })
+            .collect();
+        IdentityDoc::sign(key, body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_roster_pending_removals_opening_equivocation_and_corrupt_read_without_app() {
+        let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
+        let reader = Reader::new("client/roster", store.clone());
+        let id = IdentityKey::from_secret([5; 32]);
+        let app_a = [1; 16];
+        let app_b = [2; 16];
+        let app_c = [3; 16];
+        let outsider = [9; 16];
+
+        let opening_doc = make_doc(
+            &id,
+            2,
+            2,
+            Some(1),
+            &[(app_a, [11; 32]), (app_b, [12; 32]), (app_c, [13; 32])],
+            &[],
+        );
+        let removed_b = make_doc(
+            &id,
+            2,
+            3,
+            Some(1),
+            &[(app_a, [11; 32]), (app_c, [13; 32])],
+            &[(app_b, 100)],
+        );
+        let removed_c = make_doc(
+            &id,
+            2,
+            4,
+            Some(1),
+            &[(app_a, [11; 32])],
+            &[(app_b, 100), (app_c, 200)],
+        );
+
+        // Pre-opening removal recorded while still at generation 1.
+        let mut tx = Tx::new("client/roster");
+        stage_roster_removals(&reader, 1, &opening_doc, &removed_b, &mut tx)
+            .await
+            .unwrap();
+        tx.commit(&store).await.unwrap();
+        assert!(reader.exists(POSSIBLE_MEMBERS).await.unwrap());
+
+        // Staging opening links pending removal of app_b and indexes removal of app_c from own_doc.
+        let mut tx = Tx::new("client/roster");
+        assert!(
+            stage_recovery_opening(&reader, &opening_doc, &removed_c, &mut tx)
+                .await
+                .unwrap()
+                .is_ok()
+        );
+        tx.commit(&store).await.unwrap();
+        assert!(!reader.exists(POSSIBLE_MEMBERS).await.unwrap());
+
+        // Reload and verify removal proofs for app_b (pending) and app_c (post-opening).
+        assert_eq!(
+            read_recovery_removal(&reader, &opening_doc, &app_b)
+                .await
+                .unwrap(),
+            Some(removed_b.clone())
+        );
+        assert_eq!(
+            read_recovery_removal(&reader, &opening_doc, &app_c)
+                .await
+                .unwrap(),
+            Some(removed_c.clone())
+        );
+        assert_eq!(
+            read_recovery_removal(&reader, &opening_doc, &app_a)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            read_recovery_removal(&reader, &opening_doc, &outsider)
+                .await
+                .unwrap(),
+            None
+        );
+
+        // Equivocating opening doc at the same version raises Alarm::Equivocation.
+        let mut equivocating_body = opening_doc.body().clone();
+        equivocating_body.record_max_age = Some(7_200);
+        let equivocating = IdentityDoc::sign(&id, equivocating_body).unwrap();
+        let mut tx = Tx::new("client/roster");
+        assert_eq!(
+            stage_recovery_opening(&reader, &equivocating, &removed_c, &mut tx)
+                .await
+                .unwrap(),
+            Err(Alarm::Equivocation { version: 2 })
+        );
+
+        // Corrupt stored removal version pointer fails closed with StoreError::Corrupt.
+        let mut corrupt_tx = Tx::new("client/roster");
+        corrupt_tx
+            .put(&format!("loss/removed/{}", b64(&app_b)), &999u64)
+            .unwrap();
+        corrupt_tx.commit(&store).await.unwrap();
+        assert!(matches!(
+            read_recovery_removal(&reader, &opening_doc, &app_b).await,
+            Err(AppError::Store(StoreError::Corrupt))
+        ));
     }
 }

@@ -1,24 +1,20 @@
-//! Receive scheduling, active-read tracking, page progress and wait handoff
+//! Receive walk scheduling, page progress, and listing turns
 //! (Dispatch spec 8.2, 8.3; Dispatch wire 7.4.4).
 //!
-//! This module owns the pure scheduling decisions of a feed read and the ephemeral
-//! in-memory state carried between reads, independent of [`super::App`], storage and
-//! network I/O.
+//! Pure scheduling state machines independent of [`super::App`], storage, and network I/O.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use pubky_dispatch_core::chain::SignedHead;
 use pubky_dispatch_core::ops::Position;
 
-use super::super::events::AppEvent;
-use super::super::order::KeptAhead;
-use super::super::protocol::RETRY_EVENT_READS;
-use super::super::records::{ListedBefore, Listing, REOPEN_TRIES_PER_READ};
-use super::super::wait::{NextWait, UPKEEP_READ_MS, WaitFrom, Woken};
-use super::{HeldCursor, ReceiveReport};
+use super::super::error::AppError;
+use super::super::order::{FeedEpoch, KeptAhead, ProtocolOrder};
+use super::super::records::{ListedBefore, Listing};
+use super::super::state::Tx;
+use super::super::wait::{NextWait, WaitFrom};
+use super::{FEED_AT, HeldCursor, ReceiveReport};
 
 /// Where a read that stopped with more to do went on to, kept so the next read goes on from
 /// there rather than from the cursor, past the entries held behind it (`feed_at`, `STATE.md`).
@@ -29,250 +25,22 @@ pub(super) struct FeedAt {
     pub(super) blocked: Option<u64>,
 }
 
-/// Ephemeral receive scheduling, active-read failure caps, owed-call hold tracking and wait
-/// handoff owned by [`super::App`] across reads (Dispatch spec 8.2, 8.3; Dispatch wire 7.4.4).
-#[derive(Default)]
-pub(crate) struct FeedSchedule {
-    /// Where a wait for the feed starts, as the last read left it ([`super::App::feed_wait`]).
-    /// In memory only: a restart waits from the cursor.
-    next_wait: NextWait,
-    /// The device time the last read that succeeded ended, in memory only: a quiet wait
-    /// past [`UPKEEP_READ_MS`] after it is a read ([`super::App::feed_wait`]).
-    read_done_ms: Option<u64>,
-    /// How many reads ([`super::App::receive`]) this app began since it was loaded.
-    reads_begun: u64,
-    /// How many times an owed reopening failed in the read under way ([`super::App::receive`]):
-    /// after [`REOPEN_TRIES_PER_READ`], it is left for the next read. Outside a read every
-    /// fetch can try again.
-    reopen_failures: Option<u32>,
-    /// How many reads in a row stopped at an owed call or deny list gap the protocol didn't
-    /// take ([`AppEvent::OwedCallHeld`]).
-    owed_held_reads: u32,
-    /// Set by a read or own-identity update that stops short of its feed for what the next
-    /// read ends, not a protocol: its provider-loss list step waits for a read that reads on.
-    read_short: bool,
-    /// True while `process_page_body` owns an open page transaction (`Read::tx`). Stored in an
-    /// `Arc<AtomicBool>` so [`OpenPageGuard`] always resets it on error, panic, or cancellation.
-    open_page: Arc<AtomicBool>,
-    /// Set when a mid-page own-identity refresh saw `data_epoch` rise while a page was open, so
-    /// key parts are fetched and records reopened only after the page commits.
-    page_epoch_rose: bool,
-    /// Set when a mid-page own-identity refresh listed a pending renewal while a page was open,
-    /// so renewal adoption runs only after the page commits (unless an `ItemType::Identity` on
-    /// the same page commits `read.tx` and adopts it first).
-    page_renewal_due: bool,
-}
-
-/// Clears [`FeedSchedule::open_page`] on every exit path from `process_page_body`, including
-/// early error returns and dropped futures.
-pub(super) struct OpenPageGuard(Arc<AtomicBool>);
-
-impl Drop for OpenPageGuard {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
-    }
-}
-
-impl FeedSchedule {
-    /// Mark that `process_page_body` holds an open page transaction until the returned guard drops.
-    pub(super) fn enter_page(&mut self) -> OpenPageGuard {
-        self.page_epoch_rose = false;
-        self.page_renewal_due = false;
-        self.open_page.store(true, Ordering::Release);
-        OpenPageGuard(Arc::clone(&self.open_page))
-    }
-
-    /// Whether a feed page currently holds an open uncommitted transaction.
-    pub(crate) fn page_open(&self) -> bool {
-        self.open_page.load(Ordering::Acquire)
-    }
-
-    /// Defer an epoch-rise key fetch and reopening until after the open page commits.
-    pub(crate) fn note_page_epoch_rose(&mut self) {
-        self.page_epoch_rose = true;
-    }
-
-    /// Defer adopting a newly listed renewal until after the open page commits.
-    pub(crate) fn note_page_renewal_due(&mut self) {
-        self.page_renewal_due = true;
-    }
-
-    /// Take deferred `(epoch_rose, renewal_due)` flags recorded while the page was open.
-    pub(super) fn take_page_follow_up(&mut self) -> (bool, bool) {
-        (
-            std::mem::take(&mut self.page_epoch_rose),
-            std::mem::take(&mut self.page_renewal_due),
-        )
-    }
-
-    /// Start an outer `receive` call, sharing the reopening failure cap across a provider
-    /// take-over retry until [`Self::end_read`] clears it.
-    pub(super) fn begin_read(&mut self) {
-        self.reopen_failures = Some(0);
-    }
-
-    /// End the outer `receive` call, clearing the per-read reopening failure cap.
-    pub(super) fn end_read(&mut self) {
-        self.reopen_failures = None;
-    }
-
-    /// Start one pass at the current service inside a read.
-    pub(super) fn begin_pass(&mut self) {
-        self.reads_begun = self.reads_begun.wrapping_add(1);
-        self.read_short = false;
-        self.next_wait = NextWait::Cursor;
-    }
-
-    /// How many read passes this app has begun since it was loaded.
-    pub(crate) fn reads_begun(&self) -> u64 {
-        self.reads_begun
-    }
-
-    /// Mark that the current pass (or an own-identity update) stopped short of the feed.
-    pub(crate) fn note_read_short(&mut self) {
-        self.read_short = true;
-    }
-
-    /// Whether the current pass stopped short of the feed.
-    pub(crate) fn is_read_short(&self) -> bool {
-        self.read_short
-    }
-
-    /// Whether this read already hit its cap of failed record reopenings.
-    pub(crate) fn reopen_exhausted(&self) -> bool {
-        self.reopen_failures
-            .is_some_and(|n| n >= REOPEN_TRIES_PER_READ)
-    }
-
-    /// Record one failed reopening during an active read.
-    pub(crate) fn note_reopen_failure(&mut self) {
-        if let Some(failures) = &mut self.reopen_failures {
-            *failures += 1;
-        }
-    }
-
-    /// Count the first read that ends with an owed call kept.
-    pub(super) fn note_call_owed(&mut self) {
-        if self.owed_held_reads == 0 {
-            self.owed_held_reads = 1;
-        }
-    }
-
-    /// Reset the consecutive owed-hold streak when an initial listing prevented owed calls.
-    pub(super) fn reset_owed_held(&mut self) {
-        self.owed_held_reads = 0;
-    }
-
-    /// Record whether this pass's owed-call retries held a protocol or stopped the feed,
-    /// emitting [`AppEvent::OwedCallHeld`] once the streak reaches [`RETRY_EVENT_READS`].
-    pub(super) fn record_owed_outcome(
-        &mut self,
-        owed_held: bool,
-        failed_any: bool,
-    ) -> Option<AppEvent> {
-        if owed_held || failed_any {
-            self.owed_held_reads = self.owed_held_reads.saturating_add(1);
-            (self.owed_held_reads >= RETRY_EVENT_READS).then_some(AppEvent::OwedCallHeld {
-                reads: self.owed_held_reads,
-            })
-        } else {
-            self.owed_held_reads = 0;
-            None
-        }
-    }
-
-    /// Whether an owed call or deny gap still held a protocol on the last pass.
-    pub(super) fn has_owed_held(&self) -> bool {
-        self.owed_held_reads != 0
-    }
-
-    /// Record the wait position established by a pass.
-    pub(crate) fn set_next_wait(&mut self, wait: NextWait) {
-        self.next_wait = wait;
-    }
-
-    /// Record completion of an outer `receive` call. A stopped read forces [`NextWait::Later`]
-    /// until a subsequent read gets further.
-    pub(super) fn finish_read(&mut self, now_ms: u64, stopped: bool) {
-        if stopped {
-            self.next_wait = NextWait::Later;
-        }
-        self.read_done_ms = Some(now_ms);
-    }
-
-    /// Whether the last read left waits in [`NextWait::Later`].
-    pub(crate) fn waits_later(&self) -> bool {
-        self.next_wait == NextWait::Later
-    }
-
-    /// Resolve the starting position and follow-up flag for [`super::App::feed_wait`].
-    /// Never waits from behind `cursor` (Dispatch wire 7.4.4). When the last read ended in
-    /// `cursor`'s generation, `advance` may move the starting position past consecutive own
-    /// effect writes that directly follow it.
-    pub(crate) fn wait_from_with(
-        &self,
-        cursor: Position,
-        advance: impl FnOnce(Position, bool) -> Position,
-    ) -> Result<(Position, bool), Woken> {
-        match self.next_wait {
-            NextWait::Later => Err(Woken::ReadLater),
-            NextWait::From(from) if from.position.generation == cursor.generation => {
-                let seq = from.position.seq.max(cursor.seq);
-                let read_through = Position { seq, ..cursor };
-                Ok((advance(read_through, from.again), from.again))
-            }
-            NextWait::From(_) | NextWait::Cursor => Ok((cursor, false)),
-        }
-    }
-
-    /// Whether a quiet wait ending at `ends_ms` must wake as [`Woken::ReadNow`] for periodic
-    /// upkeep or a kept-batch retry deadline.
-    pub(crate) fn read_due_by(&self, ends_ms: u64, kept_until_ms: Option<u64>) -> bool {
-        let upkeep = self
-            .read_done_ms
-            .is_none_or(|done| ends_ms >= done.saturating_add(UPKEEP_READ_MS));
-        let kept = kept_until_ms.is_some_and(|until| {
-            until <= ends_ms && self.read_done_ms.is_none_or(|done| done < until)
-        });
-        upkeep || kept
-    }
-
-    #[cfg(test)]
-    pub(crate) fn next_wait(&self) -> NextWait {
-        self.next_wait
-    }
-
-    #[cfg(test)]
-    pub(crate) fn advance_reads_begun(&mut self) {
-        self.reads_begun = self.reads_begun.wrapping_add(1);
-    }
-}
-
-/// Whether the initial listing allows owed calls and the feed walk to proceed, without
-/// carrying [`FeedEnd`] across the key-wait request `.await` (Dispatch spec 8.2, 8.3).
-pub(super) enum PreWalkStart {
-    /// The initial listing stopped before owed calls on its budget or record check.
-    ListingUnfinished,
-    /// The initial listing waits for a scope key and blocked all protocols.
-    ListingWaitsForKey,
-    /// Owed calls and the feed walk may proceed with the remaining listing turn.
-    Ready(ReadListing),
-}
-
-impl PreWalkStart {
-    /// Whether the initial listing prevented owed calls and the feed walk.
-    pub(super) fn is_blocked(&self) -> bool {
-        !matches!(self, Self::Ready(_))
-    }
-
-    /// Convert into the walk's listing turn or the blocking [`FeedEnd`].
-    pub(super) fn into_turn(self) -> ControlFlow<FeedEnd, ReadListing> {
-        match self {
-            Self::ListingUnfinished => ControlFlow::Break(FeedEnd::ListingUnfinished),
-            Self::ListingWaitsForKey => ControlFlow::Break(FeedEnd::ListingWaitsForKey),
-            Self::Ready(turn) => ControlFlow::Continue(turn),
-        }
-    }
+/// Whether a chain checkpoint gap requires a collection listing before processing the
+/// page's items: true when `gap` is present and no listing completed earlier in this read
+/// already covered the checkpoint position (Dispatch spec 8.2, 8.3).
+pub(super) fn needs_checkpoint_relist(
+    epoch: FeedEpoch,
+    cursor_generation: u64,
+    gap: Option<(u64, u64)>,
+    listed: Option<ListedBefore>,
+) -> bool {
+    let checkpoint_order =
+        gap.map(|(_, checkpoint_seq)| epoch.order(cursor_generation, checkpoint_seq));
+    let listed_since_order = listed
+        .and_then(|listed| listed.since)
+        .map(|(generation, seq)| epoch.order(generation, seq));
+    checkpoint_order
+        .is_some_and(|checkpoint| listed_since_order.is_none_or(|listed| listed < checkpoint))
 }
 
 /// What is still due after reopening records, before retiring keys.
@@ -469,6 +237,21 @@ pub(super) struct PageProgress {
 }
 
 impl PageProgress {
+    /// Compute the walk's starting position before applying `feed_at` resume and protocol
+    /// rewind: when blocked only by a put-back floor and every held entry is already seen,
+    /// start from `furthest_told` instead of repeating already-seen items.
+    pub(super) fn initial_from(
+        mut cursor: Position,
+        put_back_blocked: Option<u64>,
+        all_held_seen: bool,
+        furthest_told: u64,
+    ) -> Position {
+        if put_back_blocked.is_some() && all_held_seen {
+            cursor.seq = furthest_told;
+        }
+        cursor
+    }
+
     /// Resume a saved walk so held entries need not use up every read's budget.
     /// A page cap, time limit or unfinished listing can leave a checkpoint.
     /// A different generation or a checkpoint behind the start cannot resume this walk.
@@ -489,6 +272,22 @@ impl PageProgress {
             blocked,
             ahead,
         }
+    }
+
+    /// Stage persisting `feed_at` progress together with protocol order into `tx`.
+    pub(super) fn stage_feed_at(
+        &self,
+        generation: u64,
+        order: &mut ProtocolOrder,
+        tx: &mut Tx,
+    ) -> Result<(), AppError> {
+        let at = FeedAt {
+            generation,
+            after: self.after,
+            blocked: self.blocked,
+        };
+        tx.put(FEED_AT, &at)?;
+        order.stage(tx)
     }
 
     /// A protocol behind the walk must see its next item. Revisit any
@@ -541,6 +340,42 @@ impl PageProgress {
         self.ahead.extract_if(..=through, |_, _| true)
     }
 
+    /// Inspect retained items up to `seq` before walking item `seq`, stepping per-protocol
+    /// progress through each strictly earlier retained position and stopping immediately after
+    /// the first earlier retained deny change or when no protocol can advance into `seq`
+    /// (Dispatch spec 8.3).
+    pub(super) fn before_item<C>(
+        &mut self,
+        seq: u64,
+        ctx: &mut C,
+        mut step: impl FnMut(&mut C, u64, BTreeSet<String>),
+        has_eligible: impl FnOnce(&C) -> bool,
+    ) -> BeforeItem {
+        let mut held_after = false;
+        let mut kept_call = false;
+        let mut left = Vec::new();
+        for (k, kept) in self.reached(seq) {
+            if k == seq {
+                held_after = kept.deny;
+                left = kept.names;
+                kept_call = kept.call;
+            } else {
+                step(ctx, k, kept.names.into_iter().collect());
+                if kept.deny {
+                    return BeforeItem::Stop(k.saturating_add(1));
+                }
+            }
+        }
+        if !kept_call && !has_eligible(ctx) {
+            return BeforeItem::Stop(seq);
+        }
+        BeforeItem::Continue {
+            left,
+            kept_call,
+            held_after,
+        }
+    }
+
     /// A retained call or listing can fall in a stretch the page scanned without
     /// showing an item. Leave its owners just before it. The first deny change
     /// stops every protocol there, including on the final page (Dispatch spec 8.3).
@@ -577,6 +412,19 @@ impl PageProgress {
     }
 }
 
+/// Decision from inspecting retained ahead items before walking a feed item.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum BeforeItem {
+    /// Continue walking the item, applying any retained owners and deny hold at its position.
+    Continue {
+        left: Vec<String>,
+        kept_call: bool,
+        held_after: bool,
+    },
+    /// Stop the page walk before this sequence (`PageEnd::StoppedBefore(stop_at)`).
+    Stop(u64),
+}
+
 /// Advance the shared cursor first. Protocols still in step may then move
 /// beyond a held entry. On a stop each keeps its own progress.
 pub(super) struct PageCompletion {
@@ -595,17 +443,17 @@ pub(super) enum ReadListing {
 impl ReadListing {
     /// Whether calls can start, and whether to request the key and tell the host.
     /// A partial wait allows the other protocols to proceed (Dispatch spec 8.2, 8.3).
-    pub(super) fn start(listing: Listing, pages: u32) -> (PreWalkStart, bool) {
+    pub(super) fn start(listing: Listing, pages: u32) -> (ControlFlow<FeedEnd, Self>, bool) {
         match listing {
-            Listing::WaitsForKey => (PreWalkStart::ListingWaitsForKey, true),
-            Listing::Unfinished { .. } => (PreWalkStart::ListingUnfinished, false),
+            Listing::WaitsForKey => (ControlFlow::Break(FeedEnd::ListingWaitsForKey), true),
+            Listing::Unfinished { .. } => (ControlFlow::Break(FeedEnd::ListingUnfinished), false),
             Listing::NotDue { .. } | Listing::Listed { .. } => {
                 let mut turn = Self::Available {
                     pages,
                     wait_told: false,
                 };
                 let tell = turn.finish(listing, true);
-                (PreWalkStart::Ready(turn), tell)
+                (ControlFlow::Continue(turn), tell)
             }
         }
     }
@@ -667,110 +515,40 @@ impl PageEnd {
             Self::ListFirst(_) | Self::Budget(_) | Self::StoppedBefore(_) => self,
         }
     }
+
+    /// Decide whether the next item past `start` may proceed under this walk state and
+    /// batch-boundary budget gate, returning `ControlFlow::Break(end)` to stop before the
+    /// item (Dispatch spec 8.3, wire 7.4.4).
+    pub(super) fn before_batch_item(
+        self,
+        is_missed: bool,
+        processed: Option<(u64, Option<[u8; 16]>)>,
+        batch_id: Option<[u8; 16]>,
+        budget_spent: impl FnOnce() -> bool,
+    ) -> ControlFlow<Self> {
+        if matches!(self, Self::StoppedBefore(_)) {
+            return ControlFlow::Break(self);
+        }
+        if matches!(self, Self::ListFirst(_)) && !is_missed {
+            return ControlFlow::Break(self);
+        }
+        if let Some((last, last_batch)) = processed
+            && (last_batch.is_none() || last_batch != batch_id)
+            && budget_spent()
+        {
+            return ControlFlow::Break(self.on_budget(last));
+        }
+        ControlFlow::Continue(())
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
-
-    #[test]
-    fn test_feed_schedule_scopes_reopen_cap_across_passes_and_clears_on_end() {
-        let mut schedule = FeedSchedule::default();
-        // Outside a read, failures do not accumulate or exhaust the cap.
-        schedule.note_reopen_failure();
-        assert!(!schedule.reopen_exhausted());
-
-        schedule.begin_read();
-        schedule.begin_pass();
-        assert_eq!(schedule.reads_begun(), 1);
-        assert!(!schedule.is_read_short());
-        schedule.note_read_short();
-        assert!(schedule.is_read_short());
-        schedule.note_reopen_failure();
-        assert!(!schedule.reopen_exhausted());
-
-        // A provider retry pass resets read_short and next_wait, but keeps reopen_failures.
-        schedule.set_next_wait(NextWait::Later);
-        schedule.begin_pass();
-        assert_eq!(schedule.reads_begun(), 2);
-        assert!(!schedule.is_read_short());
-        assert!(!schedule.waits_later());
-        assert!(!schedule.reopen_exhausted());
-        schedule.note_reopen_failure();
-        assert!(schedule.reopen_exhausted());
-
-        schedule.end_read();
-        assert!(!schedule.reopen_exhausted());
-    }
-
-    #[test]
-    fn test_feed_schedule_owed_hold_streak_and_wait_handoff() {
-        let mut schedule = FeedSchedule::default();
-        assert!(!schedule.has_owed_held());
-        schedule.note_call_owed();
-        assert!(schedule.has_owed_held());
-        // Calling note_call_owed again does not escalate past 1.
-        schedule.note_call_owed();
-        assert_eq!(schedule.record_owed_outcome(true, false), None);
-        assert_eq!(
-            schedule.record_owed_outcome(false, true),
-            Some(AppEvent::OwedCallHeld {
-                reads: RETRY_EVENT_READS,
-            })
-        );
-        schedule.reset_owed_held();
-        assert!(!schedule.has_owed_held());
-
-        // Wait handoff never goes behind the cursor, applies `advance` only on same-generation
-        // `NextWait::From`, and enforces NextWait::Later on stop.
-        let cursor = Position {
-            generation: 2,
-            seq: 10,
-        };
-        assert!(schedule.read_due_by(1_000, None));
-        assert_eq!(
-            schedule.wait_from_with(cursor, |_, _| panic!("must not advance from Cursor")),
-            Ok((cursor, false))
-        );
-        schedule.set_next_wait(NextWait::From(WaitFrom {
-            position: Position { seq: 5, ..cursor },
-            again: true,
-        }));
-        let mut saw_advance = None;
-        assert_eq!(
-            schedule.wait_from_with(cursor, |read_through, again| {
-                saw_advance = Some((read_through, again));
-                Position {
-                    seq: read_through.seq + 3,
-                    ..read_through
-                }
-            }),
-            Ok((Position { seq: 13, ..cursor }, true))
-        );
-        assert_eq!(saw_advance, Some((cursor, true)));
-        schedule.set_next_wait(NextWait::From(WaitFrom {
-            position: Position {
-                generation: 1,
-                seq: 50,
-            },
-            again: true,
-        }));
-        assert_eq!(
-            schedule.wait_from_with(cursor, |_, _| panic!("must not advance across generations")),
-            Ok((cursor, false))
-        );
-        schedule.finish_read(5_000, false);
-        assert!(!schedule.read_due_by(5_000 + UPKEEP_READ_MS - 1, None));
-        assert!(schedule.read_due_by(5_000 + UPKEEP_READ_MS, None));
-        assert!(!schedule.read_due_by(6_000, Some(5_000)));
-        assert!(schedule.read_due_by(6_000, Some(5_001)));
-        schedule.finish_read(7_000, true);
-        assert!(schedule.waits_later());
-        assert_eq!(
-            schedule.wait_from_with(cursor, |_, _| panic!("must not advance on Later")),
-            Err(Woken::ReadLater)
-        );
-    }
+    use crate::app::state::Reader;
+    use crate::store::{MemoryStore, StateStore, StoreHandle};
 
     #[test]
     fn test_listing_before_the_feed_and_at_a_gap_leave_different_work() {
@@ -785,8 +563,7 @@ mod tests {
             ),
         ] {
             let (start, tell) = ReadListing::start(listing, 1);
-            assert!(start.is_blocked());
-            let ControlFlow::Break(initial) = start.into_turn() else {
+            let ControlFlow::Break(initial) = start else {
                 panic!("calls cannot start before this listing");
             };
             let ControlFlow::Break(gap) = FeedEnd::at_gap(Some(listing), || unreachable!()) else {
@@ -892,6 +669,9 @@ mod tests {
                     end.upkeep(&kept, false),
                     AfterFeed::Reread { publish: false }
                 );
+                assert!(end.should_recover_held_record(false, false));
+                assert!(!end.should_recover_held_record(true, false));
+                assert!(!end.should_recover_held_record(false, true));
                 // An own record can stop the read after the page was taken.
                 let mut report = end.report(false, false);
                 report.stopped = true;
@@ -1010,6 +790,53 @@ mod tests {
         assert_eq!((page.after, page.blocked), (8, None));
     }
 
+    #[tokio::test]
+    async fn test_page_progress_initial_from_and_stage_feed_at_without_app() {
+        let cursor = Position {
+            generation: 2,
+            seq: 10,
+        };
+        assert_eq!(
+            PageProgress::initial_from(cursor, Some(11), true, 14),
+            Position {
+                generation: 2,
+                seq: 14,
+            }
+        );
+        assert_eq!(
+            PageProgress::initial_from(cursor, Some(11), false, 14),
+            cursor
+        );
+        assert_eq!(PageProgress::initial_from(cursor, None, true, 14), cursor);
+
+        let ns = "client/detached-schedule";
+        let memory = Arc::new(MemoryStore::new());
+        let handle = StoreHandle::inline(Arc::clone(&memory) as Arc<dyn StateStore>);
+        let reader = Reader::new(ns, handle.clone());
+        let progress = PageProgress::resume(
+            Position {
+                generation: 2,
+                seq: 18,
+            },
+            Some(16),
+            None,
+            BTreeMap::new(),
+        );
+        let mut order = ProtocolOrder::default();
+        order.set_position("tasks", (2, 18));
+        let mut tx = Tx::new(ns);
+        progress.stage_feed_at(2, &mut order, &mut tx).unwrap();
+        tx.commit(&handle).await.unwrap();
+        assert_eq!(
+            reader.get::<FeedAt>(FEED_AT).await.unwrap(),
+            Some(FeedAt {
+                generation: 2,
+                after: 18,
+                blocked: Some(16),
+            })
+        );
+    }
+
     #[test]
     fn test_page_end_separates_protocol_progress_from_the_shared_cursor() {
         let mut progress = PageProgress {
@@ -1104,7 +931,7 @@ mod tests {
             (Some(evidence), true, Some(evidence)),
         ] {
             let waiting = Listing::NotDue { waiting: true };
-            let (PreWalkStart::Ready(mut turn), tell) = ReadListing::start(waiting, 3) else {
+            let (ControlFlow::Continue(mut turn), tell) = ReadListing::start(waiting, 3) else {
                 panic!("a partial wait must allow calls");
             };
             assert!(tell);
@@ -1124,27 +951,328 @@ mod tests {
     }
 
     #[test]
-    fn test_open_page_guard_clears_on_drop_and_resets_deferred_follow_up() {
-        let mut schedule = FeedSchedule::default();
-        assert!(!schedule.page_open());
-        {
-            let _guard = schedule.enter_page();
-            assert!(schedule.page_open());
-            schedule.note_page_epoch_rose();
-            schedule.note_page_renewal_due();
-        }
-        assert!(!schedule.page_open());
-        assert_eq!(schedule.take_page_follow_up(), (true, true));
-        assert_eq!(schedule.take_page_follow_up(), (false, false));
+    fn test_page_progress_before_item_handles_denies_calls_listings_and_stop_cursor() {
+        let kept = |owner: &str, call, deny| KeptAhead {
+            names: vec![owner.to_owned()],
+            call,
+            deny,
+        };
 
-        // Abandoned deferred flags from an aborted page must not leak into the next page.
-        {
-            let _guard = schedule.enter_page();
-            schedule.note_page_epoch_rose();
-            schedule.note_page_renewal_due();
+        // 1. Earlier deny alone steps the earlier position and stops at `k + 1`,
+        // short-circuiting `has_eligible` and clamping the cursor at `k` via `finish`.
+        let mut progress = PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([(5, kept("a", true, false)), (7, kept("b", true, true))]),
+        };
+        let mut steps = Vec::new();
+        let outcome = progress.before_item(
+            9,
+            &mut steps,
+            |log, k, owners| log.push((k, owners)),
+            |_| panic!("earlier deny stops before checking eligibility"),
+        );
+        assert_eq!(outcome, BeforeItem::Stop(8));
+        assert_eq!(
+            steps,
+            [
+                (5, BTreeSet::from(["a".to_owned()])),
+                (7, BTreeSet::from(["b".to_owned()])),
+            ]
+        );
+        let completed = progress.finish(PageEnd::StoppedBefore(8), 12, None, |_, _| unreachable!());
+        assert_eq!(
+            (completed.end, completed.cursor, completed.through),
+            (PageEnd::StoppedBefore(8), 7, None)
+        );
+
+        // 2. Same-seq deny alone continues with `held_after: true` and passes retained owners.
+        let mut progress = PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([(9, kept("b", true, true))]),
+        };
+        let outcome = progress.before_item(
+            9,
+            &mut (),
+            |_, _, _| unreachable!(),
+            |_| panic!("kept_call short-circuits eligibility check"),
+        );
+        assert_eq!(
+            outcome,
+            BeforeItem::Continue {
+                left: vec!["b".to_owned()],
+                kept_call: true,
+                held_after: true,
+            }
+        );
+
+        // 3. Earlier deny paired with a same-seq deny (both nonconsecutive and consecutive)
+        // stops immediately at `k + 1` without consuming the later same-seq deny or advancing
+        // the cursor past `k`.
+        for (earlier, item_seq) in [(7, 9), (8, 9)] {
+            let mut progress = PageProgress {
+                after: 3,
+                blocked: None,
+                ahead: BTreeMap::from([
+                    (earlier, kept("a", true, true)),
+                    (item_seq, kept("b", true, true)),
+                ]),
+            };
+            let mut steps = Vec::new();
+            let outcome = progress.before_item(
+                item_seq,
+                &mut steps,
+                |log, k, owners| log.push((k, owners)),
+                |_| panic!("earlier deny stops before checking eligibility"),
+            );
+            assert_eq!(steps, [(earlier, BTreeSet::from(["a".to_owned()]))]);
+            assert_eq!(outcome, BeforeItem::Stop(earlier + 1));
+            assert!(progress.ahead.keys().copied().eq([item_seq]));
+            let completed = progress.finish(
+                PageEnd::StoppedBefore(earlier + 1),
+                12,
+                None,
+                |_, _| unreachable!(),
+            );
+            assert_eq!(
+                (completed.end, completed.cursor, completed.through),
+                (PageEnd::StoppedBefore(earlier + 1), earlier, None)
+            );
+            assert!(progress.ahead.keys().copied().eq([item_seq]));
         }
-        let _next = schedule.enter_page();
-        assert!(schedule.page_open());
-        assert_eq!(schedule.take_page_follow_up(), (false, false));
+
+        // 4. Multiple earlier denies stop at the first (`k1 + 1`), leave `k2` and later
+        // entries untouched in `ahead`, and respect `blocked` cursor clamping in `finish`.
+        let mut multi = PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([
+                (5, kept("a", true, false)),
+                (6, kept("b", true, true)),
+                (8, kept("c", true, true)),
+                (10, kept("d", true, true)),
+            ]),
+        };
+        let mut steps = Vec::new();
+        let outcome = multi.before_item(
+            10,
+            &mut steps,
+            |log, k, owners| log.push((k, owners)),
+            |_| panic!("first earlier deny stops before checking eligibility"),
+        );
+        assert_eq!(
+            steps,
+            [
+                (5, BTreeSet::from(["a".to_owned()])),
+                (6, BTreeSet::from(["b".to_owned()])),
+            ]
+        );
+        assert_eq!(outcome, BeforeItem::Stop(7));
+        assert!(multi.ahead.keys().copied().eq([8, 10]));
+        let completed = multi.finish(
+            PageEnd::StoppedBefore(7),
+            12,
+            Some(6),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(
+            (completed.end, completed.cursor, completed.through),
+            (PageEnd::StoppedBefore(7), 5, None)
+        );
+        assert!(multi.ahead.keys().copied().eq([8, 10]));
+
+        // 5. Retained call (`call: true`) continues even when no other protocol is eligible,
+        // whereas a retained listing (`call: false`) stops at `seq` when `has_eligible` is false.
+        let mut call_progress = PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([(9, kept("a", true, false))]),
+        };
+        assert_eq!(
+            call_progress.before_item(
+                9,
+                &mut (),
+                |_, _, _| unreachable!(),
+                |_| panic!("kept_call skips has_eligible"),
+            ),
+            BeforeItem::Continue {
+                left: vec!["a".to_owned()],
+                kept_call: true,
+                held_after: false,
+            }
+        );
+
+        let mut list_progress = PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([(9, kept("a", false, false))]),
+        };
+        assert_eq!(
+            list_progress.before_item(9, &mut (), |_, _, _| unreachable!(), |_| false),
+            BeforeItem::Stop(9)
+        );
+        let mut list_progress_ok = PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([(9, kept("a", false, false))]),
+        };
+        assert_eq!(
+            list_progress_ok.before_item(9, &mut (), |_, _, _| unreachable!(), |_| true),
+            BeforeItem::Continue {
+                left: vec!["a".to_owned()],
+                kept_call: false,
+                held_after: false,
+            }
+        );
+
+        // 6. Interruption before advancement: `step` flips eligibility to false, stopping
+        // before seq 8 with later `ahead` items untouched and cursor held strictly at 5.
+        let mut progress = PageProgress {
+            after: 3,
+            blocked: None,
+            ahead: BTreeMap::from([
+                (5, kept("a", true, false)),
+                (8, kept("b", false, false)),
+                (11, kept("c", true, false)),
+            ]),
+        };
+        let mut state = (Vec::new(), true);
+        let outcome = progress.before_item(
+            8,
+            &mut state,
+            |(log, eligible), k, owners| {
+                log.push((k, owners));
+                *eligible = false;
+            },
+            |(_, eligible)| *eligible,
+        );
+        assert_eq!(outcome, BeforeItem::Stop(8));
+        assert_eq!(state.0, [(5, BTreeSet::from(["a".to_owned()]))]);
+        assert!(progress.ahead.keys().copied().eq([11]));
+        let completed = progress.finish(
+            PageEnd::StoppedBefore(8),
+            12,
+            Some(6),
+            |_, _| unreachable!(),
+        );
+        assert_eq!(
+            (completed.end, completed.cursor, completed.through),
+            (PageEnd::StoppedBefore(8), 5, None)
+        );
+        assert!(progress.ahead.keys().copied().eq([11]));
+    }
+
+    #[test]
+    fn test_page_end_before_batch_item_list_first_and_batch_budget_rules() {
+        let batch_a = Some([1u8; 16]);
+        let batch_b = Some([2u8; 16]);
+
+        // 1. `ListFirst` breaks on non-`Missed` items without consulting `budget_spent`, and
+        // lets consecutive `Missed` items continue (unless budget is spent at a boundary,
+        // where `ListFirst` still takes precedence over `Budget`).
+        assert_eq!(
+            PageEnd::ListFirst(4).before_batch_item(false, Some((4, None)), None, || {
+                panic!("ListFirst breaks before budget check on non-Missed")
+            }),
+            ControlFlow::Break(PageEnd::ListFirst(4))
+        );
+        assert_eq!(
+            PageEnd::ListFirst(4).before_batch_item(true, Some((4, None)), None, || false),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(
+            PageEnd::ListFirst(4).before_batch_item(true, Some((5, None)), None, || true),
+            ControlFlow::Break(PageEnd::ListFirst(4))
+        );
+
+        // 2. Before any item is processed, or while inside the same batch, `budget_spent` is
+        // never consulted.
+        assert_eq!(
+            PageEnd::Read { more: true }.before_batch_item(false, None, batch_a, || {
+                panic!("no budget break before first item")
+            }),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(
+            PageEnd::Read { more: true }.before_batch_item(
+                false,
+                Some((5, batch_a)),
+                batch_a,
+                || { panic!("same batch must not split on budget") }
+            ),
+            ControlFlow::Continue(())
+        );
+
+        // 3. Leaving a batch or following an unbatched item consults `budget_spent` and stops
+        // at `Budget(last)` when spent.
+        assert_eq!(
+            PageEnd::Read { more: true }.before_batch_item(
+                false,
+                Some((5, batch_a)),
+                batch_b,
+                || { true }
+            ),
+            ControlFlow::Break(PageEnd::Budget(5))
+        );
+        assert_eq!(
+            PageEnd::Read { more: false }.before_batch_item(
+                false,
+                Some((6, None)),
+                batch_a,
+                || { true }
+            ),
+            ControlFlow::Break(PageEnd::Budget(6))
+        );
+        assert_eq!(
+            PageEnd::Read { more: true }.before_batch_item(false, Some((6, None)), None, || false),
+            ControlFlow::Continue(())
+        );
+        assert_eq!(
+            PageEnd::StoppedBefore(4).before_batch_item(true, None, None, || {
+                panic!("StoppedBefore breaks before budget check")
+            }),
+            ControlFlow::Break(PageEnd::StoppedBefore(4))
+        );
+    }
+
+    #[test]
+    fn test_needs_checkpoint_relist_covers_gap_and_earlier_listing() {
+        let epoch = FeedEpoch::new(2, None);
+        // No checkpoint gap never triggers relisting.
+        assert!(!needs_checkpoint_relist(epoch, 2, None, None));
+        // A gap with no listing or an earlier listing requires relisting.
+        assert!(needs_checkpoint_relist(epoch, 2, Some((4, 10)), None));
+        assert!(needs_checkpoint_relist(
+            epoch,
+            2,
+            Some((4, 10)),
+            Some(ListedBefore { since: None }),
+        ));
+        assert!(needs_checkpoint_relist(
+            epoch,
+            2,
+            Some((4, 10)),
+            Some(ListedBefore {
+                since: Some((2, 9)),
+            }),
+        ));
+        // A listing already covering the checkpoint skips relisting.
+        assert!(!needs_checkpoint_relist(
+            epoch,
+            2,
+            Some((4, 10)),
+            Some(ListedBefore {
+                since: Some((2, 10)),
+            }),
+        ));
+        assert!(!needs_checkpoint_relist(
+            epoch,
+            2,
+            Some((4, 10)),
+            Some(ListedBefore {
+                since: Some((2, 12)),
+            }),
+        ));
     }
 }

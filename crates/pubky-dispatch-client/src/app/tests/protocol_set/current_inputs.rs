@@ -294,7 +294,8 @@ async fn test_protocol_inputs_admission_advances_handover_and_keeps_original_rec
     let original = held.receipt;
     let id = *app
         .state
-        .parked
+        .feed
+        .parked()
         .iter()
         .find(|(_, entry)| entry.seq == seq)
         .unwrap()
@@ -322,7 +323,7 @@ async fn test_protocol_inputs_admission_advances_handover_and_keeps_original_rec
     inputs.tasks.set(Decision::Consume);
     read(&mut app, 1).await;
     assert!(app.stored_at(seq).is_none());
-    assert!(!app.state.parked.contains_key(&id));
+    assert!(!app.state.feed.parked().contains_key(&id));
     assert_eq!(count(&app, "tasks").await, Some(vec![2]));
     let observations: Vec<_> = inputs
         .tasks
@@ -622,7 +623,7 @@ async fn test_protocol_inputs_backup_checks_custody_and_notice_owners_before_hoo
             .unwrap();
             assert_eq!(restored.stored_at(seq).unwrap().receipt, original);
             assert_eq!(
-                restored.state.parked.len(),
+                restored.state.feed.parked().len(),
                 1,
                 "common custody is restored once across all layers"
             );
@@ -667,7 +668,12 @@ async fn test_protocol_inputs_backup_checks_custody_and_notice_owners_before_hoo
             before,
             "invalid recipient state is rejected before any owner hook"
         );
-        assert!(store.scan(&app.ns, b"", None, u32::MAX).unwrap().is_empty());
+        assert!(
+            store
+                .scan(app.session.ns(), b"", None, u32::MAX)
+                .unwrap()
+                .is_empty()
+        );
     }
 }
 
@@ -693,7 +699,7 @@ async fn test_protocol_inputs_held_restore_keeps_its_observation_before_admissio
         let (seq, _) = inputs.send(&app, "tasks.item", json!({"text":"held"}));
         inputs.send(&app, "chat.item", json!({"text":"ready"}));
         read(&mut app, 1).await;
-        let receipt = app.state.held[&seq].receipt;
+        let receipt = app.state.feed.held()[&seq].receipt;
         assert_eq!(count(&app, "chat").await, Some(vec![1]));
         let backup = if layered {
             app.backup_layered().await.unwrap()
@@ -701,7 +707,7 @@ async fn test_protocol_inputs_held_restore_keeps_its_observation_before_admissio
             app.backup().await.unwrap()
         };
         let mut restored = inputs.restore_fresh(&backup).await;
-        assert_eq!(restored.state.held[&seq].receipt, receipt);
+        assert_eq!(restored.state.feed.held()[&seq].receipt, receipt);
         inputs.pair.w.clock.advance_ms(10_000);
         inputs.tasks.set(Decision::Wait);
         restored.refresh_identity().await.unwrap();
@@ -798,7 +804,7 @@ async fn test_protocol_inputs_ordinary_loss_completes_only_the_applied_owner() {
         .fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     app.ready_local().await.unwrap();
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     let me = app.app_id();
     let store = Arc::new(FaultStore::new(
         inputs.pair.store.clone(),
@@ -841,7 +847,7 @@ async fn test_protocol_inputs_ordinary_loss_completes_only_the_applied_owner() {
     .await
     .unwrap();
     assert_eq!(app.state.meta.generation, 1);
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     let key = next_key();
     let next = ScriptedDispatch::recovering(
         &inputs.pair.w.alice,
@@ -872,7 +878,7 @@ async fn test_protocol_inputs_ordinary_loss_completes_only_the_applied_owner() {
     .await
     .unwrap();
     assert_eq!(app.state.meta.generation, 3);
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert!(inputs.held_pair(&app, &message).await);
     assert_eq!(
         count(&app, "tasks").await,
@@ -963,7 +969,7 @@ async fn duplicate_carried_recipients(waiting: bool) {
     app.protocol_commit("tasks", &local(b"sentinel", 9))
         .await
         .unwrap();
-    let ns = app.ns.clone();
+    let ns = app.session.ns().to_owned();
     let me = app.app_id();
     let duty_key = key::duty(id.counter());
     let mut duty: KeptDuty = app.reader().get(&duty_key).await.unwrap().unwrap();

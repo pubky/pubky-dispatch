@@ -418,8 +418,8 @@ async fn test_admission_incoming_oldest_is_dropped_with_its_cursor() {
     w.clock.advance_ms(1);
     let later: Vec<_> = (0..64).map(|_| w.note(app.app_id(), "wait").0).collect();
     app.receive_known(None).await.unwrap();
-    assert_eq!(app.state.parked.len(), 64);
-    let receipt = app.state.held[&first].receipt;
+    assert_eq!(app.state.feed.parked().len(), 64);
+    let receipt = app.state.feed.held()[&first].receipt;
     p.hold.store(false, Ordering::SeqCst);
     let report = app.receive_known(None).await.unwrap();
     assert!(
@@ -427,7 +427,7 @@ async fn test_admission_incoming_oldest_is_dropped_with_its_cursor() {
         "the incoming earliest input is the selected victim"
     );
     assert_eq!(
-        app.state.parked.len(),
+        app.state.feed.parked().len(),
         64,
         "the incoming input never expands committed custody"
     );
@@ -448,8 +448,8 @@ async fn test_admission_held_backup_restore_keeps_the_first_observation() {
         let (seq, _) = w.note(app.app_id(), "held");
         let (ahead, _) = w.note(app.app_id(), "free");
         app.receive_known(None).await.unwrap();
-        let receipt = app.state.held[&seq].receipt;
-        let processed_ahead = app.state.held[&ahead];
+        let receipt = app.state.feed.held()[&seq].receipt;
+        let processed_ahead = app.state.feed.held()[&ahead];
         let backup = if layered {
             app.backup_layered().await.unwrap()
         } else {
@@ -460,12 +460,17 @@ async fn test_admission_held_backup_restore_keeps_the_first_observation() {
             .await
             .unwrap();
         assert_eq!(
-            restored.state.held.get(&seq).map(|held| held.receipt),
+            restored
+                .state
+                .feed
+                .held()
+                .get(&seq)
+                .map(|held| held.receipt),
             Some(receipt),
             "a backup retains the original held observation"
         );
         assert_eq!(
-            restored.state.held.get(&ahead),
+            restored.state.feed.held().get(&ahead),
             Some(&processed_ahead),
             "and that of an entry processed ahead of the cursor"
         );
@@ -504,18 +509,18 @@ async fn test_admission_entries_consumed_ahead_keep_their_observations_until_pas
             .iter()
             .any(|(id, _)| id == &message.msg_id)
     );
-    assert!(app.state.seen.contains(&direct));
+    assert!(app.state.feed.seen().contains(&direct));
     drop(app);
 
     let mut app = App::load(w.env(), p.clone(), World::config(), me)
         .await
         .unwrap();
-    assert!(app.state.held.contains_key(&direct));
-    assert_eq!(app.state.held[&parked].receipt, first);
+    assert!(app.state.feed.held().contains_key(&direct));
+    assert_eq!(app.state.feed.held()[&parked].receipt, first);
     p.hold.store(false, Ordering::SeqCst);
     app.receive_known(None).await.unwrap();
     assert!(app.cursor().seq >= direct);
-    assert!(app.state.held.is_empty());
+    assert!(app.state.feed.held().is_empty());
 }
 
 /// An entry held for its sender's check, then for the protocol's store, then for the answer
@@ -533,8 +538,8 @@ async fn test_admission_held_entry_counts_for_its_sender_whatever_it_waits_for()
     w.homeserver.set_down(true);
     let (held, _) = w.note(me, "held");
     app.receive_and_look_up(None).await.unwrap();
-    let first = app.state.held[&held];
-    assert!(!app.state.retries.contains_key(&held));
+    let first = app.state.feed.held()[&held];
+    assert!(!app.state.feed.retries().contains_key(&held));
     assert!(app.has_undecided_from(&bob).await.unwrap());
 
     w.homeserver.set_down(false);
@@ -544,8 +549,8 @@ async fn test_admission_held_entry_counts_for_its_sender_whatever_it_waits_for()
     let mut app = App::load(w.env(), p.clone(), World::config(), me)
         .await
         .unwrap();
-    assert_eq!(app.state.held[&held], first);
-    assert!(app.state.retries.contains_key(&held));
+    assert_eq!(app.state.feed.held()[&held], first);
+    assert!(app.state.feed.retries().contains_key(&held));
     assert!(app.has_undecided_from(&bob).await.unwrap());
 
     p.hold.store(false, Ordering::SeqCst);
@@ -554,7 +559,7 @@ async fn test_admission_held_entry_counts_for_its_sender_whatever_it_waits_for()
     assert!(app.receive_and_look_up(None).await.is_err());
     drop(app);
     let mut app = App::load(w.env(), p, World::config(), me).await.unwrap();
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     assert!(app.has_undecided_from(&bob).await.unwrap());
     app.receive_and_look_up(None).await.unwrap();
     assert!(!app.has_undecided_from(&bob).await.unwrap());
@@ -568,8 +573,8 @@ async fn test_admission_drops_observations_passed_by_a_shared_cursor() {
     p.hold.store(true, Ordering::SeqCst);
     let (held, _) = w.note(me, "held");
     app.receive(None).await.unwrap();
-    assert!(app.state.held.contains_key(&held));
-    assert!(!app.state.seen.contains(&held));
+    assert!(app.state.feed.held().contains_key(&held));
+    assert!(!app.state.feed.seen().contains(&held));
     // Its sender was checked, and it waits for the store: undecided all the same.
     let bob = w.bob.public();
     assert!(app.has_undecided_from(&bob).await.unwrap());
@@ -579,11 +584,11 @@ async fn test_admission_drops_observations_passed_by_a_shared_cursor() {
     assert!(!w.dispatch.shown(me).iter().any(|item| item["seq"] == held));
     app.receive(None).await.unwrap();
     assert!(app.cursor().seq >= held);
-    assert!(!app.state.held.contains_key(&held));
+    assert!(!app.state.feed.held().contains_key(&held));
     assert!(!app.has_undecided_from(&bob).await.unwrap());
     drop(app);
     let app = App::load(w.env(), p, World::config(), me).await.unwrap();
-    assert!(!app.state.held.contains_key(&held));
+    assert!(!app.state.feed.held().contains_key(&held));
 }
 
 #[tokio::test]
@@ -793,7 +798,7 @@ async fn test_admission_backup_restores_custody_or_the_same_payload_free_notice(
         )
         .await
         .unwrap();
-        assert!(again.state.parked.is_empty());
+        assert!(again.state.feed.parked().is_empty());
         let replay = dropped(&again.unacknowledged_events().await.unwrap());
         assert_eq!(
             replay.first().map(|notice| notice.1),
@@ -817,7 +822,7 @@ async fn test_admission_completion_retires_custody_with_the_existing_semantics()
         p.set(if consume { Mode::Consume } else { Mode::Apply });
         app.receive_known(None).await.unwrap();
         assert!(
-            !app.state.parked.contains_key(&id),
+            !app.state.feed.parked().contains_key(&id),
             "completion retires the waiting input"
         );
         assert_eq!(
@@ -931,10 +936,7 @@ async fn test_admission_custody_failure_keeps_payload_notice_and_cursor_atomic()
             store.armed.store(true, Ordering::SeqCst);
             assert!(app.receive_known(None).await.is_err());
             assert!(store.fired.load(Ordering::SeqCst));
-            let reader = crate::app::state::Reader {
-                ns: app.ns.clone(),
-                store: w.env().store,
-            };
+            let reader = crate::app::state::Reader::new(app.session.ns().to_owned(), w.env().store);
             let cursor: crate::app::state::Cursor = reader.get(key::CURSOR).await.unwrap().unwrap();
             let notices = crate::app::unverified::waiting_notices(&reader)
                 .await
@@ -979,7 +981,7 @@ async fn test_admission_custody_failure_keeps_payload_notice_and_cursor_atomic()
                 1,
                 "recovery keeps exactly the same completed custody decision"
             );
-            assert_eq!(app.state.parked.len(), 64);
+            assert_eq!(app.state.feed.parked().len(), 64);
         }
     }
 }
@@ -1039,7 +1041,7 @@ async fn test_admission_restore_rejects_invalid_custody_before_installing() {
                 .is_err(),
             "invalid retained signed custody is refused before installation"
         );
-        assert!(fresh.is_empty(&app.ns));
+        assert!(fresh.is_empty(app.session.ns()));
     }
     let mut value: Value = serde_json::from_slice(&backup.to_bytes().unwrap()).unwrap();
     value.as_object_mut().unwrap().remove("waiting");
@@ -1166,7 +1168,7 @@ async fn test_admission_sender_key_and_admission_share_the_total_selector() {
     w.clock.advance_ms(World::config().park_after_ms + 1);
     app.receive(None).await.unwrap();
     assert_eq!(
-        app.state.parked.len(),
+        app.state.feed.parked().len(),
         128,
         "all three reasons use one total bound"
     );
@@ -1197,17 +1199,20 @@ async fn test_admission_reason_changes_keep_id_age_and_observation() {
     w.homeserver.set_down(true);
     let (seq, message) = w.note(app.app_id(), "wait");
     app.receive_and_look_up(None).await.unwrap();
-    let receipt = app.state.held[&seq].receipt;
+    let receipt = app.state.feed.held()[&seq].receipt;
     w.clock.advance_ms(World::config().park_after_ms + 1);
     app.receive_and_look_up(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
-    let accepted = app.state.parked[&id].accepted_at_ms;
-    assert_eq!(app.state.parked[&id].reason, ParkReason::Unverifiable);
+    let accepted = app.state.feed.parked()[&id].accepted_at_ms;
+    assert_eq!(
+        app.state.feed.parked()[&id].reason,
+        ParkReason::Unverifiable
+    );
     w.homeserver.set_down(false);
     p.set(Mode::Key(2));
     app.receive_and_look_up(None).await.unwrap();
     assert_eq!(
-        app.state.parked[&id].reason,
+        app.state.feed.parked()[&id].reason,
         ParkReason::AwaitingKey { data_epoch: 2 }
     );
     w.next_doc(|body| body.data_epoch = 2);
@@ -1215,12 +1220,16 @@ async fn test_admission_reason_changes_keep_id_age_and_observation() {
     p.set(Mode::Wait);
     let before = p.calls.lock().unwrap().len();
     app.receive_and_look_up(None).await.unwrap();
-    assert_eq!(app.state.parked[&id].reason, ParkReason::AwaitingAdmission);
     assert_eq!(
-        app.state.parked[&id].receipt, receipt,
+        app.state.feed.parked()[&id].reason,
+        ParkReason::AwaitingAdmission
+    );
+    assert_eq!(
+        app.state.feed.parked()[&id].receipt,
+        receipt,
         "reason changes never substitute a later verified stamp"
     );
-    assert_eq!(app.state.parked[&id].accepted_at_ms, accepted);
+    assert_eq!(app.state.feed.parked()[&id].accepted_at_ms, accepted);
     assert_eq!(
         p.calls.lock().unwrap().len() - before,
         1,
@@ -1231,10 +1240,10 @@ async fn test_admission_reason_changes_keep_id_age_and_observation() {
     app.receive_and_look_up(None).await.unwrap();
     assert_eq!(app.stored_id_at(seq), Some(id));
     assert_eq!(
-        app.state.parked[&id].reason,
+        app.state.feed.parked()[&id].reason,
         ParkReason::AwaitingKey { data_epoch: 3 }
     );
-    assert_eq!(app.state.parked[&id].receipt, receipt);
+    assert_eq!(app.state.feed.parked()[&id].receipt, receipt);
 }
 
 #[tokio::test]
@@ -1326,13 +1335,13 @@ async fn test_admission_restore_commit_failure_leaves_one_complete_snapshot() {
                 .await
                 .unwrap();
             assert_eq!(
-                loaded.state.parked.len(),
+                loaded.state.feed.parked().len(),
                 1,
                 "an unknown restore installed complete custody"
             );
         } else {
             assert!(
-                fresh.is_empty(&app.ns),
+                fresh.is_empty(app.session.ns()),
                 "a failed restore installed nothing"
             );
         }
@@ -1525,8 +1534,8 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
         p.hold.store(false, Ordering::SeqCst);
         let cursor = app.cursor();
         assert!(cursor.seq < held_seq && app.stored_at(stored_seq).is_some());
-        assert!(app.state.seen.contains(&ahead_seq));
-        let observed = app.state.held[&held_seq];
+        assert!(app.state.feed.seen().contains(&ahead_seq));
+        let observed = app.state.feed.held()[&held_seq];
         let now = w.clock.now_ms();
         // The observation an earlier page left at `at`, which the next page contradicts.
         let mut tx = app.tx().unwrap();
@@ -1546,7 +1555,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
                 held_seq
             }
             Shown::OtherThanAnEntryProcessedAhead => {
-                let mut ahead = app.state.held[&ahead_seq];
+                let mut ahead = app.state.feed.held()[&ahead_seq];
                 ahead.receipt.entry_id[0] ^= 1;
                 tx.put(&key::held(ahead_seq), &ahead).unwrap();
                 ahead_seq
@@ -1618,7 +1627,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
             });
         }
         let kept = (
-            app.state.held.get(&at).copied(),
+            app.state.feed.held().get(&at).copied(),
             app.stored_at(at).map(|stored| stored.receipt),
         );
         let error = app.receive_known(None).await.unwrap_err();
@@ -1642,7 +1651,7 @@ async fn test_waiting_page_contradicting_a_kept_observation_raises_the_rollback_
             assert_eq!(app.cursor(), cursor, "{shown:?}: the cursor stays");
             assert_eq!(
                 (
-                    app.state.held.get(&at).copied(),
+                    app.state.feed.held().get(&at).copied(),
                     app.stored_at(at).map(|stored| stored.receipt)
                 ),
                 kept,
@@ -1697,7 +1706,7 @@ async fn test_waiting_page_with_two_items_at_one_seq_is_refused() {
     );
     assert!(p.calls.lock().unwrap().is_empty(), "nothing handed");
     assert_eq!(app.cursor(), cursor, "the cursor stays");
-    assert!(app.state.held.is_empty(), "nothing held");
+    assert!(app.state.feed.held().is_empty(), "nothing held");
     at(seq, own_seq);
     p.hold.store(false, Ordering::SeqCst);
     p.set(Mode::Apply);
@@ -1739,7 +1748,7 @@ async fn test_waiting_stored_entry_observation_is_compared_after_a_move() {
     let mut tx = app.tx().unwrap();
     tx.put(&key::parked(id), &stored).unwrap();
     app.commit(tx).await.unwrap();
-    app.state.parked.insert(id, stored);
+    app.state.feed.insert_parked(id, stored);
     providers::publish_at(
         &w,
         &next,

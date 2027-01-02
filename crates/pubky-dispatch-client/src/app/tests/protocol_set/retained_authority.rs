@@ -37,7 +37,7 @@ async fn restore_without_layers(remove_all: bool) {
                     .unwrap()
                     .is_empty()
             );
-            assert!(restored.state.seen.contains(&processed));
+            assert!(restored.state.feed.seen().contains(&processed));
             assert!(
                 restored
                     .reader()
@@ -76,7 +76,7 @@ async fn test_restore_complete_protocol_layers_keep_their_processed_effects() {
     read(&mut app, 1).await;
     let backup = app.backup_layered().await.unwrap();
     let restored = Box::pin(p.restore_fresh(&backup)).await;
-    assert!(restored.state.seen.contains(&processed));
+    assert!(restored.state.feed.seen().contains(&processed));
     assert_eq!(restored.protocol_scan("chat", b"").await.unwrap().len(), 1);
 }
 
@@ -373,7 +373,17 @@ async fn test_retained_calls_reject_invalid_owner_sets_before_any_effect() {
                         .await
                         .unwrap();
                 }
-                app.load_told().await.unwrap();
+                let reader = app.reader();
+                crate::app::order::load_told(
+                    &reader,
+                    &mut app.order,
+                    app.state.feed_epoch(),
+                    app.state.cursor,
+                    app.state.chain.as_ref().map(|chain| chain.read_through),
+                    &app.protocols,
+                )
+                .await
+                .unwrap();
                 let before = p.snapshot(&app.app_id());
                 let positions = app.order.positions().clone();
                 let result = app.receive(None).await;

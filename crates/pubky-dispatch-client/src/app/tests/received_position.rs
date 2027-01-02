@@ -179,7 +179,7 @@ async fn test_received_position_of_a_stored_entry_retried_after_a_provider_chang
     // Every retry reports the generation and `seq` the entry was read at, not the
     // cursor's.
     assert_eq!(handed, vec![(1, stored, true), (2, after, false)]);
-    assert!(app.state.parked.is_empty());
+    assert!(app.state.feed.parked().is_empty());
 }
 
 fn at(generation: u64, seq: u64) -> FeedPosition {

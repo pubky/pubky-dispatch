@@ -27,6 +27,20 @@ pub(super) fn phone() -> [u8; 16] {
     app_keys("phone").app_id_bytes()
 }
 
+async fn held_certs(app: &App, writer: &[u8; 16]) -> Vec<AppCert> {
+    crate::app::writer_certs::writer_certs_held_cached(
+        &app.reader(),
+        &app.state.meta,
+        &app.state.cert,
+        app.kept_renewal(),
+        &app.state.checked,
+        writer,
+        &mut crate::app::writer_certs::WriterCertCache::default(),
+    )
+    .await
+    .unwrap()
+}
+
 fn mark_of(store: &MemoryStore, app_id: &[u8; 16]) -> Option<u64> {
     let ns = crate::store::client_namespace(&app_keys("wallet").app_id_bytes());
     store
@@ -309,7 +323,7 @@ async fn test_claim_evidence_rejects_a_certificate_for_another_app() {
     tx.put(&format!("{prefix}{}", b64(&wallet.hash())), wallet.signed())
         .unwrap();
     app.commit(tx).await.unwrap();
-    assert_eq!(app.writer_certs_held(&phone()).await.unwrap(), vec![wallet]);
+    assert_eq!(held_certs(&app, &phone()).await, vec![wallet]);
 
     let evidence = app.shared_evidence().await.unwrap();
     assert_eq!(
@@ -325,7 +339,7 @@ async fn test_claim_evidence_requires_claims_write() {
     let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
     app.retain_loss_uploads().await.unwrap();
     app.receive(None).await.unwrap();
-    let held = app.writer_certs_held(&phone()).await.unwrap().remove(0);
+    let held = held_certs(&app, &phone()).await.remove(0);
     let current = reissued_with_permissions(&w, &held, &[Permission::ClaimsRead], held.issued_at());
     let prefix = format!(
         "ocert/{}/",
@@ -339,10 +353,7 @@ async fn test_claim_evidence_requires_claims_write() {
     )
     .unwrap();
     app.commit(tx).await.unwrap();
-    assert_eq!(
-        app.writer_certs_held(&phone()).await.unwrap(),
-        vec![current]
-    );
+    assert_eq!(held_certs(&app, &phone()).await, vec![current]);
 
     let app = follow_loss_at_next(app, &w, &router, &store).await;
     let info = app.recovery_info().await.unwrap().unwrap();
@@ -540,7 +551,7 @@ async fn test_entry_of_another_app_comes_with_the_certificate_in_force_when_it_w
     let store = Arc::new(MemoryStore::new());
     let (w, mut app) = joined_after_the_writer(&store).await;
     app.receive(None).await.unwrap();
-    let old = app.writer_certs_held(&phone()).await.unwrap().remove(0);
+    let old = held_certs(&app, &phone()).await.remove(0);
     // The renewed certificate stands before the old one in the store.
     let renewed = (1..)
         .map(|ms| reissued_with_permissions(&w, &old, &Permission::ALL, w.clock.now_ms() + ms))
@@ -559,13 +570,10 @@ async fn test_entry_of_another_app_comes_with_the_certificate_in_force_when_it_w
         });
     });
     let mut tx = app.tx().unwrap();
-    app.keep_cert(&renewed, &mut tx).unwrap();
+    crate::app::records::store::keep_cert(&renewed, &mut tx).unwrap();
     app.commit(tx).await.unwrap();
     app.receive(None).await.unwrap();
-    assert_eq!(
-        app.writer_certs_held(&phone()).await.unwrap(),
-        [renewed, old.clone()]
-    );
+    assert_eq!(held_certs(&app, &phone()).await, [renewed, old.clone()]);
     assert_eq!(cert_of_entry(&app, &CLAIM).await, *old.signed());
 }
 
@@ -579,12 +587,7 @@ async fn test_claim_evidence_retains_the_pre_reduction_certificate() {
     w.clock.advance_ms(1_000);
     let reduced = reissued_without_claims_write(&w, &old, old.issued_at() + 1_000);
     adopt_replacement(&w, &mut app, &old, &reduced).await;
-    assert!(
-        app.writer_certs_held(&app.app_id())
-            .await
-            .unwrap()
-            .contains(&old)
-    );
+    assert!(held_certs(&app, &app.app_id()).await.contains(&old));
 
     let app = follow_loss_at_next(app, &w, &router, &store).await;
     let info = app.recovery_info().await.unwrap().unwrap();
@@ -846,7 +849,7 @@ async fn test_claim_evidence_restore_keeps_the_newer_live_certificate() {
     w.clock.advance_ms(1_000);
     let reduced = reissued_without_claims_write(&w, &qualifying, qualifying.issued_at() + 1_000);
     adopt_replacement(&w, &mut app, &qualifying, &reduced).await;
-    let held = app.writer_certs_held(&app.app_id()).await.unwrap();
+    let held = held_certs(&app, &app.app_id()).await;
     assert!(held.contains(&qualifying));
     let mut restored = App::restore(
         router.env(&w, Arc::clone(&store) as Arc<dyn StateStore>),
@@ -1037,10 +1040,8 @@ async fn test_claim_evidence_absent_backup_field_preserves_the_live_certificate(
     .await
     .unwrap();
     assert!(
-        restored
-            .writer_certs_held(&restored.app_id())
+        held_certs(&restored, &restored.app_id())
             .await
-            .unwrap()
             .contains(&old)
     );
 }
@@ -1074,10 +1075,7 @@ async fn test_claim_evidence_newer_backup_replaces_the_older_live_certificate() 
     )
     .await
     .unwrap();
-    let held = restored
-        .writer_certs_held(&restored.app_id())
-        .await
-        .unwrap();
+    let held = held_certs(&restored, &restored.app_id()).await;
     assert!(held.contains(&newer), "{held:?}");
     assert!(!held.contains(&old), "{held:?}");
 }
@@ -1087,7 +1085,7 @@ async fn test_claim_evidence_unqualified_omission_without_an_inventory() {
     let store = Arc::new(MemoryStore::new());
     let (w, router, mut app) = joined_with_entry(&store, Some("phone"), "phone").await;
     app.receive(None).await.unwrap();
-    let held = app.writer_certs_held(&phone()).await.unwrap().remove(0);
+    let held = held_certs(&app, &phone()).await.remove(0);
     let current = reissued_with_permissions(&w, &held, &[Permission::ClaimsRead], held.issued_at());
     let prefix = format!(
         "ocert/{}/",

@@ -248,7 +248,7 @@ async fn test_explicit_resend_terminal_mark_outlives_retained_plaintext() {
         assert!(wallet.withdraw_message("sample", msg_id).await.unwrap());
         assert_eq!(undelivered(&wallet.take_events(), msg_id), [true]);
         p.clock.advance_ms(SENT_RETENTION_MS + DAY_MS);
-        let env = wallet.env.clone();
+        let env = wallet.env_for_test();
         let app_id = wallet.app_id();
         drop(wallet);
         let mut loaded = App::load(env, protocol.clone(), config(), app_id)
@@ -476,7 +476,7 @@ async fn test_hold_message_restore_checks_signed_message_metadata() {
             let mut wallet = p
                 .join_set(&p.alice, "wallet", set.clone(), &["sample-a"])
                 .await;
-            let env = wallet.env.clone();
+            let env = wallet.env_for_test();
             let app_id = wallet.app_id();
             let signed = wallet.sign_message(Pair::note(&p.bob, "held")).unwrap();
             wallet.queue_signed(signed.clone()).await.unwrap();

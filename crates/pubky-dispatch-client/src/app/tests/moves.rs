@@ -885,7 +885,7 @@ async fn test_key_changes_caught_up_take_the_skipped_generations_service_items()
     }
     assert_eq!(app.cursor().generation, 3);
     assert!(app.alarm().is_none(), "{:?}", app.alarm());
-    assert!(app.state.departed.contains_key(&other));
+    assert!(app.state.feed.departed().contains_key(&other));
 }
 
 #[tokio::test]
@@ -2054,14 +2054,14 @@ async fn test_stored_entries_keep_their_ids_across_two_losses_in_order() {
         .await
         .unwrap();
     assert_eq!(app.cursor().generation, 2);
-    assert_eq!(load().await.state.parked, kept);
+    assert_eq!(load().await.state.feed.parked(), &kept);
     let _third = third_recovering(&lost.w, &lost.router, 3, 2);
     let _ = follow_loss(&lost, Arc::clone(&store) as Arc<dyn StateStore>).await;
     let app = load().await;
     assert_eq!(app.cursor().generation, 3);
-    assert_eq!(app.state.parked, kept);
+    assert_eq!(app.state.feed.parked(), &kept);
     // An entry stored after them takes the next ID.
-    assert_eq!(app.state.next_stored_id, 4);
+    assert_eq!(app.state.feed.next_stored_id(), 4);
 }
 
 #[tokio::test]
@@ -2080,7 +2080,7 @@ async fn test_loss_starts_with_more_entries_stored_than_one_commit_takes() {
         AppEvent::ProviderRecovered { generation: 2 }
     )));
     assert_eq!(app.cursor().generation, 2);
-    assert_eq!(app.state.parked.len(), kept.len());
+    assert_eq!(app.state.feed.parked().len(), kept.len());
 }
 
 #[tokio::test]
@@ -2113,18 +2113,18 @@ async fn test_new_feed_entry_at_a_stored_entrys_seq_meets_none_of_it() {
         released: false,
         keys_at: None,
     };
-    let id = app.state.next_stored_id;
+    let id = app.state.feed.next_stored_id();
     tx.put(&crate::app::state::key::parked(id), &stored)
         .unwrap();
     tx.put(crate::app::state::key::STORED_NEXT, &(id + 1))
         .unwrap();
     app.commit(tx).await.unwrap();
-    app.state.parked.insert(id, stored.clone());
-    app.state.next_stored_id = id + 1;
+    app.state.feed.insert_parked(id, stored.clone());
+    app.state.feed.bump_next_stored_id(id + 1);
     let report = app.receive_known(None).await.unwrap();
     assert!(received(&report.events, seq), "{:?}", report.events);
     // The stored entry is as it was, under its ID.
-    assert_eq!(app.state.parked.get(&id), Some(&stored));
+    assert_eq!(app.state.feed.parked().get(&id), Some(&stored));
 }
 
 #[tokio::test]
@@ -2978,7 +2978,7 @@ async fn test_loss_refused_undeny_leaves_the_upload_denying() {
         }]
     );
     let batches = next.lock().batches.len();
-    app.state.alarm = Some(crate::app::Alarm::Rollback {
+    app.state.commit.alarm = Some(crate::app::Alarm::Rollback {
         reason: "test".into(),
     });
     assert_eq!(
@@ -2987,7 +2987,7 @@ async fn test_loss_refused_undeny_leaves_the_upload_denying() {
     );
     assert_eq!(next.lock().batches.len(), batches, "nothing sent");
     assert_eq!(app.recovery_deny_entries().await.unwrap(), owed);
-    app.state.alarm = None;
+    app.state.commit.alarm = None;
     assert_eq!(app.recovery_deny_entries().await.unwrap(), owed);
     app.follow_provider().await.unwrap();
     let held = next.lock();
@@ -3375,7 +3375,7 @@ async fn test_loss_refused_kept_removal_leaves_the_upload_keeping() {
     )
     .await;
     let batches = next.lock().batches.len();
-    app.state.alarm = Some(crate::app::Alarm::Rollback {
+    app.state.commit.alarm = Some(crate::app::Alarm::Rollback {
         reason: "test".into(),
     });
     assert_eq!(
@@ -3383,7 +3383,7 @@ async fn test_loss_refused_kept_removal_leaves_the_upload_keeping() {
         AppError::Refused(Refusal::Stopped)
     );
     assert_eq!(next.lock().batches.len(), batches, "nothing sent");
-    app.state.alarm = None;
+    app.state.commit.alarm = None;
     app.follow_provider().await.unwrap();
     assert!(
         next.lock().shared.kept.contains(&carol),
@@ -3655,7 +3655,7 @@ async fn test_loss_list_upload_waits_for_an_unanswered_removal_in_an_effect() {
         note_at(&w, &next, me, "with a removal");
         next.fail_next(Fault::LoseAnswer { path: "ops".into() });
         assert!(app.receive_known(None).await.is_err());
-        assert!(app.state.pending_effect.is_some(), "{unblock}");
+        assert!(app.state.feed.pending_effect().is_some(), "{unblock}");
         let uploads = list_uploads(&next);
         assert!(
             matches!(
@@ -3670,7 +3670,7 @@ async fn test_loss_list_upload_waits_for_an_unanswered_removal_in_an_effect() {
             "no upload before the effect settles"
         );
         app.receive_known(None).await.unwrap();
-        assert!(app.state.pending_effect.is_none(), "{unblock}");
+        assert!(app.state.feed.pending_effect().is_none(), "{unblock}");
         assert_ne!(recovery_step(&app).await, crate::app::RecoveryStep::Lists);
         let held = next.lock();
         assert_eq!(held.shared.kept.contains(&carol), unblock, "{unblock}");
@@ -4197,7 +4197,7 @@ async fn test_loss_undeny_by_a_stopped_list_reader_is_refused() {
     // 7.4.14 "Lists").
     let dave = IdentityKey::from_secret(seed("dave/identity")).public();
     let (w, router, _next, mut app) = owed_upload_of(&[Permission::ListsRead], &[], &[dave]).await;
-    app.state.alarm = Some(crate::app::Alarm::Rollback {
+    app.state.commit.alarm = Some(crate::app::Alarm::Rollback {
         reason: "test".into(),
     });
     assert_eq!(
@@ -4212,7 +4212,7 @@ async fn test_loss_undeny_by_a_stopped_list_reader_is_refused() {
         .map(|entry| entry.pubky)
         .collect();
     assert_eq!(owed, [dave], "nothing left out");
-    app.state.alarm = None;
+    app.state.commit.alarm = None;
     app.undeny(&dave).await.unwrap();
     assert!(app.recovery_deny_entries().await.unwrap().is_empty());
     drop((w, router, app));
@@ -5111,10 +5111,14 @@ async fn test_loss_count_skips_a_kept_row_the_loss_commit_verifies() {
     )
     .unwrap();
     let denied = std::collections::BTreeSet::from([gina]);
-    let counted = app
-        .unverified_contributed([erin, frank, gina, hank].into_iter(), &denied, &tx)
-        .await
-        .unwrap();
+    let counted = crate::app::recovery::unverified_contributed(
+        &app.reader(),
+        [erin, frank, gina, hank].into_iter(),
+        &denied,
+        &tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(counted, 1, "only frank is contributed unverified");
     // hank has no row: from an earlier loss's own copy he isn't counted, from a restored
     // one he is.
@@ -5123,10 +5127,14 @@ async fn test_loss_count_skips_a_kept_row_the_loss_commit_verifies() {
         .put(crate::app::recovery::lists::RESTORED_INPUT, &())
         .unwrap();
     app.commit(marked).await.unwrap();
-    let counted = app
-        .unverified_contributed([frank, hank].into_iter(), &denied, &tx)
-        .await
-        .unwrap();
+    let counted = crate::app::recovery::unverified_contributed(
+        &app.reader(),
+        [frank, hank].into_iter(),
+        &denied,
+        &tx,
+    )
+    .await
+    .unwrap();
     assert_eq!(counted, 2);
 }
 
@@ -5748,7 +5756,7 @@ async fn test_removed_in_identity_json_stops_for_good() {
 /// own outcome, naming its first try (Dispatch spec 12.7).
 async fn unreachable_read(app: &mut App) {
     let result = app.receive_known(None).await;
-    let since = app.state.erasing.map(|e| e.since_ms);
+    let since = app.state.provider.erasing().map(|e| e.since_ms);
     assert!(
         matches!(
             result,
@@ -5789,7 +5797,7 @@ async fn test_erased_account_is_gone_once_the_identity_is_unpublished() {
         ),
         "{result:?}"
     );
-    assert!(app.state.erasing.is_none());
+    assert!(!app.state.provider.is_erasing());
     // The signer erased the account and deleted identity.json from the Homeserver. Until
     // both have held at tries spread over 24 hours, the service counts as unreachable.
     w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
@@ -5867,7 +5875,7 @@ async fn test_public_read_not_hosted_is_asked_again_with_a_signed_read() {
     // The signed read finds the account hosted: the public read's `404` shows nothing.
     assert_eq!(app.check_for_move().await.unwrap(), ProviderStatus::Current);
     assert!(
-        app.state.gone.is_none(),
+        !app.state.provider.is_gone(),
         "not gone on the public read alone"
     );
     signer_erases(&w).await;
@@ -5912,15 +5920,15 @@ async fn test_erased_account_signed_404_with_identity_published_ends_nothing() {
             matches!(&result, Err(AppError::Dispatch(error)) if error.is_not_hosted()),
             "{result:?}"
         );
-        assert!(app.state.gone.is_none());
-        assert!(app.state.erasing.is_none());
+        assert!(!app.state.provider.is_gone());
+        assert!(!app.state.provider.is_erasing());
     }
     let checked = app.check_for_move().await;
     assert!(
         matches!(&checked, Err(AppError::Dispatch(error)) if error.is_not_hosted()),
         "{checked:?}"
     );
-    assert!(app.state.gone.is_none());
+    assert!(!app.state.provider.is_gone());
 }
 
 #[tokio::test]
@@ -5934,12 +5942,12 @@ async fn test_erasure_wait_counts_the_tries_of_check_for_move() {
     // record, and fails as the wait's outcome.
     for tries in 1..crate::app::provider::ERASURE_TRIES {
         let error = app.check_for_move().await.unwrap_err();
-        let since = app.state.erasing.map(|e| e.since_ms);
+        let since = app.state.provider.erasing().map(|e| e.since_ms);
         assert!(
             matches!(error, AppError::NotAnsweringAsAccount { since_ms } if Some(since_ms) == since),
             "{error:?}"
         );
-        assert_eq!(app.state.erasing.map(|e| e.tries), Some(tries));
+        assert_eq!(app.state.provider.erasing().map(|e| e.tries), Some(tries));
         w.clock
             .advance_ms(crate::app::provider::ERASURE_TRY_SPACING_MS);
     }
@@ -5964,7 +5972,7 @@ async fn test_erasure_wait_goes_on_past_a_replayed_public_read() {
         matches!(error, AppError::NotAnsweringAsAccount { .. }),
         "{error:?}"
     );
-    let erasing = app.state.erasing;
+    let erasing = app.state.provider.erasing();
     assert!(erasing.is_some());
     w.clock
         .advance_ms(crate::app::provider::ERASURE_TRY_SPACING_MS);
@@ -5974,18 +5982,18 @@ async fn test_erasure_wait_goes_on_past_a_replayed_public_read() {
         after: 0,
     });
     assert!(app.check_for_move().await.is_err());
-    assert_eq!(app.state.erasing, erasing);
+    assert_eq!(app.state.provider.erasing(), erasing);
     // A replayed answer starts nothing over: the signed read it prompts counts the next try.
     replay_public_read(&w, &router, before);
     let _ = app.check_for_move().await;
-    let held = |app: &App| app.state.erasing.map(|e| (e.since_ms, e.tries));
+    let held = |app: &App| app.state.provider.erasing().map(|e| (e.since_ms, e.tries));
     let first = erasing.map(|e| (e.since_ms, e.tries + 1));
     assert_eq!(held(&app), first);
     // The account answers again: the public read, replayed still, makes the app ask the own
     // feed, whose signed answer ends the wait.
     w.dispatch.lock().not_hosted_unpinned = false;
     let _ = app.check_for_move().await;
-    assert_eq!(app.state.erasing, None);
+    assert_eq!(app.state.provider.erasing(), None);
 }
 
 #[tokio::test]
@@ -5996,7 +6004,7 @@ async fn test_erasure_wait_survives_an_unanswered_signed_read() {
     w.dispatch.lock().not_hosted_unpinned = true;
     w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
     unreachable_read(&mut app).await;
-    let waiting = app.state.erasing;
+    let waiting = app.state.provider.erasing();
     assert!(waiting.is_some());
     w.dispatch.lock().not_hosted_unpinned = false;
     w.dispatch.fail_next(Fault::Unanswered {
@@ -6004,7 +6012,7 @@ async fn test_erasure_wait_survives_an_unanswered_signed_read() {
         after: 0,
     });
     assert!(app.check_for_move().await.is_err());
-    assert_eq!(app.state.erasing, waiting);
+    assert_eq!(app.state.provider.erasing(), waiting);
 }
 
 #[tokio::test]
@@ -6019,7 +6027,7 @@ async fn test_erasure_wait_ends_on_a_signed_read_a_public_refusal_prompts() {
         w.dispatch.lock().not_hosted_unpinned = true;
         w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
         assert!(app.check_for_move().await.is_err());
-        assert!(app.state.erasing.is_some());
+        assert!(app.state.provider.is_erasing());
         w.dispatch.lock().not_hosted_unpinned = false;
         let path = "/identity".into();
         w.dispatch.fail_next(if known {
@@ -6037,7 +6045,7 @@ async fn test_erasure_wait_ends_on_a_signed_read_a_public_refusal_prompts() {
             }
         });
         let _ = app.check_for_move().await;
-        assert_eq!(app.state.erasing, None, "known {known}");
+        assert_eq!(app.state.provider.erasing(), None, "known {known}");
     }
 }
 
@@ -6052,7 +6060,7 @@ async fn test_erasure_wait_starts_over_on_any_answer_the_account_key_signs() {
         w.dispatch.lock().not_hosted_unpinned = true;
         w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
         unreachable_read(&mut app).await;
-        assert!(app.state.erasing.is_some());
+        assert!(app.state.provider.is_erasing());
         w.dispatch.lock().not_hosted_unpinned = false;
         match clear {
             // identity.json shows again.
@@ -6086,13 +6094,17 @@ async fn test_erasure_wait_starts_over_on_any_answer_the_account_key_signs() {
                 assert!(app.receive(None).await.is_err());
             }
         }
-        assert!(app.state.erasing.is_none(), "case {clear}");
+        assert!(!app.state.provider.is_erasing(), "case {clear}");
         // A second blip a day later starts the wait again, and concludes nothing.
         w.clock.advance_ms(crate::app::provider::ERASURE_WAIT_MS);
         w.dispatch.lock().not_hosted_unpinned = true;
         w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
         unreachable_read(&mut app).await;
-        assert_eq!(app.state.erasing.map(|e| e.tries), Some(1), "case {clear}");
+        assert_eq!(
+            app.state.provider.erasing().map(|e| e.tries),
+            Some(1),
+            "case {clear}"
+        );
         assert_ne!(
             app.follow_provider().await.unwrap(),
             ProviderStatus::Gone,
@@ -6111,7 +6123,7 @@ async fn test_erasure_wait_starts_over_on_a_signed_503() {
     w.dispatch.lock().not_hosted_unpinned = true;
     w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
     unreachable_read(&mut app).await;
-    assert!(app.state.erasing.is_some());
+    assert!(app.state.provider.is_erasing());
     // Hour 12: a `503` signed with the account's key, an error the pinned key verifies.
     w.clock.advance_ms(12 * 3_600_000);
     w.dispatch.lock().not_hosted_unpinned = false;
@@ -6123,7 +6135,7 @@ async fn test_erasure_wait_starts_over_on_a_signed_503() {
     });
     let error = app.receive(None).await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::Unavailable));
-    assert!(app.state.erasing.is_none());
+    assert!(!app.state.provider.is_erasing());
     // Hour 24: another unsigned 404 starts the wait afresh.
     w.clock.advance_ms(12 * 3_600_000);
     w.dispatch.lock().not_hosted_unpinned = true;
@@ -6131,7 +6143,7 @@ async fn test_erasure_wait_starts_over_on_a_signed_503() {
     unreachable_read(&mut app).await;
     let now = w.clock.now_ms();
     assert_eq!(
-        app.state.erasing.map(|e| (e.since_ms, e.tries)),
+        app.state.provider.erasing().map(|e| (e.since_ms, e.tries)),
         Some((now, 1))
     );
     assert_ne!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
@@ -6152,12 +6164,12 @@ async fn test_erasure_wait_isnt_concluded_by_a_clock_jump() {
         unreachable_read(&mut app).await;
         w.clock.advance_ms(60_000);
     }
-    assert_eq!(app.state.erasing.map(|e| e.tries), Some(2));
+    assert_eq!(app.state.provider.erasing().map(|e| e.tries), Some(2));
     assert_ne!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
     // A clock gone back starts the wait over.
     w.clock.set_ms(w.clock.now_ms() - 8 * DAY_MS);
     unreachable_read(&mut app).await;
-    assert_eq!(app.state.erasing.map(|e| e.tries), Some(1));
+    assert_eq!(app.state.provider.erasing().map(|e| e.tries), Some(1));
 }
 
 /// An app whose account was taken as erased, holding alice's version 2; the Homeserver
@@ -6208,7 +6220,7 @@ async fn test_erased_account_stays_gone_when_the_copy_fails() {
     w.homeserver.publish(&other).unwrap();
     assert!(app.receive(None).await.is_err());
     // `gone` stays, in the store too.
-    assert!(app.state.gone.is_some());
+    assert!(app.state.provider.is_gone());
     assert!(
         app.reader()
             .exists(crate::app::provider::keys::GONE)
@@ -6317,6 +6329,126 @@ async fn test_erased_account_back_drops_its_unacknowledged_account_gone() {
         "{events:?}"
     );
     assert_ne!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
+}
+
+#[tokio::test]
+async fn test_revive_erased_with_listed_renewal_keeps_gone_until_adoption_succeeds() {
+    use pubky_dispatch_core::records::{ListedApp, RenewedCert};
+
+    let w = World::new();
+    let router = Router::of(&w);
+    let mut app = join(&w, &router).await;
+    let me = app.app_id();
+    let old = app.cert().clone();
+    app.receive(None).await.unwrap();
+
+    // Stage a pending renewal `cert.put` in the feed before erasure so `app` holds it.
+    w.clock.advance_ms(1_000);
+    let renewed = cert_for(
+        &w.alice,
+        &app_keys("wallet"),
+        w.clock.now_ms(),
+        &["sample-a"],
+    );
+    w.dispatch
+        .signer_batch(vec![OpKind::CertPut {
+            target_app_id: me,
+            cert: renewed.signed().clone(),
+        }])
+        .unwrap();
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(e, AppEvent::RenewalSeen)));
+    assert_eq!(app.cert().hash(), old.hash());
+
+    // Erase the account and confirm `AccountGone` is durable and unacknowledged.
+    w.dispatch.lock().not_hosted_unpinned = true;
+    w.homeserver.remove(w.alice.public(), IDENTITY_PATH);
+    erasure_tries_but_the_last(&w, &mut app).await;
+    w.clock
+        .advance_ms(crate::app::provider::ERASURE_TRY_SPACING_MS);
+    let report = app.receive(None).await.unwrap();
+    assert!(has(&report.events, |e| matches!(
+        e,
+        AppEvent::AccountGone { .. }
+    )));
+    assert_eq!(app.follow_provider().await.unwrap(), ProviderStatus::Gone);
+
+    // Publish a newer `identity.json` listing the kept renewal while Dispatch is unreachable,
+    // so `revive_erased` sees the document on Homeserver but `adopt_renewal` / record delivery
+    // fails before the final commit that deletes `GONE` and its duty events.
+    w.dispatch.lock().not_hosted_unpinned = false;
+    w.clock.advance_ms(1_000);
+    let revived_doc = w.next_doc(|body| {
+        body.apps.retain(|a| a.app_id != me);
+        body.apps.push(ListedApp {
+            app_id: me,
+            cert: renewed.hash(),
+        });
+        body.renewed.push(RenewedCert {
+            app_id: me,
+            cert: old.hash(),
+            until: None,
+        });
+    });
+    let revived_version = revived_doc.version();
+    router.remove(ORIGIN);
+
+    let err = app.receive(None).await.unwrap_err();
+    assert!(
+        matches!(err, AppError::Transport(_)),
+        "expected transport failure during renewal adoption: {err:?}"
+    );
+    assert_eq!(app.own_identity().version(), revived_version);
+    assert_eq!(app.cert().hash(), old.hash());
+    assert!(app.state.renewal.is_some());
+    let queued = app.take_events();
+    assert!(
+        !has(&queued, |e| matches!(e, AppEvent::AccountBack)),
+        "AccountBack must not queue before renewal adoption succeeds: {queued:?}"
+    );
+    drop(app);
+
+    // Simulate process restart after the failed adoption: `revived_doc` is durable from
+    // `commit(before)`, the renewal stays pending, and `GONE` + `AccountGone` remain durable
+    // so recovery retries `revive_erased` and delivers `AccountBack` once.
+    let mut reloaded = w_load(&w, &router).await;
+    assert_eq!(reloaded.own_identity().version(), revived_version);
+    assert_eq!(reloaded.cert().hash(), old.hash());
+    assert!(reloaded.state.renewal.is_some());
+    assert!(
+        reloaded
+            .reader()
+            .exists(crate::app::provider::keys::GONE)
+            .await
+            .unwrap()
+    );
+    let kept = reloaded.unacknowledged_events().await.unwrap();
+    assert!(
+        has(&kept, |e| matches!(e, AppEvent::AccountGone { .. })),
+        "AccountGone must stay durable until revival completes: {kept:?}"
+    );
+
+    // Once Dispatch is reachable again, `receive` finishes revival, deletes `GONE` and
+    // `AccountGone`, emits `AccountBack`, adopts the renewal, and delivers its record.
+    router.add(ORIGIN, &w.dispatch);
+    let report = reloaded.receive(None).await.unwrap();
+    assert!(
+        has(&report.events, |e| matches!(e, AppEvent::AccountBack)),
+        "{:?}",
+        report.events
+    );
+    assert_eq!(reloaded.cert().hash(), renewed.hash());
+    assert!(reloaded.state.renewal.is_none());
+    assert!(reloaded.state.pending_record.is_none());
+    let kept = reloaded.unacknowledged_events().await.unwrap();
+    assert!(
+        !has(&kept, |e| matches!(e, AppEvent::AccountGone { .. })),
+        "{kept:?}"
+    );
+    assert_ne!(
+        reloaded.follow_provider().await.unwrap(),
+        ProviderStatus::Gone
+    );
 }
 
 #[tokio::test]
@@ -7404,7 +7536,7 @@ async fn test_kept_effect_without_its_entry_is_corrupt_state() {
     assert!(app.receive_known(None).await.is_err());
     // A kept effect without the entry it keeps: no build writes one.
     app.ready_local().await.unwrap();
-    let pending = app.state.pending_effect.clone().unwrap();
+    let pending = app.state.feed.pending_effect().cloned().unwrap();
     let mut value = serde_json::to_value(&pending).unwrap();
     value.as_object_mut().unwrap().remove("entry");
     let mut tx = app.tx().unwrap();
@@ -7499,7 +7631,7 @@ async fn test_move_settling_an_applied_effect_clears_its_retry_count() {
     let mut tx = app.tx().unwrap();
     tx.put(&crate::app::state::key::retry(seq), &retry).unwrap();
     app.commit(tx).await.unwrap();
-    app.state.retries.insert(seq, retry);
+    app.state.feed.set_retry(seq, retry);
     let (n_key, next) = import_at_next(&w, &router);
     publish_generation_two(&w, &next, &n_key);
     let report = app.receive_known(None).await.unwrap();
@@ -7714,7 +7846,7 @@ async fn test_kept_effect_resend_refused_before_the_lookup_stays_kept() {
         });
         let built = w.protocol.received.lock().unwrap().len();
         assert!(app.receive_known(None).await.is_err(), "{code:?}");
-        assert!(app.state.pending_effect.is_some(), "{code:?}");
+        assert!(app.state.feed.pending_effect().is_some(), "{code:?}");
         assert_eq!(w.protocol.received.lock().unwrap().len(), built, "{code:?}");
         // The cause gone, the same bytes show it applied: once in all.
         let report = app.receive_known(None).await.unwrap();
@@ -7724,7 +7856,7 @@ async fn test_kept_effect_resend_refused_before_the_lookup_stays_kept() {
             report.events
         );
         assert_eq!(w.effects(), 1, "{code:?}");
-        assert!(app.state.pending_effect.is_none());
+        assert!(app.state.feed.pending_effect().is_none());
     }
 }
 
@@ -7745,7 +7877,7 @@ async fn test_kept_effect_unknown_code_to_its_resend_stays_kept() {
         });
         let error = app.receive_known(None).await.unwrap_err();
         assert_eq!(error.code_text(), Some("teapot"), "{status}: {error:?}");
-        assert!(app.state.pending_effect.is_some(), "{status}");
+        assert!(app.state.feed.pending_effect().is_some(), "{status}");
         let report = app.receive_known(None).await.unwrap();
         assert!(
             received(&report.events, seq),
@@ -7753,7 +7885,7 @@ async fn test_kept_effect_unknown_code_to_its_resend_stays_kept() {
             report.events
         );
         assert_eq!(w.effects(), 1, "{status}");
-        assert!(app.state.pending_effect.is_none(), "{status}");
+        assert!(app.state.feed.pending_effect().is_none(), "{status}");
     }
 }
 
@@ -7776,7 +7908,7 @@ async fn key_change_with_a_kept_effect(
     let done = failed
         && app.cursor().generation == 2
         && !app.reader().exists("mv").await.unwrap()
-        && app.state.pending_effect.is_some();
+        && app.state.feed.pending_effect().is_some();
     done.then_some((w, app, changed, seq))
 }
 
@@ -7790,7 +7922,7 @@ async fn test_key_change_kept_effect_resend_refused_before_the_lookup_stays_kept
                 continue;
             };
             found = true;
-            let kept = app.state.pending_effect.as_ref().unwrap().body.clone();
+            let kept = app.state.feed.pending_effect().unwrap().body.clone();
             let built = w.protocol.received.lock().unwrap().len();
             // Its resend is refused before the batch ID lookup: kept, the same bytes, and
             // the effect not built again (Dispatch wire 6.4 steps 1 to 5).
@@ -7801,7 +7933,7 @@ async fn test_key_change_kept_effect_resend_refused_before_the_lookup_stays_kept
             });
             assert!(app.receive_known(None).await.is_err(), "{code:?}");
             assert_eq!(
-                app.state.pending_effect.as_ref().map(|p| p.body.clone()),
+                app.state.feed.pending_effect().map(|p| p.body.clone()),
                 Some(kept),
                 "{code:?}"
             );
@@ -7874,11 +8006,11 @@ async fn test_kept_effect_window_is_measured_against_the_verified_service_time()
     // The device clock reads as when the effect was kept, but the app has verified a
     // service time past the window: the window is closed.
     app.ready_local().await.unwrap();
-    let kept = Some(app.state.pending_effect.as_ref().unwrap().kept_ms);
-    assert_eq!(app.state.pending_effect.as_ref().map(|p| p.seq), Some(seq));
+    let kept = Some(app.state.feed.pending_effect().unwrap().kept_ms);
+    assert_eq!(app.state.feed.pending_effect().map(|p| p.seq), Some(seq));
     assert!(app.answer_decides(kept));
     let past = w.clock.now_ms() + crate::app::provider::KEPT_BATCH_ANSWER_MS;
-    let time = app.state.service_time.as_mut().unwrap();
+    let time = app.state.commit.service_time.as_mut().unwrap();
     time.highest_ms = past;
     assert_eq!(app.kept_window_now(), past);
     assert!(!app.answer_decides(kept));
@@ -8094,7 +8226,7 @@ async fn test_loss_reports_the_attempts_of_a_kept_effect_it_drops() {
         )
     };
     assert!(has(&events, dropped), "{events:?}");
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
     assert!(has(&app.unacknowledged_events().await.unwrap(), dropped));
 }
 
@@ -8166,10 +8298,10 @@ async fn keep_an_effect(
         };
         tx.put(&crate::app::state::key::parked(seq), &stored)
             .unwrap();
-        app.state.parked.insert(seq, stored);
+        app.state.feed.insert_parked(seq, stored);
     }
     app.commit(tx).await.unwrap();
-    app.state.pending_effect = Some(pending.clone());
+    app.state.feed.set_pending_effect(pending.clone());
     pending
 }
 
@@ -8207,7 +8339,7 @@ async fn test_uncertain_park_of_an_entry_stored_before_changes_its_reason() {
             .await
             .unwrap()
     );
-    assert!(app.state.pending_effect.is_none());
+    assert!(app.state.feed.pending_effect().is_none());
 }
 
 #[tokio::test]
@@ -8234,7 +8366,7 @@ async fn test_uncertain_park_of_an_entry_past_a_held_one_keeps_the_cursor() {
         app.stored_at(seq).map(|p| p.reason),
         Some(ParkReason::Uncertain)
     );
-    assert!(app.state.seen.contains(&seq));
+    assert!(app.state.feed.seen().contains(&seq));
     assert!(app.cursor().seq < seq);
 }
 
@@ -8270,7 +8402,7 @@ async fn test_kept_effect_refused_for_its_bytes_is_parked_at_once() {
             app.stored_at(seq).map(|p| p.reason),
             Some(ParkReason::Uncertain)
         );
-        assert!(app.state.pending_effect.is_none());
+        assert!(app.state.feed.pending_effect().is_none());
         // Never applied twice, and a re-send is a duplicate: one effect for each note.
         assert_eq!(w.effects(), 2, "{code:?}");
         resend_is_a_duplicate(&w, &mut app, &w.dispatch.clone(), &message).await;
@@ -8679,7 +8811,7 @@ async fn test_not_current_at_a_later_generation_than_the_document_isnt_final() {
     w.dispatch.lock().tip.generation = 2;
     let error = app.receive(None).await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::NotCurrent), "{error:?}");
-    assert!(app.state.gone.is_none());
+    assert!(!app.state.provider.is_gone());
     // Nothing is kept that stops the app for good.
     drop(app);
     let app = App::load(
@@ -8690,7 +8822,7 @@ async fn test_not_current_at_a_later_generation_than_the_document_isnt_final() {
     )
     .await
     .unwrap();
-    assert!(app.state.gone.is_none());
+    assert!(!app.state.provider.is_gone());
 }
 
 #[tokio::test]
@@ -8711,7 +8843,7 @@ async fn test_not_current_keeps_the_refusal_when_the_service_document_has_no_ans
     });
     let error = app.receive(None).await.unwrap_err();
     assert_eq!(error.code(), Some(ErrorCode::NotCurrent), "{error:?}");
-    assert!(app.state.gone.is_none());
+    assert!(!app.state.provider.is_gone());
 }
 
 #[tokio::test]
@@ -11380,7 +11512,7 @@ async fn test_loss_after_a_key_change_switched_registers_before_its_upload() {
         .await;
     changed.fail_next(Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive(None).await.is_err());
-    let store = Arc::clone(app.env.store.store());
+    let store = Arc::clone(app.session.store_for_test().store());
     drop(app);
     let mut app = load_loss(&lost, store).await.unwrap();
     let held = app.reader().get::<MoveRecord>(keys::MOVE).await.unwrap();

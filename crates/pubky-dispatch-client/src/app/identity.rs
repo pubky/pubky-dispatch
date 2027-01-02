@@ -99,6 +99,23 @@ pub(crate) struct Confirmed {
     pub(crate) start: crate::clock::ClockSample,
 }
 
+/// In-memory tracking of own-`identity.json` Homeserver reads (`confirmed` and
+/// `own_doc_tried`), preserved across store reloads and cleared on leave.
+#[derive(Default)]
+pub(crate) struct IdentityTracker {
+    /// The last Homeserver read that confirmed the own `identity.json`.
+    pub(super) confirmed: Option<Confirmed>,
+    /// When a read of the own `identity.json` from the Homeserver was last tried.
+    own_doc_tried: Option<crate::clock::ClockSample>,
+}
+
+impl IdentityTracker {
+    /// Clear in-memory confirmation and attempt timestamps when keys are destroyed on leave.
+    pub(crate) fn clear_on_leave(&mut self) {
+        *self = Self::default();
+    }
+}
+
 /// What the Homeserver answered to one read of the own `identity.json`, not yet taken.
 pub(super) struct OwnIdentityAnswer {
     /// When the request began.
@@ -127,26 +144,15 @@ impl App {
     /// doesn't verify; a failed commit.
     pub async fn refresh_identity(&mut self) -> Result<IdentityRefresh, AppError> {
         Box::pin(async move {
-            self.ready_local_unless_page_open().await?;
+            self.ready_local().await?;
             self.refuse_to_follow()?;
-            if self.state.gone.is_some() {
+            if self.state.provider.is_gone() {
                 return Err(Refusal::Gone.into());
             }
             let answer = self.ask_own_identity().await;
             self.take_own_identity(answer, false).await
         })
         .await
-    }
-
-    /// Ensure local state is usable without reloading underneath an open feed page transaction.
-    pub(crate) async fn ready_local_unless_page_open(&mut self) -> Result<(), AppError> {
-        if self.feed.page_open() {
-            if self.needs_reload() {
-                return Err(AppError::Store(crate::error::StoreError::Unavailable));
-            }
-            return Ok(());
-        }
-        self.ready_local().await
     }
 
     /// Read a claim ([`App::read_claim`]) and the own `identity.json` from the Homeserver
@@ -245,7 +251,7 @@ impl App {
         silent: bool,
     ) -> Result<IdentityRefresh, AppError> {
         let OwnIdentityAnswer { start, read } = answer;
-        self.own_doc_tried = Some(start.clone());
+        self.identity.own_doc_tried = Some(start.clone());
         let doc = match read {
             Ok(Some(doc)) => doc,
             Ok(None) => return Ok(IdentityRefresh::Missing),
@@ -270,7 +276,7 @@ impl App {
             return Ok(IdentityRefresh::ClockMovedBack { newer });
         }
         let confirmed_at = start.at_ms;
-        self.identity_confirmed = Some(Confirmed {
+        self.identity.confirmed = Some(Confirmed {
             version: held,
             start,
         });
@@ -289,7 +295,7 @@ impl App {
     pub(super) fn read_own_doc(
         &mut self,
     ) -> impl Future<Output = Result<Option<IdentityDoc>, AppError>> + Send + use<> {
-        self.own_doc_tried = Some(self.clock.sample());
+        self.identity.own_doc_tried = Some(self.clock.sample());
         let homeserver = Arc::clone(&self.env.homeserver);
         let identity = self.state.meta.identity;
         async move { read_homeserver(homeserver.as_ref(), &identity, None).await }
@@ -304,6 +310,7 @@ impl App {
             && self.refuse_when_stopped().is_ok()
             && self.not_current_here().is_none()
             && self
+                .identity
                 .own_doc_tried
                 .as_ref()
                 .and_then(|tried| self.clock.elapsed(tried))
@@ -326,7 +333,7 @@ impl App {
     }
 
     fn confirmed_read(&self) -> Option<(&Confirmed, u64)> {
-        let read = self.identity_confirmed.as_ref()?;
+        let read = self.identity.confirmed.as_ref()?;
         if read.version != self.state.own_doc.version() {
             return None;
         }
@@ -375,10 +382,70 @@ pub(super) struct OwnCopies {
 }
 
 /// What a verified own copy changed (Dispatch spec 4.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum IdentityUpdate {
     Unchanged,
     Current,
     Stop,
+}
+
+/// Whether a verified own identity copy triggers certificate renewal adoption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RenewalAction {
+    /// No renewal adoption is triggered.
+    None,
+    /// Adopt the kept listed renewal, using this feed position when known.
+    Adopt(Option<(u64, u64)>),
+}
+
+/// Follow-up work required after staging a verified own `identity.json` copy
+/// (Dispatch spec 3.2, 3.5, 4.3).
+///
+/// Returned as plain data so [`App::stage_own_identity`] never invokes renewal adoption,
+/// key fetches, `ProtocolOrder`, `key::CURSOR`, or `FeedRuntime` directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct IdentityFollowUp {
+    pub(super) update: IdentityUpdate,
+    pub(super) epoch_rose: bool,
+    pub(super) renewal: RenewalAction,
+}
+
+/// Pure inputs to [`classify_own_follow_up`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FollowUpCheck {
+    update: IdentityUpdate,
+    doc_version: u64,
+    held_version: u64,
+    at: Option<(u64, u64)>,
+    current_here: bool,
+    has_alarm: bool,
+    renewal_listed: bool,
+    epoch_rose: bool,
+}
+
+/// Decide whether a staged own identity copy triggers certificate renewal adoption and/or a
+/// data-epoch key fetch. Pure decision with zero dependency on `App` or storage.
+fn classify_own_follow_up(check: FollowUpCheck) -> IdentityFollowUp {
+    // A nested mid-page refresh may have already committed this same document version while
+    // deferring renewal adoption; when the feed's own identity item arrives on the same page
+    // with `at = Some(...)`, adopt at that feed position.
+    let adopt_same = matches!(check.update, IdentityUpdate::Unchanged)
+        && check.at.is_some()
+        && check.doc_version == check.held_version
+        && check.current_here;
+    let renewal_ready = (matches!(check.update, IdentityUpdate::Current) || adopt_same)
+        && !check.has_alarm
+        && check.renewal_listed;
+    let renewal = if renewal_ready {
+        RenewalAction::Adopt(check.at)
+    } else {
+        RenewalAction::None
+    };
+    IdentityFollowUp {
+        update: check.update,
+        epoch_rose: check.epoch_rose,
+        renewal,
+    }
 }
 
 /// Losing standing takes precedence even when the same document changes the
@@ -464,50 +531,41 @@ impl App {
         Ok(IdentityUpdate::Current)
     }
 
-    /// Only a new, current copy can trigger delivery. Commit the cursor and
-    /// protocol positions first, together with the listing position if known.
-    pub(super) async fn own_identity_copy(
+    /// Stage a verified own copy and, when a kept renewal is now listed at feed position `at`,
+    /// stage `renewal.at` in `tx`. Returns [`IdentityFollowUp`] so the caller owns transaction
+    /// flushing, renewal adoption, and key-bundle fetches.
+    pub(super) async fn stage_own_identity(
         &mut self,
         doc: IdentityDoc,
         at: Option<(u64, u64)>,
         tx: &mut Tx,
         copies: &mut OwnCopies,
-    ) -> Result<IdentityUpdate, AppError> {
+    ) -> Result<IdentityFollowUp, AppError> {
         let doc_version = doc.version();
         let update = self.stage_own_copy(doc, tx, copies).await?;
-        // A nested mid-page refresh may have already committed this same document version while
-        // deferring renewal adoption; when the feed's own identity item arrives on the same
-        // page, commit the page's transaction and adopt at that feed position.
-        let adopt_same = matches!(update, IdentityUpdate::Unchanged)
-            && at.is_some()
-            && doc_version == self.state.own_doc.version()
-            && self.not_current_here().is_none();
-        if !matches!(update, IdentityUpdate::Current) && !adopt_same {
-            return Ok(update);
-        }
-        let doc = &self.state.own_doc;
         let me = self.state.meta.app_id;
-        let stopped = self.state.alarm.is_some();
-        if let Some(renewal) = self
-            .state
-            .renewal
-            .as_mut()
-            .filter(|renewal| !stopped && doc.listed_cert(&me) == Some(renewal.cert.hash()))
+        let renewal_listed = self.state.renewal.as_ref().is_some_and(|renewal| {
+            self.state.own_doc.listed_cert(&me) == Some(renewal.cert.hash())
+        });
+        let follow_up = classify_own_follow_up(FollowUpCheck {
+            update,
+            doc_version,
+            held_version: self.state.own_doc.version(),
+            at,
+            current_here: self.not_current_here().is_none(),
+            has_alarm: self.state.commit.alarm.is_some(),
+            renewal_listed,
+            epoch_rose: copies.epoch_rose,
+        });
+        if let RenewalAction::Adopt(Some(at)) = follow_up.renewal
+            && let Some(renewal) = self.state.renewal.as_mut()
         {
             // If taking the certificate fails after the document is committed, a
             // reopened app owes the widened listing at the same position.
-            if let Some(at) = at {
-                renewal.at = at;
-                renewal.keep(tx)?;
-            }
-            // Everything read so far first, so the delivery is in the store.
-            tx.put(key::CURSOR, &self.state.cursor)?;
-            self.order.stage(tx)?;
-            let before = std::mem::replace(tx, self.tx()?);
-            self.commit(before).await?;
-            self.adopt_renewal(at).await?;
+            renewal.at = at;
+            renewal.keep(tx)?;
         }
-        Ok(update)
+        Ok(follow_up)
     }
 
     /// Whether `doc` gives app `me` no current standing: it lists the app in `removed` or in
@@ -532,8 +590,8 @@ impl App {
         self.take_own_copy_with(doc, None, None, |_| Ok(())).await
     }
 
-    /// [`App::take_own_copy`], with `also` in the final commit, even for
-    /// an unchanged copy. Any renewal is taken first (Dispatch spec 3.2).
+    /// [`App::take_own_copy`], with `also` in the final commit even for an unchanged copy.
+    /// Any listed renewal is taken first (Dispatch spec 3.2, 3.5).
     pub(crate) async fn take_own_copy_with(
         &mut self,
         doc: IdentityDoc,
@@ -547,10 +605,10 @@ impl App {
         // A published identity can change before the service followed has changed. A stopped
         // app reads the keys where it goes on (Dispatch spec 10.1).
         if epoch_rose
-            && self.state.alarm.is_none()
+            && self.state.commit.alarm.is_none()
             && serving_generation.is_none_or(|g| g <= self.state.meta.generation)
         {
-            if self.feed.page_open() {
+            if self.session.page_open() {
                 self.feed.note_page_epoch_rose();
             } else {
                 self.fetch_key_bundle().await?;
@@ -559,8 +617,12 @@ impl App {
         Ok(self.state.own_doc.version() > version)
     }
 
-    /// Take an own copy outside the feed, commit what it changed, with `also`, and say whether
-    /// the data epoch rose, whose keys are the caller's to read.
+    /// Take an own copy outside the feed, commit what it changed, with `also` in the final
+    /// commit, and say whether the data epoch rose, whose keys are the caller's to read.
+    ///
+    /// Outside an open feed page, any listed renewal is flushed with the cursor and protocol
+    /// positions and adopted before `also` is staged and committed. Inside an open feed page,
+    /// renewal adoption is deferred until after the page commits.
     pub(crate) async fn commit_own_copy(
         &mut self,
         doc: IdentityDoc,
@@ -573,32 +635,33 @@ impl App {
         let mut copies = OwnCopies::default();
         let guard = self.guard_step();
         // While a feed page holds an open uncommitted transaction, never write `CURSOR` or
-        // protocol positions or adopt a renewal inside this nested commit: stage only the
-        // identity update here and defer renewal adoption until after the page commits.
-        let in_page = self.feed.page_open();
-        let result = if in_page {
-            self.stage_own_copy(doc, &mut tx, &mut copies).await
-        } else {
-            self.own_identity_copy(doc, at, &mut tx, &mut copies).await
-        }
-        .and_then(|update| {
-            also(&mut tx)?;
-            Ok(update)
-        });
-        let update = guard.finish(result)?;
-        self.commit(tx).await?;
-        if in_page {
-            let me = self.state.meta.app_id;
-            if matches!(update, IdentityUpdate::Current)
-                && self.state.alarm.is_none()
-                && self.state.renewal.as_ref().is_some_and(|renewal| {
-                    self.state.own_doc.listed_cert(&me) == Some(renewal.cert.hash())
-                })
-            {
-                self.feed.note_page_renewal_due();
+        // protocol positions, stage `renewal.at`, or adopt a renewal inside this nested commit:
+        // stage only the identity update here and defer renewal adoption until after the page
+        // commits.
+        let in_page = self.session.page_open();
+        let staged_at = if in_page { None } else { at };
+        let result: Result<IdentityFollowUp, AppError> = async {
+            let follow_up = self
+                .stage_own_identity(doc, staged_at, &mut tx, &mut copies)
+                .await?;
+            if !in_page && let RenewalAction::Adopt(adopt_at) = follow_up.renewal {
+                // Everything read so far first, so the delivery is in the store.
+                tx.put(key::CURSOR, &self.state.cursor)?;
+                self.order.stage(&mut tx)?;
+                let before = self.replace_tx(&mut tx);
+                self.commit(before).await?;
+                self.adopt_renewal(adopt_at).await?;
             }
+            also(&mut tx)?;
+            Ok(follow_up)
         }
-        Ok(copies.epoch_rose)
+        .await;
+        let follow_up = guard.finish(result)?;
+        self.commit(tx).await?;
+        if in_page && matches!(follow_up.renewal, RenewalAction::Adopt(_)) {
+            self.feed.note_page_renewal_due();
+        }
+        Ok(follow_up.epoch_rose)
     }
 
     /// [`App::take_own_copy`] while the service doesn't answer. The keys of a later data epoch
@@ -857,13 +920,7 @@ mod tests {
 
     fn reader() -> (Reader, StoreHandle) {
         let store = StoreHandle::inline(Arc::new(MemoryStore::new()));
-        (
-            Reader {
-                ns: "client/a".into(),
-                store: store.clone(),
-            },
-            store,
-        )
+        (Reader::new("client/a", store.clone()), store)
     }
 
     async fn take(
@@ -1010,5 +1067,135 @@ mod tests {
         });
         assert!(check_own_successor(&removed, &listed_again).is_err());
         assert!(check_own_successor(&removed, &doc(3, |_| {})).is_ok());
+    }
+
+    #[test]
+    fn test_classify_own_follow_up_renewal_and_mid_page_same_version_adoption() {
+        // Current copy with listed renewal and raised epoch triggers both follow-ups.
+        let current = classify_own_follow_up(FollowUpCheck {
+            update: IdentityUpdate::Current,
+            doc_version: 5,
+            held_version: 5,
+            at: Some((2, 10)),
+            current_here: true,
+            has_alarm: false,
+            renewal_listed: true,
+            epoch_rose: true,
+        });
+        assert_eq!(current.update, IdentityUpdate::Current);
+        assert!(current.epoch_rose);
+        assert_eq!(current.renewal, RenewalAction::Adopt(Some((2, 10))));
+
+        // Outside the feed (`at = None`), a current copy listing a renewal adopts without `at`.
+        let outside_feed = classify_own_follow_up(FollowUpCheck {
+            update: IdentityUpdate::Current,
+            doc_version: 5,
+            held_version: 5,
+            at: None,
+            current_here: true,
+            has_alarm: false,
+            renewal_listed: true,
+            epoch_rose: false,
+        });
+        assert_eq!(outside_feed.renewal, RenewalAction::Adopt(None));
+
+        // Raised alarm or stopped standing suppresses renewal adoption.
+        let alarmed = classify_own_follow_up(FollowUpCheck {
+            update: IdentityUpdate::Current,
+            doc_version: 5,
+            held_version: 5,
+            at: None,
+            current_here: true,
+            has_alarm: true,
+            renewal_listed: true,
+            epoch_rose: true,
+        });
+        assert_eq!(alarmed.renewal, RenewalAction::None);
+        let stopped = classify_own_follow_up(FollowUpCheck {
+            update: IdentityUpdate::Stop,
+            doc_version: 5,
+            held_version: 5,
+            at: Some((2, 10)),
+            current_here: false,
+            has_alarm: false,
+            renewal_listed: true,
+            epoch_rose: false,
+        });
+        assert_eq!(stopped.renewal, RenewalAction::None);
+
+        // Same-version feed item after a mid-page refresh adopts at the feed position.
+        let same_on_feed = classify_own_follow_up(FollowUpCheck {
+            update: IdentityUpdate::Unchanged,
+            doc_version: 5,
+            held_version: 5,
+            at: Some((2, 14)),
+            current_here: true,
+            has_alarm: false,
+            renewal_listed: true,
+            epoch_rose: false,
+        });
+        assert_eq!(same_on_feed.renewal, RenewalAction::Adopt(Some((2, 14))));
+
+        // Unchanged outside feed, mismatched version, or non-current standing does not adopt.
+        for case in [
+            FollowUpCheck {
+                at: None,
+                ..FollowUpCheck {
+                    update: IdentityUpdate::Unchanged,
+                    doc_version: 5,
+                    held_version: 5,
+                    at: Some((2, 14)),
+                    current_here: true,
+                    has_alarm: false,
+                    renewal_listed: true,
+                    epoch_rose: false,
+                }
+            },
+            FollowUpCheck {
+                doc_version: 4,
+                held_version: 5,
+                update: IdentityUpdate::Unchanged,
+                at: Some((2, 14)),
+                current_here: true,
+                has_alarm: false,
+                renewal_listed: true,
+                epoch_rose: false,
+            },
+            FollowUpCheck {
+                current_here: false,
+                update: IdentityUpdate::Unchanged,
+                doc_version: 5,
+                held_version: 5,
+                at: Some((2, 14)),
+                has_alarm: false,
+                renewal_listed: true,
+                epoch_rose: false,
+            },
+        ] {
+            assert_eq!(classify_own_follow_up(case).renewal, RenewalAction::None);
+        }
+    }
+
+    #[test]
+    fn test_identity_tracker_records_confirmation_and_clears_on_leave() {
+        use crate::clock::{AppClock, TestClock};
+
+        let clock = AppClock::new(Arc::new(TestClock::new(1_000)));
+        let mut tracker = IdentityTracker::default();
+        assert!(tracker.confirmed.is_none());
+        assert!(tracker.own_doc_tried.is_none());
+
+        let sample = clock.sample();
+        tracker.own_doc_tried = Some(sample.clone());
+        tracker.confirmed = Some(Confirmed {
+            version: 7,
+            start: sample,
+        });
+        assert_eq!(tracker.confirmed.as_ref().map(|c| c.version), Some(7));
+        assert_eq!(tracker.own_doc_tried.as_ref().map(|s| s.at_ms), Some(1_000));
+
+        tracker.clear_on_leave();
+        assert!(tracker.confirmed.is_none());
+        assert!(tracker.own_doc_tried.is_none());
     }
 }

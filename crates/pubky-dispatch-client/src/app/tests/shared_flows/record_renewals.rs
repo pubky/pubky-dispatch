@@ -17,7 +17,7 @@ async fn apply_renewal_with_unknown_save(s: &Setup, app: &mut App, spec: AppSpec
     app.refresh_identity().await.unwrap();
     app.fresh_service_time().await.unwrap();
     let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::FailAfter(1)));
-    app.env.store = StoreHandle::inline(store);
+    app.set_store(StoreHandle::inline(store));
     let at = (app.cursor().generation, seq);
     assert!(matches!(
         app.take_listed_renewal(renewed.clone(), at).await,
@@ -50,7 +50,7 @@ async fn test_renewal_reload_removed_permission_refuses_without_submission() {
     let peer = s.w.bob.public();
     let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::None));
     store.fail_scan(b"scope/", 0);
-    app.env.store = StoreHandle::inline(store);
+    app.set_store(StoreHandle::inline(store));
 
     assert!(matches!(
         app.keep_peer(&peer).await,
@@ -122,7 +122,7 @@ async fn test_renewal_reload_readers_wait_for_local_state() {
     let response = s.env().transport.send(read.request()).await.unwrap();
     let receipt = read.receipt(Some(response), s.w.clock.now_ms());
     let store = Arc::new(FaultStore::new(s.w.store.clone(), StoreFault::FailAfter(1)));
-    app.env.store = StoreHandle::inline(store.clone());
+    app.set_store(StoreHandle::inline(store.clone()));
     assert!(matches!(
         app.set_multi_device(true).await,
         Err(AppError::Store(crate::error::StoreError::Unknown))

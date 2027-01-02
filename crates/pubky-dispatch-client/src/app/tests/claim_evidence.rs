@@ -784,9 +784,16 @@ fn settle(
 async fn meet(app: &mut App, entries: &[Entry]) {
     let mut tx = app.tx().unwrap();
     for (op, proof) in entries {
-        app.keep_claim_proof(op, proof, None, &mut tx)
-            .await
-            .unwrap();
+        crate::app::claims::keep_claim_proof(
+            &app.records(),
+            app.kept_renewal(),
+            op,
+            proof,
+            None,
+            &mut tx,
+        )
+        .await
+        .unwrap();
     }
     app.commit(tx).await.unwrap();
 }
@@ -1632,9 +1639,16 @@ async fn test_claim_evidence_of_two_entries_in_one_commit_builds_up() {
     for (item, deadline) in entries.iter().zip([Some(own), None]) {
         let op = SignedOp::peek(&item.op).unwrap();
         let proof = TransitionProof::peek(&item.proof).unwrap();
-        app.keep_claim_proof(&op, &proof, deadline, &mut tx)
-            .await
-            .unwrap();
+        crate::app::claims::keep_claim_proof(
+            &app.records(),
+            app.kept_renewal(),
+            &op,
+            &proof,
+            deadline,
+            &mut tx,
+        )
+        .await
+        .unwrap();
     }
     app.commit(tx).await.unwrap();
     let held = app.claim_evidence(&CLAIM).await.unwrap().unwrap();

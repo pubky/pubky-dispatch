@@ -212,7 +212,7 @@ async fn stored_unverified(w: &World, app: &mut App, peers: &[(&Peer, usize)]) -
             assert_eq!(stored.reason, ParkReason::Unverifiable, "{seq}");
         }
     }
-    assert!(app.state.parked.len() <= MAX_UNVERIFIED_TOTAL);
+    assert!(app.state.feed.parked().len() <= MAX_UNVERIFIED_TOTAL);
     seqs
 }
 
@@ -273,15 +273,15 @@ async fn write_stored(app: &mut App, entries: Vec<ParkedEntry>) -> Vec<u64> {
     for chunk in entries.chunks(64) {
         let mut tx = app.tx().unwrap();
         for entry in chunk {
-            let id = app.state.next_stored_id;
-            app.state.next_stored_id += 1;
+            let id = app.state.feed.next_stored_id();
+            app.state.feed.bump_next_stored_id(id + 1);
             tx.put(&crate::app::state::key::parked(id), entry).unwrap();
-            app.state.parked.insert(id, entry.clone());
+            app.state.feed.insert_parked(id, entry.clone());
             ids.push(id);
         }
         tx.put(
             crate::app::state::key::STORED_NEXT,
-            &app.state.next_stored_id,
+            &app.state.feed.next_stored_id(),
         )
         .unwrap();
         app.commit(tx).await.unwrap();
@@ -466,7 +466,10 @@ async fn test_unverified_bound_leaves_entries_stored_for_other_reasons() {
     let report = app.receive(None).await.unwrap();
     assert!(dropped(&report.events).is_empty(), "{:?}", report.events);
     assert!(dropped(&app.kept_duties().await.unwrap()).is_empty());
-    assert!(ids.iter().all(|id| app.state.parked.contains_key(id)));
+    assert!(
+        ids.iter()
+            .all(|id| app.state.feed.parked().contains_key(id))
+    );
 }
 
 #[tokio::test]
@@ -501,12 +504,12 @@ async fn test_unverified_bound_applies_at_a_read_to_entries_stored_before_in_ste
     assert!(
         ids[..136]
             .iter()
-            .all(|id| !app.state.parked.contains_key(id))
+            .all(|id| !app.state.feed.parked().contains_key(id))
     );
     assert!(
         ids[136..]
             .iter()
-            .all(|id| app.state.parked.contains_key(id))
+            .all(|id| app.state.feed.parked().contains_key(id))
     );
 }
 
@@ -629,9 +632,9 @@ async fn test_unverified_bound_halted_backup_keeps_drops_and_alarm() {
     };
     app.raise(alarm.clone()).await;
     let backup = app.backup_layered().await.unwrap();
-    assert_eq!(app.state.parked.len(), MAX_UNVERIFIED_PER_SENDER);
+    assert_eq!(app.state.feed.parked().len(), MAX_UNVERIFIED_PER_SENDER);
     assert_eq!(dropped(&app.kept_duties().await.unwrap()).len(), 6);
-    assert_eq!(app.state.alarm, Some(alarm.clone()));
+    assert_eq!(app.state.commit.alarm, Some(alarm.clone()));
     assert_eq!(
         app.reader()
             .get::<crate::app::Alarm>(crate::app::state::key::ALARM)
@@ -647,7 +650,10 @@ async fn test_unverified_bound_halted_backup_keeps_drops_and_alarm() {
     )
     .await
     .unwrap();
-    assert_eq!(restored.state.parked.len(), MAX_UNVERIFIED_PER_SENDER);
+    assert_eq!(
+        restored.state.feed.parked().len(),
+        MAX_UNVERIFIED_PER_SENDER
+    );
     assert_eq!(dropped(&restored.kept_duties().await.unwrap()).len(), 6);
 }
 
@@ -666,7 +672,7 @@ async fn over_with_a_kept_effect(w: &World, app: &mut App) -> u64 {
     w.dispatch
         .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
-    let kept = app.state.pending_effect.as_ref().and_then(|p| p.stored);
+    let kept = app.state.feed.pending_effect().and_then(|p| p.stored);
     assert_eq!(kept, app.stored_id_at(earliest));
     let now = w.clock.now_ms();
     write_stored(
@@ -709,9 +715,9 @@ async fn restored_from(w: &World, backup: &crate::app::AppBackup) -> (App, Arc<B
 /// the host releases it, the next read runs it, marked released.
 async fn held_uncertain_then_released(app: &mut App, protocol: &BackedUp, seq: u64) {
     let id = app.stored_id_at(seq).unwrap();
-    let generation = app.state.parked[&id].generation;
+    let generation = app.state.feed.parked()[&id].generation;
     assert_eq!(
-        app.state.parked.get(&id).map(|e| e.reason),
+        app.state.feed.parked().get(&id).map(|e| e.reason),
         Some(ParkReason::Uncertain)
     );
     app.receive_known(None).await.unwrap();
@@ -755,10 +761,10 @@ async fn test_unverified_bound_backup_holds_a_kept_effects_entry_as_uncertain() 
     let id = app.stored_id_at(earliest);
     // The backup is local: the live store keeps the kept effect and the entry as they are.
     let backup = app.backup_layered().await.unwrap();
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     assert_eq!(app.stored_id_at(earliest), id);
     assert_eq!(
-        app.state.parked.get(&id.unwrap()).map(|e| e.reason),
+        app.state.feed.parked().get(&id.unwrap()).map(|e| e.reason),
         Some(ParkReason::Unverifiable)
     );
     // Restored, the app holds the entry as uncertain, beyond the bounds, until released.
@@ -771,7 +777,7 @@ async fn test_unverified_bound_halted_apps_backup_holds_a_kept_effects_entry_as_
     let w = World::new();
     let mut app = wallet(&w, w.env()).await;
     let earliest = over_with_a_kept_effect(&w, &mut app).await;
-    app.state.alarm = Some(crate::app::Alarm::Rollback {
+    app.state.commit.alarm = Some(crate::app::Alarm::Rollback {
         reason: "test".into(),
     });
     let backup = app.backup_layered().await.unwrap();
@@ -792,8 +798,8 @@ async fn test_unverified_bound_backup_of_a_feed_entrys_kept_effect_never_applies
     assert!(app.receive_known(None).await.is_err());
     assert!(
         app.state
-            .pending_effect
-            .as_ref()
+            .feed
+            .pending_effect()
             .is_some_and(|p| p.stored.is_none())
     );
     assert_eq!(w.effects(), 1);
@@ -860,23 +866,23 @@ async fn test_unverified_backup_keeps_only_retries_of_its_inputs_in_id_order() {
         let id = u64::from(reads);
         // The last input in each map has no retry.
         if id != 50 {
-            app.state.stored_retries.insert(id, retry(reads));
-            app.state.retries.insert(id, retry(reads));
+            app.state.feed.set_stored_retry(id, retry(reads));
+            app.state.feed.set_retry(id, retry(reads));
         }
-        app.state.held.insert(id, held);
+        app.state.feed.insert_held(id, held);
         let mut entry = stored.clone();
         entry.seq = id / 10;
         if id == 30 {
             entry.reason = ParkReason::Uncertain;
         }
-        app.state.parked.insert(id, entry);
+        app.state.feed.insert_parked(id, entry);
     }
     // Orphan retries, on both sides of the cursor, are never exported.
     for id in [15, 35] {
-        app.state.stored_retries.insert(id, retry(1));
-        app.state.retries.insert(id, retry(1));
+        app.state.feed.set_stored_retry(id, retry(1));
+        app.state.feed.set_retry(id, retry(1));
     }
-    let waiting = WaitingOut::of(&app.state);
+    let waiting = WaitingOut::of(&app.state.feed, app.state.cursor.seq);
     let ids: Vec<_> = waiting.entries.iter().map(|(id, _)| *id).collect();
     let seqs: Vec<_> = waiting.held.iter().map(|(seq, _)| *seq).collect();
     assert_eq!(ids, [10, 20, 40, 50]);
@@ -888,7 +894,7 @@ async fn test_unverified_backup_keeps_only_retries_of_its_inputs_in_id_order() {
     assert_eq!(waiting.feed_retries, vec![(30, retry(30)), (40, retry(40))]);
 
     app.state.cursor.seq = u64::MAX;
-    let waiting = WaitingOut::of(&app.state);
+    let waiting = WaitingOut::of(&app.state.feed, app.state.cursor.seq);
     assert!(waiting.held.is_empty());
     assert!(waiting.feed_retries.is_empty());
 }
@@ -908,10 +914,17 @@ async fn test_unverified_bound_restore_keeps_the_retry_round() {
     let mut entry = entry_of(&w, &bob, 10_000, now, ParkReason::Unverifiable);
     entry.round = 40;
     write_stored(&mut app, vec![entry]).await;
-    app.state.parked_round.number = 40;
+    let round = crate::app::state::ParkedRound {
+        number: 40,
+        ..app.state.feed.parked_round()
+    };
+    app.state.feed.set_parked_round(round);
     let mut tx = app.tx().unwrap();
-    tx.put(crate::app::state::key::PARKED_NEXT, &app.state.parked_round)
-        .unwrap();
+    tx.put(
+        crate::app::state::key::PARKED_NEXT,
+        &app.state.feed.parked_round(),
+    )
+    .unwrap();
     app.commit(tx).await.unwrap();
     let backup = app.backup_layered().await.unwrap();
     let (mut restored, protocol) = restored_from(&w, &backup).await;
@@ -933,12 +946,12 @@ async fn copy_and_next_entry_restored_in_place(halted: bool) {
         .fail_next(crate::testing::Fault::LoseAnswer { path: "ops".into() });
     assert!(app.receive_known(None).await.is_err());
     if halted {
-        app.state.alarm = Some(crate::app::Alarm::Rollback {
+        app.state.commit.alarm = Some(crate::app::Alarm::Rollback {
             reason: "test".into(),
         });
     }
     let backup = app.backup_layered().await.unwrap();
-    app.state.alarm = None;
+    app.state.commit.alarm = None;
     app.receive_known(None).await.unwrap();
     let (other_seq, _) = w.note(app.app_id(), "refused");
     for _ in 0..3 {
@@ -968,7 +981,7 @@ async fn copy_and_next_entry_restored_in_place(halted: bool) {
         "the copy took an ID the live store gave another message"
     );
     assert_eq!(
-        restored.state.parked.get(&kept).map(|e| e.reason),
+        restored.state.feed.parked().get(&kept).map(|e| e.reason),
         Some(ParkReason::Uncertain)
     );
     let events = restored.unacknowledged_events().await.unwrap();

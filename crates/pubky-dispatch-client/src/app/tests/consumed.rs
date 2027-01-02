@@ -256,7 +256,7 @@ async fn test_consume_stored_retry_retires_atomically_and_preserves_duties() {
     app.receive_known(None).await.unwrap();
     app.receive_known(None).await.unwrap();
     let id = app.stored_id_at(seq).unwrap();
-    assert!(app.state.stored_retries.contains_key(&id));
+    assert!(app.state.feed.stored_retries().contains_key(&id));
     let duties = app.reader().scan_raw("duty/").await.unwrap();
     p.set(Mode::Pass);
     app.receive_known(None).await.unwrap();
@@ -270,7 +270,7 @@ async fn test_consume_stored_retry_retires_atomically_and_preserves_duties() {
         None,
         "the consumed stored input is retired"
     );
-    assert!(!app.state.stored_retries.contains_key(&id));
+    assert!(!app.state.feed.stored_retries().contains_key(&id));
     assert!(!app.reader().exists(&key::stored_retry(id)).await.unwrap());
     assert!(!app.reader().exists(&key::parked(id)).await.unwrap());
     assert!(!pair(&app, &w, &message).await);
@@ -293,7 +293,7 @@ async fn test_consume_unanswered_uncertain_and_released_input() {
         after: 0,
     });
     assert!(app.receive_known(None).await.is_err());
-    assert!(app.state.pending_effect.is_some());
+    assert!(app.state.feed.pending_effect().is_some());
     p.set(Mode::Consume);
     w.dispatch.fail_next(Fault::Unanswered {
         path: "ops".into(),
@@ -426,7 +426,10 @@ async fn test_consume_local_bound_is_atomic() {
             let id = app
                 .stored_id_at(seq)
                 .expect("over-bound input remains stored");
-            assert_eq!(app.state.parked[&id].reason, ParkReason::EffectTooLarge);
+            assert_eq!(
+                app.state.feed.parked()[&id].reason,
+                ParkReason::EffectTooLarge
+            );
         } else {
             assert_eq!(value.unwrap().len(), bytes, "the exact bound commits");
             assert!(app.stored_id_at(seq).is_none());
@@ -604,7 +607,7 @@ async fn test_consume_forget_without_pair_keeps_stored_input_and_matches_sender(
         Some(id),
         "a prior unprocessed input remains stored"
     );
-    assert!(app.state.stored_retries.contains_key(&id));
+    assert!(app.state.feed.stored_retries().contains_key(&id));
 }
 
 #[tokio::test]

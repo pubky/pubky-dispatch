@@ -1002,12 +1002,30 @@ async fn test_upload_divergent_flag_follows_the_last_note_in_one_commit() {
         .next()
         .expect("the record");
     let mut tx = app.tx().unwrap();
-    app.note_view_divergence(&key, true, &mut tx).await.unwrap();
+    crate::app::uploaded::note_view_divergence(
+        &app.records(),
+        app.duty_cursor(),
+        &key,
+        true,
+        &mut tx,
+    )
+    .await
+    .unwrap();
     app.commit(tx).await.unwrap();
     assert!(app.shared_record(&key).await.unwrap().unwrap().divergent);
     let mut tx = app.tx().unwrap();
-    app.note_divergent(&key, false, &mut tx).await.unwrap();
-    app.note_view_divergence(&key, true, &mut tx).await.unwrap();
+    crate::app::uploaded::note_divergent(&app.records(), app.duty_cursor(), &key, false, &mut tx)
+        .await
+        .unwrap();
+    crate::app::uploaded::note_view_divergence(
+        &app.records(),
+        app.duty_cursor(),
+        &key,
+        true,
+        &mut tx,
+    )
+    .await
+    .unwrap();
     app.commit(tx).await.unwrap();
     assert!(app.shared_record(&key).await.unwrap().unwrap().divergent);
     let report = app.receive(None).await.unwrap();
@@ -1328,13 +1346,12 @@ async fn test_upload_divergent_flag_reads_in_the_receive_context() {
     let key = upload_fork(&lost, [99; 16]);
     app.receive(None).await.unwrap();
     let shown = |app: &App| {
-        let store = Arc::clone(app.env.store.store());
         let cx = crate::app::ReceiveContext::new(
-            &app.state,
+            app.context_state(),
             &app.protocols,
             "sample",
-            store.as_ref(),
-            &app.ns,
+            app.session.read_only(),
+            app.session.ns(),
             false,
             &[],
             &[],
@@ -1727,8 +1744,12 @@ async fn test_upload_divergence_marked_and_cleared_in_one_commit_is_told_after_a
     let (mut app, key) = holding_a_record(&w, &router, &store, &protocol).await;
     let id = app.app_id();
     let mut tx = app.tx().unwrap();
-    app.note_divergent(&key, true, &mut tx).await.unwrap();
-    app.note_divergent(&key, false, &mut tx).await.unwrap();
+    crate::app::uploaded::note_divergent(&app.records(), app.duty_cursor(), &key, true, &mut tx)
+        .await
+        .unwrap();
+    crate::app::uploaded::note_divergent(&app.records(), app.duty_cursor(), &key, false, &mut tx)
+        .await
+        .unwrap();
     app.commit(tx).await.unwrap();
     assert_eq!(marks(&store, "rcdiv/"), 0);
     assert!(!app.shared_record(&key).await.unwrap().unwrap().divergent);
@@ -1771,8 +1792,24 @@ async fn test_pending_duty_events_keep_divergence_after_reload_and_cleared_flag(
                 .await
                 .unwrap();
                 let mut tx = app.tx().unwrap();
-                app.note_divergent(&key, true, &mut tx).await.unwrap();
-                app.note_divergent(&key, false, &mut tx).await.unwrap();
+                crate::app::uploaded::note_divergent(
+                    &app.records(),
+                    app.duty_cursor(),
+                    &key,
+                    true,
+                    &mut tx,
+                )
+                .await
+                .unwrap();
+                crate::app::uploaded::note_divergent(
+                    &app.records(),
+                    app.duty_cursor(),
+                    &key,
+                    false,
+                    &mut tx,
+                )
+                .await
+                .unwrap();
                 assert!(app.commit(tx).await.is_err());
                 let kept = app.kept_duties().await.unwrap();
                 assert_eq!(

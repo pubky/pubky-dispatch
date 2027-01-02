@@ -113,7 +113,7 @@ pub(crate) async fn carry(
     reader: &Reader,
     skip: &BTreeSet<[u8; 32]>,
 ) -> Result<(Vec<CarriedMark>, bool), AppError> {
-    let room = most_room(&reader.ns);
+    let room = most_room(reader.ns());
     carry_within(reader, room, skip).await
 }
 
@@ -130,7 +130,7 @@ pub(crate) async fn carry_within(
     room: u64,
     skip: &BTreeSet<[u8; 32]>,
 ) -> Result<(Vec<CarriedMark>, bool), AppError> {
-    let ns = reader.ns.clone();
+    let ns = reader.ns().to_owned();
     let overhead = mark_overhead()?;
     let mut held = BinaryHeap::new();
     let mut total = 0u64;

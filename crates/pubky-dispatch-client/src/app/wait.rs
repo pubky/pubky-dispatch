@@ -26,13 +26,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::future::{Either, select};
-use pubky_dispatch_core::chain::TransitionProof;
-use pubky_dispatch_core::ops::{OpKind, Position};
+use pubky_dispatch_core::ops::Position;
 
 use super::App;
+use super::feed::{FeedRuntime, FeedState};
 use super::peer::WaitEnd;
+use crate::client::DispatchClient;
 use crate::client::answers::FeedQuery;
-use crate::client::{Batch, DispatchClient};
 
 /// The longest one wait holds its read, in seconds (Dispatch wire 7.4.4).
 pub const MAX_WAIT_SECONDS: u32 = 25;
@@ -108,7 +108,7 @@ pub(crate) struct WaitFrom {
 }
 
 /// Feed entries one directly after another, each a record write or a claim entry that a read's
-/// effect sent, by the proofs in the answers ([`App::note_effect_writes`]).
+/// effect sent, by the proofs in the answers ([`super::feed::FeedRuntime::note_effect_writes`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct EffectWrites {
     pub(crate) generation: u64,
@@ -291,6 +291,105 @@ impl WaitPace {
     }
 }
 
+/// The long poll of a read asked to wait `seconds`: at most [`MAX_WAIT_SECONDS`], and
+/// cut to when a deferred cursor move falls due, never below a second for that cut
+/// (Dispatch spec 8.2, wire 7.4.4); and whether it ends when the move falls due.
+pub(crate) fn long_poll_seconds(
+    deferred_since_ms: Option<u64>,
+    defer_ms: u64,
+    now_ms: u64,
+    seconds: u32,
+) -> (u32, bool) {
+    let seconds = seconds.min(MAX_WAIT_SECONDS);
+    let Some(since) = deferred_since_ms else {
+        return (seconds, false);
+    };
+    let due = since.saturating_add(defer_ms);
+    let left = due.saturating_sub(now_ms).div_ceil(1000).max(1);
+    let left = u32::try_from(left).unwrap_or(u32::MAX);
+    (seconds.min(left), left <= seconds)
+}
+
+/// Pure inputs to [`plan_held_wait`] describing current app wait preconditions without `&App`.
+struct HeldWaitInput<'a> {
+    paused: bool,
+    needs_reload: bool,
+    has_unretained_own_read: bool,
+    stopped_or_not_current: bool,
+    has_peer_to_judge: bool,
+    has_chain: bool,
+    cursor: Position,
+    deferred_since_ms: Option<u64>,
+    defer_ms: u64,
+    requested_seconds: u32,
+    kept_until_ms: Option<u64>,
+    read_owed_outside_feed: bool,
+    feed_state: &'a FeedState,
+    feed_runtime: &'a FeedRuntime,
+}
+
+/// Resolved long-poll parameters when [`plan_held_wait`] decides to wait on the Dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HeldWaitPlan {
+    after: Position,
+    seconds: u32,
+    read_after: bool,
+}
+
+/// Decide whether [`App::feed_wait`] returns an immediate [`Woken`] state or waits on the
+/// service with a resolved [`HeldWaitPlan`]. `now_ms` and `has_lane_wait_over` are sampled
+/// lazily only after all early-return checks pass.
+fn plan_held_wait(
+    input: HeldWaitInput<'_>,
+    now_ms: impl FnOnce() -> u64,
+    has_lane_wait_over: impl FnOnce(u64) -> bool,
+) -> Result<HeldWaitPlan, Woken> {
+    // Before the reload a failed call asks for: the pause is in the store already, and
+    // only a restore ends it.
+    if input.paused {
+        return Err(Woken::ReadLater);
+    }
+    if input.needs_reload || input.has_unretained_own_read {
+        return Err(Woken::ReadNow);
+    }
+    if input.stopped_or_not_current || input.feed_runtime.waits_later() {
+        return Err(Woken::ReadLater);
+    }
+    if input.has_peer_to_judge {
+        return Err(Woken::Ready);
+    }
+    if !input.has_chain {
+        return Err(Woken::ReadNow);
+    }
+    // Never from behind the cursor: a read records a position at or past it, and a
+    // position that isn't is passed over for the cursor.
+    let (after, again) =
+        input
+            .feed_runtime
+            .wait_from_with(input.cursor, |read_through, again| {
+                input.feed_runtime.past_effect_writes(
+                    read_through,
+                    again,
+                    input.feed_state,
+                    input.read_owed_outside_feed,
+                )
+            })?;
+    let now = now_ms();
+    let (seconds, cut) = long_poll_seconds(
+        input.deferred_since_ms,
+        input.defer_ms,
+        now,
+        input.requested_seconds.max(1),
+    );
+    let ends = now.saturating_add(u64::from(seconds) * 1000);
+    let due = input.feed_runtime.read_due_by(ends, input.kept_until_ms);
+    Ok(HeldWaitPlan {
+        after,
+        seconds,
+        read_after: again || cut || due || has_lane_wait_over(ends),
+    })
+}
+
 impl App {
     /// A wait for the feed that doesn't hold the app ([`FeedWait`]): `seconds`, from 1 to
     /// [`MAX_WAIT_SECONDS`], cut to when a deferred cursor move falls due, never below a
@@ -312,131 +411,51 @@ impl App {
     /// for an app removed, gone, departed, paused, stopped on an alarm or no longer current
     /// here.
     pub fn feed_wait(&self, seconds: u32) -> FeedWait {
-        FeedWait {
-            held: self.held_wait(seconds),
-            end: self.peer_requests.new_wait(),
-        }
-    }
-
-    fn held_wait(&self, seconds: u32) -> Result<Held, Woken> {
-        // Before the reload a failed call asks for: the pause is in the store already, and
-        // only a restore ends it.
-        if self.state.pause.is_some() {
-            return Err(Woken::ReadLater);
-        }
-        if self.needs_reload()
-            || self
-                .client
-                .own_reads
-                .as_ref()
-                .is_some_and(|reads| reads.first().is_some())
-        {
-            return Err(Woken::ReadNow);
-        }
-        if self.refuse_when_stopped().is_err()
-            || self.not_current_here().is_some()
-            || self.feed.waits_later()
-        {
-            return Err(Woken::ReadLater);
-        }
-        if self.peer_requests.to_judge() {
-            return Err(Woken::Ready);
-        }
-        if self.state.chain.is_none() {
-            return Err(Woken::ReadNow);
-        }
-        // Never from behind the cursor: a read records a position at or past it, and a
-        // position that isn't is passed over for the cursor.
-        let (after, again) = self
-            .feed
-            .wait_from_with(self.cursor(), |read_through, again| {
-                self.past_effect_writes(read_through, again)
-            })?;
-        let (seconds, cut) = self.long_poll_seconds(seconds.max(1));
-        let ends = self.now().saturating_add(u64::from(seconds) * 1000);
-        let kept_until = self.kept_wait.as_ref().map(|(_, until, _)| *until);
-        let due = self.feed.read_due_by(ends, kept_until);
-        let client = self.own_read_client().map_err(|_| Woken::ReadNow)?;
-        Ok(Held {
-            client,
-            after,
-            seconds,
-            read_after: again || cut || due || !self.lanes.waits_over(ends).is_empty(),
-        })
-    }
-
-    /// Take note of the applied `batch` of a read's effect, for the next wait to pass. Only a
-    /// record write or a claim entry counts: any other operation leaves a gap, which ends a wait.
-    pub(crate) fn note_effect_writes(&mut self, batch: &Batch, proofs: &[TransitionProof]) {
-        for (op, proof) in batch.ops().iter().zip(proofs) {
-            if !matches!(op.body().kind, OpKind::RecordPut(_) | OpKind::Claim(_)) {
-                continue;
-            }
-            let (generation, seq) = (proof.envelope().generation, proof.envelope().seq);
-            let first = match self.effect_writes {
-                Some(run)
-                    if run.generation == generation && run.last.checked_add(1) == Some(seq) =>
-                {
-                    run.first
-                }
-                _ => seq,
-            };
-            self.effect_writes = Some(EffectWrites {
-                generation,
-                first,
-                last: seq,
-            });
-        }
-    }
-
-    /// Where a wait after a read that was shown through `read_through` starts: past the writes of
-    /// the reads' effects that directly follow it (Dispatch wire 7.4.4, "Passing own writes"),
-    /// unless the read that they would wake has something else to do. Such a read tries held
-    /// (`again`) and stored entries again, goes on with a reconciliation, or ends the time after a
-    /// restore in which missing chain stubs count as no rollback. A device that shares its cursor
-    /// always reads: another device may write for the same messages.
-    fn past_effect_writes(&self, read_through: Position, again: bool) -> Position {
-        let read_owed = again
-            || self
-                .state
-                .parked
-                .values()
-                .any(|entry| entry.reason.tried_again())
-            || self.reconcile_mode()
+        let read_owed_outside_feed = self.reconcile_mode()
             || self
                 .state
                 .chain
                 .as_ref()
                 .is_some_and(|chain| chain.restore.is_some())
             || self.state.device.multi_device;
-        match self.effect_writes {
-            Some(run)
-                if !read_owed
-                    && run.generation == read_through.generation
-                    && run.first <= read_through.seq.saturating_add(1) =>
-            {
-                let seq = run.last.max(read_through.seq);
-                Position {
-                    seq,
-                    ..read_through
-                }
-            }
-            _ => read_through,
+        let held = plan_held_wait(
+            HeldWaitInput {
+                paused: self.state.pause.is_some(),
+                needs_reload: self.needs_reload(),
+                has_unretained_own_read: self
+                    .client
+                    .own_reads
+                    .as_ref()
+                    .is_some_and(|reads| reads.first().is_some()),
+                stopped_or_not_current: self.refuse_when_stopped().is_err()
+                    || self.not_current_here().is_some(),
+                has_peer_to_judge: self.peer_requests.to_judge(),
+                has_chain: self.state.chain.is_some(),
+                cursor: self.cursor(),
+                deferred_since_ms: self.state.cursor.deferred_since_ms,
+                defer_ms: self.config.defer_ms(),
+                requested_seconds: seconds,
+                kept_until_ms: self.kept_wait.until(),
+                read_owed_outside_feed,
+                feed_state: &self.state.feed,
+                feed_runtime: &self.feed,
+            },
+            || self.now(),
+            |ends| !self.lanes.waits_over(ends).is_empty(),
+        )
+        .and_then(|plan| {
+            let client = self.own_read_client().map_err(|_| Woken::ReadNow)?;
+            Ok(Held {
+                client,
+                after: plan.after,
+                seconds: plan.seconds,
+                read_after: plan.read_after,
+            })
+        });
+        FeedWait {
+            held,
+            end: self.peer_requests.new_wait(),
         }
-    }
-
-    /// The long poll of a read asked to wait `seconds`: at most [`MAX_WAIT_SECONDS`], and
-    /// cut to when a deferred cursor move falls due, never below a second for that cut
-    /// (Dispatch spec 8.2, wire 7.4.4); and whether it ends when the move falls due.
-    pub(crate) fn long_poll_seconds(&self, seconds: u32) -> (u32, bool) {
-        let seconds = seconds.min(MAX_WAIT_SECONDS);
-        let Some(since) = self.state.cursor.deferred_since_ms else {
-            return (seconds, false);
-        };
-        let due = since.saturating_add(self.config.defer_ms());
-        let left = due.saturating_sub(self.now()).div_ceil(1000).max(1);
-        let left = u32::try_from(left).unwrap_or(u32::MAX);
-        (seconds.min(left), left <= seconds)
     }
 }
 
@@ -493,6 +512,123 @@ mod tests {
         assert_eq!(
             pace.after_wait(Woken::ReadNow, 1, Duration::from_millis(500)),
             None
+        );
+    }
+
+    #[test]
+    fn test_long_poll_seconds_and_plan_held_wait_without_app() {
+        assert_eq!(long_poll_seconds(None, 5_000, 10_000, 60), (25, false));
+        assert_eq!(
+            long_poll_seconds(Some(10_000), 5_000, 12_500, 25),
+            (3, true)
+        );
+        assert_eq!(
+            long_poll_seconds(Some(10_000), 5_000, 20_000, 25),
+            (1, true)
+        );
+        assert_eq!(
+            long_poll_seconds(Some(10_000), 10_000, 10_000, 5),
+            (5, false)
+        );
+
+        let feed_state = FeedState::for_join();
+        let mut feed_runtime = FeedRuntime::default();
+        let cursor = Position {
+            generation: 2,
+            seq: 10,
+        };
+        fn base<'a>(
+            cursor: Position,
+            feed_state: &'a FeedState,
+            feed_runtime: &'a FeedRuntime,
+        ) -> HeldWaitInput<'a> {
+            HeldWaitInput {
+                paused: false,
+                needs_reload: false,
+                has_unretained_own_read: false,
+                stopped_or_not_current: false,
+                has_peer_to_judge: false,
+                has_chain: true,
+                cursor,
+                deferred_since_ms: None,
+                defer_ms: 5_000,
+                requested_seconds: 25,
+                kept_until_ms: None,
+                read_owed_outside_feed: false,
+                feed_state,
+                feed_runtime,
+            }
+        }
+
+        // Early exits never touch the clock.
+        assert_eq!(
+            plan_held_wait(
+                HeldWaitInput {
+                    paused: true,
+                    needs_reload: true,
+                    ..base(cursor, &feed_state, &feed_runtime)
+                },
+                || panic!("must not sample clock"),
+                |_| panic!("must not inspect lanes"),
+            ),
+            Err(Woken::ReadLater)
+        );
+        assert_eq!(
+            plan_held_wait(
+                HeldWaitInput {
+                    needs_reload: true,
+                    ..base(cursor, &feed_state, &feed_runtime)
+                },
+                || panic!("must not sample clock"),
+                |_| panic!("must not inspect lanes"),
+            ),
+            Err(Woken::ReadNow)
+        );
+        assert_eq!(
+            plan_held_wait(
+                HeldWaitInput {
+                    has_peer_to_judge: true,
+                    ..base(cursor, &feed_state, &feed_runtime)
+                },
+                || panic!("must not sample clock"),
+                |_| panic!("must not inspect lanes"),
+            ),
+            Err(Woken::Ready)
+        );
+        assert_eq!(
+            plan_held_wait(
+                HeldWaitInput {
+                    has_chain: false,
+                    ..base(cursor, &feed_state, &feed_runtime)
+                },
+                || panic!("must not sample clock"),
+                |_| panic!("must not inspect lanes"),
+            ),
+            Err(Woken::ReadNow)
+        );
+
+        // Normal wait advances past contiguous effect writes and marks read_after on lane wait.
+        feed_runtime.set_next_wait(NextWait::From(WaitFrom {
+            position: cursor,
+            again: false,
+        }));
+        feed_runtime.record_effect_write(2, 11);
+        let plan = plan_held_wait(
+            base(cursor, &feed_state, &feed_runtime),
+            || 1_000,
+            |ends| ends == 26_000,
+        )
+        .unwrap();
+        assert_eq!(
+            plan,
+            HeldWaitPlan {
+                after: Position {
+                    generation: 2,
+                    seq: 11,
+                },
+                seconds: 25,
+                read_after: true,
+            }
         );
     }
 }

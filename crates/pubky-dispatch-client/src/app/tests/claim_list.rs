@@ -934,6 +934,55 @@ async fn test_claim_list_shows_what_another_app_wrote_at_once() {
     }
 }
 
+#[tokio::test]
+async fn test_claim_list_changed_tombstone_notifies_on_unknown_commit() {
+    use crate::error::StoreError;
+    use crate::store::StoreHandle;
+
+    let backing: Arc<dyn StateStore> = Arc::new(MemoryStore::new());
+    let (w, router, mut app, phone) = wallet_and_phone(Arc::clone(&backing)).await;
+    follow_failed(&w, &mut app, &phone, 1..11).await;
+    assert_eq!(app.read_claims(&[]).await.unwrap().len(), 10);
+
+    let done = ClaimOp::done([3; 32], 2, [3; 16], Basis::Evidence, Some([1; 32])).unwrap();
+    w.dispatch.app_op(&phone, done.kind()).unwrap();
+
+    // Mark all 10 followed claims as needing reread so `reread_claims` uses the listed path.
+    let mut tx = app.tx().unwrap();
+    tx.put(crate::app::claims::STUB_SEEN, &()).unwrap();
+    app.commit(tx).await.unwrap();
+    app.take_events();
+
+    let fault = Arc::new(FaultStore::new(Arc::clone(&backing), StoreFault::None));
+    fault.apply_put_once_as_unknown(format!("claim/{}", b64(&[3; 32])).as_bytes());
+    app.set_store(StoreHandle::inline(
+        Arc::clone(&fault) as Arc<dyn StateStore>
+    ));
+
+    let from = router.log().len();
+    let budget = app.begin_budget();
+    let err = app.reread_claims(Some(&budget)).await.unwrap_err();
+    assert_eq!(err, AppError::Store(StoreError::Unknown));
+    assert_eq!(reads(&router, from), (1, 0));
+    assert_eq!(changed(&mut app), vec![[3; 32]]);
+
+    // The unknown commit already applied the tombstone update and deleted every reread mark;
+    // restoring the healthy store reloads and leaves `[3; 32]` settled with zero marks left.
+    app.set_store(StoreHandle::inline(Arc::clone(&backing)));
+    assert_eq!(marked(&app).await, 0);
+    app.receive(None).await.unwrap();
+    assert_eq!(marked(&app).await, 0);
+    assert_eq!(
+        app.claim_evidence(&[3; 32])
+            .await
+            .unwrap()
+            .unwrap()
+            .view
+            .status,
+        ClaimStatus::Settled
+    );
+}
+
 /// An open attempt that aged is another view at the same step, so its claim is read once more;
 /// from then on the list answers for it, and still notes when it showed the attempt open.
 #[tokio::test]

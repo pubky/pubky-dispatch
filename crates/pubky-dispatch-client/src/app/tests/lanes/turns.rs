@@ -677,13 +677,13 @@ async fn test_turns_call_takes_two_for_a_document_in_doubt() {
         }
         let ids = queue_to(&s, &mut app, &[carol.pubky]).await;
         for again in [false, true] {
-            let turns = app.places.turns;
+            let turns = app.places.turns();
             if one_message {
                 app.flush_message(&ids[0]).await.unwrap();
             } else {
                 app.flush_outbox().await.unwrap();
             }
-            assert_eq!(app.places.turns - turns, 2, "{case}, again {again}");
+            assert_eq!(app.places.turns() - turns, 2, "{case}, again {again}");
             let counted = refusal_counted(&app, &ids[0]).await;
             assert_eq!(counted, again && !moved, "{case}, again {again}");
             s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
@@ -1453,4 +1453,100 @@ async fn test_turns_dropped_read_of_a_document_in_doubt_is_made_again() {
     drive(&mut app).await;
     assert_eq!(s.reads_of(&carol.pubky) - reads, 1);
     assert_eq!(next.dispatch.received(), ids);
+}
+
+/// Dropping a pending `drive_held` future mid-flight (for either lanes or senders) runs
+/// `Held::drop` to clear `places.only`, immediately unlocking opposite-kind work and restoring
+/// give-way fairness.
+#[tokio::test]
+async fn test_drive_held_cancellation_releases_only_and_restores_fairness() {
+    use crate::app::peer::WorkKind;
+
+    // 1. Cancel `drive_held(WorkKind::Lane)` via `flush_outbox()` while silent lanes are parked
+    // and healthy sender work for Bob waits: dropping the future clears `places.only` and lets
+    // Bob's sender lookup start and finish promptly.
+    {
+        let (s, mut app, latent, silent) = known_contacts(4).await;
+        for contact in &silent {
+            contact.silence(&latent, "inbox");
+        }
+        queue_to(&s, &mut app, &to(&silent)).await;
+        let bob = s.w.bob.public();
+        let seq = s.note(app.app_id());
+        assert_eq!(app.receive(None).await.unwrap().senders_awaited, 1);
+        let bob_reads = s.reads_of(&bob);
+
+        {
+            let mut held = pin!(app.flush_outbox());
+            let parked = pin!(async {
+                for _ in 0..1_024 {
+                    if silent.iter().all(|contact| {
+                        contact
+                            .silent
+                            .paths
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|path| path.rsplit('/').next() == Some("inbox"))
+                            .count()
+                            >= 2
+                    }) {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                panic!("held lane driver never parked silent inbox requests");
+            });
+            assert!(matches!(
+                select(held.as_mut(), parked).await,
+                Either::Right(_)
+            ));
+            // With 60 free places, Bob stayed unasked only because `places.only == Some(Lane)`.
+            assert_eq!(s.reads_of(&bob), bob_reads);
+        }
+
+        assert_eq!(app.places.only(), None);
+        assert!(app.work_due().iter().any(|work| work.contact() == bob));
+        let took_ms = drive_until(&s, &mut app, || s.reads_of(&bob) > bob_reads).await;
+        assert!(took_ms <= TURN_MS + TICK_MS, "{took_ms} ms");
+        assert_eq!(received(&app.receive(None).await.unwrap().events), [seq]);
+    }
+
+    // 2. Symmetrically cancel `drive_held(WorkKind::Sender)` while `PEERS_ASKED_AT_ONCE` silent
+    // strangers fill all places and a healthy lane message to Bob waits: dropping the future
+    // clears `places.only`, unlocks Bob's lane immediately, and give-way fairness delivers it.
+    {
+        let (s, mut app, latent, _) = known_contacts(0).await;
+        let strangers = silent_senders(&s, &latent, PEERS_ASKED_AT_ONCE);
+        write_all(&s, &mut app, &strangers).await;
+        let bob = s.w.bob.public();
+        let bob_id = app
+            .queue(note_to_bob(&s, "after-sender-cancel"))
+            .await
+            .unwrap();
+        app.flush_message_apart(&bob_id).await.unwrap();
+
+        {
+            let mut held = pin!(app.drive_held(WorkKind::Sender));
+            let parked = pin!(async {
+                for _ in 0..1_024 {
+                    if latent.under_way.lock().unwrap().0 >= PEERS_ASKED_AT_ONCE {
+                        return;
+                    }
+                    tokio::task::yield_now().await;
+                }
+                panic!("held sender driver never parked silent sender lookups");
+            });
+            assert!(matches!(
+                select(held.as_mut(), parked).await,
+                Either::Right(_)
+            ));
+            assert!(!s.peer.received().contains(&bob_id));
+        }
+
+        assert_eq!(app.places.only(), None);
+        assert!(app.work_due().iter().any(|work| work.contact() == bob));
+        let took_ms = drive_until(&s, &mut app, || s.peer.received().contains(&bob_id)).await;
+        assert!(took_ms <= TURN_MS + TICK_MS, "{took_ms} ms");
+    }
 }

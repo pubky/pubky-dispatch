@@ -21,7 +21,7 @@
 //!   of its turn, so it comes to a turn it can use.
 //! - **What ends only by itself** has at most as many places as later work has for itself, and
 //!   counts among these meanwhile, so all the others change hands when they are to
-//!   ([`App::may_stay`]). It is a read by the host, for which others get [`READ_LIMIT_MS`] or, with
+//!   ([`Places::may_stay`]). It is a read by the host, for which others get [`READ_LIMIT_MS`] or, with
 //!   no such place left, what remains of a first turn, and the append that uses up an invite code.
 //!   Work that can't go on without such a place waits for one.
 //! - **What the user waits for** goes at once, whoever has places, and keeps its own until it is
@@ -32,7 +32,7 @@
 //!   read by the host that can't have [`READ_LIMIT_MS`] still ends with a first turn.
 //!
 //! [`turns`] decides it, a pure function of the places taken and the work that waits.
-//! [`App::work_due`] asks it what may start, and tells the others by their [`Mark`] when to give
+//! [`super::App::work_due`] asks it what may start, and tells the others by their [`Mark`] when to give
 //! way, which ends their request by itself ([`super::StepAsk::ask`]).
 
 use std::collections::BTreeSet;
@@ -44,7 +44,6 @@ use futures_util::FutureExt;
 use futures_util::future::poll_fn;
 use futures_util::task::AtomicWaker;
 
-use super::App;
 use super::peer::WorkKind;
 use crate::clock::Clock;
 use crate::transport::{BoxFuture, Transport};
@@ -54,9 +53,7 @@ use crate::transport::{BoxFuture, Transport};
 /// fewer places everybody waits longer for theirs.
 pub const PEERS_ASKED_AT_ONCE: usize = 64;
 
-/// How long a first turn is: a first message to a counterparty, with two new connections and four
-/// requests, takes under 2 seconds on a phone.
-pub(crate) const TURN_MS: u64 = 2_000;
+pub(crate) use crate::transport::TURN_MS;
 
 /// The longest read of an `identity.json`: as long as an ordinary call to a Dispatch
 /// has by default ([`crate::transport::TimeoutClass::Ordinary`]).
@@ -414,14 +411,28 @@ impl Taken {
 pub(super) struct Places {
     taken: Vec<Taken>,
     /// The only kind of work the driver under way does, which holds the app: nobody else gets a
-    /// place meanwhile ([`App::drive_held`]).
-    pub(super) only: Option<WorkKind>,
+    /// place meanwhile ([`super::App::drive_held`]).
+    only: Option<WorkKind>,
     /// How many turns there were.
     #[cfg(test)]
-    pub(super) turns: usize,
+    turns: usize,
 }
 
 impl Places {
+    /// Restrict new places to `only` while a held driver runs, or `None` to allow all work.
+    pub(super) fn set_only(&mut self, only: Option<WorkKind>) {
+        self.only = only;
+    }
+
+    #[cfg(test)]
+    pub(super) fn only(&self) -> Option<WorkKind> {
+        self.only
+    }
+
+    #[cfg(test)]
+    pub(super) fn turns(&self) -> usize {
+        self.turns
+    }
     /// Whether `work` has a place at `now`.
     pub(super) fn is_open(&self, work: Work, now: u64) -> bool {
         let mut taken = self.taken.iter();
@@ -483,7 +494,7 @@ impl Places {
             taken.place.can_go = can_go && !taken.place.turn.at_once;
             if taken.place.can_go {
                 taken.place.is_long = false;
-                // Until [`App::next_turns`] finds who wants the place.
+                // Until [`Places::next_turns`] finds who wants the place.
                 mark.set(u64::MAX);
             }
         }
@@ -520,33 +531,32 @@ impl Places {
             Ended::Unserved
         }
     }
-}
 
-impl App {
     /// Whom to start, first those that wait for no place, and who gives way when: nobody while a
     /// call holds the app.
-    fn turns_now(&self) -> Turns {
-        let (mut at_once, places, waiting) = self.line();
-        let mut turns = turns(LIMITS, &places, waiting, self.now());
+    fn turns_now(&self, due: impl Iterator<Item = Waiting>, now: u64) -> Turns {
+        let (mut at_once, places, waiting) = self.line(due, now);
+        let mut turns = turns(LIMITS, &places, waiting, now);
         at_once.append(&mut turns.start);
         turns.start = at_once;
-        if self.places.only.is_some() {
+        if self.only.is_some() {
             turns.give_way.clear();
         }
         turns
     }
 
     /// Whom to start at once, the places taken then, and who waits for one.
-    fn line(&self) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
-        let now = self.now();
-        let open = self.places.taken.iter().filter(|taken| taken.is_open(now));
+    fn line(
+        &self,
+        due: impl Iterator<Item = Waiting>,
+        now: u64,
+    ) -> (Vec<Work>, Vec<Place>, Vec<Waiting>) {
+        let open = self.taken.iter().filter(|taken| taken.is_open(now));
         let mut places: Vec<Place> = open.map(|taken| taken.place.clone()).collect();
         let mut at_once = Vec::new();
         let mut waiting = Vec::new();
-        let lanes = self.lanes.waiting(&self.state.meta.identity);
-        let only = self.places.only;
-        let due = lanes.chain(self.peer_requests.waiting());
-        let due = due.filter(|next| !self.places.is_open(next.turn.work, now));
+        let only = self.only;
+        let due = due.filter(|next| !self.is_open(next.turn.work, now));
         for next in due.filter(|next| only.is_none_or(|only| next.turn.work.0 == only)) {
             if next.turn.at_once {
                 at_once.push(next.turn.work);
@@ -560,15 +570,15 @@ impl App {
 
     /// Whom to start now. Those that are to give way for others hear when, but not from a call that
     /// holds the app: what another driver's lanes were told stands.
-    pub(super) fn next_turns(&self) -> Vec<Work> {
-        let turns = self.turns_now();
-        if self.places.only.is_some() {
+    pub(super) fn next_turns(&self, due: impl Iterator<Item = Waiting>, now: u64) -> Vec<Work> {
+        let turns = self.turns_now(due, now);
+        if self.only.is_some() {
             return turns.start;
         }
-        for taken in &self.places.taken {
+        for taken in &self.taken {
             let mut going = turns.give_way.iter();
             let at = going.find(|(work, _)| *work == taken.place.turn.work);
-            // What ends only by itself was told when ([`App::read_limit_ms`]).
+            // What ends only by itself was told when ([`Places::read_limit_ms`]).
             if let Some(mark) = taken.mark.upgrade().filter(|_| taken.place.can_go) {
                 mark.set(at.map_or(u64::MAX, |(_, at)| *at));
             }
@@ -577,17 +587,27 @@ impl App {
     }
 
     /// Whether `work` may start now.
-    pub(super) fn may_start(&self, work: Work) -> bool {
-        self.turns_now().start.contains(&work)
+    pub(super) fn may_start(
+        &self,
+        work: Work,
+        due: impl Iterator<Item = Waiting>,
+        now: u64,
+    ) -> bool {
+        self.turns_now(due, now).start.contains(&work)
     }
 
     /// Whether the turn of `mark` may ask for something now that ends only by itself: its place is
     /// one for that, or can be, as nobody waits for one, not even somebody who couldn't have this
     /// one.
-    pub(super) fn may_stay(&mut self, mark: &Arc<Mark>) -> bool {
-        let (_, places, waiting) = self.line();
+    pub(super) fn may_stay(
+        &mut self,
+        mark: &Arc<Mark>,
+        due: impl Iterator<Item = Waiting>,
+        now: u64,
+    ) -> bool {
+        let (_, places, waiting) = self.line(due, now);
         let is_wanted = waiting.iter().any(|next| next.turn.is_long);
-        self.places.entry(mark).is_some_and(|own| {
+        self.entry(mark).is_some_and(|own| {
             let place = &mut own.place;
             place.is_long |= !is_wanted && LIMITS.takes_long(&places, &place.turn);
             place.is_long
@@ -595,13 +615,18 @@ impl App {
     }
 
     /// How long the read may take that the host is about to make in the turn of `mark`, as nothing
-    /// else ends it: [`READ_LIMIT_MS`] if [`App::may_stay`], else until a first turn is over.
-    pub(super) fn read_limit_ms(&mut self, mark: &Arc<Mark>) -> u64 {
-        if self.may_stay(mark) {
+    /// else ends it: [`READ_LIMIT_MS`] if [`Places::may_stay`], else until a first turn is over.
+    pub(super) fn read_limit_ms(
+        &mut self,
+        mark: &Arc<Mark>,
+        due: impl Iterator<Item = Waiting>,
+        mut now: impl FnMut() -> u64,
+    ) -> u64 {
+        if self.may_stay(mark, due, now()) {
             return READ_LIMIT_MS;
         }
-        let now = self.now();
-        self.places.entry(mark).map_or(0, |own| {
+        let now = now();
+        self.entry(mark).map_or(0, |own| {
             let ends_ms = LIMITS.back_ms(&own.place);
             mark.set(ends_ms);
             ends_ms.saturating_sub(now)
@@ -610,22 +635,28 @@ impl App {
 
     /// Whether the turn of `mark` is over, right before its next request: somebody waits for its
     /// place, or what went at once is done.
-    pub(super) fn turn_is_over(&self, mark: &Arc<Mark>) -> bool {
-        let now = self.now();
-        let mut taken = self.places.taken.iter();
+    pub(super) fn turn_is_over(
+        &self,
+        mark: &Arc<Mark>,
+        due: impl Iterator<Item = Waiting>,
+        is_at_once: impl FnOnce(&[u8; 32]) -> bool,
+        mut now: impl FnMut() -> u64,
+    ) -> bool {
+        let current = now();
+        let mut taken = self.taken.iter();
         let Some(own) = taken.find(|taken| taken.is_of(mark)) else {
             return true;
         };
         let work = own.place.turn.work;
-        if own.place.turn.at_once && !(self.lanes).is_at_once(&work.1, &self.state.meta.identity) {
+        if own.place.turn.at_once && !is_at_once(&work.1) {
             return true;
         }
-        if now < LIMITS.back_ms(&own.place) {
+        if current < LIMITS.back_ms(&own.place) {
             return false;
         }
-        let turns = self.turns_now();
+        let turns = self.turns_now(due, now());
         let mut going = turns.give_way.iter();
-        let at = going.find(|(gone, at)| *gone == work && *at <= now);
+        let at = going.find(|(gone, at)| *gone == work && *at <= current);
         if let Some((_, at)) = at {
             mark.set(*at);
         }
@@ -933,5 +964,97 @@ mod tests {
         places.is_served(&mark);
         assert_eq!(ended(&places, TURN_MS), Ended::Served);
         assert_eq!(places.ended(&mark, TURN_MS, true), Ended::Served);
+    }
+
+    /// Releasing a held driver's `only` restriction (including via drop/cancellation) allows
+    /// the opposite work kind to start and restores give-way fairness when a stalled sender or
+    /// lane turn is cancelled.
+    #[test]
+    fn test_turns_exclusive_only_release_and_fairness_after_cancellation() {
+        let lane_turn = |n: u8| Turn {
+            work: (WorkKind::Lane, [n; 32]),
+            server: None,
+            later: false,
+            turn_ms: TURN_MS,
+            is_long: false,
+            at_once: false,
+        };
+        let sender_turn = |n: u8| Turn {
+            work: (WorkKind::Sender, [n; 32]),
+            server: None,
+            later: false,
+            turn_ms: TURN_MS,
+            is_long: false,
+            at_once: false,
+        };
+
+        // 1. Stalled sender under `only = Some(Sender)` blocks lanes and suppresses give-way
+        // deadlines; dropping the held guard and cancelling the stalled sender lets lanes run.
+        let mut places = Places::default();
+        let lane_waiting = Waiting {
+            turn: lane_turn(1),
+            came: 1,
+        };
+        let sender_waiting = Waiting {
+            turn: sender_turn(2),
+            came: 2,
+        };
+        let stalled_sender = places.take(sender_turn(99), 0);
+        places.asks(&stalled_sender, None, true);
+
+        places.set_only(Some(WorkKind::Sender));
+        let due_sender = [lane_waiting.clone(), sender_waiting.clone()];
+        let started = places.next_turns(due_sender.iter().cloned(), 0);
+        assert_eq!(started, vec![(WorkKind::Sender, [2; 32])]);
+        assert!(!places.may_start((WorkKind::Lane, [1; 32]), due_sender.iter().cloned(), 0));
+        // While `only` is active, `next_turns` does not set a give-way deadline on existing marks.
+        assert_eq!(stalled_sender.at(), u64::MAX);
+
+        // Simulate held driver drop + cancelling the stalled sender turn.
+        places.set_only(None);
+        drop(stalled_sender);
+        let started_after = places.next_turns(due_sender.iter().cloned(), TURN_MS);
+        assert!(started_after.contains(&(WorkKind::Lane, [1; 32])));
+        assert!(started_after.contains(&(WorkKind::Sender, [2; 32])));
+
+        // 2. Fill all places with lanes under `only = Some(Lane)`, then release `only` and
+        // verify give-way fairness wakes waiting sender work, and cancelling a stalled lane
+        // frees a slot immediately for sender work.
+        let mut places = Places::default();
+        let mut lane_marks = Vec::new();
+        for n in 0..PEERS_ASKED_AT_ONCE {
+            let mut t = lane_turn(u8::try_from(n).unwrap());
+            t.later = n >= PEERS_ASKED_AT_ONCE / 2;
+            let mark = places.take(t, 0);
+            places.asks(&mark, None, true);
+            lane_marks.push(mark);
+        }
+        let waiting_sender = Waiting {
+            turn: sender_turn(200),
+            came: 1,
+        };
+        places.set_only(Some(WorkKind::Lane));
+        assert!(
+            places
+                .next_turns([waiting_sender.clone()].into_iter(), 0)
+                .is_empty()
+        );
+        assert!(lane_marks.iter().all(|m| m.at() == u64::MAX));
+
+        // Release `only`: fairness schedules give-way at `TURN_MS` on occupied lanes.
+        places.set_only(None);
+        assert!(
+            places
+                .next_turns([waiting_sender.clone()].into_iter(), 0)
+                .is_empty()
+        );
+        assert!(lane_marks.iter().any(|m| m.at() == TURN_MS));
+
+        // Cancelling (dropping) one stalled lane frees a slot immediately for the waiting sender.
+        drop(lane_marks.pop());
+        assert_eq!(
+            places.next_turns([waiting_sender].into_iter(), 100),
+            vec![(WorkKind::Sender, [200; 32])]
+        );
     }
 }

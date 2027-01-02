@@ -71,6 +71,7 @@ mod restore;
 mod retirement;
 mod rotation;
 mod seen_marks;
+mod session;
 mod state;
 mod turns;
 mod unverified;
@@ -143,8 +144,6 @@ pub use recovery::{
 };
 pub use state::{PROTOCOL_PREFIX, SCHEMA_VERSION};
 pub use turns::PEERS_ASKED_AT_ONCE;
-#[cfg(feature = "http")]
-pub(crate) use turns::TURN_MS;
 pub use unverified::{
     MAX_UNVERIFIED_AGE_MS, MAX_UNVERIFIED_PER_SENDER, MAX_UNVERIFIED_TOTAL,
     UNVERIFIED_DROPS_PER_COMMIT,
@@ -181,7 +180,7 @@ pub use send::{
     UNDELIVERABLE_TRIES, UNDELIVERABLE_TRY_SPACING_MS, UndeliverableReason,
 };
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
@@ -199,15 +198,16 @@ use pubky_dispatch_core::sig::SignedDoc;
 use serde::{Deserialize, Serialize};
 
 use self::chain::ChainView;
+use self::feed::FIRST_STORED_ID;
 #[cfg(test)]
 use self::restore::restore_build_error;
-use self::restore::{LayerCheck, Restorable, on_empty_store};
+use self::restore::{LayerCheck, Restorable};
 use self::state::{
-    BundleState, Cursor, Device, HeldEntry, HeldKey, JoinStep, KnownKid, LeaveState, Meta,
-    ParkedEntry, PendingEffect, PendingRecord, Processed, Reader, Registration, RestorePending,
-    RestoreState, RetryEntry, Rotation, ServiceTime, Tx, UnreadEntry, key,
+    BundleState, Cursor, Device, HeldKey, JoinStep, KnownKid, LeaveState, Meta, ParkedEntry,
+    PendingEffect, PendingRecord, Processed, Reader, ReloadGuard, RestorePending, RestoreState,
+    Rotation, ServiceTime, Tx, UnreadEntry, key,
 };
-use crate::client::{Batch, CallError, Credentials, DispatchClient, Submitted};
+use crate::client::{Absence, Batch, CallError, Credentials, DispatchClient, OwnAnswer, Submitted};
 use crate::clock::{AppClock, Clock, ClockSample};
 use crate::error::{ClientError, StoreError};
 use crate::store::{StoreHandle, client_namespace};
@@ -362,6 +362,40 @@ impl AppEnv {
         let clock = Arc::new(AppClock::new(Arc::clone(&self.clock)));
         self.clock = Arc::clone(&clock) as Arc<dyn Clock>;
         clock
+    }
+
+    fn into_runtime_and_store(self) -> (AppRuntimeEnv, StoreHandle) {
+        (
+            AppRuntimeEnv {
+                transport: self.transport,
+                clock: self.clock,
+                homeserver: self.homeserver,
+                homeserver_writer: self.homeserver_writer,
+            },
+            self.store,
+        )
+    }
+}
+
+/// Internal runtime environment held by [`App`]: everything from [`AppEnv`] except the
+/// backing [`StoreHandle`], which is owned solely by [`session::StoreSession`].
+#[derive(Clone)]
+pub(super) struct AppRuntimeEnv {
+    pub(super) transport: Arc<dyn Transport>,
+    pub(super) clock: Arc<dyn Clock>,
+    pub(super) homeserver: Arc<dyn HomeserverReader>,
+    pub(super) homeserver_writer: Option<Arc<dyn HomeserverWriter>>,
+}
+
+impl AppRuntimeEnv {
+    fn on_empty_store(&self) -> AppEnv {
+        AppEnv {
+            store: StoreHandle::inline(Arc::new(crate::store::MemoryStore::new())),
+            transport: Arc::clone(&self.transport),
+            clock: Arc::clone(&self.clock),
+            homeserver: Arc::clone(&self.homeserver),
+            homeserver_writer: self.homeserver_writer.clone(),
+        }
     }
 }
 
@@ -751,8 +785,8 @@ impl Clock for LatestClock {
 
 /// `env` as a backup's check builds a restore: over an empty store, as on a new device, and
 /// with [`LatestClock`].
-fn for_a_check(env: &AppEnv) -> AppEnv {
-    let mut check = on_empty_store(env);
+fn for_a_check(env: &AppRuntimeEnv) -> AppEnv {
+    let mut check = env.on_empty_store();
     check.clock = Arc::new(LatestClock);
     check
 }
@@ -776,38 +810,22 @@ pub(crate) struct AppState {
     pub(crate) scope_keys: ScopeKeys,
     pub(crate) bundle: BundleState,
     pub(crate) own_doc: IdentityDoc,
-    pub(crate) receive_keys: BTreeMap<u64, HeldKey>,
-    pub(crate) known_kids: BTreeMap<[u8; 8], u64>,
-    pub(crate) registrations: BTreeMap<u64, Registration>,
-    pub(crate) rotation: Rotation,
+    /// Durable receive keys, known kids, own registrations, and rotation schedule.
+    pub(crate) receive: rotation::ReceiveKeyState,
     pub(crate) device: Device,
     pub(crate) cursor: Cursor,
     pub(crate) chain: Option<ChainView>,
-    pub(crate) held: BTreeMap<u64, HeldEntry>,
-    deletions: deletion::Observations,
-    deletion_receipts: deletion::Receipts,
+    pub(crate) holds: records::DeletionHolds,
     /// The certificates and stored writes whose signatures verified. In memory only.
     checked: checked::CheckedWrites,
     /// In-memory history caches reset on state reload or key destruction.
     history: history::HistoryCache,
-    put_backs: put_back::Holds,
-    pub(crate) retries: BTreeMap<u64, RetryEntry>,
-    /// The counts of the store's retries at entries stored locally, by local ID.
-    pub(crate) stored_retries: BTreeMap<u64, RetryEntry>,
-    /// The local ID the next entry stored locally takes (`parkid`): it only goes up.
-    pub(crate) next_stored_id: u64,
-    /// Where the retries of stored entries stand in their round (`parkn`), so a bounded
-    /// number each read reaches every one in turn.
-    pub(crate) parked_round: state::ParkedRound,
-    pub(crate) seen: BTreeSet<u64>,
-    pub(crate) asked: BTreeSet<u64>,
-    pub(crate) parked: BTreeMap<u64, ParkedEntry>,
-    pub(crate) departed: BTreeMap<[u8; 16], u64>,
+    /// Feed-owned durable observations, retries, parked custody, departed apps, pending effect,
+    /// and restore flag.
+    pub(crate) feed: feed::FeedState,
     pub(crate) join: JoinStep,
-    pub(crate) pending_effect: Option<PendingEffect>,
     pub(crate) pending_record: Option<PendingRecord>,
     publication: own_record::RecordPublication,
-    pub(crate) alarm: Option<Alarm>,
     /// The pause of a copy left behind (`pause` module, Dispatch spec 3.6).
     pub(crate) pause: Option<Pause>,
     pub(crate) restore: Option<RestoreState>,
@@ -824,21 +842,33 @@ pub(crate) struct AppState {
     pub(crate) unread_entry: Option<UnreadEntry>,
     /// The last restore's check of the cursor the service holds (`hcur`).
     pub(crate) restore_cursor: Option<held_cursor::RestoreCursor>,
-    /// After a restore, no read reached the end of the feed yet with the restore's own key
-    /// registered (`rpage`): a registration it takes as the app's, or a continuity gap from
-    /// the backup's position, may still be ahead (Dispatch spec 8.3, 12.4 step 2.4).
-    pub(crate) restore_page_owed: bool,
     pub(crate) leave: Option<LeaveState>,
-    pub(crate) service_time: Option<ServiceTime>,
-    /// The app isn't current any more, or its account is gone: every read stops.
-    pub(crate) gone: Option<provider::GoneRecord>,
+    /// Durable account-liveness (`gone`) and erasure-wait (`erasing`) state.
+    pub(crate) provider: provider::ProviderState,
     pub(crate) health: health::DurableHealth,
-    /// The ID the next duty event takes (`dutyn`).
-    pub(crate) next_duty: u64,
-    /// The store's event epoch (`dutye`).
-    pub(crate) duty_epoch: state::DutyEpoch,
-    /// The wait before the account counts as erased, while it runs.
-    pub(crate) erasing: Option<provider::ErasingRecord>,
+    /// Commit-coupled service time, alarm, duty counter, and duty epoch.
+    pub(crate) commit: session::CommitMetaState,
+}
+
+impl AppState {
+    /// Whether the newest own `identity.json` names a later generation than the app follows.
+    pub(crate) fn provider_superseded(&self) -> bool {
+        self.own_doc.generation() > self.meta.generation
+    }
+
+    /// The generation and recovery floor defining feed order for this app's state.
+    pub(crate) fn feed_epoch(&self) -> order::FeedEpoch {
+        order::FeedEpoch::from_doc(&self.own_doc)
+    }
+
+    /// Compare two feed positions under this app's current generation and recovery floor.
+    pub(crate) fn received_order(
+        &self,
+        a: FeedPosition,
+        b: FeedPosition,
+    ) -> Option<std::cmp::Ordering> {
+        self.feed_epoch().received_order(a, b)
+    }
 }
 
 #[derive(Clone)]
@@ -849,91 +879,17 @@ struct ServiceTimeSample {
     service_ms: u64,
 }
 
-/// Permission and put-back changes staged with a renewed certificate and applied to memory
-/// only after the commit succeeds.
-#[derive(Debug, Default)]
-struct RenewalChanges {
-    removed: Vec<deletion::Id>,
-    receipts: deletion::Receipts,
-    cursor: Cursor,
-}
-
-impl RenewalChanges {
-    fn from_state(state: &AppState) -> Self {
-        Self {
-            removed: Vec::new(),
-            receipts: deletion::Receipts::default(),
-            cursor: state.cursor,
-        }
-    }
-
-    fn advance_cursor_sent(&mut self, seq: u64) -> Cursor {
-        self.cursor.sent = self.cursor.sent.max(seq);
-        self.cursor
-    }
-
-    fn has_receipt(&self, key: &deletion::Id) -> bool {
-        self.receipts.contains_key(key)
-    }
-
-    fn insert_receipt(&mut self, key: deletion::Id, receipt: deletion::Receipt) {
-        self.receipts.insert(key, receipt);
-    }
-
-    fn remove_put_back(&mut self, key: deletion::Id) {
-        self.removed.push(key);
-    }
-
-    fn apply(self, state: &mut AppState) {
-        state.cursor = self.cursor;
-        state.deletion_receipts.extend(self.receipts);
-        for key in self.removed {
-            state.put_backs.remove(&key);
-        }
-    }
-}
-
-/// Held while a step changes the app's memory ahead of the store. Dropped before the step
-/// ended well, by an error or because the host dropped the call, it has the next call read
-/// the store again ([`App::ready_local`]).
-struct ReloadGuard(Option<Arc<AtomicBool>>);
-
-impl ReloadGuard {
-    fn done(mut self) {
-        self.0 = None;
-    }
-
-    fn finish<T>(self, result: Result<T, AppError>) -> Result<T, AppError> {
-        if result.is_ok() {
-            self.done();
-        }
-        result
-    }
-}
-
-impl Drop for ReloadGuard {
-    fn drop(&mut self) {
-        if let Some(flag) = &self.0 {
-            flag.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
 /// One app of an identity, on top of the Dispatch.
 pub struct App {
-    env: AppEnv,
+    env: AppRuntimeEnv,
     clock: Arc<AppClock>,
     protocols: ProtocolSet,
     config: AppConfig,
-    ns: String,
+    /// Persistence session, reload guards, and observation durability flags.
+    session: session::StoreSession,
     /// On the heap: every caller that holds the app by value has its size on the stack.
     state: Box<AppState>,
     client: DispatchClient,
-    /// A step failed, was dropped or saw another session's changes. Only a reload
-    /// clears this flag, even if a later step or save succeeds.
-    step_needs_reload: Arc<AtomicBool>,
-    /// A failed or interrupted save also blocks reads until the app reloads.
-    save_needs_reload: bool,
     /// Whether this run resolved the base its next record builds on after a load (Dispatch
     /// spec 4.2, "The base after a load"; `STATE.md`, "The base after a load"): false after
     /// a load until an answer whose entry verifies, or has none, is taken, or the app went on
@@ -947,88 +903,47 @@ pub struct App {
     /// before its first write or backup ([`App::check_own_key`]). A join and a restore
     /// register a key of their own, and need no look.
     own_key_checked: bool,
-    /// The restore that made this app went on with the store as it was
-    /// ([`App::already_restored`]). In memory only.
+    /// Pending service-health transition and sustained-outage threshold (`health.rs`).
+    health: health::HealthRuntime,
+    /// Recovery-upload retry pacing (`recovery.rs`).
+    recovery_upload_wait: recovery::UploadWait,
+    /// Whether restore reused the existing store untouched (`restore.rs`).
     already_restored: bool,
-    /// The service time record changed and goes with the next commit.
-    service_time_dirty: bool,
-    /// The held alarm still needs a confirmed durable commit.
-    alarm_dirty: bool,
-    /// Pending service-health commit and sustained-outage threshold (in memory only).
-    health_runtime: health::HealthRuntime,
-    /// The last Homeserver read that confirmed the own `identity.json`; kept in memory only.
-    identity_confirmed: Option<identity::Confirmed>,
-    /// When a read of the own `identity.json` from the Homeserver was last tried, answered or
-    /// not ([`App::own_look_due`]). In memory only.
-    own_doc_tried: Option<crate::clock::ClockSample>,
-    /// The listed certificates the own directory answered a read for, to judge a record
-    /// write: each is read for once while the app runs. Kept in memory only.
-    directory_asked: Vec<[u8; 32]>,
-    /// When such a read last failed, device clock: none again for [`SENDER_REREAD_MS`],
-    /// then a later write's judging reads again. Cleared by a read that answers. In memory
-    /// only.
-    directory_failed_ms: Option<u64>,
+    /// Own-`identity.json` Homeserver confirmation and attempt tracker (`identity.rs`).
+    identity: identity::IdentityTracker,
+    /// Record-directory lookup and page-reader confirmation cache (`records/page_reader.rs`).
+    record_directory: records::RecordDirectoryCache,
+    /// When this app last asked for its full key bundle on the device clock (`keys.rs`).
+    bundle_asked_ms: Option<u64>,
     events: duty_delivery::EventDelivery,
     /// Progress and outstanding prerequisites for ordered handovers (Dispatch spec 8.3).
     order: order::ProtocolOrder,
-    /// Receive scheduling, active-read tracking, owed-call backoff and wait handoff.
-    feed: feed::FeedSchedule,
+    /// Receive scheduling, wait handoff, read-pass counters, collection-read coverage, and
+    /// deferred mid-page follow-up.
+    feed: feed::FeedRuntime,
     /// The verified service time and its device-clock sample in this call
     /// ([`App::fresh_service_time`]). Never restored from a backup or reopened store.
     time_fresh_at: Option<ServiceTimeSample>,
-    /// Background history work and observations shared across runs on this app.
-    histories: history::Histories,
-    /// When a kept batch was last answered with a `retry_after` to wait out, the end of that
-    /// wait, both device clock, and the answer's code: no read sends the kept batches again in
-    /// between (`App::resume_batches_before_feed`). Kept in memory only: a restart sends
-    /// them at its first read.
-    kept_wait: Option<(u64, u64, String)>,
-    /// Device-clock wait deadline for provider-loss recovery uploads (in memory only).
-    recovery_upload_wait: recovery::UploadWait,
-    /// When an answer of each recipient's Dispatch that didn't verify last had its
-    /// `identity.json` read again (`send.rs`, [`SENDER_REREAD_MS`]), device clock; for the own
-    /// identity, when a newer version that a counterparty's Dispatch named wasn't found. Kept in
-    /// memory only: it bounds the reads, and a restart may read once more.
-    peer_rereads: HashMap<[u8; 32], u64>,
-    /// The messages whose last try was refused as not admitted or not current, each with its
-    /// recipient and the time, app clock, for as long as the flushes may leave it out
-    /// ([`UNDELIVERABLE_RETRY_MS`]). Kept in memory only: an app just loaded tries each once.
-    refused: HashMap<String, ([u8; 32], u64)>,
-    /// What is to be sent, and the lanes it goes in (`lane.rs`). In memory only.
-    lanes: lane::Lanes,
-    /// Who is being asked, and since when (`turns.rs`). In memory only.
-    places: turns::Places,
-    /// The identities whose `identity.json` the public call under way couldn't read from their
-    /// Homeservers, which it asks no second time ([`App::begin_reads`]).
-    failed_reads: directory::FailedReads,
-    /// The requests to other people's servers, and who waits for one (`peer.rs`). In memory
-    /// only.
-    /// On the heap: every caller that holds the app by value has its size on the stack.
+    /// History index metadata (`absences`, `sub_scopes`) shared with commits and records.
+    history_index: history::HistoryIndex,
+    /// Private background history runner state (`background`, `wanted`, `joined_roots`).
+    history_runner: history::HistoryRunnerState,
+    /// Queued outbound work, per-counterparty delivery lanes, and refusal rest windows.
+    /// On the heap so `App` stays small on the stack.
+    lanes: Box<lane::Lanes>,
+    /// Shared in-flight peer reads, awaited senders, directory marks, failed reads, reread
+    /// throttling, and kept feed page. On the heap so `App` stays small on the stack.
     peer_requests: Box<peer::PeerRequests>,
-    last_collection_read: Option<Arc<feed::ReadCoverage>>,
-    /// The answer of the app's own list read ([`App::allow_list`]) whose gap no read has told
-    /// yet ([`App::take_own_lists`]). In memory only: an app loaded again reads the lists
-    /// for the gap.
-    own_lists: Option<admission::OwnLists>,
-    /// Which local certificate a checked own directory establishes at one signed service head.
-    record_page_reader: Option<records::PageReader>,
+    /// Concurrency places and turn scheduling across lanes and sender look-ups (`turns.rs`).
+    places: turns::Places,
+    /// Answer of the app's own `GET /allow` whose deny-list gap no read has told yet.
+    own_lists: Option<Box<admission::OwnLists>>,
+    /// Device-clock wait window for resending kept batches after a `retry_after` answer.
+    kept_wait: batch::KeptBatchWait,
     /// The service refused a listing page asked for beside others, or one took longer than its
     /// timeout, or all of them as long as a whole read may, so a listing asks for one at a time
     /// from then on ([`App::list_each`]). In memory only.
     lists_one_by_one: bool,
-    /// The sequence and highest held cursor reported ahead with
-    /// [`AppEvent::HeldCursorAhead`], so a report isn't told again at every page; cleared by
-    /// a page that isn't ahead. In memory only.
-    held_ahead_told: Option<(u64, u64)>,
-    /// The earliest list position kept ahead of the cursor, once known; `Some(None)` when
-    /// none is kept. A commit that only advances the cursor scans the kept positions once the
-    /// cursor reaches it (Dispatch spec 7, 8.3).
-    retained_floor: Option<Option<FeedPosition>>,
-    /// The device-clock time and signature of the accepted record last confirmed published.
-    published_check: Option<(u64, String)>,
-    /// When this app last asked for its full key bundle, device clock (`keys.rs`,
-    /// [`keys::KEY_REQUEST_RETRY_MS`]). In memory only.
-    bundle_asked_ms: Option<u64>,
     /// When a read last looked in the directory for a renewal the own `identity.json` lists
     /// and the app holds no `cert.put` for, without finding it, or for a newer `identity.json`
     /// while a listing waits for a key, device clock ([`App::take_renewal_listed_elsewhere`],
@@ -1037,9 +952,6 @@ pub struct App {
     /// When a waiting listing last looked for the listed certificate in the feed without taking
     /// it, device clock ([`App::take_listed_cert_to_list`]). In memory only.
     renewal_sought_ms: Option<u64>,
-    /// The newest writes of the reads' effects, which that wait passes. In memory only: a
-    /// restarted app waits from the cursor, and they wake it.
-    effect_writes: Option<wait::EffectWrites>,
 }
 
 /// What [`App::from_parts`] makes an app from.
@@ -1078,7 +990,7 @@ const FIRST_DUTY: u64 = 1;
 /// else under `reserved`, the ID the live store reserved for it, built from what the kept
 /// effect keeps of it.
 fn uncertain_copy(
-    state: &AppState,
+    feed: &feed::FeedState,
     pending: &PendingEffect,
     reserved: Option<u64>,
 ) -> Result<(u64, ParkedEntry), AppError> {
@@ -1086,7 +998,7 @@ fn uncertain_copy(
     // (`STATE.md`, `parked/`), and an entry read from the feed has its ID reserved: either
     // missing is a corrupt store.
     if let Some(id) = pending.stored {
-        let stored = state.parked.get(&id).ok_or_else(missing)?;
+        let stored = feed.parked().get(&id).ok_or_else(missing)?;
         return Ok((
             id,
             ParkedEntry {
@@ -1106,7 +1018,7 @@ fn uncertain_copy(
             accepted_at_ms: pending.accepted_at_ms,
             plaintext: pending.entry.plaintext.clone(),
             reason: ParkReason::Uncertain,
-            round: state.parked_round.number,
+            round: feed.parked_round().number,
             released: false,
             keys_at: None,
         },
@@ -1156,51 +1068,39 @@ impl App {
         // Only a loaded app has the base of its next record and its own directory entry
         // still to look at (`App::base_read`, `App::own_key_checked`).
         let loaded = matches!(made_by, MadeBy::Load);
+        let (env, store) = env.into_runtime_and_store();
+        let session = session::StoreSession::new(store, ns);
         App {
             env,
             clock,
             protocols,
             config,
-            ns,
+            session,
             state,
             client,
-            step_needs_reload: Arc::default(),
-            save_needs_reload: false,
             base_read: !loaded,
             renewed_since_base: false,
             own_key_checked: !loaded,
+            health: health::HealthRuntime::default(),
+            recovery_upload_wait: recovery::UploadWait::default(),
             already_restored: false,
-            service_time_dirty: false,
-            alarm_dirty: false,
-            health_runtime: health::HealthRuntime::default(),
-            identity_confirmed: None,
-            own_doc_tried: None,
-            directory_asked: Vec::new(),
-            directory_failed_ms: None,
+            identity: identity::IdentityTracker::default(),
+            record_directory: records::RecordDirectoryCache::default(),
+            bundle_asked_ms: None,
             events: duty_delivery::EventDelivery::default(),
             order: order::ProtocolOrder::default(),
-            feed: feed::FeedSchedule::default(),
+            feed: feed::FeedRuntime::default(),
             time_fresh_at: None,
-            histories: history::Histories::default(),
-            kept_wait: None,
-            recovery_upload_wait: recovery::UploadWait::default(),
-            published_check: None,
-            bundle_asked_ms: None,
+            history_index: history::HistoryIndex::default(),
+            history_runner: history::HistoryRunnerState::default(),
+            lanes: Box::default(),
+            peer_requests: Box::default(),
+            places: turns::Places::default(),
+            own_lists: None,
+            kept_wait: batch::KeptBatchWait::default(),
+            lists_one_by_one: false,
             renewal_looked_ms: None,
             renewal_sought_ms: None,
-            effect_writes: None,
-            peer_rereads: HashMap::new(),
-            refused: HashMap::new(),
-            lanes: lane::Lanes::default(),
-            places: turns::Places::default(),
-            failed_reads: directory::FailedReads::default(),
-            peer_requests: Box::default(),
-            last_collection_read: None,
-            own_lists: None,
-            record_page_reader: None,
-            lists_one_by_one: false,
-            held_ahead_told: None,
-            retained_floor: None,
         }
     }
 
@@ -1272,10 +1172,7 @@ impl App {
                 generation: doc.generation(),
             };
             let ns = client_namespace(&meta.app_id);
-            let reader = Reader {
-                ns: ns.clone(),
-                store: env.store.clone(),
-            };
+            let reader = Reader::new(ns.clone(), env.store.clone());
             if reader.exists(key::META).await? {
                 return Err(Refusal::Usage("the app joined already; load it".into()).into());
             }
@@ -1284,7 +1181,7 @@ impl App {
                 ReceiveKeyRecord::sign(&keys, &cert, ReceiveKeyBody::new(&cert, &first))?;
             let record = next_body::CertBody::first(&cert, protocols.accepts(&cert))
                 .sign(&keys, now, None)?;
-            let mut client = Self::client_for(&env, &meta, &keys, &cert)?;
+            let mut client = Self::client_for(&env.transport, &env.clock, &meta, &keys, &cert)?;
             client.follow_own_reads(meta.generation, None, None);
             let batch = client.sign_batch(
                 meta.generation,
@@ -1323,55 +1220,37 @@ impl App {
                 scope_keys: approved.keys.clone(),
                 bundle: BundleState::default(),
                 own_doc: doc.clone(),
-                receive_keys: BTreeMap::from([(0, held.clone())]),
-                known_kids: BTreeMap::from([(first.kid, 0)]),
-                registrations: BTreeMap::new(),
-                rotation: Rotation {
-                    last_ms: now,
-                    opened_since: false,
-                    due_now: false,
-                },
+                receive: rotation::ReceiveKeyState::for_join(held.clone(), now),
                 device: Device::default(),
                 cursor: Cursor {
                     generation: meta.generation,
                     ..Cursor::default()
                 },
                 chain: None,
-                held: BTreeMap::new(),
-                deletions: BTreeMap::new(),
-                deletion_receipts: BTreeMap::new(),
+                holds: records::DeletionHolds::default(),
                 checked: checked::CheckedWrites::default(),
                 history: history::HistoryCache::default(),
-                put_backs: BTreeMap::new(),
-                retries: BTreeMap::new(),
-                stored_retries: BTreeMap::new(),
-                next_stored_id: FIRST_STORED_ID,
-                parked_round: state::ParkedRound::default(),
-                seen: BTreeSet::new(),
-                asked: BTreeSet::new(),
-                parked: BTreeMap::new(),
-                departed: BTreeMap::new(),
+                feed: feed::FeedState::for_join(),
                 join: JoinStep::Registering {
                     body: batch.body().to_vec(),
                 },
-                pending_effect: None,
                 pending_record: None,
                 publication: Default::default(),
-                alarm: None,
                 pause: None,
                 restore: None,
                 base_unread: None,
                 cert_refused: None,
                 unread_entry: None,
                 restore_cursor: None,
-                restore_page_owed: false,
                 leave: None,
-                service_time: None,
                 health: health::DurableHealth::default(),
-                gone: None,
-                next_duty: FIRST_DUTY,
-                duty_epoch: state::DutyEpoch::random()?,
-                erasing: None,
+                provider: provider::ProviderState::default(),
+                commit: session::CommitMetaState {
+                    service_time: None,
+                    alarm: None,
+                    next_duty: FIRST_DUTY,
+                    duty_epoch: state::DutyEpoch::random()?,
+                },
             });
             let mut app = App::from_parts(
                 MadeBy::Join,
@@ -1386,8 +1265,17 @@ impl App {
                 },
             );
             // Joining establishes initial coverage. Only later changes are reported.
-            app.refresh_key_coverage();
-            let mut tx = Tx::new(&app.ns);
+            {
+                let state = &mut *app.state;
+                keys::refresh_key_coverage(
+                    &mut state.bundle,
+                    &state.scope_keys,
+                    &state.cert,
+                    &app.protocols,
+                    state.own_doc.data_epoch(),
+                );
+            }
+            let mut tx = Tx::new(app.session.ns());
             tx.put(key::META, &meta)?;
             tx.put(key::PROTOCOLS, &app.protocols.names())?;
             tx.put(key::KEYS, &keys)?;
@@ -1410,13 +1298,13 @@ impl App {
             }
             tx.put(&key::receive_key(0), &held)?;
             tx.put(&key::kid(&first.kid), &KnownKid { n: 0 })?;
-            tx.put(key::ROTATION, &app.state.rotation)?;
+            tx.put(key::ROTATION, &app.state.receive.rotation)?;
             tx.put(key::DEVICE, &app.state.device)?;
             tx.put(key::CURSOR, &app.state.cursor)?;
             tx.put(key::JOIN, &app.state.join)?;
             records::owe_first_listing(&mut tx, &app.protocols)?;
-            tx.put(key::DUTY_EPOCH, &app.state.duty_epoch)?;
-            tx.commit(&app.env.store).await?;
+            tx.put(key::DUTY_EPOCH, &app.state.commit.duty_epoch)?;
+            app.session.commit_initial_snapshot(tx).await?;
             app.finish_join().await?;
             Ok(app)
         })
@@ -1437,7 +1325,7 @@ impl App {
                     .into(),
             ));
         };
-        if let Some(held) = self.state.receive_keys.get_mut(&0) {
+        if let Some(held) = self.state.receive.keys.get_mut(&0) {
             held.reg_seq = Some(key_proof.envelope().seq);
             held.reg_time_ms = Some(key_proof.envelope().server_time);
             held.registered = true;
@@ -1445,7 +1333,7 @@ impl App {
         }
         let mut tx = self.tx()?;
         self.start_feed(submitted.proofs.first(), submitted.head, &mut tx)?;
-        if let Some(held) = self.state.receive_keys.get(&0) {
+        if let Some(held) = self.state.receive.keys.get(&0) {
             tx.put(&key::receive_key(0), held)?;
         }
         // The Dispatch holds the record now: an app that publishes owes it to the Homeserver
@@ -1453,7 +1341,7 @@ impl App {
         let record = renewal::delivered_record(&batch)?;
         let accepted = self.note_accepted(record, &mut tx)?;
         self.commit(tx).await?;
-        accepted.apply(&mut self.state);
+        accepted.apply(&mut self.state.pending_record, &mut self.state.publication);
         self.publish_owed(false, true).await?;
         Ok(())
     }
@@ -1525,10 +1413,7 @@ impl App {
             protocols.validate()?;
             own_record::check_publisher(&env, &config)?;
             let ns = client_namespace(&app_id);
-            let reader = Reader {
-                ns: ns.clone(),
-                store: env.store.clone(),
-            };
+            let reader = Reader::new(ns.clone(), env.store.clone());
             let state = Self::read_state(&reader).await?;
             // The protocols the app was set up with are all registered, and nothing else:
             // a protocol joins an app only at a join or a restore. Refused before anything
@@ -1537,9 +1422,15 @@ impl App {
             check_protocol_names(&names, &protocols)?;
             protocols.check_cert(&state.cert)?;
             protocols.check_own_certificate(&state.cert)?;
-            let mut client = Self::client_for(&env, &state.meta, &state.keys, &state.cert)?;
+            let mut client = Self::client_for(
+                &env.transport,
+                &env.clock,
+                &state.meta,
+                &state.keys,
+                &state.cert,
+            )?;
             client.follow_own_reads(state.meta.generation, state.health.notice(), None);
-            display::restore(&client, &state)?;
+            display::restore(&client, &state.health)?;
             let mut app = App::from_parts(
                 MadeBy::Load,
                 AppParts {
@@ -1552,15 +1443,21 @@ impl App {
                     client,
                 },
             );
-            app.validate_waiting_state()?;
+            unverified::validate_waiting_state(&app.state.feed, &app.state.meta.identity)?;
             // Duty events not acknowledged before are delivered again (`events` module).
             let kept = app.kept_duties_noted().await?;
             // Only an event of the cause held now counts: one of an earlier cause tells
             // nothing of this one.
             app.events.queue(kept);
-            app.check_stored_deletions().await?;
+            app.check_deletion_grants(..).await?;
             // What an earlier run kept unsigned is that run's: held aside, and told.
-            app.hold_earlier_record_edits().await?;
+            {
+                let epoch = app.state.feed_epoch();
+                let mut writer =
+                    app.session
+                        .writer(app.state.commit.meta(epoch), &mut app.events, None);
+                record_members::hold_earlier_record_edits(&app.protocols, &mut writer).await?;
+            }
             app.retell_base_unread().await?;
             app.owe_new_collections().await?;
             app.await_waiting_senders().await?;
@@ -1571,7 +1468,7 @@ impl App {
 
     /// Verify retained record operations after a storage failure (Dispatch wire 6.2).
     fn check_saved_records(&self) -> Result<(), AppError> {
-        for observed in self.state.deletions.values() {
+        for observed in self.state.holds.deletions() {
             observed.check(
                 &self.protocols,
                 &self.state.meta.identity,
@@ -1579,7 +1476,7 @@ impl App {
             )?;
         }
 
-        for hold in self.state.put_backs.values() {
+        for hold in self.state.holds.put_backs() {
             hold.check(
                 &self.protocols,
                 &self.state.meta.identity,
@@ -1622,18 +1519,8 @@ impl App {
             .ok_or_else(missing)?;
         let chain = ChainView::load(reader).await?;
         let history = history::HistoryCache::at_start(chain.as_ref());
-        let mut known_kids = BTreeMap::new();
-        for (rest, known) in reader.scan::<KnownKid>("kid/").await? {
-            let kid = pubky_dispatch_core::enc::unb64_array::<8>(&rest).map_err(|_| corrupt())?;
-            known_kids.insert(kid, known.n);
-        }
-        let mut departed = BTreeMap::new();
-        for (rest, at) in reader.scan::<u64>("departed/").await? {
-            let app = pubky_dispatch_core::enc::app_id_decode(&rest).map_err(|_| corrupt())?;
-            departed.insert(app, at);
-        }
-        let parked: BTreeMap<u64, ParkedEntry> = reader.scan_numbered("parked/").await?;
-        let next_stored_id = next_stored_id(reader.get::<u64>(key::STORED_NEXT).await?, &parked);
+        let receive = rotation::ReceiveKeyState::load(reader).await?;
+        let feed = feed::FeedState::load(reader).await?;
         let health = health::DurableHealth::load(reader, &meta).await?;
         let base_unread: Option<RecordBaseCause> = reader.get(key::RECORD_BASE).await?;
         Ok(Box::new(AppState {
@@ -1646,32 +1533,17 @@ impl App {
             scope_keys,
             bundle: reader.get(key::BUNDLE).await?.ok_or_else(missing)?,
             own_doc,
-            receive_keys: reader.scan_numbered("rk/").await?,
-            known_kids,
-            registrations: reader.scan_numbered("reg/").await?,
-            rotation: reader.get(key::ROTATION).await?.ok_or_else(missing)?,
+            receive,
             device: reader.get(key::DEVICE).await?.ok_or_else(missing)?,
             cursor: reader.get(key::CURSOR).await?.ok_or_else(missing)?,
             chain,
-            held: reader.scan_numbered("held/").await?,
-            deletions: deletion::load(reader).await?,
-            deletion_receipts: deletion::load_receipts(reader).await?,
+            holds: records::DeletionHolds::load(reader).await?,
             checked: checked::CheckedWrites::default(),
             history,
-            put_backs: put_back::load(reader).await?,
-            retries: reader.scan_numbered("retry/").await?,
-            stored_retries: reader.scan_numbered("sretry/").await?,
-            next_stored_id,
-            parked_round: reader.get(key::PARKED_NEXT).await?.unwrap_or_default(),
-            seen: reader.scan_numbers("seen/").await?,
-            asked: reader.scan_numbers("asked/").await?,
-            parked,
-            departed,
+            feed,
             join: reader.get(key::JOIN).await?.ok_or_else(missing)?,
-            pending_effect: reader.get(key::PENDING_EFFECT).await?,
             pending_record: reader.get(key::PENDING_RECORD).await?,
             publication: own_record::RecordPublication::read(reader).await?,
-            alarm: reader.get(key::ALARM).await?,
             pause: reader.get(key::PAUSE).await?,
             restore: reader.get(key::RESTORE).await?,
             base_unread,
@@ -1681,14 +1553,15 @@ impl App {
             },
             unread_entry: reader.get(key::UNREAD_ENTRY).await?,
             restore_cursor: reader.get(key::RESTORE_CURSOR).await?,
-            restore_page_owed: reader.exists(key::RESTORE_PAGE).await?,
             leave,
-            service_time: reader.get(key::SERVICE_TIME).await?,
-            gone: reader.get(provider::keys::GONE).await?,
+            provider: provider::ProviderState::load(reader).await?,
             health,
-            next_duty: Self::next_duty(reader).await?,
-            duty_epoch: reader.get(key::DUTY_EPOCH).await?.ok_or_else(missing)?,
-            erasing: reader.get(provider::keys::ERASING).await?,
+            commit: session::CommitMetaState {
+                service_time: reader.get(key::SERVICE_TIME).await?,
+                alarm: reader.get(key::ALARM).await?,
+                next_duty: Self::next_duty(reader).await?,
+                duty_epoch: reader.get(key::DUTY_EPOCH).await?.ok_or_else(missing)?,
+            },
             meta,
         }))
     }
@@ -1849,13 +1722,14 @@ impl App {
             naming_part: Some(state.naming_part.clone()),
             scope_keys: state.scope_keys.keys.clone(),
             own_doc: state.own_doc.signed().clone(),
-            receive_keys: state.receive_keys.values().cloned().collect(),
+            receive_keys: state.receive.keys.values().cloned().collect(),
             known: state
+                .receive
                 .known_kids
                 .iter()
                 .map(|(kid, n)| (pubky_dispatch_core::enc::b64(kid), *n))
                 .collect(),
-            rotation: state.rotation,
+            rotation: state.receive.rotation,
             device: state.device,
             cursor: state.cursor,
             parts_to_take: state.join == JoinStep::Registered,
@@ -1869,15 +1743,16 @@ impl App {
                 .map(|(id, t)| (pubky_dispatch_core::enc::b64(&id), t))
                 .collect(),
             departed: state
-                .departed
+                .feed
+                .departed()
                 .iter()
                 .map(|(app, at)| (zbase32_encode(app), *at))
                 .collect(),
             bundle: state.bundle.clone(),
-            stored_next: state.next_stored_id,
-            waiting: unverified::WaitingOut::of(state),
-            deletions: state.deletions.values().cloned().collect(),
-            put_backs: state.put_backs.values().cloned().collect(),
+            stored_next: state.feed.next_stored_id(),
+            waiting: unverified::WaitingOut::of(&state.feed, state.cursor.seq),
+            deletions: state.holds.backup_deletions(),
+            put_backs: state.holds.backup_put_backs(),
             record_settlements: Vec::new(),
             peers: admission::observations::SavedPeers::default(),
             loss_lists: None,
@@ -1918,7 +1793,7 @@ impl App {
         backup.waiting.notices = unverified::waiting_notices(reader).await?;
         backup.record_settlements = put_back::settlements(reader).await?;
         backup.peers = admission::observations::SavedPeers::collect(
-            state,
+            state.feed_epoch(),
             reader,
             FeedPosition {
                 generation: backup.cursor.generation,
@@ -1967,7 +1842,8 @@ impl App {
             .into_iter()
             .map(|(rest, _)| rest)
             .collect();
-        let (edits, expiries) = self.carried_record_edits().await?;
+        let (edits, expiries) =
+            record_members::carried_record_edits(reader, &self.protocols).await?;
         backup.record_expiries = expiries.into_iter().collect();
         backup.record_members = edits.members.into_iter().collect();
         backup.record_changes = edits.changes;
@@ -2078,12 +1954,12 @@ impl App {
             // the copy under an ID its carried duty events give another message.
             let reserved = if self
                 .state
-                .pending_effect
-                .as_ref()
+                .feed
+                .pending_effect()
                 .is_some_and(|pending| pending.stored.is_none())
             {
                 let mut tx = self.tx()?;
-                let id = self.new_stored_id(&mut tx)?;
+                let id = self.state.feed.allocate_stored_id(&mut tx)?;
                 self.commit(tx).await?;
                 Some(id)
             } else {
@@ -2099,13 +1975,14 @@ impl App {
             let waiting_ids: BTreeSet<u64> =
                 backup.waiting.entries.iter().map(|(id, _)| *id).collect();
             let mut parked: BTreeMap<_, _> = state
-                .parked
+                .feed
+                .parked()
                 .iter()
                 .filter(|(id, _)| !waiting_ids.contains(id))
                 .map(|(id, entry)| (*id, entry.clone()))
                 .collect();
-            let mut seen = state.seen.clone();
-            if let Some(pending) = &state.pending_effect {
+            let mut seen = state.feed.seen().clone();
+            if let Some(pending) = state.feed.pending_effect() {
                 // A restore never carries a kept effect, so the backup holds its entry as
                 // what it is once the effect is gone: one whose effect's fate is unknown,
                 // stored as `Uncertain` with the processed pair of its message, as the app
@@ -2114,7 +1991,7 @@ impl App {
                 // entry (its `seq` is put in `seen` below), with no event and no second
                 // application; the processed pair still catches a re-send at a new `seq`
                 // within 30 days. The live store isn't touched.
-                let (id, entry) = uncertain_copy(&state, pending, reserved)?;
+                let (id, entry) = uncertain_copy(&state.feed, pending, reserved)?;
                 parked.insert(id, entry);
                 // Its feed `seq` is passed, as the app passes it when it stores an entry: the
                 // processed pair ages out after 30 days, and a restore from an older backup
@@ -2159,12 +2036,7 @@ impl App {
                 backup.layers.push(LayerOut {
                     name: registered.name.clone(),
                     data: pubky_dispatch_core::enc::b64(&data),
-                    deletions: state
-                        .deletion_receipts
-                        .values()
-                        .filter(|r| r.owner == registered.name)
-                        .cloned()
-                        .collect(),
+                    deletions: state.holds.layer_receipts(&registered.name),
                 });
             }
             // The marks the protocols left out made room for others that didn't fit beside them
@@ -2306,13 +2178,13 @@ impl App {
 
     /// The `n` of each receive key the app holds.
     pub fn receive_key_numbers(&self) -> Vec<u64> {
-        self.state.receive_keys.keys().copied().collect()
+        self.state.receive.keys.keys().copied().collect()
     }
 
     /// The alarm that stopped the app, if any: the one status that says the app is stopped,
     /// and why. `None` again once it ended ([`Alarm`]).
     pub fn alarm(&self) -> Option<&Alarm> {
-        self.state.alarm.as_ref()
+        self.state.commit.alarm.as_ref()
     }
 
     /// Whether the app is in reconcile mode: after a restore or a provider loss, or with
@@ -2345,7 +2217,7 @@ impl App {
     ///
     /// The [`Refusal`] that holds the attempt back.
     pub fn may_attempt(&self, automatic: bool) -> Result<(), Refusal> {
-        if self.state.alarm.is_some() {
+        if self.state.commit.alarm.is_some() {
             return Err(Refusal::Stopped);
         }
         if self.state.leave.is_some() {
@@ -2372,7 +2244,7 @@ impl App {
     /// lead over the device clock (Dispatch spec 10.1). Without a stamped sample, this is
     /// only a lower bound; `None` before any comparable answer.
     pub fn clock_skew_ms(&self) -> Option<u64> {
-        let time = self.state.service_time?;
+        let time = self.state.commit.service_time?;
         let ahead = time.highest_ms.saturating_sub(self.now());
         Some(
             time.offset_ms
@@ -2414,7 +2286,7 @@ impl App {
             if !self.reconcile_mode() {
                 return Ok(true);
             }
-            self.refuse_before_upload().await?;
+            batch::refuse_before_upload(&self.reader(), None).await?;
             if !self.restore_checked() {
                 return Err(Refusal::NotNow("the restore's checks aren't done".into()).into());
             }
@@ -2450,7 +2322,7 @@ impl App {
     /// restore, as after a provider loss alone, whose own steps hold the mode until its
     /// upload.
     fn restore_checked(&self) -> bool {
-        !self.restore_key_open() && !self.state.restore_page_owed
+        !self.restore_key_open() && !self.state.feed.restore_page_owed()
     }
 
     /// Ends reconcile mode for every protocol at once, and the unverified continuity with
@@ -2580,7 +2452,7 @@ impl App {
     /// The protocols a duty event this app value reported or listed is for and that
     /// haven't acknowledged it yet; `None` for an ID it doesn't know.
     pub fn event_owners(&self, id: EventId) -> Option<&[String]> {
-        self.events.owners(self.state.duty_epoch, id)
+        self.events.owners(self.state.commit.duty_epoch, id)
     }
 
     /// The duty events kept, by ascending ID, without handing them to the host.
@@ -2588,7 +2460,7 @@ impl App {
     /// # Errors
     ///
     /// [`StoreError::Corrupt`] for one for no protocol, or for one that isn't registered
-    /// ([`App::kept_duty_owned`]).
+    /// ([`duty_delivery::read_checked_duties`]).
     pub(crate) async fn kept_duties(&self) -> Result<Vec<AppEvent>, AppError> {
         Ok(self
             .kept_duties_owned()
@@ -2612,7 +2484,7 @@ impl App {
             .map(|(n, kept)| PendingDuty {
                 event: kept
                     .duty
-                    .event(EventId::new(self.state.duty_epoch.epoch, n)),
+                    .event(EventId::new(self.state.commit.duty_epoch.epoch, n)),
                 owners: kept.to,
             })
             .collect())
@@ -2620,27 +2492,7 @@ impl App {
 
     /// Validate the entire listing before changing any routing information.
     async fn checked_duties(&self) -> Result<BTreeMap<u64, events::KeptDuty>, AppError> {
-        let kept = self
-            .reader()
-            .scan_numbered::<events::KeptDuty>(key::DUTY_PREFIX)
-            .await?;
-        for duty in kept.values() {
-            self.kept_duty_owned(duty)?;
-        }
-        Ok(kept)
-    }
-
-    /// Every writer names a duty event's protocols, each registered, as the load checks the
-    /// set: an event for none, or for a protocol not registered, which no acknowledgement
-    /// could ever remove, is a corrupt store (fail closed), as an owed call or a deny list
-    /// gap of either is. A restore in place is the way out: it carries such an event only
-    /// for the registered protocols it names, and leaves one for none of them behind,
-    /// counted.
-    fn kept_duty_owned(&self, kept: &events::KeptDuty) -> Result<(), AppError> {
-        if matches!(kept.duty, events::Duty::StoredEntryDropped { .. }) {
-            unverified::notice_id(&kept.duty)?;
-        }
-        kept.check_owners(&self.protocols)
+        duty_delivery::read_checked_duties(&self.reader(), &self.protocols).await
     }
 
     /// The duty events kept, as [`App::kept_duties`] lists them, their owners noted for
@@ -2652,7 +2504,7 @@ impl App {
             self.events.note([(n, kept.to)]);
             out.push(
                 kept.duty
-                    .event(EventId::new(self.state.duty_epoch.epoch, n)),
+                    .event(EventId::new(self.state.commit.duty_epoch.epoch, n)),
             );
         }
         Ok(out)
@@ -2688,7 +2540,7 @@ impl App {
         Box::pin(async move {
             self.ready_local().await?;
             // Only what the host was handed: a kept event it never took stays.
-            let through = self.events.ack_limit(self.state.duty_epoch, up_to)?;
+            let through = self.events.ack_limit(self.state.commit.duty_epoch, up_to)?;
             let kept = self.reader().scan_numbers(key::DUTY_PREFIX).await?;
             let mut tx = self.tx()?;
             for n in kept.range(..=through) {
@@ -2716,7 +2568,7 @@ impl App {
         Box::pin(async move {
             self.check_registered(protocol)?;
             self.ready_local().await?;
-            let through = self.events.ack_limit(self.state.duty_epoch, up_to)?;
+            let through = self.events.ack_limit(self.state.commit.duty_epoch, up_to)?;
             let kept = self
                 .reader()
                 .scan_numbered::<events::KeptDuty>(key::DUTY_PREFIX)
@@ -2758,14 +2610,14 @@ impl App {
     ) -> Result<(), AppError> {
         self.ready_local().await?;
         self.check_registered(protocol)?;
-        let through = self.events.ack_limit(self.state.duty_epoch, id)?;
+        let through = self.events.ack_limit(self.state.commit.duty_epoch, id)?;
         let at = key::duty(id.counter());
         let mut kept: events::KeptDuty = self.reader().get(&at).await?.ok_or_else(|| {
             AppError::from(Refusal::Usage(
                 "the event is absent or was not delivered".into(),
             ))
         })?;
-        self.kept_duty_owned(&kept)?;
+        duty_delivery::check_kept_duty_owned(&kept, &self.protocols)?;
         if id.counter() > through || !kept.remove_owner(protocol) {
             return Err(Refusal::Usage("the event is absent or was not delivered".into()).into());
         }
@@ -2813,31 +2665,18 @@ impl App {
             // The ended delivery is never queued again through the sent-message cache (Dispatch spec 11).
             send::note_given_up(tx, msg_id, self.now())?;
         }
-        tx.stage_duty(self.state.next_duty, self.state.duty_epoch, to, duty)
-    }
-
-    /// The protocols a kept batch's duty events are for: its protocol, or every protocol
-    /// for a batch of the host's own.
-    pub(crate) fn batch_owners(&self, pending: &batch::PendingBatch) -> Vec<String> {
-        match &pending.protocol {
-            Some(name) => vec![name.clone()],
-            None => self.protocols.names(),
-        }
+        tx.stage_duty(
+            self.state.commit.next_duty,
+            self.state.commit.duty_epoch,
+            to,
+            duty,
+        )
     }
 
     /// The protocols a duty event about an item of `kind` is for: the kind's owner, or
     /// every protocol when none owns it.
     pub(crate) fn owners_of_kind(&self, kind: &str) -> Vec<String> {
         match self.protocols.of_kind(kind) {
-            Some(owner) => vec![owner.name.clone()],
-            None => self.protocols.names(),
-        }
-    }
-
-    /// The protocols a duty event about a record of the collection `name` is for: the
-    /// collection's owner, or every protocol when none owns it.
-    pub(crate) fn owners_of_collection(&self, name: &str) -> Vec<String> {
-        match self.protocols.of_collection(name) {
             Some(owner) => vec![owner.name.clone()],
             None => self.protocols.names(),
         }
@@ -2852,7 +2691,7 @@ impl App {
             | events::Duty::EffectUncertain { kind, .. } => Some(kind.clone()),
             _ => duty
                 .stored_id()
-                .and_then(|id| self.state.parked.get(&id))
+                .and_then(|id| self.state.feed.parked().get(&id))
                 .and_then(|stored| protocols::kind_of_plaintext(&stored.plaintext)),
         };
         match kind
@@ -2879,7 +2718,7 @@ impl App {
     /// protocol checks its deadlines against it rather than the device clock. `None` before
     /// any verified answer.
     pub fn highest_service_time(&self) -> Option<u64> {
-        self.state.service_time.map(|time| time.highest_ms)
+        self.state.commit.service_time.map(|time| time.highest_ms)
     }
 
     /// [`Refusal::Usage`] for a name no protocol of the app is registered under.
@@ -2925,9 +2764,8 @@ impl App {
         let mut after: Option<Vec<u8>> = None;
         loop {
             let page = self
-                .env
-                .store
-                .scan(&self.ns, &full, after.as_deref(), PROTOCOL_SCAN_PAGE)
+                .reader()
+                .scan_raw_page(&full, after.as_deref(), PROTOCOL_SCAN_PAGE)
                 .await?;
             let more = page.len() >= usize::try_from(PROTOCOL_SCAN_PAGE).unwrap_or(usize::MAX);
             for (key, value) in page {
@@ -3031,6 +2869,7 @@ impl App {
                 return self.finish_leave().await;
             }
             self.destroy_keys().await?;
+            self.history_runner.forget_on_leave();
             Ok(self.ended_leave())
         })
         .await
@@ -3078,10 +2917,7 @@ impl App {
     /// key that it doesn't host the identity, or the app knows the account erased, after which
     /// the service may answer nothing it can check (Dispatch spec 12.7).
     fn holds_no_account(&self, error: &AppError) -> bool {
-        let erased = self
-            .state
-            .gone
-            .is_some_and(|gone| gone.reason == provider::GoneReason::Erased);
+        let erased = self.state.provider.is_erased();
         match error.unkept() {
             AppError::Dispatch(answer) => erased || answer.is_not_hosted(),
             failure => erased && failure.failed_on_the_way(),
@@ -3148,6 +2984,7 @@ impl App {
                 });
             }
             self.destroy_keys().await?;
+            self.history_runner.forget_on_leave();
             Ok(self.ended_leave())
         })
         .await
@@ -3220,7 +3057,7 @@ impl App {
     /// the parked plaintexts. The store deletes them for real.
     async fn destroy_keys(&mut self) -> Result<(), AppError> {
         let now = self.now();
-        let mut tx = Tx::new(&self.ns);
+        let mut tx = Tx::new(self.session.ns());
         tx.delete(key::KEYS)?;
         tx.delete(key::NAMING)?;
         tx.delete(key::NAMING_PART)?;
@@ -3240,16 +3077,24 @@ impl App {
         tx.put(key::LEAVE, &leave)?;
         self.commit(tx).await?;
         self.state.leave = Some(leave);
-        self.state.receive_keys.clear();
+        self.state.receive.clear_destroyed_keys();
         self.state.scope_keys = ScopeKeys::default();
-        self.state.parked.clear();
-        self.state.held.clear();
-        self.forget_unawaited();
-        self.state.deletions.clear();
-        self.state.deletion_receipts.clear();
+        self.state.feed.clear_destroyed_keys();
+        self.kept_wait.clear();
+        self.lanes.clear_on_leave();
+        self.places = turns::Places::default();
+        self.own_lists = None;
+        self.peer_requests.clear_on_leave();
+        self.state.holds.clear();
+        self.identity.clear_on_leave();
+        self.record_directory.reset_on_reload();
+        self.state.publication.clear_published_check();
+        self.bundle_asked_ms = None;
         self.state.checked = checked::CheckedWrites::default();
         self.state.history.clear_on_destroy();
-        self.histories.forget_records();
+        self.history_index.forget();
+        self.health.clear_pending();
+        self.recovery_upload_wait.clear();
         self.events.push(AppEvent::KeysDestroyed);
         Ok(())
     }
@@ -3258,7 +3103,8 @@ impl App {
     // Internals
 
     fn client_for(
-        env: &AppEnv,
+        transport: &Arc<dyn Transport>,
+        clock: &Arc<dyn Clock>,
         meta: &Meta,
         keys: &AppKeys,
         cert: &AppCert,
@@ -3272,8 +3118,8 @@ impl App {
                 cert: cert.clone(),
             },
             Some(meta.service_key),
-            Arc::clone(&env.transport),
-            Arc::clone(&env.clock),
+            Arc::clone(transport),
+            Arc::clone(clock),
         )?)
     }
 
@@ -3282,7 +3128,13 @@ impl App {
     }
 
     fn own_read_client_for(&self, cert: &AppCert) -> Result<DispatchClient, AppError> {
-        let mut client = Self::client_for(&self.env, &self.state.meta, &self.state.keys, cert)?;
+        let mut client = Self::client_for(
+            &self.env.transport,
+            &self.env.clock,
+            &self.state.meta,
+            &self.state.keys,
+            cert,
+        )?;
         client.follow_own_reads(
             self.state.meta.generation,
             self.state.health.notice(),
@@ -3311,77 +3163,126 @@ impl App {
         self.env.clock.now_ms()
     }
 
-    pub(crate) fn reader(&self) -> Reader {
-        Reader {
-            ns: self.ns.clone(),
-            store: self.env.store.clone(),
+    #[cfg(test)]
+    pub(crate) fn env_for_test(&self) -> AppEnv {
+        AppEnv {
+            store: self.session.store_for_test().clone(),
+            transport: Arc::clone(&self.env.transport),
+            clock: Arc::clone(&self.env.clock),
+            homeserver: Arc::clone(&self.env.homeserver),
+            homeserver_writer: self.env.homeserver_writer.clone(),
         }
     }
 
-    /// A transaction, carrying the service time record when it changed.
-    pub(crate) fn tx(&mut self) -> Result<Tx, AppError> {
-        let mut tx = Tx::new(&self.ns);
-        if self.service_time_dirty
-            && let Some(time) = &self.state.service_time
-        {
-            tx.put(key::SERVICE_TIME, time)?;
+    /// Narrow read-only state view for [`ReceiveContext`] and [`context::RecordView`].
+    pub(in crate::app) fn context_state(&self) -> context::ContextState<'_> {
+        context::ContextState {
+            meta: &self.state.meta,
+            cert: &self.state.cert,
+            own_doc: &self.state.own_doc,
+            naming: &self.state.naming,
+            scope_keys: &self.state.scope_keys,
+            checked: &self.state.checked,
+            cursor: &self.state.cursor,
+            service_time: self.state.commit.service_time.as_ref(),
+            feed: &self.state.feed,
+            history: &self.state.history,
+            restore_active: self.state.restore.is_some(),
+            chain_gap: self
+                .state
+                .chain
+                .as_ref()
+                .is_some_and(|chain| chain.gap.is_some()),
+            keys_deleted: self
+                .state
+                .leave
+                .is_some_and(|leave| leave.keys_deleted_ms.is_some()),
         }
-        Ok(tx)
+    }
+
+    pub(crate) fn reader(&self) -> Reader {
+        self.session.reader()
+    }
+
+    /// A transaction bound to this app's namespace and reload guard.
+    pub(crate) fn tx(&mut self) -> Result<Tx, AppError> {
+        Ok(self.session.tx())
+    }
+
+    /// A feed page transaction (`Read::tx`) tracked against
+    /// [`session::StoreSession::has_dirty_page_tx`].
+    pub(crate) fn page_tx(&mut self) -> Result<Tx, AppError> {
+        Ok(self.session.page_tx())
+    }
+
+    /// Replace an open transaction right before committing it, preserving page-tx tracking on
+    /// the fresh empty replacement.
+    pub(crate) fn replace_tx(&self, tx: &mut Tx) -> Tx {
+        self.session.replace_tx(tx)
+    }
+
+    /// Replace the backing store handle in tests that inject mid-run store faults.
+    #[cfg(test)]
+    pub(crate) fn set_store(&mut self, store: StoreHandle) {
+        self.session.set_store(store);
+    }
+
+    /// Capability-narrow commit writer for non-record subsystems (cannot stage history
+    /// sub-scopes, drain/ack host events, or mutate reload/observation flags).
+    pub(in crate::app) fn commit_writer(&mut self) -> session::CommitWriter<'_> {
+        let state = &mut *self.state;
+        let epoch = state.feed_epoch();
+        self.session
+            .writer(state.commit.meta(epoch), &mut self.events, None)
+    }
+
+    /// Capability-narrow commit writer with history sub-scope forwarding.
+    fn commit_writer_with_scopes(&mut self) -> session::CommitWriter<'_> {
+        let state = &mut *self.state;
+        let epoch = state.feed_epoch();
+        self.session.writer(
+            state.commit.meta(epoch),
+            &mut self.events,
+            Some(&mut self.history_index),
+        )
+    }
+
+    /// Split-borrow `&mut FeedState`, `&ProtocolSet`, and a non-record [`session::CommitWriter`].
+    fn feed_commit_writer(
+        &mut self,
+    ) -> (
+        &mut feed::FeedState,
+        &ProtocolSet,
+        session::CommitWriter<'_>,
+    ) {
+        let state = &mut *self.state;
+        let epoch = state.feed_epoch();
+        let writer = self
+            .session
+            .writer(state.commit.meta(epoch), &mut self.events, None);
+        (&mut state.feed, &self.protocols, writer)
+    }
+
+    /// Apply the shared sender/key/admission bounds before retry or backup. A pending
+    /// effect's input is protected until its outcome settles (Dispatch spec 8.2, 11).
+    pub(crate) async fn bound_unverified(&mut self) -> Result<(), AppError> {
+        let verified_ms = self.highest_service_time();
+        let own_identity = self.state.meta.identity;
+        let (feed, protocols, mut writer) = self.feed_commit_writer();
+        unverified::bound_unverified(feed, &own_identity, protocols, verified_ms, &mut writer).await
     }
 
     /// Commit; after a failure the app reads its state again before going on.
-    pub(crate) async fn commit(&mut self, mut tx: Tx) -> Result<(), AppError> {
-        // Dropping the future can lose the store's answer. A successful save resolves
-        // only this transaction, even when it runs during a reload.
-        let save_needs_reload = std::mem::replace(&mut self.save_needs_reload, true);
-        // Never commit staged duties while an earlier save's outcome is unconfirmed: the
-        // in-memory `next_duty` counter may lag behind durable duties written by that save.
-        if save_needs_reload && tx.staged_next_duty().is_some() {
-            return Err(AppError::Store(StoreError::Unavailable));
-        }
-        let renewal = tx.renewal.take();
-        // One of a write that fails does no harm there.
-        self.histories
-            .note_scopes(std::mem::take(&mut tx.sub_scopes));
-        // Box the list checks and store write so a nested receive step can save on a small stack.
-        let result = Box::pin(async {
-            if let Err(error) = self.retain_list_positions(&mut tx).await {
-                self.retained_floor = None;
-                return Err(error);
-            }
-            // An alarm may be raised after this transaction was built. Carry its exact
-            // evidence in every commit until one confirms it durable (Dispatch spec 10.1).
-            if self.alarm_dirty
-                && let Some(alarm) = &self.state.alarm
-            {
-                tx.put(key::ALARM, alarm)?;
-            }
-            // An independent commit (such as a health notice or detached wait) may have
-            // advanced `next_duty` while this transaction was open. Rebind any staged
-            // duties above the committed counter before writing the batch.
-            tx.rebind_duties(self.state.next_duty, self.state.duty_epoch)?;
-            let duties = tx.take_duties();
-            tx.commit(&self.env.store).await?;
-            Ok(duties)
-        })
-        .await;
-        match result {
-            Ok(duties) => {
-                self.save_needs_reload = save_needs_reload;
-                self.service_time_dirty = false;
-                self.alarm_dirty = false;
-                if let Some(changes) = renewal {
-                    changes.apply(&mut self.state);
-                }
-                duties.apply(
-                    &mut self.state.next_duty,
-                    self.state.duty_epoch,
-                    &mut self.events,
-                );
-                Ok(())
-            }
-            Err(error) => Err(error),
-        }
+    ///
+    /// Non-record commits run without history sub-scope forwarding and fail closed if `tx`
+    /// carries `sub_scopes`. Record-writing paths call [`App::commit_with_scopes`].
+    pub(crate) async fn commit(&mut self, tx: Tx) -> Result<(), AppError> {
+        self.commit_writer().commit(tx).await
+    }
+
+    /// Commit a record-writing transaction that may advance `HistoryIndex::sub_scopes`.
+    pub(crate) async fn commit_with_scopes(&mut self, tx: Tx) -> Result<(), AppError> {
+        self.commit_writer_with_scopes().commit(tx).await
     }
 
     /// The time budget of a call that begins now ([`AppConfig::call_budget_ms`]).
@@ -3413,28 +3314,22 @@ impl App {
 
     /// Take before the first await or fallible call of a step that changes memory first.
     fn guard_step(&self) -> ReloadGuard {
-        ReloadGuard(Some(Arc::clone(&self.step_needs_reload)))
+        self.session.guard_step()
     }
 
     /// Reload before the next change, as after dropping a step.
     fn request_reload(&mut self) {
-        self.step_needs_reload.store(true, Ordering::Relaxed);
+        self.session.request_reload();
     }
 
     /// Whether the state in memory may differ from the store.
     fn needs_reload(&self) -> bool {
-        self.save_needs_reload || self.step_needs_reload.load(Ordering::Relaxed)
+        self.session.needs_reload()
     }
 
     /// Refuse reads after a failed or interrupted save until the app reloads from the store.
     fn require_loaded(&self) -> Result<(), AppError> {
-        if self.save_needs_reload {
-            return Err(Refusal::NotNow(
-                "call receive to reload local state after a failed or interrupted save".into(),
-            )
-            .into());
-        }
-        Ok(())
+        self.session.require_loaded()
     }
 
     /// [`App::ready_local`] where the state in memory, or a protocol's position in it, isn't
@@ -3446,8 +3341,34 @@ impl App {
         Ok(())
     }
 
+    /// Enter an open feed page lifecycle, rejecting re-entrant entry before resetting any
+    /// unconsumed deferred follow-up flags.
+    fn enter_page(&mut self) -> Result<session::OpenPageGuard, AppError> {
+        let guard = self.session.try_enter_page()?;
+        self.feed.reset_page_follow_up();
+        Ok(guard)
+    }
+
+    /// [`App::ready_local`] for a write path whose retry within one outer call (`again`)
+    /// preserves the verified service-time sample from the first attempt while clearing any
+    /// prior sample on a fresh call or reload failure.
+    async fn ready_local_for_write(&mut self, again: bool) -> Result<(), AppError> {
+        let fresh = self.time_fresh_at.take();
+        self.ready_local().await?;
+        if again {
+            self.time_fresh_at = fresh;
+        }
+        Ok(())
+    }
+
     /// Reload after a failed or interrupted step before using local state.
     async fn ready_local(&mut self) -> Result<(), AppError> {
+        if self.session.page_open() {
+            if self.needs_reload() {
+                return Err(AppError::Store(StoreError::Unavailable));
+            }
+            return Ok(());
+        }
         // Each call takes a service time of its own before it judges a kept batch's age.
         self.time_fresh_at = None;
         if self.needs_reload() {
@@ -3457,29 +3378,66 @@ impl App {
             self.keep_observations().await?;
             self.state = Self::read_state(&self.reader()).await?;
             self.own_lists = None;
-            // What an answer told of the page since isn't in the store.
             self.peer_requests.forget_rest();
-            self.validate_waiting_state()?;
+            self.record_directory.reset_on_reload();
+            unverified::validate_waiting_state(&self.state.feed, &self.state.meta.identity)?;
             self.check_saved_records()?;
             let mut client = self.own_read_client()?;
             client.keep_reads_giving_way(&self.client);
             self.client = client;
-            display::restore(&self.client, &self.state)?;
-            self.service_time_dirty = false;
+            display::restore(&self.client, &self.state.health)?;
+            self.session.clear_service_time_dirty();
             // The reload is done only once the kept duty events it may owe the host are
             // queued: a replay that fails is made again by the next call.
             let kept = self.kept_duties_noted().await?;
             self.events.replay(kept);
-            self.step_needs_reload.store(false, Ordering::Relaxed);
-            self.save_needs_reload = false;
+            self.session.clear_reloaded();
         }
         self.keep_read_decisions().await?;
         self.client
             .hold_own_writes(self.recovery_required().map(|n| n.generation));
         if self.order.needs_load() {
-            self.load_told().await?;
+            let reader = self.reader();
+            let epoch = self.state.feed_epoch();
+            let cursor = self.state.cursor;
+            let read_through = self.state.chain.as_ref().map(|chain| chain.read_through);
+            order::load_told(
+                &reader,
+                &mut self.order,
+                epoch,
+                cursor,
+                read_through,
+                &self.protocols,
+            )
+            .await?;
+            let order = &self.order;
+            let told = self.protocols.iter().map(|registered| {
+                let (generation, seq) = order.positions().at(Some(&registered.name), &cursor);
+                FeedPosition { generation, seq }
+            });
+            self.state
+                .history
+                .end_stubs(told, |a, b| epoch.received_order(a, b));
         }
         Ok(())
+    }
+
+    /// Fetch, read and merge the app's key bundle parts (Dispatch wire 7.4.11), then ask for a
+    /// full bundle if a key is still missing, and reopen the records held `Unreadable` that
+    /// a key taken opens: a reopening that fails stays owed and is reported
+    /// ([`AppEvent::ReopeningOwed`]), never this call's error, but for an alarm.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal::Stopped`] or [`Refusal::Left`] for a stopped or departed app; a failed
+    /// call or commit; an alarm, the reopening's included. A `404` (no part stored) isn't
+    /// one, unless it says that the service doesn't host the account.
+    pub async fn fetch_key_bundle(&mut self) -> Result<(), AppError> {
+        Box::pin(async move {
+            self.fetch_key_parts().await?;
+            self.reopen_if_due().await
+        })
+        .await
     }
 
     /// Raise the rollback alarm for the protocol `protocol` on its evidence
@@ -3517,7 +3475,7 @@ impl App {
             if self.state.leave.is_some() {
                 return Err(Refusal::Left.into());
             }
-            if let Some(held) = &self.state.alarm {
+            if let Some(held) = &self.state.commit.alarm {
                 return Ok(held.clone());
             }
             let alarm = Alarm::ProtocolRollback {
@@ -3528,7 +3486,7 @@ impl App {
             let mut tx = self.tx()?;
             tx.put(key::ALARM, &alarm)?;
             self.commit(tx).await?;
-            self.state.alarm = Some(alarm.clone());
+            self.state.commit.alarm = Some(alarm.clone());
             self.events.push(AppEvent::Alarm(alarm.clone()));
             Ok(alarm)
         })
@@ -3539,7 +3497,7 @@ impl App {
     pub(crate) async fn raise(&mut self, alarm: Alarm) -> AppError {
         self.peer_requests.forget_page();
         self.hold_alarm(&alarm);
-        if self.alarm_dirty
+        if self.session.alarm_dirty()
             && let Ok(tx) = self.tx()
         {
             // Keep the pending evidence after any failure, including an unknown
@@ -3551,10 +3509,64 @@ impl App {
 
     /// Stop on `alarm` ahead of the commit that keeps it. The first one is kept.
     fn hold_alarm(&mut self, alarm: &Alarm) {
-        if self.state.alarm.is_none() {
-            self.state.alarm = Some(alarm.clone());
-            self.alarm_dirty = true;
+        if self.state.commit.alarm.is_none() {
+            self.state.commit.alarm = Some(alarm.clone());
+            self.session.mark_alarm_dirty();
             self.events.push(AppEvent::Alarm(alarm.clone()));
+        }
+    }
+
+    /// A later head requires a verified identity change before the caller can use its answer
+    /// (Dispatch wire 7.1). The own directory can supply that identity itself.
+    pub(super) async fn observe_own_answer(&mut self) -> Result<Option<u64>, AppError> {
+        let Some(answer) = self.client.take_own_answer() else {
+            return Ok(None);
+        };
+        let together = self.client.answered_together();
+        self.keep_read_decisions().await?;
+        let mut absence = together.as_ref().map(|shared| shared.absence());
+        let next = self
+            .health_after(answer, absence.get_or_insert_default(), self.now())
+            .await;
+        if let (Some(shared), Some(absence)) = (together, absence) {
+            shared.keep_absence(absence);
+        }
+        let next = next?;
+        if let OwnAnswer::Success(Some(generation)) = answer
+            && generation > self.state.meta.generation
+        {
+            return Ok(Some(generation));
+        }
+        self.commit_health(next).await?;
+        Ok(None)
+    }
+
+    /// Compute and execute the health step after `answer`, one of those to the try of
+    /// `absence`, performing any requested provider-document lookup outside `health.rs`.
+    pub(super) async fn health_after(
+        &mut self,
+        answer: OwnAnswer,
+        absence: &mut Absence,
+        now: u64,
+    ) -> Result<health::ServiceHealth, AppError> {
+        // A document read may change the app. The answer belongs to the original state.
+        let step = health::health_after(
+            self.state.health.state(),
+            self.state.meta.generation,
+            answer,
+            absence,
+            now,
+        );
+        match step.provider_check() {
+            None => Ok(step.into_health()),
+            Some(health::ProviderCheck::CheckGeneration(seen)) => {
+                Box::pin(self.read_provider_document(Some(seen))).await?;
+                Ok(step.into_health())
+            }
+            Some(health::ProviderCheck::ConfirmService) => {
+                let named = Box::pin(self.read_provider_document(None)).await?;
+                Ok(step.finish_confirm(named, absence, now))
+            }
         }
     }
 
@@ -3617,9 +3629,10 @@ impl App {
 
     /// Keep comparison and alarm evidence even when no other state needs a commit.
     async fn keep_observations(&mut self) -> Result<(), AppError> {
-        if self.service_time_dirty || self.alarm_dirty {
-            let tx = self.tx()?;
-            self.commit(tx).await?;
+        if self.session.has_dirty_observations() {
+            let mut writer = self.commit_writer();
+            let tx = writer.tx();
+            writer.commit(tx).await?;
         }
         Ok(())
     }
@@ -3627,7 +3640,10 @@ impl App {
     /// The service time held, where it is of the service the app follows now.
     fn held_service_time(&self) -> Option<ServiceTime> {
         let key = self.state.meta.service_key;
-        self.state.service_time.filter(|held| held.key == key)
+        self.state
+            .commit
+            .service_time
+            .filter(|held| held.key == key)
     }
 
     /// Keep every comparable answer, independently of the latest stamped clock sample
@@ -3678,9 +3694,9 @@ impl App {
             highest_ms,
             offset_ms,
         };
-        if self.state.service_time != Some(record) {
-            self.state.service_time = Some(record);
-            self.service_time_dirty = true;
+        if self.state.commit.service_time != Some(record) {
+            self.state.commit.service_time = Some(record);
+            self.session.mark_service_time_dirty();
         }
         // The same bound governs automatic attempts and their warning. A headless answer
         // can prove the service ahead without measuring an offset (Dispatch spec 10.1).
@@ -3702,7 +3718,8 @@ impl App {
     /// before the loss's upload (Dispatch spec 12.6 step 3). A kept batch signed for an earlier generation has its proofs checked with
     /// that generation's key (Dispatch wire 6.4 step 6).
     pub(crate) async fn submit(&mut self, batch: &Batch) -> Result<Submitted, AppError> {
-        let bounded = self.bound_service_cursor(batch, None)?;
+        let bounded =
+            put_back::bound_service_cursor(&self.state.holds, self.state.cursor, batch, None)?;
         self.check_own_key().await?;
         self.submit_body(bounded.as_ref().unwrap_or(batch), None)
             .await
@@ -3723,7 +3740,12 @@ impl App {
     /// The checks and notes right before `batch` is sent. Returns the key its proofs are checked
     /// with.
     pub(super) async fn before_submit(&mut self, batch: &Batch) -> Result<[u8; 32], AppError> {
-        self.refuse_before_upload_of(Some(batch)).await?;
+        let allowed = (
+            self.state.meta.origin.as_str(),
+            self.registers_restore_key(batch),
+            batch,
+        );
+        batch::refuse_before_upload(&self.reader(), Some(allowed)).await?;
         if batch
             .ops()
             .iter()
@@ -3731,7 +3753,14 @@ impl App {
         {
             self.record_send_gate()?;
         }
-        self.note_cursor_sent(batch).await?;
+        if let Some(check) =
+            held_cursor::plan_cursor_sent(self.state.restore_cursor, &self.state.own_doc, batch)
+        {
+            let mut tx = self.tx()?;
+            tx.put(key::RESTORE_CURSOR, &check)?;
+            self.commit(tx).await?;
+            self.state.restore_cursor = Some(check);
+        }
         let generation = batch_generation(batch);
         let earlier_key = match generation.filter(|g| *g < self.state.meta.generation) {
             Some(earlier) => self.service_key_of(earlier).await?,
@@ -3822,7 +3851,7 @@ impl App {
     ) -> Result<Batch, AppError> {
         let cursor = cursor_to
             .filter(|seq| *seq > self.state.cursor.at_service && !self.key_parts_owed())
-            .map(|seq| seq.min(self.put_back_limit(None)))
+            .map(|seq| seq.min(self.state.holds.min_cursor_floor(self.state.cursor, None)))
             .map(|seq| Position {
                 generation: self.state.cursor.generation,
                 seq,
@@ -3853,17 +3882,4 @@ impl App {
 /// The generation a batch's signed operations name; `None` for a cursor-only batch.
 pub(crate) fn batch_generation(batch: &Batch) -> Option<u64> {
     batch.ops().first().map(|op| op.body().generation)
-}
-
-/// The local ID the first entry stored locally takes.
-const FIRST_STORED_ID: u64 = 1;
-
-/// The local ID the next entry stored locally takes: the one kept, and in any case past
-/// every one taken, so none is used twice.
-fn next_stored_id(kept: Option<u64>, parked: &BTreeMap<u64, ParkedEntry>) -> u64 {
-    let past = parked
-        .keys()
-        .next_back()
-        .map_or(FIRST_STORED_ID, |id| id.saturating_add(1));
-    kept.unwrap_or(FIRST_STORED_ID).max(past)
 }

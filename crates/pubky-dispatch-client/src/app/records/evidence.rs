@@ -1,12 +1,80 @@
 //! The next-write base and the observation that selected its application (Dispatch spec 10.3).
 
-use super::*;
 use pubky_dispatch_core::recovery::UploadVersion;
+use pubky_dispatch_core::shared::date_write;
+
+use super::*;
+
+/// How a write shown compares with the write held ([`compare_with_held`], Dispatch spec 10.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Order {
+    /// Newer: it replaces the write held ([`WriteVersion::replaces`]), or nothing is held.
+    Newer,
+    /// The same write, by its item hash.
+    Equal,
+    /// Older, or not shown newer, by an answer current past the write held.
+    Older(ShownWrite),
+    /// Older, by an answer current at the version given, before the write held: overtaken.
+    Overtaken(ShownWrite, RecordVersion),
+}
+
+/// The one comparison of a write shown with the write held, for every path that reads one
+/// (Dispatch spec 10.1, 10.3): the same write by its item hash; newer by
+/// [`WriteVersion::replaces`]; otherwise older. An older write is a rollback, `Err` with the
+/// rule, when both versions are authenticated and the answer is current at or past the
+/// held version, which also makes another write at the held version one. It was
+/// overtaken when the answer is current before the held write: before its version, or,
+/// for one held with the service's word only, at or before the version it was built on.
+pub(super) fn compare_with_held(
+    shown: &WriteVersion,
+    (item_hash, writer): ([u8; 32], [u8; 16]),
+    held: &WriteVersion,
+    held_hash: [u8; 32],
+    at: CurrentAt,
+) -> Result<Order, String> {
+    if held_hash == item_hash {
+        return Ok(Order::Equal);
+    }
+    if shown.replaces(held) {
+        return Ok(Order::Newer);
+    }
+    let write = ShownWrite {
+        version: shown.version,
+        authenticated: shown.authenticated,
+        item_hash,
+        writer,
+    };
+    let current_at = match at {
+        CurrentAt::Local => return Ok(Order::Overtaken(write, shown.version)),
+        CurrentAt::Itself => shown.version,
+        CurrentAt::Answer(version)
+        | CurrentAt::Listing(version)
+        | CurrentAt::BeforeUpload(version)
+        | CurrentAt::KeyAtKnownTip(version, _) => version,
+    };
+    let before_held = if held.authenticated {
+        current_at < held.version
+    } else {
+        current_at <= held.expected_version
+    };
+    if before_held {
+        return Ok(Order::Overtaken(write, current_at));
+    }
+    if shown.authenticated && held.authenticated {
+        return Err(
+            "Dispatch spec 10.1, 10.3: an answer current at or past the record write held \
+             shows an older one, or another at its version, both versions authenticated"
+                .into(),
+        );
+    }
+    Ok(Order::Older(write))
+}
 
 /// One write followed alongside the content the app took. The application carries its
 /// signed operation's item hash. A verified feed stub can authenticate a version without
 /// providing a transition proof that can be passed on.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct FollowedWrite {
     #[serde(with = "write_version_serde")]
     pub(super) version: WriteVersion,
@@ -24,6 +92,7 @@ pub(super) struct FollowedWrite {
 
 /// A signed delete, or what may be one, with the certificate it was checked with.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(Debug))]
 pub(super) struct SignedDelete {
     #[serde(with = "stored_doc")]
     pub(super) op: SignedDoc,
@@ -33,7 +102,7 @@ pub(super) struct SignedDelete {
 
 /// What the checks of "Accepting a write" say of a delete whose certificate grants it (Dispatch
 /// wire 6.2), the least certain first.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum DeleteState {
     /// The app doesn't hold its key yet. Its size alone says it is a delete, which proves
@@ -111,149 +180,141 @@ impl Historical {
     }
 }
 
-impl App {
-    pub(in crate::app) fn covers(&self, at: FeedPosition, earlier: FeedPosition) -> bool {
-        self.received_order(at, earlier)
-            .is_some_and(std::cmp::Ordering::is_ge)
-    }
-
-    pub(super) fn place_write(
-        &self,
-        write: &FollowedWrite,
-        writer: [u8; 16],
-        evidence: &Evidence<'_>,
-        held: Option<&HeldRecord>,
-    ) -> Result<Placement, String> {
-        let item = write.applied.item_hash;
-        let version = write.version;
-        let current_at = evidence.current_at;
-        let at = match current_at {
-            CurrentAt::Answer(v)
-            | CurrentAt::Listing(v)
-            | CurrentAt::BeforeUpload(v)
-            | CurrentAt::KeyAtKnownTip(v, _) => Some(position(v.generation, v.version)),
-            CurrentAt::Itself => Some(position(
-                version.version.generation,
-                version.version.version,
-            )),
-            CurrentAt::Local => None,
-        };
-        let upload_version = evidence
+pub(super) fn place_write(
+    records: &super::store::RecordStore<'_>,
+    write: &FollowedWrite,
+    writer: [u8; 16],
+    evidence: &Evidence<'_>,
+    held: Option<&HeldRecord>,
+) -> Result<Placement, String> {
+    let item = write.applied.item_hash;
+    let version = write.version;
+    let current_at = evidence.current_at;
+    let at = match current_at {
+        CurrentAt::Answer(v)
+        | CurrentAt::Listing(v)
+        | CurrentAt::BeforeUpload(v)
+        | CurrentAt::KeyAtKnownTip(v, _) => Some(position(v.generation, v.version)),
+        CurrentAt::Itself => Some(position(
+            version.version.generation,
+            version.version.version,
+        )),
+        CurrentAt::Local => None,
+    };
+    let bounds = Some((
+        records.meta.generation,
+        records.own_doc.body().recovery_from,
+    ));
+    let upload_version = evidence
+        .view_version
+        .zip(at)
+        .filter(|(v, at)| is_upload_version(*v, write.applied, version, at.generation, bounds))
+        .map(|(v, _)| v.version);
+    // A record deleted before a provider loss can come back without anything going back on
+    // the delete: the new service may not have it, and an own app that never read it uploads
+    // the record as it holds it (Dispatch spec 8.2, 12.6).
+    let put_back = upload_version.is_some()
+        && !write.deleted
+        && held.is_some_and(|h| {
+            let (version, applied, _) = h.base_write();
+            // A record only found gone went after the application last seen.
+            let deleted_after = if h.gone {
+                applied.generation
+            } else {
+                version.generation
+            };
+            h.deleted_in_history(records.protocols) && deleted_after < write.applied.generation
+        });
+    let shown = ShownWrite {
+        version: version.version,
+        authenticated: version.authenticated,
+        item_hash: item,
+        writer,
+    };
+    let compare = |v: &WriteVersion, prior: ApplicationRef| match compare_with_held(
+        &version,
+        (item, writer),
+        v,
+        prior.item_hash,
+        current_at,
+    ) {
+        Err(_) if put_back => Ok(Order::Older(shown)),
+        order => order,
+    };
+    let mut content = match held {
+        Some(h) => compare(&h.write_version(), h.applied)?,
+        None => Order::Newer,
+    };
+    let mut base = match held.and_then(|h| h.follow.as_ref()) {
+        Some(f) => compare(&f.version, f.applied)?,
+        None => content,
+    };
+    let applied = position(write.applied.generation, write.applied.seq);
+    let installed = upload_version.is_some()
+        || evidence
             .view_version
-            .zip(at)
-            .filter(|(v, at)| {
-                is_upload_version(*v, write.applied, version, at.generation, Some(&self.state))
-            })
-            .map(|(v, _)| v.version);
-        // A record deleted before a provider loss can come back without anything going back on
-        // the delete: the new service may not have it, and an own app that never read it uploads
-        // the record as it holds it (Dispatch spec 8.2, 12.6).
-        let put_back = upload_version.is_some()
-            && !write.deleted
-            && held.is_some_and(|h| {
-                let (version, applied, _) = h.base_write();
-                // A record only found gone went after the application last seen.
-                let deleted_after = if h.gone {
-                    applied.generation
-                } else {
-                    version.generation
-                };
-                h.deleted_in_history(&self.protocols) && deleted_after < write.applied.generation
-            });
-        let shown = ShownWrite {
-            version: version.version,
-            authenticated: version.authenticated,
-            item_hash: item,
-            writer,
-        };
-        let compare = |v: &WriteVersion, prior: ApplicationRef| match compare_with_held(
-            &version,
-            (item, writer),
-            v,
-            prior.item_hash,
+            .is_some_and(|v| v == version.version && write.applied == applied_at(v, item));
+    if let Some((at, h)) = at.zip(held)
+        && installed
+        && matches!(
             current_at,
-        ) {
-            Err(_) if put_back => Ok(Order::Older(shown)),
-            order => order,
-        };
-        let mut content = match held {
-            Some(h) => compare(&h.write_version(), h.applied)?,
-            None => Order::Newer,
-        };
-        let mut base = match held.and_then(|h| h.follow.as_ref()) {
-            Some(f) => compare(&f.version, f.applied)?,
-            None => content,
-        };
-        let applied = position(write.applied.generation, write.applied.seq);
-        let installed = upload_version.is_some()
-            || evidence
-                .view_version
-                .is_some_and(|v| v == version.version && write.applied == applied_at(v, item));
-        if let Some((at, h)) = at.zip(held)
-            && installed
-            && matches!(
-                current_at,
-                CurrentAt::Answer(_) | CurrentAt::KeyAtKnownTip(..) | CurrentAt::Listing(_)
-            )
-            && self.covers_record_base(h, at)
-            && self.covers(at, applied)
-        {
-            // A new installation can reinstate the parent of a provisional child
-            // (Dispatch spec 12.6). Other promotions select only the conditional base.
-            let reinstated = upload_version.is_some()
-                && !h.authenticated
-                && h.expected == version.version
-                && h.version.generation < h.applied.generation
-                && h.applied.generation == write.applied.generation
-                && h.applied.seq < write.applied.seq;
-            // A copy newer than the record put back stays.
-            if matches!(content, Order::Older(_)) && (reinstated || (put_back && !h.holds_copy())) {
-                content = Order::Newer;
-            }
-            let selected = h.base_write().1;
-            if matches!(base, Order::Older(_))
-                && self.covers(applied, position(selected.generation, selected.seq))
-                && (reinstated || put_back || !matches!(current_at, CurrentAt::Listing(_)))
-            {
-                base = Order::Newer;
-            }
+            CurrentAt::Answer(_) | CurrentAt::KeyAtKnownTip(..) | CurrentAt::Listing(_)
+        )
+        && records.covers_record_base(h, at)
+        && records.covers(at, applied)
+    {
+        // A new installation can reinstate the parent of a provisional child
+        // (Dispatch spec 12.6). Other promotions select only the conditional base.
+        let reinstated = upload_version.is_some()
+            && !h.authenticated
+            && h.expected == version.version
+            && h.version.generation < h.applied.generation
+            && h.applied.generation == write.applied.generation
+            && h.applied.seq < write.applied.seq;
+        // A copy newer than the record put back stays.
+        if matches!(content, Order::Older(_)) && (reinstated || (put_back && !h.holds_copy())) {
+            content = Order::Newer;
         }
-        let selects_base = matches!(base, Order::Newer | Order::Equal)
-            || (current_at.viewed() && held.is_some_and(|h| version.version == h.base_write().0));
-        let historical = match (base, content) {
-            (Order::Overtaken(w, at), _) | (_, Order::Overtaken(w, at)) => {
-                Some(Historical::Overtaken(w, at))
-            }
-            _ => at.zip(held).and_then(|(at, h)| {
-                let (_, prior, _) = h.base_write();
-                let selected = position(prior.generation, prior.seq);
-                let observation_order = self.received_order(at, h.observed);
-                let application_order = if selects_base {
-                    self.received_order(applied, selected)
-                } else {
-                    Some(std::cmp::Ordering::Equal)
-                };
-                match (observation_order, application_order) {
-                    (Some(std::cmp::Ordering::Less), _) | (_, Some(std::cmp::Ordering::Less)) => {
-                        Some(Historical::Overtaken(
-                            shown,
-                            RecordVersion::new(at.generation, at.seq),
-                        ))
-                    }
-                    (None, _) | (_, None) => Some(Historical::Unordered),
-                    _ => None,
-                }
-            }),
-        };
-        Ok(Placement {
-            content,
-            base,
-            selects_base,
-            at,
-            historical,
-            upload_version,
-        })
+        let selected = h.base_write().1;
+        if matches!(base, Order::Older(_))
+            && records.covers(applied, position(selected.generation, selected.seq))
+            && (reinstated || put_back || !matches!(current_at, CurrentAt::Listing(_)))
+        {
+            base = Order::Newer;
+        }
     }
+    let selects_base = matches!(base, Order::Newer | Order::Equal)
+        || (current_at.viewed() && held.is_some_and(|h| version.version == h.base_write().0));
+    let historical = match (base, content) {
+        (Order::Overtaken(w, at), _) | (_, Order::Overtaken(w, at)) => {
+            Some(Historical::Overtaken(w, at))
+        }
+        _ => at.zip(held).and_then(|(at, h)| {
+            let (_, prior, _) = h.base_write();
+            let selected = position(prior.generation, prior.seq);
+            let observation_order = records.received_order(at, h.observed);
+            let application_order = if selects_base {
+                records.received_order(applied, selected)
+            } else {
+                Some(std::cmp::Ordering::Equal)
+            };
+            match (observation_order, application_order) {
+                (Some(std::cmp::Ordering::Less), _) | (_, Some(std::cmp::Ordering::Less)) => Some(
+                    Historical::Overtaken(shown, RecordVersion::new(at.generation, at.seq)),
+                ),
+                (None, _) | (_, None) => Some(Historical::Unordered),
+                _ => None,
+            }
+        }),
+    };
+    Ok(Placement {
+        content,
+        base,
+        selects_base,
+        at,
+        historical,
+        upload_version,
+    })
 }
 
 /// Check a reported installation against the write and the newest permitted generation.
@@ -263,7 +324,7 @@ fn is_upload_version(
     applied: ApplicationRef,
     write: WriteVersion,
     generation: u64,
-    state: Option<&crate::app::AppState>,
+    bounds: Option<(u64, Option<u64>)>,
 ) -> bool {
     let Some(bound) = UploadVersion::bound(write.version.generation, write.expected_version) else {
         return false;
@@ -271,15 +332,12 @@ fn is_upload_version(
     // A receipt for the lost generation can replace an unproved lower bound.
     let can_date = !write.authenticated
         && write.version == bound.version
-        && state.is_none_or(|s| s.own_doc.body().recovery_from == Some(installed.generation));
+        && bounds.is_none_or(|(_, recovery_from)| recovery_from == Some(installed.generation));
     installed.generation < applied.generation
         && applied.generation <= generation
-        && state.is_none_or(|s| {
-            applied.generation <= s.meta.generation
-                && s.own_doc
-                    .body()
-                    .recovery_from
-                    .is_some_and(|lost| installed.generation <= lost)
+        && bounds.is_none_or(|(meta_generation, recovery_from)| {
+            applied.generation <= meta_generation
+                && recovery_from.is_some_and(|lost| installed.generation <= lost)
         })
         && installed.generation == write.version.generation
         && installed > write.expected_version
@@ -336,7 +394,7 @@ impl HeldRecord {
     /// The installed version the stored write and its observation allow.
     pub(super) fn installed_version(
         &self,
-        state: Option<&crate::app::AppState>,
+        bounds: Option<(u64, Option<u64>)>,
     ) -> Option<RecordVersion> {
         let seq = self.upload_version?;
         let (write, applied) = match &self.follow {
@@ -344,7 +402,7 @@ impl HeldRecord {
             None => (self.write_version(), self.applied),
         };
         let installed = RecordVersion::new(write.version.generation, seq);
-        is_upload_version(installed, applied, write, self.observed.generation, state)
+        is_upload_version(installed, applied, write, self.observed.generation, bounds)
             .then_some(installed)
     }
 }

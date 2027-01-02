@@ -71,7 +71,7 @@ async fn test_equivocation_ends_with_a_later_version() {
             s.w.clock.advance_ms(DEFAULT_PARK_AFTER_MS);
             let report = app.receive_and_look_up(None).await.unwrap();
             assert!(received(&report.events).is_empty(), "{case}");
-            assert_eq!(app.state.parked.len(), 1, "{case}");
+            assert_eq!(app.state.feed.parked().len(), 1, "{case}");
         }
         publish(&s, |body| {
             body.version += 1;

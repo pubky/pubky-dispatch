@@ -329,7 +329,7 @@ async fn test_history_moves_nothing_beside_an_unanswered_effect() {
         after: 0,
     });
     assert!(phone.receive_and_look_up(None).await.is_err());
-    assert!(phone.state.pending_effect.is_some());
+    assert!(phone.state.feed.pending_effect().is_some());
     assert!(movable(&s, &phone).await.is_empty());
     assert_eq!(move_all(&s, &mut phone).await, 0);
     phone.receive(None).await.unwrap();

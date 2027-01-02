@@ -386,7 +386,7 @@ async fn test_moved_record_reads_as_deleted_to_an_app_without_a_copy() {
     assert!(tablet.flagged_writes().await.unwrap().is_empty());
     // The protocol isn't asked to put the record back.
     assert_eq!(s.protocol.deletion_calls.load(SeqCst), 0);
-    assert!(tablet.state.deletions.is_empty());
+    assert!(tablet.state.holds.deletions_is_empty());
     let written = tablet
         .put_record(&target, &value(&["next"]), vec![])
         .await
@@ -410,11 +410,11 @@ async fn test_moved_record_refuses_a_local_delete() {
     let batch = OpBatch::new().entry((vec![], delete.clone()));
     assert!(usage(creator.submit_batch(batch).await.unwrap_err()));
     let mut cx = crate::app::ReceiveContext::new(
-        &creator.state,
+        creator.context_state(),
         &creator.protocols,
         "sample",
-        s.w.store.as_ref(),
-        &creator.ns,
+        crate::store::ReadOnly::new(s.w.store.as_ref()),
+        creator.session.ns(),
         true,
         &[],
         &[],

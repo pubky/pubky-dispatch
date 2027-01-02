@@ -112,14 +112,24 @@ async fn test_history_record_that_may_be_old_cant_tell() {
             let key = phone.record_key(&history()).unwrap();
             let generation = phone.state.meta.generation;
             let at = FeedPosition { generation, seq: 1 };
-            phone.mark_unlisted(&key, at, &mut tx).await.unwrap();
+            crate::app::uploaded::mark_unlisted(
+                &phone.reader(),
+                phone.state.own_doc.generation(),
+                phone.state.own_doc.body().recovery_from,
+                || phone.now(),
+                &key,
+                at,
+                &mut tx,
+            )
+            .await
+            .unwrap();
         }
         let step = ReceiveContext::new(
-            &phone.state,
+            phone.context_state(),
             &phone.protocols,
             "sample",
-            phone.env.store.store().as_ref(),
-            &phone.ns,
+            phone.session.read_only(),
+            phone.session.ns(),
             false,
             &[],
             &[],
@@ -315,7 +325,12 @@ async fn test_history_of_a_record_back_ahead_of_the_feed_cant_tell() {
         put_value(&s, &mut phone, "b", &value(&["1", "2"])).await;
         tablet.read_record_fresh(&target).await.unwrap();
         // It names the delete, or none that the app could know of: then it goes by itself.
-        let over = tablet.held_record(&key).await.unwrap().unwrap();
+        let over = tablet
+            .records()
+            .held_for(&key, None)
+            .await
+            .unwrap()
+            .unwrap();
         let is_itself = over.written_over(None).seq == s.w.dispatch.seq();
         assert_eq!(is_itself, forgotten, "{case}");
         let held = tablet.shared_record(&key).await.unwrap().unwrap();
@@ -399,11 +414,15 @@ async fn test_history_absence_keeps_the_later_position() {
         seq: seq + ahead,
     };
     for (ahead, latest) in [(2, 2), (1, 2), (3, 3)] {
-        app.note_absence(key, at(ahead));
+        let state = &app.state;
+        app.history_index
+            .note_absence(key, at(ahead), |a, b| state.received_order(a, b));
         assert_eq!(app.history_view().key_found_absent(&key), Some(at(latest)));
     }
     for (ahead, latest) in [(5, 5), (4, 5), (6, 6)] {
-        app.note_listing("sample.items", at(ahead));
+        let state = &app.state;
+        app.history_index
+            .note_listing("sample.items", at(ahead), |a, b| state.received_order(a, b));
         let found = app.history_view().found_absent("sample.items", &key);
         assert_eq!(found, Some(at(latest)));
     }

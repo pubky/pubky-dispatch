@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::next_body::NextBody;
-use super::own_record::{RecordExpiries, RecordExpiry};
+use super::own_record::{RecordExpiries, RecordExpiry, read_record_expiries};
 use super::protocols::ProtocolSet;
-use super::state::key;
+use super::records::store::DutyCursor;
+use super::session::CommitWriter;
+use super::state::{Reader, Tx, key};
 use super::{App, AppError, Refusal};
 
 /// A registered protocol's desired record member and its own expiry policy.
@@ -298,89 +300,157 @@ pub(super) fn check_carried(edits: &RecordEdits, protocols: &ProtocolSet) -> Res
     )
 }
 
-impl App {
-    /// Move, at a load, the unsigned record edits an earlier run kept out of the signing
-    /// path: held aside (`rheld`), their expiry policies put back as the signed record has
-    /// them, and the protocols told in the same commit
-    /// ([`super::AppEvent::RecordEditsHeld`]). No signing code reads what is held aside.
-    ///
-    /// The row is read as it is, unchecked: an edit that no longer fits what is registered
-    /// is held like any other, and never fails the load.
-    pub(super) async fn hold_earlier_record_edits(&mut self) -> Result<(), AppError> {
-        let reader = self.reader();
-        let Some(edits) = reader.get::<RecordEdits>(key::RECORD_MEMBERS).await? else {
-            return Ok(());
-        };
-        // A member edit without the policy it changed is a row no writer produces: its
-        // expiry couldn't be put back.
-        if edits
-            .members
-            .keys()
-            .any(|name| !edits.changes.policies.contains_key(name))
-        {
-            return Err(super::corrupt());
-        }
-        let expiries: RecordExpiries = reader.get(key::RECORD_EXPIRIES).await?.unwrap_or_default();
-        let (before, _) = HeldEdits::read(&reader, &self.protocols).await?;
-        let mut held = HeldEdits::default();
-        edits.hold(&expiries, &mut held);
-        // Only what the store didn't hold already is written, as it was asked: an edit of
-        // a protocol not registered now is kept under its key, and only the others told.
-        let new = held.since(&before);
-        let mut tx = self.tx()?;
-        tx.put(key::RECORD_EXPIRIES, &edits.without(expiries))?;
-        tx.delete(key::RECORD_MEMBERS)?;
-        new.put(&mut tx)?;
-        let (told, _) = new.fit(&self.protocols);
-        self.tell_held_record_edits(&mut tx, &told)?;
-        self.commit(tx).await
+/// Move, at a load, the unsigned record edits an earlier run kept out of the signing
+/// path: held aside (`rheld`), their expiry policies put back as the signed record has
+/// them, and the protocols told in the same commit
+/// ([`super::AppEvent::RecordEditsHeld`]). No signing code reads what is held aside.
+///
+/// The row is read as it is, unchecked: an edit that no longer fits what is registered
+/// is held like any other, and never fails the load.
+pub(super) async fn hold_earlier_record_edits(
+    protocols: &ProtocolSet,
+    writer: &mut CommitWriter<'_>,
+) -> Result<(), AppError> {
+    let reader = writer.reader();
+    let Some(edits) = reader.get::<RecordEdits>(key::RECORD_MEMBERS).await? else {
+        return Ok(());
+    };
+    // A member edit without the policy it changed is a row no writer produces: its
+    // expiry couldn't be put back.
+    if edits
+        .members
+        .keys()
+        .any(|name| !edits.changes.policies.contains_key(name))
+    {
+        return Err(super::corrupt());
     }
+    let expiries: RecordExpiries = reader.get(key::RECORD_EXPIRIES).await?.unwrap_or_default();
+    let (before, _) = HeldEdits::read(&reader, protocols).await?;
+    let mut held = HeldEdits::default();
+    edits.hold(&expiries, &mut held);
+    // Only what the store didn't hold already is written, as it was asked: an edit of
+    // a protocol not registered now is kept under its key, and only the others told.
+    let new = held.since(&before);
+    let mut tx = writer.tx();
+    tx.put(key::RECORD_EXPIRIES, &edits.without(expiries))?;
+    tx.delete(key::RECORD_MEMBERS)?;
+    new.put(&mut tx)?;
+    let (told, _) = new.fit(protocols);
+    stage_held_record_edits_duty(
+        DutyCursor::new(writer.next_duty(), writer.duty_epoch()),
+        protocols,
+        &mut tx,
+        &told,
+    )?;
+    writer.commit(tx).await
+}
 
-    /// Keep [`super::AppEvent::RecordEditsHeld`] in `tx` for `held`, edits the same commit
-    /// holds aside: for the protocols they name, and for every protocol when they hold a
-    /// change of the accepted kinds. A load tells what it newly holds, so an edit the
-    /// store held already, unchanged, is told no second time; a restore tells all it
-    /// holds, in place of what the store told before.
-    pub(super) fn tell_held_record_edits(
-        &mut self,
-        tx: &mut super::state::Tx,
-        held: &HeldEdits,
-    ) -> Result<(), AppError> {
-        if held.is_empty() {
-            return Ok(());
-        }
-        let protocols: Vec<String> = held.members.keys().cloned().collect();
-        let accepts_changed = held.accepts.is_some();
-        let to = if accepts_changed {
-            self.protocols.names()
-        } else {
-            protocols.clone()
-        };
-        let duty = super::events::Duty::RecordEditsHeld {
-            protocols,
+/// Stage [`super::events::Duty::RecordEditsHeld`] in `tx` for `held`, edits the same
+/// commit holds aside: for the protocols they name, and for every protocol when they hold
+/// a change of the accepted kinds.
+pub(super) fn stage_held_record_edits_duty(
+    duty: DutyCursor,
+    protocols: &ProtocolSet,
+    tx: &mut Tx,
+    held: &HeldEdits,
+) -> Result<(), AppError> {
+    if held.is_empty() {
+        return Ok(());
+    }
+    let owners: Vec<String> = held.members.keys().cloned().collect();
+    let accepts_changed = held.accepts.is_some();
+    let to = if accepts_changed {
+        protocols.names()
+    } else {
+        owners.clone()
+    };
+    tx.stage_duty(
+        duty.next,
+        duty.epoch,
+        to,
+        super::events::Duty::RecordEditsHeld {
+            protocols: owners,
             accepts_changed,
-        };
-        self.keep_duty_for(tx, to, duty)
-    }
+        },
+    )
+}
 
-    /// The bytes the store holds under `key`, decoded: `None` when it holds none.
-    async fn held_value<T: serde::de::DeserializeOwned>(
-        &self,
-        key: &str,
-    ) -> Result<Option<T>, AppError> {
-        match self.reader().get_raw(key.as_bytes()).await? {
-            None => Ok(None),
-            Some(bytes) => super::state::decode(&bytes)
-                .map(Some)
-                .map_err(|_| unreadable()),
+/// The bytes the store holds under `key`, decoded: `None` when it holds none.
+async fn held_value<T: serde::de::DeserializeOwned>(
+    reader: &Reader,
+    key: &str,
+) -> Result<Option<T>, AppError> {
+    match reader.get_raw(key.as_bytes()).await? {
+        None => Ok(None),
+        Some(bytes) => super::state::decode(&bytes)
+            .map(Some)
+            .map_err(|_| unreadable()),
+    }
+}
+
+/// Whether the store holds an entry aside for `protocol`, readable or not.
+pub(super) async fn holds_record_edit(reader: &Reader, protocol: &str) -> Result<bool, AppError> {
+    reader.exists(&held_key(protocol)).await
+}
+
+/// Whether any record edit is held aside: a member edit of any protocol, one that
+/// doesn't read included, or a change of the accepted kinds. Until its owner decides
+/// it, it may withdraw what the accepted record publishes, so the record's
+/// publication is not repaired from the accepted copy (Dispatch spec 4.2,
+/// [`super::Publication::AwaitingRecord`]).
+pub(super) async fn holds_record_edits_aside(reader: &Reader) -> Result<bool, AppError> {
+    Ok(!reader.scan_raw(key::RECORD_HELD_PREFIX).await?.is_empty()
+        || reader.exists(key::RECORD_HELD_ACCEPTS).await?)
+}
+
+/// Read and validate stored unsigned record member edits (`rmem`) alongside `rexp`.
+pub(super) async fn read_record_members(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+) -> Result<RecordEdits, AppError> {
+    let edits = reader.get(key::RECORD_MEMBERS).await?.unwrap_or_default();
+    check_members(&edits, protocols).map_err(|_| super::corrupt())?;
+    let expiries = read_record_expiries(reader, protocols).await?;
+    if edits
+        .members
+        .keys()
+        .any(|name| !expiries.contains_key(name))
+    {
+        return Err(super::corrupt());
+    }
+    Ok(edits)
+}
+
+/// What a backup carries of unsigned edits: this run's, and under them those held
+/// aside, in the form a pending edit has (the expiry asked in the policies, the signed
+/// one as its `previous`). Every restore holds them aside.
+pub(super) async fn carried_record_edits(
+    reader: &Reader,
+    protocols: &ProtocolSet,
+) -> Result<(RecordEdits, RecordExpiries), AppError> {
+    let mut edits = read_record_members(reader, protocols).await?;
+    let mut expiries = read_record_expiries(reader, protocols).await?;
+    // Only what reads and fits is carried: an entry that doesn't stays in the store.
+    let (held, _) = HeldEdits::read(reader, protocols).await?;
+    for (name, edit) in held.members {
+        if edits.members.contains_key(&name) {
+            continue;
         }
+        let policy = PendingPolicy {
+            previous: expiries.get(&name).copied(),
+            renew: edit.asked_renewal,
+        };
+        edits.changes.policies.insert(name.clone(), policy);
+        expiries.insert(name.clone(), edit.expiry);
+        edits.members.insert(name, edit.member);
     }
-
-    /// Whether the store holds an entry aside for `protocol`, readable or not.
-    pub(super) async fn holds_record_edit(&self, protocol: &str) -> Result<bool, AppError> {
-        self.reader().exists(&held_key(protocol)).await
+    if edits.changes.accepts.is_none() {
+        edits.changes.accepts = held.accepts;
     }
+    Ok((edits, expiries))
+}
 
+impl App {
     /// The unsigned edit of `protocol`'s member that an earlier run or a backup left, held
     /// aside at this store's load or restore ([`super::AppEvent::RecordEditsHeld`]): the
     /// member it asked for, or its removal, with the expiry it asked. Nothing signs it: the
@@ -408,7 +478,7 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         self.check_registered(protocol)?;
-        let held: Option<HeldRecordEdit> = self.held_value(&held_key(protocol)).await?;
+        let held: Option<HeldRecordEdit> = held_value(&self.reader(), &held_key(protocol)).await?;
         match held {
             Some(edit) if !edit.fits(protocol, &self.protocols) => Err(unreadable()),
             held => Ok(held),
@@ -427,22 +497,12 @@ impl App {
     pub async fn held_accepts(&mut self) -> Result<Option<Vec<String>>, AppError> {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
-        let held: Option<Vec<String>> = self.held_value(key::RECORD_HELD_ACCEPTS).await?;
+        let held: Option<Vec<String>> =
+            held_value(&self.reader(), key::RECORD_HELD_ACCEPTS).await?;
         Ok(held.map(|mut kinds| {
             kinds.retain(|kind| self.protocols.of_kind(kind).is_some());
             kinds
         }))
-    }
-
-    /// Whether any record edit is held aside: a member edit of any protocol, one that
-    /// doesn't read included, or a change of the accepted kinds. Until its owner decides
-    /// it, it may withdraw what the accepted record publishes, so the record's
-    /// publication is not repaired from the accepted copy (Dispatch spec 4.2,
-    /// [`super::Publication::AwaitingRecord`]).
-    pub(super) async fn holds_record_edits_aside(&self) -> Result<bool, AppError> {
-        let reader = self.reader();
-        Ok(!reader.scan_raw(key::RECORD_HELD_PREFIX).await?.is_empty()
-            || reader.exists(key::RECORD_HELD_ACCEPTS).await?)
     }
 
     /// Forget the edit held aside for `protocol` ([`App::held_record_edit`]), one that
@@ -455,7 +515,7 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         self.check_registered(protocol)?;
-        if !self.holds_record_edit(protocol).await? {
+        if !holds_record_edit(&self.reader(), protocol).await? {
             return Ok(());
         }
         let mut tx = self.tx()?;
@@ -480,34 +540,6 @@ impl App {
         self.commit(tx).await
     }
 
-    /// What a backup carries of unsigned edits: this run's, and under them those held
-    /// aside, in the form a pending edit has (the expiry asked in the policies, the signed
-    /// one as its `previous`). Every restore holds them aside.
-    pub(super) async fn carried_record_edits(
-        &self,
-    ) -> Result<(RecordEdits, RecordExpiries), AppError> {
-        let mut edits = self.record_members().await?;
-        let mut expiries = self.record_expiries().await?;
-        // Only what reads and fits is carried: an entry that doesn't stays in the store.
-        let (held, _) = HeldEdits::read(&self.reader(), &self.protocols).await?;
-        for (name, edit) in held.members {
-            if edits.members.contains_key(&name) {
-                continue;
-            }
-            let policy = PendingPolicy {
-                previous: expiries.get(&name).copied(),
-                renew: edit.asked_renewal,
-            };
-            edits.changes.policies.insert(name.clone(), policy);
-            expiries.insert(name.clone(), edit.expiry);
-            edits.members.insert(name, edit.member);
-        }
-        if edits.changes.accepts.is_none() {
-            edits.changes.accepts = held.accepts;
-        }
-        Ok((edits, expiries))
-    }
-
     /// Read the desired member and typed expiry of a registered owner, including an
     /// unsigned change this run retains (Dispatch spec 4.2). The held signed record
     /// remains available separately through [`App::record`].
@@ -520,8 +552,9 @@ impl App {
         self.ready_local().await?;
         self.refuse_when_stopped()?;
         self.check_registered(protocol)?;
-        let edits = self.record_members().await?;
-        let expiries = self.record_expiries().await?;
+        let reader = self.reader();
+        let edits = read_record_members(&reader, &self.protocols).await?;
+        let expiries = read_record_expiries(&reader, &self.protocols).await?;
         let held = AppRecord::verify(&self.state.record, &self.state.meta.identity)?;
         Ok(ProtocolRecord {
             member: edits
@@ -535,28 +568,5 @@ impl App {
                 .unwrap_or(RecordExpiry::Never),
             pending: edits.members.contains_key(protocol),
         })
-    }
-
-    pub(super) async fn record_members(&self) -> Result<RecordEdits, AppError> {
-        let edits = self
-            .reader()
-            .get(key::RECORD_MEMBERS)
-            .await?
-            .unwrap_or_default();
-        self.check_record_members(&edits)
-            .map_err(|_| super::corrupt())?;
-        let expiries = self.record_expiries().await?;
-        if edits
-            .members
-            .keys()
-            .any(|name| !expiries.contains_key(name))
-        {
-            return Err(super::corrupt());
-        }
-        Ok(edits)
-    }
-
-    pub(super) fn check_record_members(&self, members: &RecordEdits) -> Result<(), AppError> {
-        check_members(members, &self.protocols)
     }
 }

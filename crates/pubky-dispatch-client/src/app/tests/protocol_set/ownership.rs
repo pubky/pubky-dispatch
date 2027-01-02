@@ -145,7 +145,13 @@ async fn check_ownership(raw: bool) {
                             view.version,
                         );
                         put.value_sealed = crate::app::records::seal_record(
-                            &app.state,
+                            crate::app::records::SealCtx {
+                                identity: app.state.meta.identity,
+                                generation: app.state.meta.generation,
+                                data_epoch: app.state.own_doc.data_epoch(),
+                                cert: &app.state.cert,
+                                scope_keys: &app.state.scope_keys,
+                            },
                             &put.policy,
                             put.expected_version,
                             &key,

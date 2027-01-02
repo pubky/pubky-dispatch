@@ -235,7 +235,9 @@ async fn room_left(app: &mut App, build: Build) -> i64 {
     let crate::app::Restorable::Ready(restored, tx, ..) = built else {
         panic!("the rest doesn't fit")
     };
-    crate::store::MAX_BATCH_BYTES as i64 - tx.size() as i64 - (restored.ns.len() as i64 + 32)
+    crate::store::MAX_BATCH_BYTES as i64
+        - tx.size() as i64
+        - (restored.session.ns().len() as i64 + 32)
 }
 
 /// Duty events of `app` that fill a restore's commit until one built as `build` leaves
@@ -244,7 +246,7 @@ async fn fill_to(app: &mut App, build: Build, left: i64) {
     let to = app.protocols.names();
     let keep = |app: &mut App, size: usize| {
         let mut tx = app.tx().unwrap();
-        let id = app.state.next_duty;
+        let id = app.state.commit.next_duty;
         app.keep_duty_for(
             &mut tx,
             to.clone(),

@@ -17,9 +17,11 @@ mod batch;
 mod calls;
 pub(crate) mod own;
 pub(crate) mod read;
+pub(crate) mod waiting;
 
 pub use batch::{Batch, Submitted};
 pub(crate) use calls::StartedCall;
+use waiting::WaitingCalls;
 
 use std::pin::pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -38,7 +40,6 @@ use pubky_dispatch_core::signing::{Signs, SignsRequests};
 use pubky_dispatch_core::time::{MAX_TIME_MS, parse_rfc3339, rfc3339, rfc3339_seconds};
 use serde_json::Value;
 
-use crate::app::WaitingCalls;
 use crate::clock::Clock;
 use crate::error::{ClientError, TransportError};
 use crate::transport::{Header, Request, Response, TimeoutClass, Transport};
