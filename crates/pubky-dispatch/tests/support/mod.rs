@@ -4,8 +4,6 @@
 // Test helpers fail the test on any error; not every test file uses every helper.
 #![allow(clippy::expect_used, clippy::panic, dead_code)]
 
-pub mod peers;
-
 use std::{path::PathBuf, sync::Arc};
 
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
@@ -112,11 +110,6 @@ impl Replay {
     /// Another service on the same database, keys and clock, that needs trusted time and
     /// has no sample.
     pub fn without_trusted_time(&self) -> Service {
-        self.without_trusted_time_with(Limits::default())
-    }
-
-    /// [`Replay::without_trusted_time`], with `limits`.
-    pub fn without_trusted_time_with(&self, limits: Limits) -> Service {
         Service::new(
             ORIGIN.into(),
             self.db.service_store(),
@@ -126,7 +119,7 @@ impl Replay {
                 TrustedTimeConfig::default(),
                 self.clock.clone(),
             )),
-            limits,
+            Limits::default(),
         )
     }
 }
@@ -1928,55 +1921,29 @@ pub async fn chain_document_kept(replay: &Replay, account: &str, seq: u64) -> (b
     kept
 }
 
-/// The documents and proofs account `account`'s chain items keep now, by `seq`, added to
-/// `into` where it holds none for that `seq` yet.
-pub async fn capture_documents(
-    replay: &Replay,
-    account: &str,
-    into: &mut std::collections::BTreeMap<i64, (Vec<u8>, Option<Vec<u8>>)>,
-) {
-    let mut conn = replay.fresh_connection().await;
-    let rows: Vec<(i64, Vec<u8>, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT seq, item_bytes, proof FROM chain_items WHERE account_id = $1 \
-         AND item_bytes IS NOT NULL \
-         AND generation = (SELECT generation FROM accounts WHERE id = $1)",
-    )
-    .bind(account)
-    .fetch_all(&mut conn)
+/// Wait until a long-poll has completed its initial empty read and is parked waiting on an account.
+pub async fn until_held(replay: &Replay) {
+    let changes = replay.service.changes();
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while changes.parked() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
     .await
-    .expect("documents");
-    conn.close().await.expect("close");
-    for (seq, item, proof) in rows {
-        into.entry(seq).or_insert((item, proof));
+    .expect("the read is held");
+}
+
+/// The account mark held for `id`, panicking if missing or unreadable.
+pub async fn held_mark(replay: &Replay, id: &str) -> pubky_dispatch::marks::AccountMark {
+    match replay.marks.read(id).await.expect("mark store") {
+        pubky_dispatch::marks::MarkRead::Mark(mark) => mark,
+        other => panic!("no mark for {id}: {other:?}"),
     }
 }
 
-/// Put back the documents `from` holds into account `account`'s chain items that lost
-/// theirs; the number put back.
-pub async fn restore_documents(
-    replay: &Replay,
-    account: &str,
-    from: &std::collections::BTreeMap<i64, (Vec<u8>, Option<Vec<u8>>)>,
-) -> u64 {
-    let mut conn = replay.fresh_connection().await;
-    let mut restored = 0;
-    for (seq, (item, proof)) in from {
-        restored += sqlx::query(
-            "UPDATE chain_items SET item_bytes = $3, proof = $4 WHERE account_id = $1 \
-             AND seq = $2 AND item_bytes IS NULL \
-             AND generation = (SELECT generation FROM accounts WHERE id = $1)",
-        )
-        .bind(account)
-        .bind(seq)
-        .bind(item)
-        .bind(proof)
-        .execute(&mut conn)
-        .await
-        .expect("restore")
-        .rows_affected();
-    }
-    conn.close().await.expect("close");
-    restored
+/// alice's account mark, panicking if missing or unreadable.
+pub async fn alice_mark(replay: &Replay) -> pubky_dispatch::marks::AccountMark {
+    held_mark(replay, &alice_id()).await
 }
 
 /// Run `sql` with `$1` bound to `account`; the rows it changed.
@@ -1990,6 +1957,11 @@ pub async fn sql_on(replay: &Replay, account: &str, sql: &str) -> u64 {
         .rows_affected();
     conn.close().await.expect("close");
     changed
+}
+
+/// Run `sql` with `$1` bound to alice's identity.
+pub async fn sql_alice(replay: &Replay, sql: &str) {
+    sql_on(replay, &alice_id(), sql).await;
 }
 
 // --- An account's creation time (Dispatch wire 3.7, 7.4.16) ---
@@ -2121,4 +2093,24 @@ pub fn renewal_of(name: &str, issued_ms: u64) -> pubky_dispatch_core::records::A
         ),
     )
     .expect("cert")
+}
+
+/// A service on `replay`'s database that holds the instance lock on its own connections, so
+/// shutting it down closes its own pool while `replay`'s stays open.
+pub async fn locked_service(replay: &Replay) -> Arc<Service> {
+    let store = pubky_dispatch::store::Store::connect_with(
+        replay.db.options().clone(),
+        &DatabaseConfig::default(),
+    )
+    .await
+    .expect("store");
+    let instance = store.lock_for_service().await.expect("the lock");
+    Arc::new(Service::new(
+        ORIGIN.into(),
+        instance,
+        replay.keys.clone(),
+        replay.marks.clone(),
+        replay.time.clone(),
+        Limits::default(),
+    ))
 }

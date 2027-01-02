@@ -430,7 +430,9 @@ mod tests {
                 .expect("pid");
             assert_ne!(next, pid);
         }
+        store.close().await;
         drop(watch);
+        db.drop_database().await.expect("drop");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -461,6 +463,8 @@ mod tests {
             }
             assert_eq!(pids.len(), 1, "{pids:?}");
         }
+        store.close().await;
+        db.drop_database().await.expect("drop");
     }
 
     /// A handler that takes an identity's lock, so its request waits inside `BEGIN`.

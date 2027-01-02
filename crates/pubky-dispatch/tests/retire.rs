@@ -333,22 +333,38 @@ async fn test_retire_mark_lost_takes_the_account_generation() {
 }
 
 #[tokio::test]
-async fn test_retire_generation_zero_refused() {
+async fn test_retire_refusals() {
+    // Refusals that record nothing: not hosted, invalid identity, staged (at zero mark,
+    // bounded, or named elsewhere), healthy, and generation zero.
     let Some(replay) = replay().await else { return };
+    refused(&replay, "nobody", 1, Refusal::NotHosted).await;
+    replay
+        .marks
+        .create_zero("zero", service_public(&replay), T0)
+        .await
+        .expect("mark");
+    refused(&replay, "zero", 1, Refusal::NotHosted).await;
+    refused(&replay, "../x", 1, Refusal::InvalidIdentity).await;
+
+    create_staged(&replay, "target", None).await;
+    refused(&replay, "target", 1, Refusal::Staged).await;
+    mark_at(&replay, "target", 1, 3, 3).await;
+    refused(&replay, "target", 1, Refusal::Staged).await;
+
+    create_staged(&replay, "elsewhere", Some(BOB_ORIGIN)).await;
+    append(&replay.db, "elsewhere", &[1, 2]).await;
+    mark_at(&replay, "elsewhere", 1, 4, 4).await;
+    refused(&replay, "elsewhere", 1, Refusal::Staged).await;
+    create_staged(&replay, "unnamed", None).await;
+    append(&replay.db, "unnamed", &[1]).await;
+    mark_at(&replay, "unnamed", 1, 4, 4).await;
+    refused(&replay, "unnamed", 1, Refusal::Staged).await;
+
     serve_alice(&replay).await;
     let alice = alice_id();
+    refused(&replay, &alice, 1, Refusal::Healthy).await;
     mark_at(&replay, &alice, 1, 4, 4).await;
     refused(&replay, &alice, 0, Refusal::GenerationZero).await;
-    assert!(retirements(replay.key_dir()).is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_retire_wrong_generation_refused() {
-    let Some(replay) = replay().await else { return };
-    serve_alice(&replay).await;
-    let alice = alice_id();
-    mark_at(&replay, &alice, 1, 4, 4).await;
     refused(
         &replay,
         &alice,
@@ -359,62 +375,7 @@ async fn test_retire_wrong_generation_refused() {
         },
     )
     .await;
-    assert!(retirements(replay.key_dir()).is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_retire_healthy_account_refused() {
-    let Some(replay) = replay().await else { return };
-    serve_alice(&replay).await;
-    refused(&replay, &alice_id(), 1, Refusal::Healthy).await;
-    assert!(retirements(replay.key_dir()).is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_retire_staged_account_refused() {
-    // A move's target that no document names: staged at (0, 0), then bounded by a mark
-    // that records a head. Neither is retired: its ways out are the abort and the erasure.
-    let Some(replay) = replay().await else { return };
-    create_staged(&replay, "target", None).await;
-    refused(&replay, "target", 1, Refusal::Staged).await;
-    mark_at(&replay, "target", 1, 3, 3).await;
-    refused(&replay, "target", 1, Refusal::Staged).await;
-    assert!(retirements(replay.key_dir()).is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_retire_failing_account_named_elsewhere_refused() {
-    // An account holding a chain behind its mark fails stop, but its newest identity.json
-    // names another service: it is staged here, and isn't retired.
-    let Some(replay) = replay().await else { return };
-    create_staged(&replay, "elsewhere", Some(BOB_ORIGIN)).await;
-    append(&replay.db, "elsewhere", &[1, 2]).await;
-    mark_at(&replay, "elsewhere", 1, 4, 4).await;
-    refused(&replay, "elsewhere", 1, Refusal::Staged).await;
-    // And the same without a document.
-    create_staged(&replay, "unnamed", None).await;
-    append(&replay.db, "unnamed", &[1]).await;
-    mark_at(&replay, "unnamed", 1, 4, 4).await;
-    refused(&replay, "unnamed", 1, Refusal::Staged).await;
-    assert!(retirements(replay.key_dir()).is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_retire_not_hosted_refused() {
-    // No account and no mark, or a (0, 0) mark without an account.
-    let Some(replay) = replay().await else { return };
-    refused(&replay, "nobody", 1, Refusal::NotHosted).await;
-    replay
-        .marks
-        .create_zero("zero", service_public(&replay), T0)
-        .await
-        .expect("mark");
-    refused(&replay, "zero", 1, Refusal::NotHosted).await;
-    refused(&replay, "../x", 1, Refusal::InvalidIdentity).await;
     assert!(retirements(replay.key_dir()).is_empty());
     replay.db.drop_database().await.expect("drop");
 }
@@ -453,6 +414,7 @@ async fn test_retire_service_answers_permanent_notice() {
                 .await;
             assert_eq!(answer.status, 503);
             let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("json");
+            assert_eq!(body["code"], "recovery_required", "{body}");
             body["current"].clone()
         }
     };
@@ -503,6 +465,7 @@ async fn retire_takes_the_selected_generation(
                 .await;
             assert_eq!(answer.status, 503);
             let body: serde_json::Value = serde_json::from_slice(&answer.body).expect("json");
+            assert_eq!(body["code"], "recovery_required", "{body}");
             body["current"].clone()
         }
     };

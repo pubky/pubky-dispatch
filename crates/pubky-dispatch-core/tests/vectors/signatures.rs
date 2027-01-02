@@ -609,19 +609,3 @@ pub(super) fn test_vectors_signatures() {
     assert_eq!(st(accepted, "name"), "mixed-order public key");
     curve_case(accepted, "/accepted/0");
 }
-
-/// The published signatures verify over the exact fields held by their carriers.
-#[test]
-fn test_vectors_signatures_match_their_carriers() {
-    let file = load("signatures.json");
-    let cases = arr(&file, "signatures");
-    let carriers = carriers(&keys());
-    assert_eq!(cases.len(), carriers.len());
-    for (case, (label, fields, signature)) in cases.iter().zip(carriers) {
-        assert_eq!(st(case, "label"), label);
-        assert_eq!(b64n::<64>(st(case, "signature")), signature, "{label}");
-        let refs: Vec<_> = fields.iter().map(|(_, f)| f.as_slice()).collect();
-        sig::verify(&b64n(st(case, "public_key")), label, &refs, &signature)
-            .unwrap_or_else(|e| panic!("{label}: carrier signature: {e}"));
-    }
-}

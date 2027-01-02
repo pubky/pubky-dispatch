@@ -13,7 +13,7 @@ mod support;
 
 use pubky_dispatch::http::{DispatchResponse, Handler};
 use pubky_dispatch::limits::Limits;
-use pubky_dispatch::marks::{AccountMark, MarkRead};
+use pubky_dispatch::marks::MarkRead;
 use pubky_dispatch::time::Clock;
 use pubky_dispatch_core::{
     chain::{ChainTip, SignedHead, Stub, Verifier},
@@ -25,7 +25,7 @@ use pubky_dispatch_core::{
 };
 use serde_json::{Value, json};
 use sqlx::Connection;
-use support::{assert_ok as ok, *};
+use support::{alice_mark as mark_of, assert_ok as ok, *};
 
 fn alice_key() -> IdentityKey {
     IdentityKey::from_secret(hex32(&alice(&vectors("keys.json"))["secret_hex"]))
@@ -52,20 +52,6 @@ where
         .expect("query");
     conn.close().await.expect("close");
     value
-}
-
-/// alice's mark.
-#[allow(clippy::panic)]
-async fn mark_of(replay: &Replay) -> AccountMark {
-    match replay
-        .marks
-        .read(&alice_id())
-        .await
-        .expect("the mark store")
-    {
-        MarkRead::Mark(mark) => mark,
-        other => panic!("no mark: {other:?}"),
-    }
 }
 
 /// The account's chain items, as (generation, seq, item type).
@@ -286,10 +272,11 @@ async fn test_key_change_without_trusted_time_answers_under_the_new_key() {
     );
     let sent = Sent::of(&request);
     let answer = replay.without_trusted_time().handle(request).await;
-    assert_eq!(answer.status, 503);
+    assert_eq!(code_of(&answer), (503, json!("unavailable")));
     assert!(signed_with(&answer, &incoming, &sent));
     assert!(!signed_with(&answer, &outgoing, &sent));
     feed(&replay, "1:0", &outgoing, at).await;
+    replay.db.drop_database().await.expect("drop");
 }
 
 #[tokio::test]
@@ -328,7 +315,7 @@ async fn test_key_change_continues_the_sequence_under_the_new_key() {
     refuse_identity_items(&replay, true).await;
     let (failed, sent) = deliver(&replay, change.clone(), before.hash(), at).await;
     refuse_identity_items(&replay, false).await;
-    assert_eq!(failed.status, 503);
+    assert_eq!(code_of(&failed), (503, json!("unavailable")));
     assert!(signed_with(&failed, &outgoing, &sent));
     assert_eq!(held(&replay).await.hash(), before.hash());
     assert_eq!(chain(&replay).await, chain_before);
@@ -422,7 +409,7 @@ async fn test_key_change_continues_the_sequence_under_the_new_key() {
     let changed = held(&replay).await;
     let left_out = next_version(&changed, |body| body.service_keys.clear());
     let (refused, _) = deliver(&replay, left_out, changed.hash(), at).await;
-    assert_eq!(refused.status, 409);
+    assert_eq!(code_of(&refused), (409, json!("conflict")));
     assert_eq!(
         json_of(&refused)["current"]["proof_generations"],
         json!([1])
@@ -572,7 +559,7 @@ async fn test_key_change_keeps_the_retained_batch_proofs_of_the_earlier_generati
     let changed = held(&replay).await;
     let left_out = next_version(&changed, |body| body.service_keys.clear());
     let (refused, _) = deliver(&replay, left_out.clone(), changed.hash(), at).await;
-    assert_eq!(refused.status, 409);
+    assert_eq!(code_of(&refused), (409, json!("conflict")));
     assert_eq!(
         json_of(&refused)["current"]["proof_generations"],
         json!([1])
@@ -871,6 +858,7 @@ async fn test_key_change_long_poll_refused_after_a_recovery_answers_under_the_ne
     replay.db.drop_database().await.expect("drop");
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn test_key_change_failed_mark_move_is_signed_with_the_pinned_key() {
     // The change committed, its mark's move failed: `503`, signed with the key the signer
@@ -890,7 +878,7 @@ async fn test_key_change_failed_mark_move_is_signed_with_the_pinned_key() {
         .expect("read-only");
     let (failed, sent) = deliver(&replay, change.clone(), before.hash(), at).await;
     std::fs::set_permissions(&marks_dir, std::fs::Permissions::from_mode(0o700)).expect("writable");
-    assert_eq!(failed.status, 503);
+    assert_eq!(code_of(&failed), (503, json!("unavailable")));
     assert!(signed_with(&failed, &outgoing, &sent));
     let generation: i64 = query(&replay, "SELECT generation FROM accounts WHERE id = $1").await;
     assert_eq!(generation, 2, "the commit held");
@@ -1012,10 +1000,8 @@ fn to_key(body: &mut IdentityBody, incoming: [u8; 32], outgoing: [u8; 32]) {
 }
 
 #[tokio::test]
-async fn test_key_change_dropping_an_app_the_enrollment_revoked_moves_apps_version() {
-    // The enrollment names the wallet revoked, and the change drops it: it is kept for good
-    // from the delivery, with the enrollment as its reason; the reachable apps change, so
-    // `apps_version` moves; and its invite codes go (Dispatch wire 3.7, 7.4.3, 7.4.10).
+async fn test_key_change_enrollment_revoked_apps() {
+    // 1. Dropping the wallet after enrollment revoked it moves `apps_version` and drops invites.
     let Some(mut replay) = replay().await else {
         return;
     };
@@ -1026,14 +1012,9 @@ async fn test_key_change_dropping_an_app_the_enrollment_revoked_moves_apps_versi
     assert_eq!(count_for(&replay, KEPT_REASON, &wallet).await, 1);
     assert_eq!(count_for(&replay, INVITES, &wallet).await, 0);
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_key_change_dropping_an_app_the_enrollment_revoked_purges_it() {
-    // The executor, which owns no attempt, is dropped by the change after the enrollment
-    // named it revoked: listed in neither list and kept for good, it is purged at the
-    // delivery (Dispatch wire 3.7, 9.1).
-    let Some(mut replay) = replay().await else {
+    // 2. Dropping the executor (no owned attempts) purges it immediately.
+    let Some(mut replay) = support::replay().await else {
         return;
     };
     let executor = app_id_of("executor");
@@ -1042,16 +1023,11 @@ async fn test_key_change_dropping_an_app_the_enrollment_revoked_purges_it() {
     assert_eq!(count_for(&replay, INVITES, &executor).await, 0);
     assert_eq!(count_for(&replay, LISTINGS, &executor).await, 0, "purged");
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_key_change_an_app_the_enrollment_revoked_keeps_its_reason_when_listed_removed() {
-    // The change lists the executor the enrollment revoked in `removed`: it keeps the
-    // enrollment as the reason it is kept, and its invite codes go (Dispatch wire 3.7).
-    let Some(mut replay) = replay().await else {
+    // 3. Listing the enrollment-revoked executor in `removed` preserves enrollment reason.
+    let Some(mut replay) = support::replay().await else {
         return;
     };
-    let executor = app_id_of("executor");
     change_revoking(&mut replay, "executor", |body, incoming, outgoing| {
         change_to_key(body, incoming, Some(outgoing));
         body.removed.push(pubky_dispatch_core::records::RemovedApp {
@@ -1063,18 +1039,13 @@ async fn test_key_change_an_app_the_enrollment_revoked_keeps_its_reason_when_lis
     assert_eq!(count_for(&replay, KEPT_REASON, &executor).await, 1);
     assert_eq!(count_for(&replay, INVITES, &executor).await, 0);
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_key_change_keeps_a_listed_app_the_enrollment_revoked_out() {
-    // The enrollment names the wallet, and the change still lists it: the change is taken, and
-    // from it the wallet, current until then, counts for nothing (Dispatch wire 3.3, 3.7).
-    let Some(mut replay) = replay().await else {
+    // 4. Keeping an enrollment-revoked wallet in `apps` is accepted and keeps it out.
+    let Some(mut replay) = support::replay().await else {
         return;
     };
     let (outgoing, at) = serving(&replay).await;
     let before = held(&replay).await;
-    let wallet = app_id_of("wallet");
     assert!(before.listed_cert(&wallet).is_some());
     let incoming = replay.change_service_key(Limits::default());
     assert_eq!(
@@ -1092,14 +1063,9 @@ async fn test_key_change_keeps_a_listed_app_the_enrollment_revoked_out() {
     assert_eq!(count_for(&replay, KEPT_REASON, &wallet).await, 1);
     wallet_is_kept_out(&replay, 2, at).await;
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_key_change_lists_no_app_the_enrollment_revoked_anew() {
-    // The enrollment names an app the version held doesn't list. A key change that lists it is
-    // refused and changes nothing: only the start of a provider loss may (Dispatch wire 3.3).
-    // Without it the change is taken, and the App ID is kept for good.
-    let Some(mut replay) = replay().await else {
+    // 5. Newly adding an enrollment-revoked app is refused 400; omitting it succeeds and keeps it.
+    let Some(mut replay) = support::replay().await else {
         return;
     };
     let (outgoing, at) = serving(&replay).await;
@@ -1119,7 +1085,7 @@ async fn test_key_change_lists_no_app_the_enrollment_revoked_anew() {
         });
     });
     let (refused, _) = deliver(&replay, listing, before.hash(), at).await;
-    assert_eq!(refused.status, 400);
+    assert_eq!(code_of(&refused), (400, json!("bad_request")));
     assert_eq!(held(&replay).await.hash(), before.hash());
     assert_eq!(count_for(&replay, KEPT_REASON, &revoked).await, 0);
     let change = key_change(&before, incoming, Some(outgoing));
@@ -1171,7 +1137,7 @@ async fn test_key_change_removed_key_still_in_use_fails_safely() {
         at,
     )
     .await;
-    assert_eq!(refused.status, 503);
+    assert_eq!(code_of(&refused), (503, json!("unavailable")));
     assert_eq!(held(&replay).await.hash(), before.hash());
     assert_eq!(chain(&replay).await, chain_before);
     assert_eq!(mark_of(&replay).await, mark_before);
@@ -1538,7 +1504,7 @@ async fn test_key_change_first_document_meets_the_key_an_enrollment_gave_the_mar
         query(&replay, "SELECT identity_doc FROM accounts WHERE id = $1").await;
     match doc {
         None => {
-            assert_eq!(delivered.status, 400);
+            assert_eq!(code_of(&delivered), (400, json!("bad_request")));
             assert_eq!(mark.key, incoming);
         }
         Some(_) => assert_eq!(

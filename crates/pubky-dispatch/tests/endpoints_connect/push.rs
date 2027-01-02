@@ -124,7 +124,8 @@ async fn test_connect_push_stale_registration() {
 }
 
 #[tokio::test]
-async fn test_connect_push_policy_off() {
+async fn test_connect_push_skips_inapplicable_requests() {
+    // Policy push disabled.
     let Some(replay) = setup(false, 50).await else {
         return;
     };
@@ -132,22 +133,8 @@ async fn test_connect_push_policy_off() {
     assert!(pending(&ask(&replay).await));
     assert!(take_handles(&replay).await.is_empty());
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_connect_push_service_off() {
-    let Some(mut replay) = setup(true, 50).await else {
-        return;
-    };
-    register(&replay, "wallet", &["phone"]).await;
-    replay.service = replay.restarted_with(Limits::default()).with_push(false);
-    assert!(pending(&ask(&replay).await));
-    assert!(take_handles(&replay).await.is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_connect_push_full_list() {
+    // Full connect-request list.
     let Some(replay) = setup(true, 0).await else {
         return;
     };
@@ -156,26 +143,15 @@ async fn test_connect_push_full_list() {
     assert!(take_handles(&replay).await.is_empty());
     assert_eq!(code(&answer), (429, json!("quota_exceeded")));
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_connect_push_denied() {
-    let Some(replay) = setup(true, 50).await else {
+    // Denied sender, admitted sender, and service-level push disabled share one account.
+    let Some(mut replay) = setup(true, 50).await else {
         return;
     };
     register(&replay, "wallet", &["phone"]).await;
     wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 70).await;
     assert!(pending(&ask(&replay).await));
     assert!(take_handles(&replay).await.is_empty());
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_connect_push_admitted() {
-    let Some(replay) = setup(true, 50).await else {
-        return;
-    };
-    register(&replay, "wallet", &["phone"]).await;
     let peer = fresh(33);
     wallet_op(
         &replay,
@@ -187,6 +163,9 @@ async fn test_connect_push_admitted() {
     )
     .await;
     assert!(pending(&ask_fresh(&replay, 33).await));
+    assert!(take_handles(&replay).await.is_empty());
+    replay.service = replay.restarted_with(Limits::default()).with_push(false);
+    assert!(pending(&ask_fresh(&replay, 34).await));
     assert!(take_handles(&replay).await.is_empty());
     replay.db.drop_database().await.expect("drop");
 }

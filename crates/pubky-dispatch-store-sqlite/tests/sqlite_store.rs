@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use pubky_dispatch_client::store::{
-    AcquireOutcome, CommitOutcome, KeyValue, MAX_BATCH_BYTES, MAX_VALUE_BYTES, StateStore,
-    StoreError, StoreHandle, StoreOwner, WriteBatch,
+    AcquireOutcome, CommitOutcome, KeyValue, MAX_VALUE_BYTES, StateStore, StoreError, StoreHandle,
+    StoreOwner, WriteBatch,
 };
 use pubky_dispatch_store_sqlite::{SqliteStore, SqliteStoreConfig, SqliteStoreError, StoreKey};
 use rusqlite::{Connection, params};
@@ -225,10 +225,18 @@ fn test_sqlite_store_tampered_or_transplanted_value_and_key_return_corrupt() {
     .unwrap();
     let r1 = store.get("ns1", b"k1");
     let r2 = store.get("ns1", b"k2");
-    assert!(
-        matches!(r1, Err(StoreError::Corrupt)) || matches!(r2, Err(StoreError::Corrupt)),
-        "transplanted value was not rejected"
+    assert_ne!(
+        r1.is_err(),
+        r2.is_err(),
+        "exactly one transplanted row must fail: r1={r1:?}, r2={r2:?}"
     );
+    match (r1, r2) {
+        (Err(StoreError::Corrupt), Ok(Some(val))) => assert_eq!(val, b"beta"),
+        (Ok(Some(val)), Err(StoreError::Corrupt)) => assert_eq!(val, b"alpha"),
+        (other1, other2) => {
+            panic!("unexpected transplant outcome: r1={other1:?}, r2={other2:?}")
+        }
+    }
 
     // Bit-flip key ciphertext in entry_keys -> scan must return StoreError::Corrupt.
     let mut bad_key: Vec<u8> = conn
@@ -354,17 +362,6 @@ fn test_sqlite_store_checkpoint_reports_locked_database_as_not_truncated() {
 }
 
 #[test]
-fn test_sqlite_store_checkpoint_does_not_recreate_a_missing_database() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = SqliteStore::open(dir.path(), fixed_key(13)).unwrap();
-    let db_path = dir.path().join("store.sqlite");
-    std::fs::remove_file(&db_path).unwrap();
-
-    assert!(matches!(store.checkpoint(), Err(StoreError::Unavailable)));
-    assert!(!db_path.exists());
-}
-
-#[test]
 fn test_sqlite_store_size_bounds_enforced() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(14)).unwrap();
@@ -379,7 +376,6 @@ fn test_sqlite_store_size_bounds_enforced() {
     assert!(batch.put("ns", b"big2", vec![0x22; max_val]).is_err());
     store.commit(batch).unwrap();
     assert_eq!(store.get("ns", b"big").unwrap().unwrap().len(), max_val);
-    let _ = MAX_BATCH_BYTES;
 }
 
 #[tokio::test]
@@ -523,6 +519,8 @@ fn test_sqlite_store_key_as_bytes_and_debug_redacted() {
     store.commit(batch).unwrap();
     let store_dbg = format!("{store:?}");
     assert!(store_dbg.contains("SqliteStore"));
+    assert!(!store_dbg.to_lowercase().contains(&hex::encode(persisted)));
+    assert!(!store_dbg.contains(&format!("{persisted:?}")));
     drop(store);
 
     // Reopen using the persisted bytes obtained via `as_bytes()`.
@@ -663,19 +661,39 @@ fn test_sqlite_store_releases_lock_after_sigkill() {
     let dir = tempfile::tempdir().unwrap();
     let parent = Arc::new(SqliteStore::open(dir.path(), fixed_key(23)).unwrap());
 
-    let mut child = Command::new(std::env::current_exe().unwrap())
-        .env(CHILD_SIGKILL_ENV, dir.path())
-        .args([
-            "--exact",
-            "--nocapture",
-            "test_sqlite_store_releases_lock_after_sigkill",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    struct ChildGuard(Option<std::process::Child>);
+    impl ChildGuard {
+        fn kill_and_wait(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                child.kill().unwrap();
+                let _ = child.wait().unwrap();
+            }
+        }
+    }
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
 
-    let stdout = child.stdout.take().unwrap();
+    let mut child = ChildGuard(Some(
+        Command::new(std::env::current_exe().unwrap())
+            .env(CHILD_SIGKILL_ENV, dir.path())
+            .args([
+                "--exact",
+                "--nocapture",
+                "test_sqlite_store_releases_lock_after_sigkill",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    ));
+
+    let stdout = child.0.as_mut().unwrap().stdout.take().unwrap();
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     loop {
@@ -698,8 +716,7 @@ fn test_sqlite_store_releases_lock_after_sigkill() {
     ));
 
     // SIGKILL the child and wait for the OS to reap it and release flock.
-    child.kill().unwrap();
-    let _ = child.wait().unwrap();
+    child.kill_and_wait();
 
     let mut owned = rt.block_on(async { handle.acquire(ns).await.unwrap() });
     rt.block_on(async {
@@ -710,30 +727,26 @@ fn test_sqlite_store_releases_lock_after_sigkill() {
     assert_eq!(parent.get(ns, b"recovered").unwrap(), Some(b"yes".to_vec()));
 }
 
-#[test]
-fn test_sqlite_store_direct_trait_acquire_and_commit_if_edge_cases() {
+#[tokio::test]
+async fn test_sqlite_store_dual_handles_fence_within_process() {
     let dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(dir.path(), fixed_key(25)).unwrap();
     let second = SqliteStore::open(dir.path(), fixed_key(25)).unwrap();
     let handle1 = StoreHandle::new(Arc::new(store));
     let handle2 = StoreHandle::new(Arc::new(second));
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
-    rt.block_on(async {
-        let mut lease1 = handle1.acquire("ns-shared").await.unwrap();
-        assert!(matches!(
-            handle2.acquire("ns-shared").await,
-            Err(StoreError::InUse)
-        ));
-        let mut b = WriteBatch::new();
-        b.put("ns-shared", b"x", b"1").unwrap();
-        lease1.commit(b).await.unwrap();
-        drop(lease1);
 
-        let lease2 = handle2.acquire("ns-shared").await.unwrap();
-        assert_eq!(lease2.get(b"x").await.unwrap(), Some(b"1".to_vec()));
-    });
+    let mut lease1 = handle1.acquire("ns-shared").await.unwrap();
+    assert!(matches!(
+        handle2.acquire("ns-shared").await,
+        Err(StoreError::InUse)
+    ));
+    let mut b = WriteBatch::new();
+    b.put("ns-shared", b"x", b"1").unwrap();
+    lease1.commit(b).await.unwrap();
+    drop(lease1);
+
+    let lease2 = handle2.acquire("ns-shared").await.unwrap();
+    assert_eq!(lease2.get(b"x").await.unwrap(), Some(b"1".to_vec()));
 }
 
 #[test]

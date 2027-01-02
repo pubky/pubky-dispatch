@@ -866,39 +866,33 @@ fn assert_missing_parent_counts(
 }
 
 #[test]
-fn test_upload_missing_parent_counts_incoming_write_by_standing() {
+fn test_upload_missing_parent_standing_accounting() {
     let record = scoped_upload(10, None);
     let op = SignedOp::peek(&record.op).unwrap();
     let proof = record_proof(&op, RecordVersion::new(LOST, 50), NOW);
-    for receipt in [Some(proof), None] {
+    // Incoming write with or without a receipt.
+    for receipt in [Some(proof.clone()), None] {
         let request = body_with(vec![uploaded(&op, receipt)], vec![]);
         assert_missing_parent_counts(&request, record.put.key, &[], &BTreeMap::new());
     }
-}
-
-#[test]
-fn test_upload_missing_parent_counts_held_write_receipt_by_standing() {
-    let held = scoped_upload(10, None);
-    let op = SignedOp::peek(&held.op).unwrap();
-    let mut request = body_with(vec![], vec![]);
-    request
-        .proofs
-        .push(record_proof(&op, RecordVersion::new(LOST, 50), NOW));
-    assert_missing_parent_counts(&request, held.put.key, &[&held], &BTreeMap::new());
-}
-
-#[test]
-fn test_upload_missing_parent_counts_held_write_refused_by_remembered_date() {
-    let held = scoped_upload(10, None);
+    // Held write dated by an uploaded receipt.
+    let mut with_receipt = body_with(vec![], vec![]);
+    with_receipt.proofs.push(proof);
+    assert_missing_parent_counts(&with_receipt, record.put.key, &[&record], &BTreeMap::new());
+    // Held write refused by a remembered date.
     let remembered = BTreeMap::from([(
-        held.uploaded.op_hash,
+        record.uploaded.op_hash,
         RecordDate {
             version: 50,
             time: NOW,
         },
     )]);
-    let request = body_with(vec![], vec![]);
-    assert_missing_parent_counts(&request, held.put.key, &[&held], &remembered);
+    assert_missing_parent_counts(
+        &body_with(vec![], vec![]),
+        record.put.key,
+        &[&record],
+        &remembered,
+    );
 }
 
 #[test]
@@ -975,38 +969,27 @@ fn repeat_beside_a_held_copy(
     answers
 }
 
-/// The held copy's certificate fails its kept `until`; the repeat's certificate, with no
-/// closure, qualifies: the operation is taken under it and counted nowhere else (Dispatch
-/// wire 7.4.14).
+/// Standing accounting when repeating a signed operation beside a held copy (Dispatch wire 7.4.14).
 #[test]
-fn test_upload_repeat_under_a_qualifying_certificate_clears_the_held_refusal() {
+fn test_upload_repeat_beside_held_copy_accounting() {
     let incoming = cert_with(&[SCOPE], &[]);
     assert_ne!(incoming.hash(), cert().hash());
-    for answer in repeat_beside_a_held_copy(&incoming, &[closed_at(&cert(), NOW)], NOW) {
-        assert_eq!(answer.records.len(), 1);
-        assert_eq!((answer.distrusted, answer.unverified), (0, 0));
-    }
-}
-
-/// Both certificates fail their kept `until`: the operation counts once, as `distrusted`
-/// (Dispatch wire 7.4.14).
-#[test]
-fn test_upload_repeat_under_a_closed_certificate_counts_once() {
-    let incoming = cert_with(&[SCOPE], &[]);
-    let closed = [closed_at(&cert(), NOW), closed_at(&incoming, NOW)];
-    for answer in repeat_beside_a_held_copy(&incoming, &closed, NOW) {
-        assert!(answer.records.is_empty());
-        assert_eq!((answer.distrusted, answer.unverified), (1, 0));
-    }
-}
-
-/// Dated before the held certificate's `until`, the held copy qualifies too: nothing is
-/// refused or discarded, and nothing counted against the operation (Dispatch wire 7.4.14).
-#[test]
-fn test_upload_repeat_beside_a_qualifying_held_copy_counts_nothing() {
-    let incoming = cert_with(&[SCOPE], &[]);
-    for answer in repeat_beside_a_held_copy(&incoming, &[closed_at(&cert(), NOW)], NOW - 1) {
-        assert_eq!((answer.distrusted, answer.unverified), (0, 0));
+    let held_closed = [closed_at(&cert(), NOW)];
+    let both_closed = [closed_at(&cert(), NOW), closed_at(&incoming, NOW)];
+    for (closed, time, expected_records, expected_distrusted) in [
+        (&held_closed[..], NOW, Some(1), 0),
+        (&both_closed[..], NOW, Some(0), 1),
+        (&held_closed[..], NOW - 1, None, 0),
+    ] {
+        for answer in repeat_beside_a_held_copy(&incoming, closed, time) {
+            if let Some(count) = expected_records {
+                assert_eq!(answer.records.len(), count);
+            }
+            assert_eq!(
+                (answer.distrusted, answer.unverified),
+                (expected_distrusted, 0)
+            );
+        }
     }
 }
 
@@ -1432,50 +1415,6 @@ fn scoped_upload(base: u64, date: Option<u64>) -> CheckedRecord {
         .remove(0)
 }
 
-#[test]
-fn test_rule_upload_no_receipt_undated() {
-    use crate::recovery::RecordSource;
-    let parent = scoped_upload(10, Some(30));
-    let child = scoped_upload(30, None);
-    let after = compare(&parent, &[], &child, 0);
-    assert_eq!(after.install, Some(RecordSource::Incoming));
-    assert_eq!(after.reinstate, Some(RecordSource::Current));
-    assert!(!after.divergent);
-}
-
-#[test]
-fn test_rule_upload_receipt_later_undated() {
-    use crate::recovery::RecordSource;
-    let parent = scoped_upload(10, Some(30));
-    let child = scoped_upload(30, None);
-    let bound = CheckedRecord::from_storage(parent.op.clone(), parent.cert.clone(), None).unwrap();
-    let before = compare(&child, &[], &parent, 0);
-    assert_eq!(before.install, None);
-    assert_eq!(before.reinstate, Some(RecordSource::Incoming));
-    let promoted = compare(&bound, &[&child], &parent, 1);
-    assert_eq!(promoted.install, Some(RecordSource::Retained(0)));
-    assert_eq!(promoted.reinstate, Some(RecordSource::Incoming));
-    assert_eq!(promoted.remove, [0]);
-}
-
-#[test]
-fn test_rule_upload_receipt_attached_undated() {
-    let parent = scoped_upload(10, Some(30));
-    let child = scoped_upload(30, None);
-    let other = SignedOp::peek(&parent.op).unwrap();
-    let unrelated = record_proof(&other, RecordVersion::new(LOST, 30), NOW);
-    let op = SignedOp::peek(&child.op).unwrap();
-    let result = check(
-        &body_with(vec![uploaded(&op, Some(unrelated))], vec![]),
-        &[],
-    );
-    assert_eq!(result.records.as_slice(), std::slice::from_ref(&child));
-    assert_eq!(
-        compare(&parent, &[], &result.records[0], 0).install,
-        Some(crate::recovery::RecordSource::Incoming)
-    );
-}
-
 fn replay_after_success(cert: SignedDoc) -> ReviewedRecords {
     let parent = scoped_upload(10, Some(30));
     let op = SignedOp::peek(&parent.op).unwrap();
@@ -1500,22 +1439,53 @@ fn replay_after_success(cert: SignedDoc) -> ReviewedRecords {
 }
 
 #[test]
-fn test_rule_upload_no_receipt_dated_within() {
-    let replay = replay_after_success(cert_with(&[SCOPE, "other"], &[]).signed().clone());
+fn test_upload_scoped_record_receipt_and_replay_dating() {
+    use crate::recovery::RecordSource;
+
+    let parent = scoped_upload(10, Some(30));
+    let child = scoped_upload(30, None);
+    // Undated child after proved parent installs incoming and reinstates current.
+    let after = compare(&parent, &[], &child, 0);
+    assert_eq!(after.install, Some(RecordSource::Incoming));
+    assert_eq!(after.reinstate, Some(RecordSource::Current));
+    assert!(!after.divergent);
+
+    // Parent arriving later reinstates and promotes retained child.
+    let bound = CheckedRecord::from_storage(parent.op.clone(), parent.cert.clone(), None).unwrap();
+    let before = compare(&child, &[], &parent, 0);
+    assert_eq!(before.install, None);
+    assert_eq!(before.reinstate, Some(RecordSource::Incoming));
+    let promoted = compare(&bound, &[&child], &parent, 1);
+    assert_eq!(promoted.install, Some(RecordSource::Retained(0)));
+    assert_eq!(promoted.reinstate, Some(RecordSource::Incoming));
+    assert_eq!(promoted.remove, [0]);
+
+    // Unrelated proof attached to child leaves it undated and installable.
+    let other = SignedOp::peek(&parent.op).unwrap();
+    let unrelated = record_proof(&other, RecordVersion::new(LOST, 30), NOW);
+    let child_op = SignedOp::peek(&child.op).unwrap();
+    let result = check(
+        &body_with(vec![uploaded(&child_op, Some(unrelated))], vec![]),
+        &[],
+    );
+    assert_eq!(result.records.as_slice(), std::slice::from_ref(&child));
     assert_eq!(
-        replay.records[0].uploaded.version,
+        compare(&parent, &[], &result.records[0], 0).install,
+        Some(RecordSource::Incoming)
+    );
+
+    // Replay without receipt uses remembered date: accepted within grant lifetime, refused outside.
+    let within = replay_after_success(cert_with(&[SCOPE, "other"], &[]).signed().clone());
+    assert_eq!(
+        within.records[0].uploaded.version,
         UploadVersion::proved(RecordVersion::new(LOST, 30))
     );
-}
-
-#[test]
-fn test_rule_upload_no_receipt_dated_outside() {
-    let mut body = cert().body().clone();
-    body.issued_at = NOW + 1;
-    let later = AppCert::issue(&identity(), body).unwrap();
-    let replay = replay_after_success(later.signed().clone());
-    assert!(replay.records.is_empty());
-    assert_eq!(replay.unverified, 1);
+    let mut later_body = cert().body().clone();
+    later_body.issued_at = NOW + 1;
+    let later = AppCert::issue(&identity(), later_body).unwrap();
+    let outside = replay_after_success(later.signed().clone());
+    assert!(outside.records.is_empty());
+    assert_eq!(outside.unverified, 1);
 }
 
 #[test]
@@ -1554,9 +1524,10 @@ fn test_upload_record_uses_the_signed_base_and_delete_marker() {
 }
 
 #[test]
-fn test_upload_record_of_another_collection_or_policy_is_divergent() {
+fn test_upload_record_policy_or_collection_mismatch_is_divergent() {
     use crate::recovery::{HeldRecord, RecordMerge, compare_pair};
     use crate::shared::RecordState;
+
     let op = record_op(LOST);
     let checked = check(&body_with(vec![uploaded(&op, None)], vec![]), &[]);
     let upload = &checked.records[0];
@@ -1585,13 +1556,13 @@ fn test_upload_record_of_another_collection_or_policy_is_divergent() {
         collection: [32; 32],
         ..state
     };
-    for state in [&other_policy, &other_collection] {
+    for mismatch in [&other_policy, &other_collection] {
         assert_eq!(
-            compare_pair(&held(&[]), Some(state), upload, 8),
+            compare_pair(&held(&[]), Some(mismatch), upload, 8),
             RecordMerge::Divergent { kept: true }
         );
         assert_eq!(
-            compare_pair(&held(&[[2; 32]]), Some(state), upload, 1),
+            compare_pair(&held(&[[2; 32]]), Some(mismatch), upload, 1),
             RecordMerge::Divergent { kept: false }
         );
         let kept = [upload.uploaded.op_hash];
@@ -1602,26 +1573,12 @@ fn test_upload_record_of_another_collection_or_policy_is_divergent() {
             divergent: &kept,
         };
         assert_eq!(
-            compare_pair(&holding, Some(state), upload, 8),
+            compare_pair(&holding, Some(mismatch), upload, 8),
             RecordMerge::Unchanged
         );
     }
-}
 
-#[test]
-fn test_upload_record_that_changes_the_permanent_member_is_divergent() {
-    use crate::recovery::{HeldRecord, RecordMerge, compare_pair};
-    use crate::shared::RecordState;
-    // An upload that drops the member of a permanent record the service holds, or names
-    // another generation in it, can't build on that record (Dispatch spec 10.3.1): it is
-    // divergent, never the record's replacement, which a later write at its policy could
-    // then delete.
-    let held = HeldRecord::FromUpload {
-        op_hash: [1; 32],
-        built_on: RecordVersion::new(3, 4),
-        version: UploadVersion::proved(RecordVersion::new(3, 10)),
-        divergent: &[],
-    };
+    // Changing or dropping the `permanent` member is divergent too (Dispatch spec 10.3.1).
     let ordinary = Policy::new(SCOPE, &[SCOPE]);
     let named = put_at(
         RecordVersion::new(3, 10),
@@ -1645,18 +1602,17 @@ fn test_upload_record_that_changes_the_permanent_member_is_divergent() {
             deleted: false,
         };
         assert_eq!(
-            compare_pair(&held, Some(&state), upload, 8),
+            compare_pair(&held(&[]), Some(&state), upload, 8),
             RecordMerge::Divergent { kept: true },
             "{:?} over {policy:?}",
             upload.put.policy
         );
-        // At the record's own policy, the same upload replaces the older one.
         let same = RecordState {
             policy: upload.put.policy.clone(),
             ..state
         };
         assert_eq!(
-            compare_pair(&held, Some(&same), upload, 8),
+            compare_pair(&held(&[]), Some(&same), upload, 8),
             RecordMerge::Replace
         );
     }
@@ -1737,7 +1693,7 @@ fn record_proofs_with_other_references(original: &TransitionProof) -> Vec<Transi
 }
 
 #[test]
-fn test_record_current_proved_version_checks_the_reference() {
+fn test_upload_record_proof_application_ref() {
     let op = record_op(LOST);
     let proof = record_proof(&op, RecordVersion::new(LOST, 50), NOW);
     let original = TransitionProof::verify(
@@ -1750,30 +1706,16 @@ fn test_record_current_proved_version_checks_the_reference() {
         proved_version(&original, LOST, RecordVersion::new(LOST, 10)),
         Some(RecordVersion::new(LOST, 50))
     );
-    for changed in record_proofs_with_other_references(&original) {
-        assert_eq!(
-            proved_version(&changed, LOST, RecordVersion::new(LOST, 10)),
-            None
-        );
-    }
-}
-
-#[test]
-fn test_record_current_upload_proof_cannot_supply_another_reference() {
-    let op = record_op(LOST);
-    let proof = record_proof(&op, RecordVersion::new(LOST, 50), NOW);
-    let original = TransitionProof::verify(
-        &proof,
-        &lost_key().verifying_key().to_bytes(),
-        &identity().public(),
-    )
-    .unwrap();
     let valid = check(&body_with(vec![uploaded(&op, Some(proof))], vec![]), &[]);
     assert_eq!(
         version_of(&valid),
         UploadVersion::proved(RecordVersion::new(LOST, 50))
     );
     for changed in record_proofs_with_other_references(&original) {
+        assert_eq!(
+            proved_version(&changed, LOST, RecordVersion::new(LOST, 10)),
+            None
+        );
         let checked = check(
             &body_with(vec![uploaded(&op, Some(changed.signed().clone()))], vec![]),
             &[],

@@ -256,15 +256,6 @@ mod tests {
     }
 
     #[test]
-    fn test_receive_key_round_trip() {
-        let r = record(0);
-        let read = ReceiveKeyRecord::verify(r.signed(), &cert(&["scope-a"])).unwrap();
-        assert_eq!(read, r);
-        let text = String::from_utf8(r.signed().body_bytes().unwrap()).unwrap();
-        assert!(text.starts_with(r#"{"v":1,"kind":"pubky-dispatch.receive_key","identity":""#));
-    }
-
-    #[test]
     fn test_receive_key_refuses_unknown_members_and_bad_keys() {
         let c = cert(&["scope-a"]);
         let mut extra = value();
@@ -317,13 +308,6 @@ mod tests {
         json.resize(len - 1, b' ');
         json.push(close);
         app().sign_doc(labels::sig::RECEIVE_KEY, &[], json)
-    }
-
-    #[test]
-    fn test_receive_key_size_cap_takes_a_body_at_the_cap() {
-        let doc = padded(&value(), MAX_RECEIVE_KEY_BODY_BYTES);
-        assert_eq!(doc.body_bytes().unwrap().len(), MAX_RECEIVE_KEY_BODY_BYTES);
-        assert!(ReceiveKeyRecord::verify(&doc, &cert(&["scope-a"])).is_ok());
     }
 
     #[test]

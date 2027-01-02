@@ -332,7 +332,11 @@ async fn test_handover_only_the_target_and_the_signer_read_it() {
 }
 
 #[tokio::test]
-async fn test_handover_none_held_is_not_found() {
+async fn test_handover_missing_and_non_current_target_refusals() {
+    // Missing hand-over is `404 not_found`; a revoked target is `409 conflict` checked
+    // before envelopes or signature and its held hand-over is refused (`403 not_current`);
+    // a listed target without a delivered record is `409 conflict` (Dispatch wire 7.4.17,
+    // 7.2, spec 3.4).
     let Some(replay) = replay().await else { return };
     alice_with_three_apps(&replay).await;
     assert_eq!(
@@ -343,17 +347,6 @@ async fn test_handover_none_held_is_not_found() {
         code_of(&get(&replay, "phone").await),
         (404, json!("not_found"))
     );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
-async fn test_handover_target_not_current_is_conflict() {
-    // The phone holds a record but is revoked, so it isn't current: `409 conflict`, before
-    // any check of the envelopes or the signature, and nothing kept; the hand-over held
-    // for it before is refused to it as it is to every app that isn't current (Dispatch wire
-    // 7.4.17, 7.2, spec 3.4).
-    let Some(replay) = replay().await else { return };
-    alice_with_three_apps(&replay).await;
     assert_eq!(put(&replay, phone_body()).await.status, 200);
     let phone = app(&vectors("keys.json"), "phone")["app_id"]
         .as_str()
@@ -412,13 +405,12 @@ async fn test_handover_target_not_current_is_conflict() {
         (403, json!("not_current"))
     );
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_handover_target_without_a_record_is_conflict() {
     // Before the executor delivers its record, `chain.json`'s account lists it but holds
-    // nothing of it: not current (Dispatch wire 7.4.17, spec 3.4).
-    let Some(replay) = replay().await else { return };
+    // nothing of it: not current.
+    let Some(replay) = support::replay().await else {
+        return;
+    };
     replay_chain_through_revoke(&replay).await;
     set_time(&replay.clock, &vector_time());
     assert_eq!(

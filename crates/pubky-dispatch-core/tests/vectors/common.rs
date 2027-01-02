@@ -1,7 +1,5 @@
 //! Helpers shared by the vector tests.
 
-#![allow(dead_code)]
-
 use std::collections::HashMap;
 
 use pubky_dispatch_core::enc::{pubky_key, unb64, unb64_array};
@@ -391,19 +389,6 @@ pub fn document(name: &str) -> sig::SignedDoc {
     serde_json::from_value(entry["signed"].clone()).unwrap()
 }
 
-/// Fixed sealing randomness from its three values.
-pub fn fixed(
-    cek_hex: &str,
-    nonce_hex: &str,
-    ikm_e_hex: &str,
-) -> pubky_dispatch_core::envelope::FixedRandomness {
-    pubky_dispatch_core::envelope::FixedRandomness {
-        content_key: hx32(cek_hex),
-        nonce: hx(nonce_hex).try_into().expect("24 bytes"),
-        ikm_e: hx32(ikm_e_hex),
-    }
-}
-
 pub const SEAL_SEED_SUFFIXES: [&str; 3] = ["cek", "nonce", "ikm-e"];
 
 pub fn seal_seed_labels(label: &str) -> [String; 3] {
@@ -419,19 +404,6 @@ pub fn fixed_from_seeds(label: &str) -> pubky_dispatch_core::envelope::FixedRand
         nonce: seed(&nonce)[..24].try_into().unwrap(),
         ikm_e: seed(&ikm_e),
     }
-}
-
-/// Keep the fixture author's explanation alongside each generated rejection.
-pub fn with_published_rules(mut cases: Vec<Value>, published: &Value) -> Vec<Value> {
-    if let Some(entries) = published.as_array() {
-        for case in &mut cases {
-            let original = entries.iter().find(|entry| entry["name"] == case["name"]);
-            if let Some(rule) = original.and_then(|entry| entry.get("rule")) {
-                case["rule"] = rule.as_str().expect("rule must be a string").into();
-            }
-        }
-    }
-    cases
 }
 
 /// A refusal's reason as the files quote it: without the section it starts with (README

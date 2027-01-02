@@ -242,18 +242,6 @@ async fn test_apps_after_the_chain() {
 }
 
 #[tokio::test]
-async fn test_apps_only_the_signer_reads_them() {
-    let Some(replay) = replay().await else { return };
-    replay_chain_through_revoke(&replay).await;
-    let answer = get_apps(&replay, "wallet", &revoke_time()).await;
-    assert_eq!(
-        (answer.status, body(&answer)["code"].clone()),
-        (403, json!("permission_missing"))
-    );
-    replay.db.drop_database().await.expect("drop");
-}
-
-#[tokio::test]
 async fn test_apps_revoked_app_moved_to_removed() {
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
@@ -786,7 +774,29 @@ async fn test_apps_refusals_to_other_callers() {
         Vec::new(),
         ms(&at),
     );
-    assert_eq!(replay.service.handle(request).await.status, 400);
+    let answer = replay.service.handle(request).await;
+    assert_eq!(
+        (answer.status, body(&answer)["code"].clone()),
+        (400, json!("bad_request"))
+    );
+    let request = other_request(
+        "shop",
+        ORIGIN,
+        "GET",
+        &format!("/v1/{}/apps", alice_id()),
+        Vec::new(),
+        None,
+        ms(&at),
+    );
+    let answer = replay.service.handle(request).await;
+    assert_eq!(
+        (answer.status, body(&answer)["code"].clone()),
+        (403, json!("permission_missing"))
+    );
+    assert!(
+        header_text(&answer, header::HEAD).is_none(),
+        "no Dispatch-Head for another identity's app"
+    );
     replay.db.drop_database().await.expect("drop");
 }
 

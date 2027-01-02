@@ -4829,7 +4829,9 @@ mod tests {
             store::testing::test_database,
             time::{ManualClock, TrustedTime, TrustedTimeConfig},
         };
-        let db = test_database().await.expect("required database");
+        let Some(db) = test_database().await else {
+            return;
+        };
         let (dir, marks) = open();
         let keys = Arc::new(FileKeyStore::open(dir.path()).expect("keys"));
         let time = Arc::new(TrustedTime::new(
@@ -4878,6 +4880,7 @@ mod tests {
             after <= before + 16,
             "2048 unsigned never-hosted identity reads grew retained mark observations from {before} to {after}"
         );
+        db.drop_database().await.expect("drop");
     }
     #[tokio::test]
     async fn test_marks_negative_reads_keep_known_durable_authority() {

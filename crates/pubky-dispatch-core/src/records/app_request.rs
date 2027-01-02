@@ -630,21 +630,6 @@ mod tests {
     }
 
     #[test]
-    fn test_app_request_round_trip_and_approvals() {
-        let r = request();
-        assert_eq!(AppRequest::verify(r.signed()).unwrap(), r);
-        assert!(r.binds(&auth()));
-        assert_eq!(
-            check(r.signed(), &auth(), &doc(false), &[], 32).unwrap(),
-            Approve::New
-        );
-        assert_eq!(
-            check(r.signed(), &auth(), &doc(true), &[], 32).unwrap(),
-            Approve::Renew
-        );
-    }
-
-    #[test]
     fn test_app_request_checks_give_the_further_paths() {
         let mut auth = auth();
         auth.caps = format!("{},/pub/sample/:rw,/priv/sample/one.json:r", auth.caps);

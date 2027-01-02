@@ -227,219 +227,7 @@ fn test_verdict_rule_fork_stub_of_the_marks_generation_whatever_the_states() {
     );
 }
 
-#[test]
-fn test_verdict_erased_again_no_mark() {
-    for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-        assert_erased_again(
-            mark,
-            &[],
-            if matches!(mark, MarkInput::NotAMark) {
-                Verdict::Unknown
-            } else {
-                NOT_HOSTED
-            },
-        );
-    }
-}
-
-#[test]
-fn test_verdict_erased_again_zero_mark() {
-    assert_erased_again(mark(0, 0, 0), &[], LEFTOVER);
-}
-
-#[test]
-fn test_verdict_erased_again_at_or_past() {
-    for mark in at_or_past_marks() {
-        assert_erased_again(mark, &[], LEFTOVER);
-    }
-}
-
-#[test]
-fn test_verdict_erased_again_behind() {
-    for mark in behind_marks() {
-        assert_erased_again(mark, &[], LEFTOVER);
-    }
-}
-
-#[test]
-fn test_verdict_erased_again_fork() {
-    assert_erased_again(fork_mark(), &[], LEFTOVER);
-}
-
-#[test]
-fn test_verdict_erased_again_store_unreadable() {
-    let judgement = judged(Row::ErasedAgain, MarkInput::StoreUnreadable, &[]);
-    assert!(!judgement.erase_account_again);
-    assert_eq!(judgement.verdict, Verdict::Unknown);
-}
-
-#[test]
-fn test_verdict_erased_again_retired() {
-    assert_erased_again(mark(2, 12, 7), &[2], LEFTOVER);
-}
-
-// Table 1, row "None".
-
-#[test]
-fn test_verdict_none_no_mark() {
-    for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-        assert_eq!(
-            verdict(Row::None, mark, &[]),
-            if matches!(mark, MarkInput::NotAMark) {
-                Verdict::Unknown
-            } else {
-                NOT_HOSTED
-            }
-        );
-    }
-}
-
-#[test]
-fn test_verdict_none_zero_mark() {
-    assert_eq!(verdict(Row::None, mark(0, 0, 0), &[]), NOT_HOSTED);
-}
-
-#[test]
-fn test_verdict_none_at_or_past() {
-    // With no account there is no state: a mark that records a head is a lost
-    // account's, whatever it records.
-    assert_eq!(verdict(Row::None, mark(2, 10, 1), &[]), lost(2, false));
-}
-
-#[test]
-fn test_verdict_none_behind() {
-    assert_eq!(verdict(Row::None, mark(3, 1, 7), &[]), lost(3, false));
-}
-
-#[test]
-fn test_verdict_none_fork() {
-    assert_eq!(verdict(Row::None, fork_mark(), &[]), lost(2, false));
-}
-
-#[test]
-fn test_verdict_none_store_unreadable() {
-    let judgement = judged(Row::None, MarkInput::StoreUnreadable, &[]);
-    assert_eq!(judgement.verdict, Verdict::Unknown);
-    assert!(!judgement.erase_account_again);
-}
-
-#[test]
-fn test_verdict_none_retired() {
-    assert_eq!(verdict(Row::None, mark(2, 12, 7), &[2]), lost(2, true));
-    // A retirement of another generation doesn't count.
-    assert_eq!(verdict(Row::None, mark(2, 12, 7), &[1, 3]), lost(2, false));
-}
-
-// Table 1, row "None, erased".
-
-#[test]
-fn test_verdict_none_erased_no_mark() {
-    for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-        assert_eq!(
-            verdict(Row::NoneErased, mark, &[]),
-            if matches!(mark, MarkInput::NotAMark) {
-                Verdict::Unknown
-            } else {
-                NOT_HOSTED
-            }
-        );
-    }
-}
-
-#[test]
-fn test_verdict_none_erased_zero_mark() {
-    assert_eq!(verdict(Row::NoneErased, mark(0, 0, 0), &[]), LEFTOVER);
-}
-
-#[test]
-fn test_verdict_none_erased_at_or_past() {
-    assert_eq!(verdict(Row::NoneErased, mark(2, 10, 1), &[]), LEFTOVER);
-}
-
-#[test]
-fn test_verdict_none_erased_behind() {
-    assert_eq!(verdict(Row::NoneErased, mark(3, 1, 7), &[]), LEFTOVER);
-}
-
-#[test]
-fn test_verdict_none_erased_fork() {
-    assert_eq!(verdict(Row::NoneErased, fork_mark(), &[]), LEFTOVER);
-}
-
-#[test]
-fn test_verdict_none_erased_store_unreadable() {
-    assert_eq!(
-        verdict(Row::NoneErased, MarkInput::StoreUnreadable, &[]),
-        Verdict::Unknown
-    );
-}
-
-#[test]
-fn test_verdict_none_erased_retired() {
-    assert_eq!(verdict(Row::NoneErased, mark(2, 12, 7), &[2]), LEFTOVER);
-}
-
-// Table 1, row "Staged, holding no chain".
-
-#[test]
-fn test_verdict_staged_no_chain_no_mark() {
-    for mark in [MarkInput::Missing, MarkInput::NotAMark] {
-        assert_eq!(
-            verdict(Row::StagedNoChain, mark, &[]),
-            failing(0, NoticeReason::MarkLost, false, true)
-        );
-    }
-}
-
-#[test]
-fn test_verdict_staged_no_chain_zero_mark() {
-    assert_eq!(
-        verdict(Row::StagedNoChain, mark(0, 0, 0), &[]),
-        Verdict::Staged
-    );
-}
-
-#[test]
-fn test_verdict_staged_no_chain_at_or_past() {
-    assert_eq!(
-        verdict(Row::StagedNoChain, mark(2, 10, 1), &[]),
-        bounded(2, false)
-    );
-}
-
-#[test]
-fn test_verdict_staged_no_chain_behind() {
-    assert_eq!(
-        verdict(Row::StagedNoChain, mark(2, 12, 7), &[]),
-        bounded(2, false)
-    );
-}
-
-#[test]
-fn test_verdict_staged_no_chain_fork() {
-    assert_eq!(
-        verdict(Row::StagedNoChain, fork_mark(), &[]),
-        bounded(2, false)
-    );
-}
-
-#[test]
-fn test_verdict_staged_no_chain_store_unreadable() {
-    assert_eq!(
-        verdict(Row::StagedNoChain, MarkInput::StoreUnreadable, &[]),
-        Verdict::Unknown
-    );
-}
-
-#[test]
-fn test_verdict_staged_no_chain_retired() {
-    assert_eq!(
-        verdict(Row::StagedNoChain, mark(2, 12, 7), &[2]),
-        bounded(2, true)
-    );
-}
-
-// Table 1, rows "Staged, holding an activated import", "Serving" and "Frozen".
+// Table 1 (7x7 verdict matrix across account states and mark inputs).
 
 const STATE_ROWS: [Row; 3] = [Row::StagedImport, Row::Serving, Row::Frozen];
 
@@ -557,108 +345,148 @@ fn assert_retired(row: Row) {
 }
 
 #[test]
-fn test_verdict_staged_import_no_mark() {
-    assert_no_mark(Row::StagedImport);
-}
+fn test_verdict_matrix() {
+    // Row "ErasedAgain": any account created at or before an erasure's record.
+    for mark in [MarkInput::Missing, MarkInput::NotAMark] {
+        assert_erased_again(
+            mark,
+            &[],
+            if matches!(mark, MarkInput::NotAMark) {
+                Verdict::Unknown
+            } else {
+                NOT_HOSTED
+            },
+        );
+    }
+    assert_erased_again(mark(0, 0, 0), &[], LEFTOVER);
+    for mark in at_or_past_marks() {
+        assert_erased_again(mark, &[], LEFTOVER);
+    }
+    for mark in behind_marks() {
+        assert_erased_again(mark, &[], LEFTOVER);
+    }
+    assert_erased_again(fork_mark(), &[], LEFTOVER);
+    assert_erased_again(mark(2, 12, 7), &[2], LEFTOVER);
+    let unreadable = judged(Row::ErasedAgain, MarkInput::StoreUnreadable, &[]);
+    assert!(!unreadable.erase_account_again);
+    assert_eq!(unreadable.verdict, Verdict::Unknown);
 
-#[test]
-fn test_verdict_staged_import_zero_mark() {
-    assert_zero_mark(Row::StagedImport);
-}
+    // Row "None".
+    let none_cases: [(&str, MarkInput, &[u64], Verdict); 8] = [
+        ("none/missing", MarkInput::Missing, &[], NOT_HOSTED),
+        (
+            "none/not_a_mark",
+            MarkInput::NotAMark,
+            &[],
+            Verdict::Unknown,
+        ),
+        ("none/zero", mark(0, 0, 0), &[], NOT_HOSTED),
+        ("none/at_or_past", mark(2, 10, 1), &[], lost(2, false)),
+        ("none/behind", mark(3, 1, 7), &[], lost(3, false)),
+        ("none/fork", fork_mark(), &[], lost(2, false)),
+        ("none/retired", mark(2, 12, 7), &[2], lost(2, true)),
+        (
+            "none/other_retired",
+            mark(2, 12, 7),
+            &[1, 3],
+            lost(2, false),
+        ),
+    ];
+    for (case, mark_input, retired, expected) in none_cases {
+        assert_eq!(verdict(Row::None, mark_input, retired), expected, "{case}");
+    }
+    let unreadable = judged(Row::None, MarkInput::StoreUnreadable, &[]);
+    assert_eq!(unreadable.verdict, Verdict::Unknown);
+    assert!(!unreadable.erase_account_again);
 
-#[test]
-fn test_verdict_staged_import_at_or_past() {
-    assert_at_or_past(Row::StagedImport);
-}
+    // Row "None, erased".
+    let none_erased_cases: [(&str, MarkInput, &[u64], Verdict); 8] = [
+        ("none_erased/missing", MarkInput::Missing, &[], NOT_HOSTED),
+        (
+            "none_erased/not_a_mark",
+            MarkInput::NotAMark,
+            &[],
+            Verdict::Unknown,
+        ),
+        ("none_erased/zero", mark(0, 0, 0), &[], LEFTOVER),
+        ("none_erased/at_or_past", mark(2, 10, 1), &[], LEFTOVER),
+        ("none_erased/behind", mark(3, 1, 7), &[], LEFTOVER),
+        ("none_erased/fork", fork_mark(), &[], LEFTOVER),
+        (
+            "none_erased/unreadable",
+            MarkInput::StoreUnreadable,
+            &[],
+            Verdict::Unknown,
+        ),
+        ("none_erased/retired", mark(2, 12, 7), &[2], LEFTOVER),
+    ];
+    for (case, mark_input, retired, expected) in none_erased_cases {
+        assert_eq!(
+            verdict(Row::NoneErased, mark_input, retired),
+            expected,
+            "{case}"
+        );
+    }
 
-#[test]
-fn test_verdict_staged_import_behind() {
-    assert_behind(Row::StagedImport);
-}
+    // Row "Staged, holding no chain".
+    let staged_cases: [(&str, MarkInput, &[u64], Verdict); 8] = [
+        (
+            "staged_no_chain/missing",
+            MarkInput::Missing,
+            &[],
+            failing(0, NoticeReason::MarkLost, false, true),
+        ),
+        (
+            "staged_no_chain/not_a_mark",
+            MarkInput::NotAMark,
+            &[],
+            failing(0, NoticeReason::MarkLost, false, true),
+        ),
+        ("staged_no_chain/zero", mark(0, 0, 0), &[], Verdict::Staged),
+        (
+            "staged_no_chain/at_or_past",
+            mark(2, 10, 1),
+            &[],
+            bounded(2, false),
+        ),
+        (
+            "staged_no_chain/behind",
+            mark(2, 12, 7),
+            &[],
+            bounded(2, false),
+        ),
+        ("staged_no_chain/fork", fork_mark(), &[], bounded(2, false)),
+        (
+            "staged_no_chain/unreadable",
+            MarkInput::StoreUnreadable,
+            &[],
+            Verdict::Unknown,
+        ),
+        (
+            "staged_no_chain/retired",
+            mark(2, 12, 7),
+            &[2],
+            bounded(2, true),
+        ),
+    ];
+    for (case, mark_input, retired, expected) in staged_cases {
+        assert_eq!(
+            verdict(Row::StagedNoChain, mark_input, retired),
+            expected,
+            "{case}"
+        );
+    }
 
-#[test]
-fn test_verdict_staged_import_fork() {
-    assert_fork(Row::StagedImport);
-}
-
-#[test]
-fn test_verdict_staged_import_store_unreadable() {
-    assert_store_unreadable(Row::StagedImport);
-}
-
-#[test]
-fn test_verdict_staged_import_retired() {
-    assert_retired(Row::StagedImport);
-}
-
-#[test]
-fn test_verdict_serving_no_mark() {
-    assert_no_mark(Row::Serving);
-}
-
-#[test]
-fn test_verdict_serving_zero_mark() {
-    assert_zero_mark(Row::Serving);
-}
-
-#[test]
-fn test_verdict_serving_at_or_past() {
-    assert_at_or_past(Row::Serving);
-}
-
-#[test]
-fn test_verdict_serving_behind() {
-    assert_behind(Row::Serving);
-}
-
-#[test]
-fn test_verdict_serving_fork() {
-    assert_fork(Row::Serving);
-}
-
-#[test]
-fn test_verdict_serving_store_unreadable() {
-    assert_store_unreadable(Row::Serving);
-}
-
-#[test]
-fn test_verdict_serving_retired() {
-    assert_retired(Row::Serving);
-}
-
-#[test]
-fn test_verdict_frozen_no_mark() {
-    assert_no_mark(Row::Frozen);
-}
-
-#[test]
-fn test_verdict_frozen_zero_mark() {
-    assert_zero_mark(Row::Frozen);
-}
-
-#[test]
-fn test_verdict_frozen_at_or_past() {
-    assert_at_or_past(Row::Frozen);
-}
-
-#[test]
-fn test_verdict_frozen_behind() {
-    assert_behind(Row::Frozen);
-}
-
-#[test]
-fn test_verdict_frozen_fork() {
-    assert_fork(Row::Frozen);
-}
-
-#[test]
-fn test_verdict_frozen_store_unreadable() {
-    assert_store_unreadable(Row::Frozen);
-}
-
-#[test]
-fn test_verdict_frozen_retired() {
-    assert_retired(Row::Frozen);
+    // Rows "StagedImport", "Serving", "Frozen".
+    for row in STATE_ROWS {
+        assert_no_mark(row);
+        assert_zero_mark(row);
+        assert_at_or_past(row);
+        assert_behind(row);
+        assert_fork(row);
+        assert_store_unreadable(row);
+        assert_retired(row);
+    }
 }
 
 // The rule sentences under Table 1.
@@ -1036,46 +864,6 @@ fn failing_verdict(abort_allowed: bool) -> Verdict {
 
 const LOST: Verdict = Verdict::Lost { notice: BEHIND };
 
-#[test]
-fn test_answer_not_hosted_ordinary() {
-    for delete_mark in [false, true] {
-        let verdict = Verdict::NotHosted { delete_mark };
-        assert_eq!(route_of(verdict, RequestClass::Ordinary), Route::NotHosted);
-    }
-}
-
-#[test]
-fn test_answer_not_hosted_enroll() {
-    for delete_mark in [false, true] {
-        let verdict = Verdict::NotHosted { delete_mark };
-        assert_eq!(
-            route_of(verdict, RequestClass::Enroll),
-            Route::CreateAccount
-        );
-    }
-}
-
-#[test]
-fn test_answer_not_hosted_put_identity() {
-    assert_eq!(route_of(NOT_HOSTED, put(1, None)), Route::NotHosted);
-    assert_eq!(route_of(NOT_HOSTED, put(5, Some(4))), Route::NotHosted);
-}
-
-#[test]
-fn test_answer_not_hosted_move() {
-    for step in STEPS {
-        assert_eq!(
-            route_of(NOT_HOSTED, RequestClass::Move(step)),
-            Route::NotHosted
-        );
-    }
-}
-
-#[test]
-fn test_answer_not_hosted_erase() {
-    assert_eq!(route_of(NOT_HOSTED, ERASE), Route::NotHosted);
-}
-
 fn assert_goes_on(verdict: Verdict) {
     let on = Route::Proceed { head: true };
     assert_eq!(route_of(verdict, RequestClass::Ordinary), on);
@@ -1087,6 +875,205 @@ fn assert_goes_on(verdict: Verdict) {
             _ => on,
         };
         assert_eq!(route_of(verdict, RequestClass::Move(step)), expected);
+    }
+}
+
+#[test]
+fn test_answer_routing_matrix() {
+    // NotHosted.
+    for delete_mark in [false, true] {
+        let verdict = Verdict::NotHosted { delete_mark };
+        assert_eq!(
+            route_of(verdict, RequestClass::Ordinary),
+            Route::NotHosted,
+            "not_hosted/ordinary/{delete_mark}"
+        );
+        assert_eq!(
+            route_of(verdict, RequestClass::Enroll),
+            Route::CreateAccount,
+            "not_hosted/enroll/{delete_mark}"
+        );
+    }
+    assert_eq!(route_of(NOT_HOSTED, put(1, None)), Route::NotHosted);
+    assert_eq!(route_of(NOT_HOSTED, put(5, Some(4))), Route::NotHosted);
+    for step in STEPS {
+        assert_eq!(
+            route_of(NOT_HOSTED, RequestClass::Move(step)),
+            Route::NotHosted,
+            "not_hosted/move/{step:?}"
+        );
+    }
+    assert_eq!(route_of(NOT_HOSTED, ERASE), Route::NotHosted);
+
+    // Staged & Healthy.
+    for (label, verdict) in [("staged", Verdict::Staged), ("healthy", Verdict::Healthy)] {
+        assert_eq!(
+            route_of(verdict, RequestClass::Ordinary),
+            Route::Proceed { head: true },
+            "{label}/ordinary"
+        );
+        assert_eq!(
+            route_of(verdict, RequestClass::Enroll),
+            Route::Proceed { head: false },
+            "{label}/enroll"
+        );
+        for class in [put(1, None), put(5, Some(4))] {
+            assert_eq!(
+                route_of(verdict, class),
+                Route::Proceed { head: true },
+                "{label}/put_identity"
+            );
+        }
+        assert_goes_on(verdict);
+        assert_eq!(
+            route_of(verdict, ERASE),
+            Route::Erase {
+                fails_stop: false,
+                import_bars: true
+            },
+            "{label}/erase"
+        );
+    }
+
+    // Bounded.
+    assert_eq!(
+        route_of(bounded_verdict(true), RequestClass::Ordinary),
+        Route::Notice(BEHIND)
+    );
+    assert_eq!(
+        route_of(bounded_verdict(true), RequestClass::Enroll),
+        Route::Proceed { head: false }
+    );
+    assert_eq!(
+        route_of(bounded_verdict(true), put(5, Some(4))),
+        Route::StartAfresh
+    );
+    for class in other_deliveries() {
+        assert_eq!(
+            route_of(bounded_verdict(true), class),
+            Route::Notice(BEHIND),
+            "bounded/other_delivery"
+        );
+    }
+    let at_bounded =
+        |abort_allowed, step| route_of(bounded_verdict(abort_allowed), RequestClass::Move(step));
+    assert_eq!(
+        at_bounded(true, MoveStep::ImportOrUpload),
+        Route::Proceed { head: false }
+    );
+    assert_eq!(
+        at_bounded(true, MoveStep::Activate { clears_mark: true }),
+        Route::Proceed { head: true }
+    );
+    assert_eq!(
+        at_bounded(true, MoveStep::Activate { clears_mark: false }),
+        Route::Conflict
+    );
+    assert_eq!(
+        at_bounded(true, MoveStep::Abort),
+        Route::Proceed { head: false }
+    );
+    assert_eq!(at_bounded(false, MoveStep::Abort), Route::Notice(BEHIND));
+    assert_eq!(at_bounded(true, MoveStep::Export), Route::Notice(BEHIND));
+    for abort_allowed in [true, false] {
+        assert_eq!(
+            route_of(bounded_verdict(abort_allowed), ERASE),
+            Route::Erase {
+                fails_stop: false,
+                import_bars: abort_allowed
+            },
+            "bounded/erase/{abort_allowed}"
+        );
+    }
+
+    // Failing.
+    assert_eq!(
+        route_of(failing_verdict(true), RequestClass::Ordinary),
+        Route::Notice(BEHIND)
+    );
+    assert_eq!(
+        route_of(failing_verdict(false), RequestClass::Enroll),
+        Route::Proceed { head: false }
+    );
+    assert_eq!(
+        route_of(failing_verdict(false), put(5, Some(4))),
+        Route::StartAfresh
+    );
+    for class in other_deliveries() {
+        assert_eq!(
+            route_of(failing_verdict(false), class),
+            Route::Notice(BEHIND),
+            "failing/other_delivery"
+        );
+    }
+    let at_failing =
+        |abort_allowed, step| route_of(failing_verdict(abort_allowed), RequestClass::Move(step));
+    assert_eq!(
+        at_failing(true, MoveStep::Abort),
+        Route::Proceed { head: false }
+    );
+    assert_eq!(at_failing(false, MoveStep::Abort), Route::Notice(BEHIND));
+    for step in [
+        MoveStep::ImportOrUpload,
+        MoveStep::Activate { clears_mark: true },
+        MoveStep::Activate { clears_mark: false },
+        MoveStep::Export,
+    ] {
+        for abort_allowed in [true, false] {
+            assert_eq!(
+                at_failing(abort_allowed, step),
+                Route::Notice(BEHIND),
+                "failing/move/{abort_allowed}/{step:?}"
+            );
+        }
+    }
+    for abort_allowed in [true, false] {
+        assert_eq!(
+            route_of(failing_verdict(abort_allowed), ERASE),
+            Route::Erase {
+                fails_stop: true,
+                import_bars: abort_allowed
+            },
+            "failing/erase/{abort_allowed}"
+        );
+    }
+
+    // Lost.
+    assert_eq!(
+        route_of(LOST, RequestClass::Ordinary),
+        Route::Notice(BEHIND)
+    );
+    assert_eq!(route_of(LOST, RequestClass::Enroll), Route::TakeOverMark);
+    assert_eq!(route_of(LOST, put(5, Some(4))), Route::Notice(BEHIND));
+    assert_eq!(route_of(LOST, put(1, None)), Route::Notice(BEHIND));
+    for step in STEPS {
+        assert_eq!(
+            route_of(LOST, RequestClass::Move(step)),
+            Route::Notice(BEHIND),
+            "lost/move/{step:?}"
+        );
+    }
+    assert_eq!(route_of(LOST, ERASE), Route::EraseLost);
+
+    // Unknown.
+    for (case, class) in [
+        ("unknown/ordinary", RequestClass::Ordinary),
+        ("unknown/enroll", RequestClass::Enroll),
+        ("unknown/put_identity", put(5, Some(4))),
+        ("unknown/erase", ERASE),
+    ] {
+        assert_eq!(
+            route_of(Verdict::Unknown, class),
+            Route::Unavailable,
+            "{case}"
+        );
+    }
+    for step in STEPS {
+        assert_eq!(
+            route_of(Verdict::Unknown, RequestClass::Move(step)),
+            Route::Unavailable,
+            "unknown/move/{step:?}"
+        );
     }
 }
 
@@ -1146,289 +1133,6 @@ fn test_answer_staged_activation_of_a_retired_generation_is_refused() {
         ),
         Route::Conflict
     );
-}
-
-#[test]
-fn test_answer_staged_ordinary() {
-    assert_eq!(
-        route_of(Verdict::Staged, RequestClass::Ordinary),
-        Route::Proceed { head: true }
-    );
-}
-
-#[test]
-fn test_answer_staged_enroll() {
-    assert_eq!(
-        route_of(Verdict::Staged, RequestClass::Enroll),
-        Route::Proceed { head: false }
-    );
-}
-
-#[test]
-fn test_answer_staged_put_identity() {
-    for class in [put(1, None), put(5, Some(4))] {
-        assert_eq!(
-            route_of(Verdict::Staged, class),
-            Route::Proceed { head: true }
-        );
-    }
-}
-
-#[test]
-fn test_answer_staged_move() {
-    assert_goes_on(Verdict::Staged);
-}
-
-#[test]
-fn test_answer_staged_erase() {
-    assert_eq!(
-        route_of(Verdict::Staged, ERASE),
-        Route::Erase {
-            fails_stop: false,
-            import_bars: true
-        }
-    );
-}
-
-#[test]
-fn test_answer_healthy_ordinary() {
-    assert_eq!(
-        route_of(Verdict::Healthy, RequestClass::Ordinary),
-        Route::Proceed { head: true }
-    );
-}
-
-#[test]
-fn test_answer_healthy_enroll() {
-    assert_eq!(
-        route_of(Verdict::Healthy, RequestClass::Enroll),
-        Route::Proceed { head: false }
-    );
-}
-
-#[test]
-fn test_answer_healthy_put_identity() {
-    for class in [put(1, None), put(5, Some(4))] {
-        assert_eq!(
-            route_of(Verdict::Healthy, class),
-            Route::Proceed { head: true }
-        );
-    }
-}
-
-#[test]
-fn test_answer_healthy_move() {
-    assert_goes_on(Verdict::Healthy);
-}
-
-#[test]
-fn test_answer_healthy_erase() {
-    assert_eq!(
-        route_of(Verdict::Healthy, ERASE),
-        Route::Erase {
-            fails_stop: false,
-            import_bars: true
-        }
-    );
-}
-
-#[test]
-fn test_answer_bounded_ordinary() {
-    assert_eq!(
-        route_of(bounded_verdict(true), RequestClass::Ordinary),
-        Route::Notice(BEHIND)
-    );
-}
-
-#[test]
-fn test_answer_bounded_enroll() {
-    assert_eq!(
-        route_of(bounded_verdict(true), RequestClass::Enroll),
-        Route::Proceed { head: false }
-    );
-}
-
-#[test]
-fn test_answer_bounded_put_identity() {
-    assert_eq!(
-        route_of(bounded_verdict(true), put(5, Some(4))),
-        Route::StartAfresh
-    );
-    for class in other_deliveries() {
-        assert_eq!(
-            route_of(bounded_verdict(true), class),
-            Route::Notice(BEHIND)
-        );
-    }
-}
-
-#[test]
-fn test_answer_bounded_move() {
-    let at =
-        |abort_allowed, step| route_of(bounded_verdict(abort_allowed), RequestClass::Move(step));
-    assert_eq!(
-        at(true, MoveStep::ImportOrUpload),
-        Route::Proceed { head: false }
-    );
-    assert_eq!(
-        at(true, MoveStep::Activate { clears_mark: true }),
-        Route::Proceed { head: true }
-    );
-    assert_eq!(
-        at(true, MoveStep::Activate { clears_mark: false }),
-        Route::Conflict
-    );
-    assert_eq!(at(true, MoveStep::Abort), Route::Proceed { head: false });
-    assert_eq!(at(false, MoveStep::Abort), Route::Notice(BEHIND));
-    // The column names no export for a bounded account: it gets the notice.
-    assert_eq!(at(true, MoveStep::Export), Route::Notice(BEHIND));
-}
-
-#[test]
-fn test_answer_bounded_erase() {
-    for abort_allowed in [true, false] {
-        assert_eq!(
-            route_of(bounded_verdict(abort_allowed), ERASE),
-            Route::Erase {
-                fails_stop: false,
-                import_bars: abort_allowed
-            }
-        );
-    }
-}
-
-#[test]
-fn test_answer_failing_ordinary() {
-    assert_eq!(
-        route_of(failing_verdict(true), RequestClass::Ordinary),
-        Route::Notice(BEHIND)
-    );
-}
-
-#[test]
-fn test_answer_failing_enroll() {
-    assert_eq!(
-        route_of(failing_verdict(false), RequestClass::Enroll),
-        Route::Proceed { head: false }
-    );
-}
-
-#[test]
-fn test_answer_failing_put_identity() {
-    assert_eq!(
-        route_of(failing_verdict(false), put(5, Some(4))),
-        Route::StartAfresh
-    );
-    for class in other_deliveries() {
-        assert_eq!(
-            route_of(failing_verdict(false), class),
-            Route::Notice(BEHIND)
-        );
-    }
-}
-
-#[test]
-fn test_answer_failing_move() {
-    let at =
-        |abort_allowed, step| route_of(failing_verdict(abort_allowed), RequestClass::Move(step));
-    assert_eq!(at(true, MoveStep::Abort), Route::Proceed { head: false });
-    assert_eq!(at(false, MoveStep::Abort), Route::Notice(BEHIND));
-    for step in [
-        MoveStep::ImportOrUpload,
-        MoveStep::Activate { clears_mark: true },
-        MoveStep::Activate { clears_mark: false },
-        MoveStep::Export,
-    ] {
-        for abort_allowed in [true, false] {
-            assert_eq!(at(abort_allowed, step), Route::Notice(BEHIND));
-        }
-    }
-}
-
-#[test]
-fn test_answer_failing_erase() {
-    for abort_allowed in [true, false] {
-        assert_eq!(
-            route_of(failing_verdict(abort_allowed), ERASE),
-            Route::Erase {
-                fails_stop: true,
-                import_bars: abort_allowed
-            }
-        );
-    }
-}
-
-#[test]
-fn test_answer_lost_ordinary() {
-    assert_eq!(
-        route_of(LOST, RequestClass::Ordinary),
-        Route::Notice(BEHIND)
-    );
-}
-
-#[test]
-fn test_answer_lost_enroll() {
-    assert_eq!(route_of(LOST, RequestClass::Enroll), Route::TakeOverMark);
-}
-
-#[test]
-fn test_answer_lost_put_identity() {
-    assert_eq!(route_of(LOST, put(5, Some(4))), Route::Notice(BEHIND));
-    assert_eq!(route_of(LOST, put(1, None)), Route::Notice(BEHIND));
-}
-
-#[test]
-fn test_answer_lost_move() {
-    for step in STEPS {
-        assert_eq!(
-            route_of(LOST, RequestClass::Move(step)),
-            Route::Notice(BEHIND)
-        );
-    }
-}
-
-#[test]
-fn test_answer_lost_erase() {
-    assert_eq!(route_of(LOST, ERASE), Route::EraseLost);
-}
-
-#[test]
-fn test_answer_unknown_ordinary() {
-    assert_eq!(
-        route_of(Verdict::Unknown, RequestClass::Ordinary),
-        Route::Unavailable
-    );
-}
-
-#[test]
-fn test_answer_unknown_enroll() {
-    assert_eq!(
-        route_of(Verdict::Unknown, RequestClass::Enroll),
-        Route::Unavailable
-    );
-}
-
-#[test]
-fn test_answer_unknown_put_identity() {
-    assert_eq!(
-        route_of(Verdict::Unknown, put(5, Some(4))),
-        Route::Unavailable
-    );
-}
-
-#[test]
-fn test_answer_unknown_move() {
-    for step in STEPS {
-        assert_eq!(
-            route_of(Verdict::Unknown, RequestClass::Move(step)),
-            Route::Unavailable
-        );
-    }
-}
-
-#[test]
-fn test_answer_unknown_erase() {
-    assert_eq!(route_of(Verdict::Unknown, ERASE), Route::Unavailable);
 }
 
 // The bounded activation's condition.

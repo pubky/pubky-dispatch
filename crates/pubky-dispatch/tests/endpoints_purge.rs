@@ -580,24 +580,24 @@ async fn test_purge_purged_app_id_never_listed_again() {
         .service
         .handle(signer_request("PUT", &path, delivery, at))
         .await;
-    assert_eq!(answer.status, 400);
+    assert_eq!(code_of(&answer), (400, json!("bad_request")));
     replay.db.drop_database().await.expect("drop");
 }
 
 #[tokio::test]
-async fn test_purge_kid_of_a_revoked_app_refused_before_its_purge() {
+async fn test_purge_kid_of_a_revoked_or_purged_app_is_refused() {
+    // Dispatch spec 3.6: "The service refuses a registration whose kid any app of the identity
+    // has registered before (`400`)": both before and after the app's purge, which keeps the
+    // kids with their App ID.
     let Some(replay) = replay().await else { return };
     replay_chain_through_revoke(&replay).await;
     let answer = register_executor(&replay, 95, revoke_time()).await;
-    assert_eq!(answer.status, 400);
+    assert_eq!(code_of(&answer), (400, json!("bad_request")));
     replay.db.drop_database().await.expect("drop");
-}
 
-#[tokio::test]
-async fn test_purge_kid_of_a_purged_app_refused_after_its_purge() {
-    // Dispatch spec 3.6: "The service refuses a registration whose kid any app of the identity
-    // has registered before (`400`)": the purge keeps the kids with their App ID.
-    let Some(replay) = replay().await else { return };
+    let Some(replay) = support::replay().await else {
+        return;
+    };
     let (_, at) = purge_wallet(&replay).await;
     let wallet = app_id_of("wallet");
     assert_eq!(holdings(&replay, &wallet).await, [0, 0, 0, 0]);
@@ -606,7 +606,11 @@ async fn test_purge_kid_of_a_purged_app_refused_after_its_purge() {
         1
     );
     let answer = register_executor(&replay, 96, at).await;
-    assert_eq!(answer.status, 400, "a purged app's kid registered again");
+    assert_eq!(
+        code_of(&answer),
+        (400, json!("bad_request")),
+        "a purged app's kid registered again"
+    );
     replay.db.drop_database().await.expect("drop");
 }
 

@@ -977,7 +977,7 @@ async fn test_inbox_a_page_with_no_items_and_a_wait_is_refused_and_keeps_the_mar
             ms(&at()),
         ))
         .await;
-    assert_eq!(answer.status, 400);
+    assert_eq!(code_of(&answer), (400, serde_json::json!("bad_request")));
     assert!(lagging(&replay, "executor").await, "still marked");
     assert_eq!(count(&replay, "entry").await, entries);
     replay.db.drop_database().await.expect("drop");

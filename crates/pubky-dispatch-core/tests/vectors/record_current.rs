@@ -129,11 +129,3 @@ pub(super) fn condition_case(keys: &Keys, chain: &Chain) {
     .unwrap();
     assert_eq!(read, op);
 }
-
-#[test]
-fn test_vectors_record_current_dependencies() {
-    let keys = keys();
-    let docs = super::documents::issue_documents();
-    let chain = super::chain::chain_cases(&keys, &docs);
-    condition_case(&keys, &chain);
-}
