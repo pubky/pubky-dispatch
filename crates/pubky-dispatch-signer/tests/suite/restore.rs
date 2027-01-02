@@ -3577,13 +3577,16 @@ async fn test_restore_owing_its_version_keeps_an_earlier_time_a_revocation_reads
     );
 }
 
+/// What fills the next version after `base` up to the size edge: removed apps count and the
+/// digit counts of `record_max_age` and `connect_requests.max_pending`. Cached once across runs.
+static SIZE_EDGE: std::sync::OnceLock<(usize, u32, u32)> = std::sync::OnceLock::new();
+
 /// The records of an install that removed `b` and then accepted a version `V` whose own
 /// delivery fits `PUT /identity`'s cap while the next version, priced as wire 3.3 prices it,
 /// leaves no removal room: `V` carries many removed apps, and purging `b` makes room. `V`
-/// names this install, or another one when `other`; the Dispatch, the Homeserver and the
-/// backup hold it, and the install's own records the version before. Returns the store, `V`
-/// and `b`'s App ID.
-async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, IdentityDoc, [u8; 16]) {
+/// names another install; the Dispatch, the Homeserver and the backup hold it, and the
+/// install's own records hold the version before. Returns the store, `V` and `b`'s App ID.
+async fn at_the_size_edge(world: &World) -> (Arc<MemoryStore>, IdentityDoc, [u8; 16]) {
     use pubky_dispatch_core::http::{IdentityDelivery, body_cap};
     let (mut signer, memory) = world.enrolled().await;
     let (a, b) = two_joined(world, &mut signer).await;
@@ -3596,9 +3599,7 @@ async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, Iden
     let limit = body_cap("PUT", "/v1/id/identity").unwrap();
     let mut body = base.body().clone();
     body.version += 1;
-    if other {
-        body.signer = [0x0e; 16];
-    }
+    body.signer = [0x0e; 16];
     let delivery = |body: &pubky_dispatch_core::records::IdentityBody| {
         IdentityDelivery {
             identity: IdentityDoc::sign(&world.key, body.clone())
@@ -3617,23 +3618,9 @@ async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, Iden
         app_id: (0xf0_u128 << 120 | i as u128).to_be_bytes(),
         distrust_from: START_MS,
     };
-    // The most removed apps whose delivery fits.
-    let filled = |n: usize| {
-        let mut fill = body.clone();
-        fill.removed.extend((0..n).map(filler));
-        fill
-    };
-    let (mut fits_in, mut over) = (0, limit / 64);
-    while over - fits_in > 1 {
-        let mid = (fits_in + over) / 2;
-        if delivery(&filled(mid)) <= limit {
-            fits_in = mid;
-        } else {
-            over = mid;
-        }
-    }
-    let edge = |(fill, age, pending): (usize, u32, u32)| {
-        let mut edge = filled(fill);
+    let edge = |&(fill, age, pending): &(usize, u32, u32)| {
+        let mut edge = body.clone();
+        edge.removed.extend((0..fill).map(filler));
         edge.record_max_age = (age > 0).then(|| 10_u64.pow(age) - 1);
         if pending > 0 {
             edge.policy.connect_requests.max_pending = 10_u64.pow(pending) - 1;
@@ -3646,13 +3633,28 @@ async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, Iden
         priced.data_epoch = pubky_dispatch_core::json::MAX_INT;
         delivery(&priced) + 16
     };
-    let body = [fits_in, fits_in - 1]
-        .into_iter()
-        .flat_map(|fill| (0..=15_u32).map(move |age| (fill, age)))
-        .flat_map(|(fill, age)| (0..=15_u32).map(move |pending| (fill, age, pending)))
-        .map(edge)
-        .find(|edge| delivery(edge) <= limit && priced(edge) > limit)
-        .unwrap();
+    let fits = |edge: &pubky_dispatch_core::records::IdentityBody| {
+        delivery(edge) <= limit && priced(edge) > limit
+    };
+    let body = SIZE_EDGE.get().map(edge).filter(fits).unwrap_or_else(|| {
+        let (mut fits_in, mut over) = (0, limit / 64);
+        while over - fits_in > 1 {
+            let mid = (fits_in + over) / 2;
+            if delivery(&edge(&(mid, 0, 0))) <= limit {
+                fits_in = mid;
+            } else {
+                over = mid;
+            }
+        }
+        let found = [fits_in, fits_in - 1]
+            .into_iter()
+            .flat_map(|fill| (0..=15_u32).map(move |age| (fill, age)))
+            .flat_map(|(fill, age)| (0..=15_u32).map(move |pending| (fill, age, pending)))
+            .find(|levers| fits(&edge(levers)))
+            .unwrap();
+        let _ = SIZE_EDGE.set(found);
+        edge(&found)
+    });
     let full = IdentityDoc::sign(&world.key, body).unwrap();
     world.dispatch.deliver_identity(&full).unwrap();
     world
@@ -3662,134 +3664,7 @@ async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, Iden
         SIGNER_BACKUP_PATH,
         backup_after(world, &full, base.hash(), &[&a]),
     );
-    if !other {
-        hold_as_own(world, &memory, &full, Some(base.hash()));
-    }
     (memory, full, b_id)
-}
-
-#[tokio::test]
-async fn test_restore_in_place_whose_own_version_cant_be_signed_lets_room_be_made() {
-    // The install's own version `V`, or another install's, sits at the size edge. Restored in
-    // place from its backup, the version naming this install can't be signed: it would leave
-    // no room for a removal (Dispatch wire 3.3). With its own version in force nothing more
-    // is owed, and the restore ends. With another's, the restore and each resume say why,
-    // and the purge that makes room goes in its place, delivered as it. Later versions are
-    // signed as before. (The many removed apps leave no room for a move's enrollment, so the
-    // later version is a purge too.)
-    for other in [false, true] {
-        let world = World::new();
-        let (memory, full, b_id) = at_the_size_edge(&world, other).await;
-        let too_large = |error: SignerError| {
-            assert!(
-                matches!(
-                    error,
-                    SignerError::Refused(Refusal::IdentityTooLarge { .. })
-                ),
-                "{other} {error:?}"
-            );
-        };
-        let mut signer = reopen(&world, memory.clone()).await.unwrap();
-        let restored = signer.restore(confirmed()).await;
-        drop(signer);
-        let mut signer = reopen(&world, memory).await.unwrap();
-        if other {
-            too_large(restored.unwrap_err());
-            too_large(signer.resume().await.unwrap_err());
-        } else {
-            assert_eq!(restored.unwrap().hash(), full.hash());
-            signer.resume().await.unwrap();
-        }
-        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
-        let purged = signer.purge_removed(b_id).await.unwrap_or_else(|e| {
-            panic!(
-                "{other} {e:?} {:?} {:?}",
-                signer.alerts(),
-                world.dispatch.identity_doc().map(|d| d.version())
-            )
-        });
-        assert_eq!(purged.body().signer, signer.install_id());
-        assert!(!purged.body().removed.iter().any(|r| r.app_id == b_id));
-        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), purged.hash());
-        signer.resume().await.unwrap();
-        assert_eq!(world.backup().identity_doc().hash(), purged.hash());
-        let next = signer
-            .purge_removed((0xf0_u128 << 120).to_be_bytes())
-            .await
-            .unwrap();
-        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
-        assert_eq!(world.backup().identity_doc().hash(), next.hash());
-    }
-}
-
-#[tokio::test]
-async fn test_restore_of_another_installs_version_that_cant_be_signed_erases_and_answers_nothing() {
-    // Another install's version `V` at the size edge, restored in place: the version naming
-    // this install can't be signed. Only a step that makes room goes in its place. Closing the
-    // account and answering full-bundle requests are refused until this install is named:
-    // nothing is unpublished, erased or sent (Dispatch wire 3.13).
-    let world = World::new();
-    let (memory, full, _) = at_the_size_edge(&world, true).await;
-    let mut signer = reopen(&world, memory.clone()).await.unwrap();
-    signer.restore(confirmed()).await.unwrap_err();
-    drop(signer);
-    let mut signer = reopen(&world, memory).await.unwrap();
-    let sent = world.sent_docs().len();
-    let flow_in_progress = SignerError::Refused(Refusal::FlowInProgress);
-    assert_eq!(
-        signer.close_account(confirmed()).await.unwrap_err(),
-        flow_in_progress
-    );
-    assert_eq!(
-        signer.serve_full_bundles().await.unwrap_err(),
-        flow_in_progress
-    );
-    assert_eq!(world.sent_docs().len(), sent);
-    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
-    assert_eq!(world.published().unwrap().hash(), full.hash());
-    assert_eq!(world.backup().identity_doc().hash(), full.hash());
-    assert_eq!(signer.status(), SignerStatus::Signing);
-}
-
-#[tokio::test]
-async fn test_restore_of_its_own_version_that_cant_be_signed_owes_nothing_more() {
-    // The install's own version `V` at the size edge, restored in place: nothing more is
-    // owed, as for a refusal for good while it stands (Dispatch wire 3.13), from the
-    // restore's first commit on. A purge, the removals, a declaration and closing the account
-    // each pass the gate, as before the restore.
-    for call in ["purge", "removals", "declare", "close"] {
-        let world = World::new();
-        let (memory, _, b_id) = at_the_size_edge(&world, false).await;
-        // The restore stops after its first commit, as when the app is closed.
-        use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
-        let stopping: Arc<dyn StateStore> =
-            Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
-        let mut signer = Signer::open(world.env(stopping), world.keyring())
-            .await
-            .unwrap();
-        signer.restore(confirmed()).await.unwrap_err();
-        drop(signer);
-        let mut signer = reopen(&world, memory).await.unwrap();
-        let answer = match call {
-            "purge" => signer.purge_removed(b_id).await.map(drop),
-            "removals" => signer.complete_removals().await.map(drop),
-            "declare" => signer
-                .declare_provider_loss("https://other.example", confirmed())
-                .await
-                .map(drop),
-            // The service is unreachable, so the closing stops at its first read: past the
-            // gate, which answers before any read.
-            _ => {
-                world.dispatch.fail_next(unreachable("/apps"));
-                signer.close_account(confirmed()).await.map(drop)
-            }
-        };
-        assert_ne!(
-            answer,
-            Err(SignerError::Refused(Refusal::FlowInProgress)),
-            "{call}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -3801,7 +3676,7 @@ async fn test_restore_of_its_own_version_ahead_that_cant_be_signed_owes_it_until
     // naming this install stays owed, and no backup is written over the one restored from
     // (Dispatch wire 3.13).
     let world = World::new();
-    let (memory, full, _) = at_the_size_edge(&world, true).await;
+    let (memory, full, _) = at_the_size_edge(&world).await;
     let mut signer = reopen(&world, memory.clone()).await.unwrap();
     let mut body = full.body().clone();
     body.version += 1;

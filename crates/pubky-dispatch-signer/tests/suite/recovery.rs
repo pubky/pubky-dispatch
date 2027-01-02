@@ -15,8 +15,8 @@ use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{AppRecord, AppRecordBody, IDENTITY_PATH, SIGNER_BACKUP_PATH};
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
-    Alert, CertChange, Protocols, Refusal, Signer, SignerError, SignerStatus, UserAction,
-    UserConfirmed,
+    Alert, CertChange, Protocols, Refusal, Signer, SignerError, SignerStatus, SizedBody,
+    UserAction, UserConfirmed,
 };
 use serde_json::{Value, json};
 
@@ -7523,7 +7523,10 @@ async fn test_provider_loss_over_records_too_large_by_themselves_is_refused() {
     assert!(
         matches!(
             refused,
-            Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+            Err(SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Enrollment,
+                ..
+            }))
         ),
         "{refused:?}"
     );
@@ -7900,7 +7903,10 @@ async fn test_provider_loss_with_the_key_after_restoring_a_backup_past_the_cap()
     assert!(
         matches!(
             refused,
-            Err(SignerError::Refused(Refusal::IdentityTooLarge { .. }))
+            Err(SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Enrollment,
+                ..
+            }))
         ),
         "{refused:?}"
     );
