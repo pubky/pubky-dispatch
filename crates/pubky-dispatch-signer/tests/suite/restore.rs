@@ -1823,12 +1823,14 @@ async fn assert_removed_without_an_alert(
 #[tokio::test]
 async fn test_restore_settles_a_revocation_alert_when_verified_copy_removes_the_app() {
     // Whenever the verified copy at the Dispatch already carries the removal -- whether
-    // restoring from backup, recovering in place with the key alone, restoring a backup one
+    // restoring cleanly from backup, restoring from backup while the install's own version
+    // can't reach the Dispatch, recovering in place with the key alone, restoring a backup one
     // version ahead of the Dispatch's removal predecessor, or restoring another install's
-    // later generation -- the revocation alert clears at restore commit even when the
-    // install's own version can't reach the Dispatch (Dispatch spec 12.2, 12.8; wire 3.13).
+    // later generation -- the revocation alert clears at restore commit and stays gone
+    // (Dispatch spec 12.2, 12.8; wire 3.13).
     #[derive(Clone, Copy, Debug)]
     enum Settlement {
+        Delivered,
         BackupOwnUndelivered,
         KeyOnly,
         PredecessorAtDispatch,
@@ -1836,6 +1838,7 @@ async fn test_restore_settles_a_revocation_alert_when_verified_copy_removes_the_
     }
 
     for case in [
+        Settlement::Delivered,
         Settlement::BackupOwnUndelivered,
         Settlement::KeyOnly,
         Settlement::PredecessorAtDispatch,
@@ -1843,12 +1846,23 @@ async fn test_restore_settles_a_revocation_alert_when_verified_copy_removes_the_
     ] {
         let world = World::new();
         match case {
-            Settlement::BackupOwnUndelivered
+            Settlement::Delivered
+            | Settlement::BackupOwnUndelivered
             | Settlement::KeyOnly
             | Settlement::PredecessorAtDispatch => {
                 let (kept, memory, id) = kept_over_a_delivered_removal(&world).await;
                 let removal = world.dispatch.identity_doc().unwrap();
                 match case {
+                    Settlement::Delivered => {
+                        let mut signer = reopen(&world, kept.clone()).await.unwrap();
+                        signer.restore(confirmed()).await.unwrap();
+                        assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
+                        signer.run_due().await.unwrap();
+                        assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
+                        drop(signer);
+                        let signer = reopen(&world, kept).await.unwrap();
+                        assert!(!revocation_alert(&signer, &id), "{:?}", signer.alerts());
+                    }
                     Settlement::KeyOnly => {
                         world
                             .homeserver
@@ -3432,10 +3446,11 @@ static SIZE_EDGE: std::sync::OnceLock<(usize, u32, u32)> = std::sync::OnceLock::
 
 /// The records of an install that removed `b` and then accepted a version `V` whose own
 /// delivery fits `PUT /identity`'s cap while the next version, priced as wire 3.3 prices it,
-/// leaves no removal room: `V` carries many removed apps, and purging `b` makes room. `V`
-/// names another install; the Dispatch, the Homeserver and the backup hold it, and the
-/// install's own records hold the version before. Returns the store, `V` and `b`'s App ID.
-async fn at_the_size_edge(world: &World) -> (Arc<MemoryStore>, IdentityDoc, [u8; 16]) {
+/// leaves no removal room: `V` carries many removed apps, and purging `b` makes room. With
+/// `other`, `V` names another install and the install's own records hold the version before;
+/// without it, `V` is the install's own version. The Dispatch, the Homeserver and the backup
+/// hold `V`. Returns the store, `V` and `b`'s App ID.
+async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, IdentityDoc, [u8; 16]) {
     use pubky_dispatch_core::http::{IdentityDelivery, body_cap};
     let (mut signer, memory) = world.enrolled().await;
     let (a, b) = two_joined(world, &mut signer).await;
@@ -3513,7 +3528,93 @@ async fn at_the_size_edge(world: &World) -> (Arc<MemoryStore>, IdentityDoc, [u8;
         SIGNER_BACKUP_PATH,
         backup_after(world, &full, base.hash(), &[&a]),
     );
+    if !other {
+        hold_as_own(world, &memory, &full, Some(base.hash()));
+    }
     (memory, full, b_id)
+}
+
+#[tokio::test]
+async fn test_restore_in_place_whose_own_version_cant_be_signed_lets_room_be_made() {
+    // The install's own version `V`, or another install's, sits at the size edge. Restored in
+    // place from its backup, the version naming this install can't be signed: it would leave
+    // no room for a removal (Dispatch wire 3.3). With its own version in force nothing more
+    // is owed, and the restore ends. With another's, the restore and each resume say why,
+    // and the purge that makes room goes in its place, delivered as it. Later versions are
+    // signed as before. (The many removed apps leave no room for a move's enrollment, so the
+    // later version is a purge too.)
+    for other in [false, true] {
+        let world = World::new();
+        let (memory, full, b_id) = at_the_size_edge(&world, other).await;
+        let too_large = |error: SignerError| {
+            assert!(
+                matches!(
+                    error,
+                    SignerError::Refused(Refusal::IdentityTooLarge { .. })
+                ),
+                "{other} {error:?}"
+            );
+        };
+        let mut signer = reopen(&world, memory.clone()).await.unwrap();
+        let restored = signer.restore(confirmed()).await;
+        drop(signer);
+        let mut signer = reopen(&world, memory).await.unwrap();
+        if other {
+            too_large(restored.unwrap_err());
+            too_large(signer.resume().await.unwrap_err());
+        } else {
+            assert_eq!(restored.unwrap().hash(), full.hash());
+            signer.resume().await.unwrap();
+        }
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
+        let purged = signer.purge_removed(b_id).await.unwrap_or_else(|e| {
+            panic!(
+                "{other} {e:?} {:?} {:?}",
+                signer.alerts(),
+                world.dispatch.identity_doc().map(|d| d.version())
+            )
+        });
+        assert_eq!(purged.body().signer, signer.install_id());
+        assert!(!purged.body().removed.iter().any(|r| r.app_id == b_id));
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), purged.hash());
+        signer.resume().await.unwrap();
+        assert_eq!(world.backup().identity_doc().hash(), purged.hash());
+        let next = signer
+            .purge_removed((0xf0_u128 << 120).to_be_bytes())
+            .await
+            .unwrap();
+        assert_eq!(world.dispatch.identity_doc().unwrap().hash(), next.hash());
+        assert_eq!(world.backup().identity_doc().hash(), next.hash());
+    }
+}
+
+#[tokio::test]
+async fn test_restore_of_another_installs_version_that_cant_be_signed_erases_and_answers_nothing() {
+    // Another install's version `V` at the size edge, restored in place: the version naming
+    // this install can't be signed. Only a step that makes room goes in its place. Closing the
+    // account and answering full-bundle requests are refused until this install is named:
+    // nothing is unpublished, erased or sent (Dispatch wire 3.13).
+    let world = World::new();
+    let (memory, full, _) = at_the_size_edge(&world, true).await;
+    let mut signer = reopen(&world, memory.clone()).await.unwrap();
+    signer.restore(confirmed()).await.unwrap_err();
+    drop(signer);
+    let mut signer = reopen(&world, memory).await.unwrap();
+    let sent = world.sent_docs().len();
+    let flow_in_progress = SignerError::Refused(Refusal::FlowInProgress);
+    assert_eq!(
+        signer.close_account(confirmed()).await.unwrap_err(),
+        flow_in_progress
+    );
+    assert_eq!(
+        signer.serve_full_bundles().await.unwrap_err(),
+        flow_in_progress
+    );
+    assert_eq!(world.sent_docs().len(), sent);
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), full.hash());
+    assert_eq!(world.published().unwrap().hash(), full.hash());
+    assert_eq!(world.backup().identity_doc().hash(), full.hash());
+    assert_eq!(signer.status(), SignerStatus::Signing);
 }
 
 #[tokio::test]
@@ -3525,7 +3626,7 @@ async fn test_restore_of_its_own_version_ahead_that_cant_be_signed_owes_it_until
     // naming this install stays owed, and no backup is written over the one restored from
     // (Dispatch wire 3.13).
     let world = World::new();
-    let (memory, full, _) = at_the_size_edge(&world).await;
+    let (memory, full, _) = at_the_size_edge(&world, true).await;
     let mut signer = reopen(&world, memory.clone()).await.unwrap();
     let mut body = full.body().clone();
     body.version += 1;

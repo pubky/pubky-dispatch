@@ -83,6 +83,23 @@ async fn test_run_due_cursor_on_a_refused_renewal_holds_back_no_full_bundle() {
 }
 
 #[tokio::test]
+async fn test_run_due_cursor_at_the_first_step_answers_the_full_bundle() {
+    // The control: the same, with the cursor at the first step.
+    let world = World::new();
+    let mut signer = enrolled_for_many(&world).await;
+    let all = apps(2);
+    world.approve(&mut signer, &all[0]).await;
+    let a = all[0].keys.app_id_bytes();
+    world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
+    world.approve(&mut signer, &all[1]).await;
+    let b = all[1].keys.app_id_bytes();
+    plant_later_renewal(&world, &signer, a, 300 * DAY_MS);
+    world.dispatch.request_full_bundle(b);
+    let _ = signer.run_due().await;
+    assert!(world.dispatch.app(&b).full_requested.is_none());
+}
+
+#[tokio::test]
 async fn test_run_due_a_renewal_refused_at_every_run_holds_back_no_other_app() {
     // `b` is listed first and expires after `a`; `a`'s automatic renewal is refused for good
     // at every run (a stored renewed certificate issued later). `b`'s renewal must still be

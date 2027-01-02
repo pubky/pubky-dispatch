@@ -583,9 +583,9 @@ async fn test_service_restart_failure_and_cancellations_restore_ownership() {
 /// database and key directory.
 #[tokio::test]
 async fn test_service_close_drains_admission_and_cancelled_restart_erasure() {
-    // 1. Close drains a paused admission and finishes cleanup on its own when cancelled at the
-    // cleanup gate, still signaling retained transports.
-    {
+    // 1. Close drains a paused admission both on a clean uncancelled close and when cancelled
+    // at the cleanup gate (where CleanupParts::drop must resume and signal retained transports).
+    for cancel_at_cleanup in [false, true] {
         let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
             return;
         };
@@ -602,28 +602,39 @@ async fn test_service_close_drains_admission_and_cancelled_restart_erasure() {
         });
         wait_for("admission pause", pause.reached()).await;
 
-        let cleanup = transport.pause_next_cleanup();
+        let cleanup = cancel_at_cleanup.then(|| transport.pause_next_cleanup());
         let mut closing = Box::pin(dispatch.close());
         tokio::select! {
             result = &mut closing => panic!("close crossed a request admitted before it: {result:?}"),
             _ = wait_for("stop to begin", transport.stop_pending()) => {}
         }
         pause.release();
-        tokio::select! {
-            result = &mut closing => panic!("close crossed the cleanup pause: {result:?}"),
-            _ = wait_for("cleanup to start", cleanup.reached()) => {}
-        }
-        let error = wait_for("request task", asking)
-            .await
-            .expect("the request task")
-            .expect_err("the old generation stopped");
-        expect_stopped(error);
-        assert!(database_exists(&name).await, "{name} was dropped early");
-        assert_keys_exist(&key_dir);
+        if let Some(cleanup) = cleanup {
+            tokio::select! {
+                result = &mut closing => panic!("close crossed the cleanup pause: {result:?}"),
+                _ = wait_for("cleanup to start", cleanup.reached()) => {}
+            }
+            let error = wait_for("request task", asking)
+                .await
+                .expect("the request task")
+                .expect_err("the old generation stopped");
+            expect_stopped(error);
+            assert!(database_exists(&name).await, "{name} was dropped early");
+            assert_keys_exist(&key_dir);
 
-        // Cancel close mid-cleanup; CleanupParts::drop must resume and signal `closed()`.
-        drop(closing);
-        wait_for("cancelled cleanup", transport.closed()).await;
+            // Cancel close mid-cleanup; CleanupParts::drop must resume and signal `closed()`.
+            drop(closing);
+            wait_for("cancelled cleanup", transport.closed()).await;
+        } else {
+            wait_for("close to finish", closing)
+                .await
+                .expect("closed cleanly");
+            let error = wait_for("request task", asking)
+                .await
+                .expect("the request task")
+                .expect_err("the old generation stopped");
+            expect_stopped(error);
+        }
         assert!(!database_exists(&name).await, "{name} was left behind");
         assert!(!key_dir.exists(), "the key directory was left behind");
         assert!(service.upgrade().is_none(), "the old service was retained");

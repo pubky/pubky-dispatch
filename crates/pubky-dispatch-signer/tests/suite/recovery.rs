@@ -5493,53 +5493,74 @@ async fn recovered_but_unpublished(
 async fn test_provider_loss_restored_revokes_before_the_version_it_owes() {
     // The new service took the recovery's version, whose publication failed, with an older
     // signed removal on the Homeserver (present before restore or arriving after the first
-    // commit). Whether the restore's owed version delivery fails, a follow-up backup read
-    // fails, or the restore resumes cleanly to publish, the app's revocation reaches the new
-    // service first (Dispatch spec 12.6 step 1).
+    // commit). Both on a clean restore/resume that publishes directly and when the restore's
+    // owed version delivery or a follow-up backup read fails, the app's revocation reaches the
+    // new service before the first publication naming this install (Dispatch spec 12.6 step 1).
     use pubky_dispatch_client::store::{Fault as StoreFault, FaultStore, StateStore};
     for resumed in [false, true] {
-        let world = World::new();
-        let (router, service, id) = recovered_but_unpublished(&world).await;
-        let memory = Arc::new(MemoryStore::new());
-        let env_on = |store: Arc<dyn StateStore>| {
-            let mut env = world.env_with(store, notes());
-            env.transport = router.clone();
-            env
-        };
-        if resumed {
-            let faulty = Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
-            Signer::restore_new(env_on(faulty), world.keyring(), confirmed())
-                .await
-                .unwrap_err();
+        for fail_identity in [false, true] {
+            let world = World::new();
+            let (router, service, id) = recovered_but_unpublished(&world).await;
+            let memory = Arc::new(MemoryStore::new());
+            let env_on = |store: Arc<dyn StateStore>| {
+                let mut env = world.env_with(store, notes());
+                env.transport = router.clone();
+                env
+            };
+            if resumed {
+                let faulty = Arc::new(FaultStore::new(memory.clone(), StoreFault::StopAfter(1)));
+                Signer::restore_new(env_on(faulty), world.keyring(), confirmed())
+                    .await
+                    .unwrap_err();
+            }
+            if !fail_identity {
+                let seen = log_at_publication(&world, &router);
+                if resumed {
+                    let mut signer = reopened(&world, memory, &router, notes()).await;
+                    signer.resume().await.unwrap();
+                } else {
+                    restored_from_the_backup(&world, &router).await;
+                }
+                let sent = seen
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .expect("a version was published");
+                assert!(
+                    revoked_at_the_new_service(&sent),
+                    "resumed {resumed} fail_identity {fail_identity}: {sent:?}"
+                );
+                continue;
+            }
+            service.fail_next(Fault::Unreachable {
+                path: "/identity".into(),
+                after: 0,
+            });
+            let mut signer = if resumed {
+                let mut signer = reopened(&world, memory.clone(), &router, notes()).await;
+                signer.resume().await.unwrap_err();
+                signer
+            } else {
+                Signer::restore_new(env_on(memory.clone()), world.keyring(), confirmed())
+                    .await
+                    .unwrap_err();
+                reopened(&world, memory, &router, notes()).await
+            };
+            let held = service.identity_doc().unwrap();
+            assert!(held.listed_cert(&id).is_some(), "resumed {resumed}");
+            assert!(service.app(&id).revoked_at.is_some(), "resumed {resumed}");
+            let seen = log_at_publication(&world, &router);
+            signer.resume().await.unwrap();
+            let sent = seen
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("a version was published");
+            assert!(
+                revoked_at_the_new_service(&sent),
+                "resumed {resumed} fail_identity {fail_identity}: {sent:?}"
+            );
         }
-        service.fail_next(Fault::Unreachable {
-            path: "/identity".into(),
-            after: 0,
-        });
-        let mut signer = if resumed {
-            let mut signer = reopened(&world, memory.clone(), &router, notes()).await;
-            signer.resume().await.unwrap_err();
-            signer
-        } else {
-            Signer::restore_new(env_on(memory.clone()), world.keyring(), confirmed())
-                .await
-                .unwrap_err();
-            reopened(&world, memory, &router, notes()).await
-        };
-        let held = service.identity_doc().unwrap();
-        assert!(held.listed_cert(&id).is_some(), "resumed {resumed}");
-        assert!(service.app(&id).revoked_at.is_some(), "resumed {resumed}");
-        let seen = log_at_publication(&world, &router);
-        signer.resume().await.unwrap();
-        let sent = seen
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("a version was published");
-        assert!(
-            revoked_at_the_new_service(&sent),
-            "resumed {resumed}: {sent:?}"
-        );
     }
     for fail_backup_read in [false, true] {
         let world = World::new();
