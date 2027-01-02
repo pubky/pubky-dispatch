@@ -346,7 +346,7 @@ async fn old_signer_answering(erasure: Option<Response>) -> OldSigner {
         delivered_at: Some(VECTOR_START_MS),
     });
     state.signed_through = v3.version();
-    state.tombstones = records["revoked_apps"]
+    state.revocation.tombstones = records["revoked_apps"]
         .as_array()
         .unwrap()
         .iter()
@@ -499,7 +499,7 @@ pub(super) async fn old_signer_at(origin: &str) -> OldSigner {
             key.clone(),
             v3.clone(),
             answer.created,
-            &state.tombstones,
+            &state.revocation.tombstones,
             &issued,
             answer.limits,
             &state.bundle_parts,
@@ -745,13 +745,13 @@ async fn test_replaying_an_abort_keeps_its_publication_and_outcome_until_the_nex
         .await
         .unwrap();
     assert!(old.signer.state.newest.as_ref().unwrap().published);
-    assert!(old.signer.state.handover_outcome);
-    assert!(!old.signer.state.publish_after_backup);
+    assert!(old.signer.state.handover.outcome);
+    assert!(!old.signer.state.handover.publish_after_backup);
     old.signer
         .set_record_max_age(Some(2_592_000))
         .await
         .unwrap();
-    assert!(!old.signer.state.handover_outcome);
+    assert!(!old.signer.state.handover.outcome);
 }
 
 #[test]

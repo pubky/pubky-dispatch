@@ -109,7 +109,12 @@ impl Signer {
                 .find(|cert| cert.hash() == listed.cert)
                 .cloned();
             let scopes = cert.as_ref().map(AppCert::scopes);
-            let revoking = self.state.revoking.iter().find(|r| r.app_id == app_id);
+            let revoking = self
+                .state
+                .revocation
+                .revoking
+                .iter()
+                .find(|r| r.app_id == app_id);
             apps.push(AppSummary {
                 app_id,
                 standing: match revoking {

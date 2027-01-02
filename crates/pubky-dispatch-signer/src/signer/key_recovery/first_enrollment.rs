@@ -2,13 +2,14 @@
 
 use pubky_dispatch_core::records::{Enrollment, IdentityDoc};
 
-use super::{
-    BackupView, Held, KeyPlan, KeyRecoveryConfirmed, KeyRecoverySurvey, RestoreLocal, Signer,
-    UserConfirmed, gate, marks_of,
-};
+use super::reconcile::marks_of;
+use super::survey::{Held, KeyPlan, KeyRecoveryConfirmed, KeyRecoverySurvey};
 use crate::error::{KeyRecoveryStop, Refusal, Result, SignerError};
+use crate::key::BackupView;
+use crate::signer::restore::RestoreLocal;
+use crate::signer::revocation::UserConfirmed;
 use crate::signer::role::check_own;
-use crate::signer::{answers_binding, observed_key};
+use crate::signer::{Signer, answers_binding, gate, observed_key};
 use crate::state::{Flow, SignerState};
 
 /// The current account and recovery the holder can choose on the installation that still
@@ -120,7 +121,7 @@ impl Signer {
             return Err(Refusal::FirstEnrollmentUnavailable.into());
         }
         match Box::pin(self.enroll(&original, observed_key(&original)?)).await {
-            Ok(()) => return Box::pin(self.resume()).await,
+            Ok(()) => return self.resume().await,
             Err(SignerError::Dispatch(error)) if answers_binding(&error, "changed") => {
                 self.keep_first_enrollment_held().await?;
             }

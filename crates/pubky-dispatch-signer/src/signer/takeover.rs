@@ -182,7 +182,7 @@ impl Signer {
                     .map(|delivery| state::stored_identity(&delivery.doc, &identity))
                     .transpose()?;
             }
-            Some((kept, _)) if kept.handed_over_to.is_none() => {
+            Some((kept, _)) if kept.handover.handed_over_to.is_none() => {
                 return Err(Refusal::AlreadySetUp.into());
             }
             _ => {}
@@ -217,7 +217,7 @@ impl Signer {
             }
             (*records.limits(), records.account_created())
         };
-        state.taking_over = true;
+        state.handover.taking_over = true;
         state.service = Some(Service {
             origin: app.origin.clone(),
             service_key: app.service_key,
@@ -274,7 +274,7 @@ impl Signer {
             .ok_or(Refusal::NotSetUp)?;
         let flow = match flow {
             Some(flow @ Flow::TakingOver { .. }) => flow,
-            _ if state.taking_over || state.handed_over_to.is_some() => {
+            _ if state.handover.taking_over || state.handover.handed_over_to.is_some() => {
                 return Err(Refusal::NotTakingOver.into());
             }
             _ => {
@@ -359,8 +359,8 @@ impl Signer {
             state,
             flow: Some(flow),
             unsure: false,
-            restores_next: false,
-            conflict_judged: false,
+            restores_next: std::sync::Arc::default(),
+            conflict_judged: std::sync::Arc::default(),
             left: super::RunDue::default(),
             run: std::sync::Arc::default(),
         };
@@ -395,7 +395,7 @@ impl Signer {
         let tombstones = revoked_after(&records, &dispatch_removed);
         let view = BackupView::of(&records);
         let mut state = self.taken_records(&view, &answer, self.service()?, tombstones, Vec::new());
-        state.taking_over = true;
+        state.handover.taking_over = true;
         // The old signer's version, published already: this install's own replaces it.
         state.newest = Some(Newest {
             account: Some(self.service()?),
@@ -512,7 +512,7 @@ impl Signer {
         delivered_at: Option<u64>,
     ) -> Result<()> {
         let mut state = self.state.clone();
-        state.taking_over = false;
+        state.handover.taking_over = false;
         state.retain_alerts(|a| *a != Alert::KeyNotInstalled);
         let taken = crate::state::stored_identity(&delivery.doc, &state.identity)?;
         // An identity taken over near or past its room is told at once (Dispatch spec 12.8;
@@ -583,7 +583,7 @@ impl Signer {
         self.keyring.forget_held()?;
         self.delete_records().await?;
         self.flow = None;
-        self.state.taking_over = false;
+        self.state.handover.taking_over = false;
         Ok(())
     }
 }

@@ -30,50 +30,34 @@ impl GatePassed {
     }
 }
 
-/// Why the records `state` sign nothing now, if they don't: the account is erased
-/// ([`Refusal::Erased`]), another install is the signer
-/// ([`SignerError::NotNamed`]), the records are behind this install's own newer version
-/// ([`Refusal::RecordsBehind`]), a recovery is in progress ([`Refusal::Recovering`]), or an
-/// alarm is latched or held: the Dispatch hasn't confirmed
-/// the mark since a rollback or an equivocation, or the user hasn't cleared its alert
-/// ([`SignerError::Alarm`], or [`Refusal::DispatchUnconfirmed`] once the alert is cleared and
-/// the re-delivery that confirms the Dispatch is still owed).
-///
-/// While this install hands the identity over, or takes it over, the gate also refuses every
-/// routine step ([`Refusal::HandingOver`], [`Refusal::TakingOver`]): only
-/// [`hand_over_key`] and [`taking_over_key`] serve those flows' own steps.
-pub(crate) fn refusal(state: &SignerState) -> Option<SignerError> {
-    owed_backup_refusal(state).or_else(|| {
-        if state.handover_backup_unconfirmed() {
-            Some(Refusal::HandOverBackupUnconfirmed.into())
-        } else {
-            None
-        }
-    })
+/// What a caller is asking the gate to authorize signing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GatePurpose {
+    /// Routine signing, or a step exempted from an owed restore version as [`Step`] says.
+    Signing(Step),
+    /// Signing the version naming this install owed by a restore (Dispatch wire 3.13).
+    OwnVersion,
+    /// Sealing the owed signer backup of a hand-over take-over or abort (Dispatch wire 3.12, 3.13).
+    OwedBackup,
+    /// A provider loss's own steps (Dispatch spec 12.6 step 1), with [`Step`] for owed-version
+    /// checks.
+    Recovery(Step),
+    /// The `existing` enrollment of a recovery with the identity key alone (Dispatch spec 12.8).
+    KeyRecovery,
+    /// A hand-over's own steps while this install hands the identity over (Dispatch wire 3.12).
+    HandOver,
+    /// A take-over's own step, signed with the received key (Dispatch wire 3.12).
+    TakingOver,
 }
 
-/// The checks every signing step passes except the hand-over backup confirmation wait: used
-/// when sealing the owed backup that performs that confirmation (Dispatch wire 3.12, 3.13).
-pub(crate) fn owed_backup_refusal(state: &SignerState) -> Option<SignerError> {
-    base_refusal(state).or_else(|| {
-        if let Some(handing) = &state.handing_over {
-            Some(
-                Refusal::HandingOver {
-                    to_app: handing.to_app,
-                }
-                .into(),
-            )
-        } else if state.taking_over {
-            Some(Refusal::TakingOver.into())
-        } else {
-            None
-        }
-    })
-}
-
-/// The checks every signing step passes, a hand-over's or a take-over's included.
-fn base_refusal(state: &SignerState) -> Option<SignerError> {
-    if state.erased {
+/// Blocker checks that precede the owed-version check for `purpose`, evaluated in one
+/// shared precedence order so every gate path preserves identical error precedence.
+fn pre_owed_refusal(state: &SignerState, purpose: GatePurpose) -> Option<SignerError> {
+    if purpose == GatePurpose::KeyRecovery {
+        return None;
+    }
+    let is_recovery = matches!(purpose, GatePurpose::Recovery(_));
+    if !is_recovery && state.erased {
         return Some(Refusal::Erased.into());
     }
     if state.ended_take_over() {
@@ -87,16 +71,123 @@ fn base_refusal(state: &SignerState) -> Option<SignerError> {
     }
     // A recovery in progress signs only its own steps, through [`recovery_key`]: a routine
     // version would build on the lost generation (Dispatch spec 12.6 step 1).
-    if state.recovering {
-        return Some(Refusal::Recovering.into());
+    if !is_recovery {
+        if state.recovery.recovering {
+            return Some(Refusal::Recovering.into());
+        }
+        if let Some(alarm) = held_alarm(state) {
+            return Some(SignerError::Alarm(alarm.clone()));
+        }
+        if state.dispatch_unconfirmed {
+            return Some(Refusal::DispatchUnconfirmed.into());
+        }
     }
-    if let Some(alarm) = held_alarm(state) {
-        return Some(SignerError::Alarm(alarm.clone()));
+    if !matches!(purpose, GatePurpose::HandOver | GatePurpose::TakingOver) {
+        if let Some(handing) = &state.handover.handing_over {
+            return Some(
+                Refusal::HandingOver {
+                    to_app: handing.to_app,
+                }
+                .into(),
+            );
+        }
+        if state.handover.taking_over {
+            return Some(Refusal::TakingOver.into());
+        }
     }
-    if state.dispatch_unconfirmed {
-        return Some(Refusal::DispatchUnconfirmed.into());
+    if matches!(purpose, GatePurpose::Signing(_) | GatePurpose::OwnVersion)
+        && state.handover_backup_unconfirmed()
+    {
+        return Some(Refusal::HandOverBackupUnconfirmed.into());
     }
     None
+}
+
+/// Why the records `state` refuse signing for `purpose`, if they do. Every gate path runs
+/// through here so blocker precedence and error variants are defined once.
+///
+/// # Errors
+///
+/// The records' error, for a newest version that doesn't read.
+pub(crate) fn refusal_for(
+    state: &SignerState,
+    purpose: GatePurpose,
+) -> Result<Option<SignerError>> {
+    if let Some(refused) = pre_owed_refusal(state, purpose) {
+        return Ok(Some(refused));
+    }
+    let owed_step = match purpose {
+        GatePurpose::Signing(step) | GatePurpose::Recovery(step) => Some(step),
+        GatePurpose::OwedBackup | GatePurpose::HandOver | GatePurpose::TakingOver => {
+            Some(Step::Routine)
+        }
+        GatePurpose::OwnVersion | GatePurpose::KeyRecovery => None,
+    };
+    if let Some(step) = owed_step
+        && let Some(refused) = owed_refusal_for(state, step)?
+    {
+        return Ok(Some(refused));
+    }
+    match purpose {
+        GatePurpose::HandOver if state.handover.handing_over.is_none() => {
+            Ok(Some(Refusal::NotHandingOver.into()))
+        }
+        GatePurpose::TakingOver if !state.handover.taking_over => {
+            Ok(Some(Refusal::TakingOver.into()))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Dispense the identity [`SigningKey`] for `purpose` once every gate and keyring check
+/// passes.
+///
+/// # Errors
+///
+/// The refusal of [`refusal_for`], a received-keyring refusal for purposes other than
+/// [`GatePurpose::TakingOver`] and [`GatePurpose::KeyRecovery`], or the key's error.
+pub(crate) fn key(
+    keyring: &IdentityKeyring,
+    state: &SignerState,
+    store: &OwnedStoreHandle,
+    purpose: GatePurpose,
+) -> Result<SigningKey> {
+    if let Some(refused) = refusal_for(state, purpose)? {
+        return Err(refused);
+    }
+    if keyring.is_received() {
+        match purpose {
+            GatePurpose::TakingOver | GatePurpose::KeyRecovery => {}
+            GatePurpose::HandOver => return Err(Refusal::NotHandingOver.into()),
+            GatePurpose::Signing(_)
+            | GatePurpose::OwnVersion
+            | GatePurpose::OwedBackup
+            | GatePurpose::Recovery(_) => return Err(Refusal::TakingOver.into()),
+        }
+    }
+    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+}
+
+/// Why the records `state` sign nothing now, if they don't: the account is erased
+/// ([`Refusal::Erased`]), another install is the signer
+/// ([`SignerError::NotNamed`]), the records are behind this install's own newer version
+/// ([`Refusal::RecordsBehind`]), a recovery is in progress ([`Refusal::Recovering`]), or an
+/// alarm is latched or held: the Dispatch hasn't confirmed
+/// the mark since a rollback or an equivocation, or the user hasn't cleared its alert
+/// ([`SignerError::Alarm`], or [`Refusal::DispatchUnconfirmed`] once the alert is cleared and
+/// the re-delivery that confirms the Dispatch is still owed).
+///
+/// While this install hands the identity over, or takes it over, the gate also refuses every
+/// routine step ([`Refusal::HandingOver`], [`Refusal::TakingOver`]): only
+/// [`hand_over_key`] and [`taking_over_key`] serve those flows' own steps.
+pub(crate) fn refusal(state: &SignerState) -> Option<SignerError> {
+    pre_owed_refusal(state, GatePurpose::OwnVersion)
+}
+
+/// The checks every signing step passes except the hand-over backup confirmation wait: used
+/// when sealing the owed backup that performs that confirmation (Dispatch wire 3.12, 3.13).
+pub(crate) fn owed_backup_refusal(state: &SignerState) -> Option<SignerError> {
+    pre_owed_refusal(state, GatePurpose::OwedBackup)
 }
 
 /// The rollback or equivocation alert the user hasn't cleared, if any.
@@ -114,7 +205,7 @@ pub(crate) fn signing_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    signing_key_for(keyring, state, store, Step::Routine)
+    key(keyring, state, store, GatePurpose::Signing(Step::Routine))
 }
 
 /// The identity key for the records `state` to sign with in the step `step`, once the
@@ -130,17 +221,7 @@ pub(crate) fn signing_key_for(
     store: &OwnedStoreHandle,
     step: Step,
 ) -> Result<SigningKey> {
-    if let Some(refused) = refusal(state) {
-        return Err(refused);
-    }
-    if let Some(refused) = owed_refusal_for(state, step)? {
-        return Err(refused);
-    }
-    // A received key serves only the take-over's own steps.
-    if keyring.is_received() {
-        return Err(Refusal::TakingOver.into());
-    }
-    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+    key(keyring, state, store, GatePurpose::Signing(step))
 }
 
 /// Why the records `state` sign nothing yet but the version naming this install, if so: a
@@ -183,7 +264,7 @@ pub(crate) fn signing_key_for(
 /// keyring no longer holds (the host gives it back). During a recovery, [`recovery_refusal`]
 /// decides.
 pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
-    (state.owes_own_version && !state.recovering).then(|| Refusal::FlowInProgress.into())
+    (state.owes_own_version && !state.recovery.recovering).then(|| Refusal::FlowInProgress.into())
 }
 
 /// End what the records `state` owe when the version naming this install can't be signed for
@@ -198,7 +279,7 @@ pub(crate) fn owed_version_refusal(state: &SignerState) -> Option<SignerError> {
 ///
 /// The records' error, for a newest version that doesn't read.
 pub(crate) fn end_debt_that_cant_be_paid(state: &mut SignerState) -> Result<()> {
-    if !state.owes_own_version || state.recovering {
+    if !state.owes_own_version || state.recovery.recovering {
         return Ok(());
     }
     let names_this_install = state
@@ -283,14 +364,7 @@ pub(crate) fn own_version_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = refusal(state) {
-        return Err(refused);
-    }
-    // A received key serves only the take-over's own steps.
-    if keyring.is_received() {
-        return Err(Refusal::TakingOver.into());
-    }
-    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+    key(keyring, state, store, GatePurpose::OwnVersion)
 }
 
 /// The identity key for sealing the owed signer backup of a hand-over take-over or abort
@@ -300,13 +374,7 @@ pub(crate) fn owed_backup_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = owed_backup_refusal(state).or_else(|| owed_version_refusal(state)) {
-        return Err(refused);
-    }
-    if keyring.is_received() {
-        return Err(Refusal::TakingOver.into());
-    }
-    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+    key(keyring, state, store, GatePurpose::OwedBackup)
 }
 
 /// The identity key for a provider loss's own steps (Dispatch spec 12.6 step 1): its
@@ -323,13 +391,7 @@ pub(crate) fn recovery_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = recovery_refusal(state, Step::Routine)? {
-        return Err(refused);
-    }
-    if keyring.is_received() {
-        return Err(Refusal::TakingOver.into());
-    }
-    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+    key(keyring, state, store, GatePurpose::Recovery(Step::Routine))
 }
 
 /// Why the records `state` can't sign a provider loss's own steps, if they can't: another
@@ -340,27 +402,7 @@ pub(crate) fn recovery_key(
 ///
 /// The records' error, for a newest version that doesn't read.
 pub(crate) fn recovery_refusal(state: &SignerState, step: Step) -> Result<Option<SignerError>> {
-    if state.ended_take_over() {
-        return Ok(Some(Refusal::TakingOver.into()));
-    }
-    if let Some(install) = state.managed_by {
-        return Ok(Some(SignerError::NotNamed { install }));
-    }
-    if let Some(version) = state.records_behind {
-        return Ok(Some(Refusal::RecordsBehind { version }.into()));
-    }
-    if let Some(handing) = &state.handing_over {
-        return Ok(Some(
-            Refusal::HandingOver {
-                to_app: handing.to_app,
-            }
-            .into(),
-        ));
-    }
-    if state.taking_over {
-        return Ok(Some(Refusal::TakingOver.into()));
-    }
-    owed_refusal_for(state, step)
+    refusal_for(state, GatePurpose::Recovery(step))
 }
 
 /// The identity key for the `existing` enrollment of a recovery with the key alone (Dispatch
@@ -375,9 +417,10 @@ pub(crate) fn recovery_refusal(state: &SignerState, step: Step) -> Result<Option
 /// The key's error.
 pub(crate) fn key_recovery_key(
     keyring: &IdentityKeyring,
+    state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+    key(keyring, state, store, GatePurpose::KeyRecovery)
 }
 
 /// The identity key for a hand-over's own steps, while this install hands the identity over
@@ -391,13 +434,7 @@ pub(crate) fn hand_over_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = base_refusal(state).or_else(|| owed_version_refusal(state)) {
-        return Err(refused);
-    }
-    if state.handing_over.is_none() || keyring.is_received() {
-        return Err(Refusal::NotHandingOver.into());
-    }
-    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+    key(keyring, state, store, GatePurpose::HandOver)
 }
 
 /// The identity key for a take-over's own step, the new signer's first delivery, signed with
@@ -411,13 +448,7 @@ pub(crate) fn taking_over_key(
     state: &SignerState,
     store: &OwnedStoreHandle,
 ) -> Result<SigningKey> {
-    if let Some(refused) = base_refusal(state).or_else(|| owed_version_refusal(state)) {
-        return Err(refused);
-    }
-    if !state.taking_over {
-        return Err(Refusal::TakingOver.into());
-    }
-    Ok(keyring.signing_key(GatePassed(store.ownership()?))?)
+    key(keyring, state, store, GatePurpose::TakingOver)
 }
 
 #[cfg(test)]
@@ -446,7 +477,7 @@ mod tests {
         );
         // A take-over that ended without winning still shows as one until it is deleted.
         assert_eq!(
-            held(&|s| (s.managed_by, s.taking_over) = (Some([7; 16]), true)),
+            held(&|s| (s.managed_by, s.handover.taking_over) = (Some([7; 16]), true)),
             Some(Refusal::TakingOver.into())
         );
         assert_eq!(
@@ -471,7 +502,7 @@ mod tests {
         let fresh = SignerState::new(keyring.public_key(), [1; 16]);
         let recovering = |change: &dyn Fn(&mut SignerState)| {
             let mut state = fresh.clone();
-            state.recovering = true;
+            state.recovery.recovering = true;
             change(&mut state);
             (
                 signing_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
@@ -499,11 +530,11 @@ mod tests {
             Some(SignerError::NotNamed { install: [7; 16] })
         );
         assert_eq!(
-            recovering(&|s| s.handing_over = Some(handing_over())).1,
+            recovering(&|s| s.handover.handing_over = Some(handing_over())).1,
             Some(Refusal::HandingOver { to_app: [4; 16] }.into())
         );
         assert_eq!(
-            recovering(&|s| s.taking_over = true).1,
+            recovering(&|s| s.handover.taking_over = true).1,
             Some(Refusal::TakingOver.into())
         );
     }
@@ -534,7 +565,7 @@ mod tests {
             Some(Refusal::DispatchUnconfirmed.into())
         );
         // During a recovery its own steps go on, and routine ones are refused as before.
-        owed.recovering = true;
+        owed.recovery.recovering = true;
         assert!(recovery_key(&keyring, &owed, &store).is_ok());
         assert_eq!(
             signing_key(&keyring, &owed, &store).err(),
@@ -574,7 +605,7 @@ mod tests {
             Some(Refusal::NotHandingOver.into())
         );
         let mut state = fresh.clone();
-        state.handing_over = Some(handing_over());
+        state.handover.handing_over = Some(handing_over());
         assert_eq!(
             signing_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
             Some(Refusal::HandingOver { to_app: [4; 16] }.into())
@@ -599,7 +630,7 @@ mod tests {
             Some(Refusal::TakingOver.into())
         );
         assert!(taking_over_key(&keyring, &state, &crate::key::tests::owned_store()).is_err());
-        state.taking_over = true;
+        state.handover.taking_over = true;
         assert_eq!(
             signing_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
             Some(Refusal::TakingOver.into())
@@ -611,6 +642,49 @@ mod tests {
         assert_eq!(
             taking_over_key(&keyring, &state, &crate::key::tests::owned_store()).err(),
             Some(Refusal::TakingOver.into())
+        );
+    }
+
+    #[test]
+    fn test_gate_purpose_preserves_handover_backup_and_received_key_precedence() {
+        let keyring = IdentityKeyring::open(MemoryVault::holding([7; 32])).unwrap();
+        let store = crate::key::tests::owned_store();
+        let mut state = SignerState::new(keyring.public_key(), [1; 16]);
+        state.backup_owed = true;
+        state.handover.outcome = true;
+        assert_eq!(
+            key(
+                &keyring,
+                &state,
+                &store,
+                GatePurpose::Signing(Step::Routine)
+            )
+            .err(),
+            Some(Refusal::HandOverBackupUnconfirmed.into())
+        );
+        assert_eq!(
+            key(&keyring, &state, &store, GatePurpose::OwnVersion).err(),
+            Some(Refusal::HandOverBackupUnconfirmed.into())
+        );
+        assert!(key(&keyring, &state, &store, GatePurpose::OwedBackup).is_ok());
+        assert!(
+            key(
+                &keyring,
+                &state,
+                &store,
+                GatePurpose::Recovery(Step::Routine)
+            )
+            .is_ok()
+        );
+        assert!(key(&keyring, &state, &store, GatePurpose::KeyRecovery).is_ok());
+
+        // A received key on an active hand-over still yields NotHandingOver, not TakingOver.
+        let received = crate::key::tests::received_keyring([7; 32]);
+        let mut handing = SignerState::new(received.public_key(), [1; 16]);
+        handing.handover.handing_over = Some(handing_over());
+        assert_eq!(
+            key(&received, &handing, &store, GatePurpose::HandOver).err(),
+            Some(Refusal::NotHandingOver.into())
         );
     }
 }

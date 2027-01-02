@@ -390,7 +390,7 @@ fn real_move_request(old: &OldSigner, doc: &IdentityDoc) -> usize {
     let origin = format!("https://{host}:65535");
     assert_eq!(origin.len(), pubky_dispatch_core::net::MAX_ORIGIN_LEN);
     assert!(pubky_dispatch_core::records::is_origin(&origin));
-    let mut revoked = old.signer.state.tombstones.clone();
+    let mut revoked = old.signer.state.revocation.tombstones.clone();
     revoked.extend(doc.body().removed.iter().map(|r| r.app_id));
     let enrollment = pubky_dispatch_core::records::Enrollment::sign(
         &old.key,
@@ -915,7 +915,7 @@ async fn test_sizing_restore_and_take_over_at_the_edge_after_a_revocation_at_the
                     .restore(UserConfirmed::shown_and_confirmed())
                     .await
                     .unwrap();
-                assert!(old.signer.state.tombstones.contains(&wallet));
+                assert!(old.signer.state.revocation.tombstones.contains(&wallet));
                 assert!(real_move_request(&old, &restored) <= limit);
             }
             EdgeTransfer::TakeOver => {
@@ -932,7 +932,7 @@ async fn test_sizing_restore_and_take_over_at_the_edge_after_a_revocation_at_the
                     service_key: account.service_key,
                 };
                 let new = receive_on_phone(&old, &phone).await;
-                assert!(new.state.tombstones.contains(&wallet));
+                assert!(new.state.revocation.tombstones.contains(&wallet));
                 let taken = new.identity_doc().unwrap().unwrap();
                 assert_eq!(old.dispatch.identity_doc().unwrap().hash(), taken.hash());
                 for measure in super::measures(&new.state, taken.body(), None).unwrap() {
@@ -966,9 +966,12 @@ async fn test_sizing_restore_and_take_over_at_the_edge_ignoring_removals_of_apps
                     .await
                     .unwrap();
                 assert!(
-                    NEVER_LISTED
-                        .iter()
-                        .all(|app| !old.signer.state.tombstones.contains(app))
+                    NEVER_LISTED.iter().all(|app| !old
+                        .signer
+                        .state
+                        .revocation
+                        .tombstones
+                        .contains(app))
                 );
                 assert!(real_move_request(&old, &restored) <= limit);
                 old.signer.set_record_max_age(Some(61)).await.unwrap();
@@ -993,7 +996,7 @@ async fn test_sizing_restore_and_take_over_at_the_edge_ignoring_removals_of_apps
                 assert!(
                     NEVER_LISTED
                         .iter()
-                        .all(|app| !new.state.tombstones.contains(app))
+                        .all(|app| !new.state.revocation.tombstones.contains(app))
                 );
                 let taken = new.identity_doc().unwrap().unwrap();
                 assert_eq!(old.dispatch.identity_doc().unwrap().hash(), taken.hash());
@@ -1092,7 +1095,7 @@ async fn test_sizing_old_signer_refuses_a_recovery_over_the_cap_before_enrolling
     );
     assert_eq!(old.transport.requests().len(), sent, "nothing sent");
     assert!(old.signer.flow.is_none());
-    assert!(!old.signer.state.recovering);
+    assert!(!old.signer.state.recovery.recovering);
 }
 
 /// An identity with 1,385 removed apps recovering at a valid 261-byte origin: its own loss
@@ -1116,14 +1119,14 @@ async fn test_provider_loss_with_1385_removed_apps_and_261_byte_origin() {
     body.apps.retain(|a| a.app_id == phone);
     body.removed.clear();
     body.renewed.clear();
-    old.signer.state.tombstones.clear();
+    old.signer.state.revocation.tombstones.clear();
     for n in 0..1_385u128 {
         let app_id = (10_000 + n).to_be_bytes();
         body.removed.push(pubky_dispatch_core::records::RemovedApp {
             app_id,
             distrust_from: VECTOR_START_MS,
         });
-        old.signer.state.tombstones.push(app_id);
+        old.signer.state.revocation.tombstones.push(app_id);
     }
     let v4 = IdentityDoc::sign(&old.key, body).unwrap();
     old.dispatch.deliver_identity(&v4).unwrap();
@@ -1394,7 +1397,7 @@ async fn test_vectors_old_signer_measures_a_real_move_at_the_edge() {
         .body()
         .apps
         .iter()
-        .filter(|app| !old.signer.state.tombstones.contains(&app.app_id))
+        .filter(|app| !old.signer.state.revocation.tombstones.contains(&app.app_id))
         .count();
     assert!(measured.bytes >= real);
     assert!((measured.bytes - real).abs_diff(listed * 29 * 4 / 3) <= 2);
@@ -1409,7 +1412,11 @@ async fn test_provider_loss_refuses_when_own_loss_enrollment_exceeds_cap() {
     // Each tombstone adds 29 bytes to enrollment JSON (~38.7 bytes base64url): 7,000 exceeds
     // 256 KiB even without `identity_doc`.
     for n in 0..7_000u128 {
-        old.signer.state.tombstones.push((50_000 + n).to_be_bytes());
+        old.signer
+            .state
+            .revocation
+            .tombstones
+            .push((50_000 + n).to_be_bytes());
     }
     old.dispatch.lose_identity();
     let sent = old.transport.requests().len();
@@ -1433,5 +1440,5 @@ async fn test_provider_loss_refuses_when_own_loss_enrollment_exceeds_cap() {
     );
     assert_eq!(old.transport.requests().len(), sent, "nothing sent");
     assert!(old.signer.flow.is_none());
-    assert!(!old.signer.state.recovering);
+    assert!(!old.signer.state.recovery.recovering);
 }

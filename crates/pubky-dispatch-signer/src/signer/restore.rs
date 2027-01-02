@@ -39,7 +39,6 @@ use pubky_dispatch_client::store::OwnedStoreHandle;
 use pubky_dispatch_client::{ClientError, StoreError};
 use pubky_dispatch_core::enc::random_bytes;
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
     IdentityDoc, RemovedApp, SIGNER_BACKUP_PATH, SignerBackup, app_record_path,
 };
@@ -55,8 +54,10 @@ use crate::alert::Alert;
 use crate::error::{KeyRecoveryStop, RecordsFault, Refusal, Result, SignerError};
 use crate::key::{BackupView, IdentityKeyring};
 use crate::state::{
-    self, BackedUp, DeliverStep, Flow, Newest, RenewBatch, Revoking, Service, SignerState, TakenAt,
+    self, BackedUp, DeliverStep, Flow, Newest, Revoking, Service, SignerState, TakenAt,
 };
+
+mod repair;
 
 impl BackupView {
     pub(super) fn holds_delivery(
@@ -244,7 +245,7 @@ impl RestoreLocal {
         let copies = match &state {
             Some(state) => [
                 KeptCopy::read(state.newest.as_ref().map(|newest| &newest.doc), identity),
-                KeptCopy::read(state.recovery_base.as_ref(), identity),
+                KeptCopy::read(state.recovery.base.as_ref(), identity),
             ],
             None => [KeptCopy::Unusable, KeptCopy::Unusable],
         };
@@ -385,7 +386,7 @@ impl RestoreLocal {
         });
         let mut local = Self::from_state(state, identity);
         if given_up && let Some(state) = &mut local.state {
-            state.taking_over = false;
+            state.handover.taking_over = false;
         }
         local.unusable = damaged;
         local.first_account_origin = verified_flow
@@ -407,7 +408,7 @@ impl RestoreLocal {
         }
         if pending
             && local.state.as_ref().is_none_or(|state| {
-                !state.recovering
+                !state.recovery.recovering
                     && !state.dispatch_unconfirmed
                     && state.managed_by.is_none()
                     && gate::held_alarm(state).is_none()
@@ -416,7 +417,7 @@ impl RestoreLocal {
             match flow {
                 Some(renewal @ Flow::Renew { .. })
                     if local.state.as_ref().is_some_and(|state| {
-                        state.handed_over_to.is_none()
+                        state.handover.handed_over_to.is_none()
                             && gate::refusal(state).is_none()
                             && state.newest.as_ref().is_some_and(|n| n.account.is_none())
                     }) =>
@@ -483,275 +484,17 @@ pub(super) fn check_local_restore(state: &SignerState, has_flow: bool) -> Result
     if has_flow {
         return Err(Refusal::FlowInProgress.into());
     }
-    if let Some(handing) = &state.handing_over {
+    if let Some(handing) = &state.handover.handing_over {
         return Err(Refusal::HandingOver {
             to_app: handing.to_app,
         }
         .into());
     }
-    if state.taking_over {
+    if state.handover.taking_over {
         return Err(Refusal::TakingOver.into());
     }
-    if let Some(install) = state.handed_over_to {
+    if let Some(install) = state.handover.handed_over_to {
         return Err(SignerError::NotNamed { install });
-    }
-    Ok(())
-}
-
-/// What a version without a certificate renewal does on the backup's version.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Rotation {
-    /// It removes apps, with a rotation to the next epoch.
-    Removal,
-    /// It raises the data epoch to the one a rotation sent keys for. A version at the same
-    /// epoch that moves no time is taken as one too, and its epoch check refuses it.
-    EpochCompletion,
-    /// It only moves removed apps' times earlier, to the times picked: no batch, and the same
-    /// epoch (Dispatch spec 12.2).
-    Correction,
-}
-
-impl Rotation {
-    /// What `successor` does on `predecessor`. Every version takes the earlier times picked,
-    /// so an epoch completion can move a removed app's time too: only the removed App IDs and
-    /// the epoch tell the three apart.
-    fn of(predecessor: &IdentityDoc, successor: &IdentityDoc) -> Self {
-        let ids = |doc: &IdentityDoc| {
-            doc.body()
-                .removed
-                .iter()
-                .map(|r| r.app_id)
-                .collect::<Vec<_>>()
-        };
-        if ids(successor) != ids(predecessor) {
-            Self::Removal
-        } else if successor.data_epoch() == predecessor.data_epoch()
-            && successor.body().removed != predecessor.body().removed
-        {
-            Self::Correction
-        } else {
-            Self::EpochCompletion
-        }
-    }
-}
-
-/// Verify a rotation before repairing its predecessor. An epoch completion requires all
-/// batches stored. A removal can still owe the original signed batches to surviving apps.
-/// A correction sends no keys, so only its document is checked (Dispatch spec 3.2, 3.5, 12.2,
-/// 12.3, wire 7.4.12).
-fn confirm_rotation(
-    left_out: &[[u8; 16]],
-    state: &SignerState,
-    backup: &BackupView,
-    successor: &IdentityDoc,
-    batches: &[RenewBatch],
-    sent: usize,
-    answer: &AppsAnswer,
-) -> Result<()> {
-    let predecessor = &backup.identity_doc;
-    let epoch = successor.data_epoch();
-    let mut expected = predecessor.body().clone();
-    expected.version = successor.version();
-    expected.data_epoch = epoch;
-    let rotation = Rotation::of(predecessor, successor);
-    match rotation {
-        Rotation::Correction => {
-            // It sends no keys, so the epoch kept must be the one the keys sent show: at
-            // its epoch, or one above after a given-up rotation, with no key held past it
-            // (Dispatch spec 3.2, 3.5). The revocations the backup holds for apps still
-            // listed are kept, and every time it holds, none later: the next backup is sealed
-            // from these records (Dispatch wire 3.12).
-            let kept_times = state.picked_distrust(predecessor);
-            let through = state.epoch_through;
-            let past = |last: u64| last > through;
-            if !batches.is_empty()
-                || through < epoch
-                || through > epoch.saturating_add(1)
-                || state
-                    .bundle_parts
-                    .iter()
-                    .chain(&backup.bundle_parts)
-                    .any(|part| past(part.last_epoch))
-                || answer.apps.iter().any(|status| {
-                    status.keys_through.is_some_and(past)
-                        || status.bundle_ranges.iter().any(|range| past(range.last))
-                })
-                || backup.revoked_apps.iter().any(|id| {
-                    successor.listed_cert(id).is_some()
-                        && !state.revoking.iter().any(|r| &r.app_id == id)
-                })
-                || backup.pending_distrust.iter().any(|pending| {
-                    !kept_times.iter().any(|kept| {
-                        kept.app_id == pending.app_id && kept.distrust_from <= pending.distrust_from
-                    })
-                })
-            {
-                return Err(Refusal::FlowInProgress.into());
-            }
-        }
-        Rotation::Removal => {
-            let found = Signer::removals(state, predecessor, &answer.apps, answer.server_time);
-            if found.apps.is_empty() {
-                return Err(Refusal::FlowInProgress.into());
-            }
-            for removed in &found.apps {
-                let id = &removed.app_id;
-                let status = answer.apps.iter().find(|status| &status.app_id == id);
-                if !state.revoked().any(|kept| kept == id)
-                    || !state.cleanup.contains(id)
-                    || status.is_none_or(|s| {
-                        (s.revoked_at.is_none() && s.departed_at.is_none())
-                            || s.keys_through.is_some_and(|through| through >= epoch)
-                            || s.bundle_ranges.iter().any(|range| range.last >= epoch)
-                    })
-                    || state
-                        .bundle_parts
-                        .iter()
-                        .chain(&backup.bundle_parts)
-                        .any(|part| &part.app_id == id && part.last_epoch >= epoch)
-                {
-                    return Err(Refusal::FlowInProgress.into());
-                }
-            }
-            super::revocation::remove_from_document(&mut expected, &found.apps);
-        }
-        Rotation::EpochCompletion => {
-            if batches.is_empty() || sent != batches.len() {
-                return Err(Refusal::FlowInProgress.into());
-            }
-        }
-    }
-    Signer::apply_earlier_distrust(state, &mut expected);
-    // Sized as it was signed: every rotation's version is signed leaving a removal its room,
-    // and the one decision of whether it is sized as a removal is taken again on what it was
-    // built from (Dispatch wire 3.3).
-    if super::sized_as_removal(
-        predecessor.body(),
-        &expected,
-        super::SizeCheck::LeaveRemovalRoom,
-    ) {
-        expected = Signer::select_removal_entries(state, expected, predecessor.hash())?;
-    }
-    let next_epoch = if rotation == Rotation::Correction {
-        Some(predecessor.data_epoch())
-    } else {
-        predecessor.data_epoch().checked_add(1)
-    };
-    if next_epoch != Some(epoch)
-        || successor.body() != &expected
-        || backup
-            .revoked_apps
-            .iter()
-            .any(|id| !state.revoked().any(|kept| kept == id))
-        || backup
-            .certs
-            .iter()
-            .any(|cert| !state.certs.contains(cert.signed()))
-    {
-        return Err(Refusal::FlowInProgress.into());
-    }
-    if rotation == Rotation::Correction {
-        return Ok(());
-    }
-    if epoch != state.epoch_through
-        || state
-            .bundle_parts
-            .iter()
-            .chain(&backup.bundle_parts)
-            .any(|p| p.last_epoch > epoch)
-    {
-        return Err(Refusal::FlowInProgress.into());
-    }
-    for (index, batch) in batches.iter().enumerate() {
-        let signed = batch.read(&state.identity)?;
-        if signed.ops().len() != batch.parts.len() {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        for (op, part) in signed.ops().iter().zip(&batch.parts) {
-            let OpKind::KeyBundlePut(put) = &op.body().kind else {
-                return Err(Refusal::FlowInProgress.into());
-            };
-            if op.body().generation != predecessor.generation()
-                || put.target_app_id != part.app_id
-                || put.first_epoch != part.first_epoch
-                || put.last_epoch != part.last_epoch
-                || put.last_epoch > epoch
-                || successor.listed_cert(&part.app_id) != Some(part.cert)
-                || (index < sent && !state.bundle_parts.contains(part))
-            {
-                return Err(Refusal::FlowInProgress.into());
-            }
-        }
-    }
-    for listed in &successor.body().apps {
-        let status = answer
-            .apps
-            .iter()
-            .find(|s| s.app_id == listed.app_id)
-            .ok_or(Refusal::FlowInProgress)?;
-        if !status.current
-            || status.revoked_at.is_some()
-            || status.departed_at.is_some()
-            || state.revoked().any(|kept| *kept == listed.app_id)
-            || state.revoking.iter().any(|r| r.app_id == listed.app_id)
-        {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        if status.keys_through.is_some_and(|held| held > epoch)
-            || status.bundle_ranges.iter().any(|range| range.last > epoch)
-        {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        // Approval lists the app before it joins: the service has never taken a record of it
-        // (wire 7.4.12). The rotation gives it its part like the others (spec 3.2, 12.2 step
-        // 2).
-        if status.record_cert.is_none() {
-            if status.record_at.is_some()
-                || status.last_seen.is_some()
-                || status.full_bundle_requested.is_some()
-                || status.keys_through.is_some_and(|held| held >= epoch)
-            {
-                return Err(Refusal::FlowInProgress.into());
-            }
-        } else if status.record_cert != Some(listed.cert) {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        // The rotation gave it no part on purpose, as one whose certificate had expired. Where
-        // the records show a part of the epoch for it all the same, as one stored by a rotation
-        // given up before, that part is required.
-        let given = batches
-            .iter()
-            .flat_map(|batch| &batch.parts)
-            .chain(&state.bundle_parts)
-            .chain(&backup.bundle_parts)
-            .any(|part| {
-                part.app_id == listed.app_id && part.cert == listed.cert && part.last_epoch >= epoch
-            });
-        if !given && left_out.contains(&listed.app_id) {
-            continue;
-        }
-        let (held, mut parts) =
-            super::renewal::listed_bundle_ranges(&state.bundle_parts, listed, status);
-        // On acknowledgement a new range replaces overlapping parts for this app (wire 6.2).
-        // Count only keys that will remain when the signed suffix has been accepted.
-        for pending in batches
-            .iter()
-            .skip(sent)
-            .flat_map(|batch| &batch.parts)
-            .filter(|part| part.app_id == listed.app_id)
-        {
-            parts
-                .retain(|(first, last)| *last < pending.first_epoch || pending.last_epoch < *first);
-            parts.push((pending.first_epoch, pending.last_epoch));
-        }
-        let held = held
-            .filter(|_| status.full_bundle_requested.is_none())
-            .unwrap_or(0);
-        if held < epoch
-            && !pubky_dispatch_core::records::missing_ranges(&parts, held + 1, epoch).is_empty()
-        {
-            return Err(Refusal::FlowInProgress.into());
-        }
     }
     Ok(())
 }
@@ -919,7 +662,7 @@ impl Signer {
         if matches!(*flow, Flow::Enroll { .. }) {
             Box::pin(self.repair_first_origin(state, *flow, own)).await?;
         } else {
-            Box::pin(self.restore_renewal(state, *flow)).await?;
+            self.restore_renewal(state, *flow).await?;
         }
         Ok(true)
     }
@@ -951,175 +694,13 @@ impl Signer {
         Ok(true)
     }
 
-    /// Restore only the missing original account of this install's own signed document.
-    /// The holder must still acknowledge the alarm (Dispatch spec 4.3, account binding 2).
-    async fn repair_alarmed_account(&mut self, mut state: SignerState) -> Result<()> {
-        let held = gate::held_alarm(&state)
-            .cloned()
-            .ok_or(RecordsFault::Incomplete)?;
-        let newest = state.newest.as_mut().ok_or(RecordsFault::Incomplete)?;
-        let bytes = self
-            .env
-            .homeserver
-            .get(SIGNER_BACKUP_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?
-            .ok_or(Refusal::NoBackup)?;
-        let view = self.open_backup(&bytes)?.ok_or(Refusal::UnreadableBackup)?;
-        let account = view.service();
-        let doc = &view.identity_doc;
-        if doc.signed() != &newest.doc
-            || doc.body().signer != state.install
-            || doc.version() != state.signed_through
-            || state.service.as_ref() != Some(&account)
-            || view.prev != newest.prev
-        {
-            return Err(SignerError::Alarm(held));
-        }
-        let client = self.account_client(&account)?;
-        newest.account = Some(account);
-        state.check_stored_copies()?;
-        let current = client.apps().await?;
-        if current.identity.as_ref() != Some(doc.signed()) {
-            return Err(SignerError::Alarm(held));
-        }
-        let verified = self.check_published_restore_doc(doc, None).await?;
-        let here = state.sending_to();
-        verified.and_backup(view.clone()).keep_in(&mut state)?;
-        owe_again_where_not_taken(&mut state, &current, doc, here.as_ref(), Some(doc));
-        // No flow completed. Keep the saved approvals and certificates with their alarm, and
-        // its alerts with their numbers, as read.
-        state::save(&mut self.store, &mut state, None).await?;
-        self.state = state;
-        Ok(())
-    }
-
     async fn restore_renewal(&mut self, mut state: SignerState, flow: Flow) -> Result<()> {
         // The records as read are what this repair's commit replaces: their alerts keep their
         // numbers.
         self.state.clone_from(&state);
         Box::pin(self.bind_renewal_predecessor(&mut state, &flow)).await?;
         self.commit(state, Some(flow)).await?;
-        Box::pin(self.resume()).await
-    }
-
-    /// Recover the binding of the exact predecessor from its sealed backup. The original
-    /// install still owns the renewal and retries the batches it signed (Dispatch spec 3.2,
-    /// 12.8, Dispatch account-binding 2).
-    async fn bind_renewal_predecessor(&self, state: &mut SignerState, flow: &Flow) -> Result<()> {
-        let Flow::Renew {
-            account,
-            prev: Some(prev),
-            doc,
-            batches,
-            sent,
-            left_out,
-        } = flow
-        else {
-            return Err(Refusal::FlowInProgress.into());
-        };
-        // A certificate renewal starts with cert.put. A rotation has only key bundles and
-        // may need none if no app remains to receive keys (Dispatch spec 3.2, 12.2).
-        let first = batches
-            .first()
-            .map(|batch| batch.read(&state.identity))
-            .transpose()?;
-        let certificate = match first
-            .as_ref()
-            .and_then(|batch| batch.ops().first())
-            .map(|op| &op.body().kind)
-        {
-            Some(OpKind::CertPut {
-                target_app_id,
-                cert,
-            }) => Some((
-                *target_app_id,
-                cert.doc_hash().map_err(|_| Refusal::FlowInProgress)?,
-            )),
-            Some(OpKind::KeyBundlePut(_)) | None => None,
-            _ => return Err(Refusal::FlowInProgress.into()),
-        };
-        let successor = state::stored_identity(doc, &state.identity)?;
-        if certificate.is_some_and(|(target, replacement)| {
-            successor.listed_cert(&target) != Some(replacement)
-        }) {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        let local = RestoreLocal::from_state(Some(state.clone()), &state.identity);
-        let newest = state.newest.as_ref().ok_or(Refusal::FlowInProgress)?;
-        let bytes = self
-            .env
-            .homeserver
-            .get(SIGNER_BACKUP_PATH)
-            .await
-            .map_err(SignerError::Homeserver)?
-            .ok_or(Refusal::FlowInProgress)?;
-        let view = self.open_backup(&bytes)?.ok_or(Refusal::FlowInProgress)?;
-        let predecessor = &view.identity_doc;
-        if let Some((target, replacement)) = certificate {
-            let original = predecessor
-                .listed_cert(&target)
-                .ok_or(Refusal::FlowInProgress)?;
-            if original == replacement
-                || !successor.body().renewed.iter().any(|renewed| {
-                    renewed.app_id == target && renewed.cert == original && renewed.until.is_none()
-                })
-            {
-                return Err(Refusal::FlowInProgress.into());
-            }
-        }
-        if predecessor.signed() != &newest.doc
-            || predecessor.hash() != *prev
-            || predecessor.body().signer != state.install
-            || view.service() != *account
-            || state.service.as_ref() != Some(account)
-            || successor.body().signer != state.install
-            || successor.generation() != predecessor.generation()
-            || successor.version() <= predecessor.version()
-            || successor.version() != state.signed_through
-            || *sent > batches.len()
-        {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        let answer = self.account_client(account)?.apps().await?;
-        if answer.identity.as_ref() != Some(&newest.doc) {
-            return Err(Refusal::FlowInProgress.into());
-        }
-        if certificate.is_none() {
-            // A correction stays at its predecessor's epoch, which a given-up rotation may
-            // have sent keys above: the records' epoch kept must agree with their copies, and
-            // `confirm_rotation` bounds it. A rotation goes to the epoch kept (Dispatch spec
-            // 3.2, 12.2).
-            let epoch = successor.data_epoch();
-            let epoch_kept = match Rotation::of(predecessor, &successor) {
-                Rotation::Correction => local.epoch_through == Some(state.epoch_through),
-                Rotation::Removal | Rotation::EpochCompletion => local.epoch_through == Some(epoch),
-            };
-            if newest.prev != view.prev || !epoch_kept {
-                return Err(Refusal::FlowInProgress.into());
-            }
-            confirm_rotation(left_out, state, &view, &successor, batches, *sent, &answer)?;
-        }
-        let (_, verified) = self
-            .check_restore(&view, answer.identity.as_ref(), Some(&local), None)
-            .await?;
-        // Before the renewal goes on: one renewing an app a verified copy removed is cut off,
-        // and its removal is pending again (Dispatch spec 3.2, 12.2).
-        verified.and_backup(view.clone()).keep_in(state)?;
-        let here = state.sending_to();
-        owe_again_where_not_taken(
-            state,
-            &answer,
-            predecessor,
-            here.as_ref(),
-            Some(predecessor),
-        );
-        state
-            .newest
-            .as_mut()
-            .ok_or(Refusal::FlowInProgress)?
-            .account = Some(view.service());
-        state.check_stored_copies()
+        self.resume().await
     }
 
     /// A signer with new records for the identity ([`state::fresh`]), over a store that holds
@@ -1138,8 +719,8 @@ impl Signer {
             state,
             flow: None,
             unsure: false,
-            restores_next: false,
-            conflict_judged: false,
+            restores_next: std::sync::Arc::default(),
+            conflict_judged: std::sync::Arc::default(),
             left: super::RunDue::default(),
             run: std::sync::Arc::default(),
         })
@@ -1376,9 +957,14 @@ impl Signer {
                 }
                 // One the records hold already is owed there again too: whatever a service
                 // answered for it before, this copy still lists the app.
-                match state.revoking.iter_mut().find(|r| r.app_id == app) {
+                match state
+                    .revocation
+                    .revoking
+                    .iter_mut()
+                    .find(|r| r.app_id == app)
+                {
                     Some(revoking) => revoking.owed_again_at_service(),
-                    None => state.revoking.push(Revoking {
+                    None => state.revocation.revoking.push(Revoking {
                         app_id: app,
                         distrust_from: None,
                         revoked_at: None,
@@ -1395,27 +981,27 @@ impl Signer {
             && is_recovery(&view)
             && let Some(lost) = doc.body().recovery_from
         {
-            state.recovering = true;
-            state.recovery_base = Some(doc.signed().clone());
-            state.lost_generation = Some(lost);
+            state.recovery.recovering = true;
+            state.recovery.base = Some(doc.signed().clone());
+            state.recovery.lost_generation = Some(lost);
             // The services this recovery enrolled at, kept in place for the same lost
             // generation, and the one the backup's version names, under its key: declared
             // again at one, it is read under that key first.
             if let Some(kept) = kept
-                && kept.recovering
-                && kept.lost_generation == Some(lost)
+                && kept.recovery.recovering
+                && kept.recovery.lost_generation == Some(lost)
             {
-                state.recovery_services.clone_from(&kept.recovery_services);
+                state.recovery.services.clone_from(&kept.recovery.services);
             }
             if let Some(service) = state.service.clone()
-                && !state.recovery_services.contains(&service)
+                && !state.recovery.services.contains(&service)
             {
-                state.recovery_services.push(service);
+                state.recovery.services.push(service);
             }
             // In place after a service key change, the service answers under the key it
             // served the lost generation with until it takes the version: that key is pinned
             // for it meanwhile (Dispatch wire 3.13, 7.4.2).
-            state.recovery_serving = serving.and_then(|key| {
+            state.recovery.serving = serving.and_then(|key| {
                 state.service.clone().map(|service| Service {
                     service_key: key,
                     ..service
@@ -1452,7 +1038,7 @@ impl Signer {
                 .map(|delivery| delivery.backup),
             step: DeliverStep::BackupWritten,
         });
-        let recovering = state.recovering;
+        let recovering = state.recovery.recovering;
         self.commit(state, deliver_first).await?;
         match Box::pin(self.finish_flow()).await {
             Ok(()) => {}
@@ -1465,12 +1051,12 @@ impl Signer {
         // and leaves no version owed: nothing more is signed, and that version is the one this
         // install delivers (Dispatch wire 3.13).
         if !self.state.owes_own_version {
-            Box::pin(self.resume()).await?;
+            self.resume().await?;
             return Ok(doc);
         }
         self.revoke_first().await?;
         let next = self.sign_own_version().await?;
-        Box::pin(self.resume()).await?;
+        self.resume().await?;
         Ok(next)
     }
 
@@ -1567,7 +1153,7 @@ impl Signer {
         let kept = local.and_then(|local| local.state.as_ref());
         let cleanup = if let Some(kept) = kept {
             tombstones.extend(kept.revoked().copied());
-            kept.cleanup.clone()
+            kept.revocation.cleanup.clone()
         } else {
             Vec::new()
         };
@@ -1611,9 +1197,14 @@ impl Signer {
         // an app from, the earlier wins: after a compromise it trusts less, and two installs
         // that disagree never trust more than either asked (Dispatch wire 3.12).
         if let Some(kept) = kept {
-            for carried in &kept.revoking {
+            for carried in &kept.revocation.revoking {
                 let app = carried.app_id;
-                if let Some(rebuilt) = state.revoking.iter_mut().find(|r| r.app_id == app) {
+                if let Some(rebuilt) = state
+                    .revocation
+                    .revoking
+                    .iter_mut()
+                    .find(|r| r.app_id == app)
+                {
                     let backed_up = rebuilt.distrust_from;
                     rebuilt.clone_from(carried);
                     rebuilt.distrust_from = match (carried.distrust_from, backed_up) {
@@ -1633,7 +1224,7 @@ impl Signer {
                         });
                     }
                 } else {
-                    state.revoking.push(carried.clone());
+                    state.revocation.revoking.push(carried.clone());
                 }
             }
         }
@@ -1747,7 +1338,7 @@ impl Signer {
         state.ever_published = true;
         state.bundle_parts = view.bundle_parts.clone();
         state.clients = view.clients.clone();
-        state.cleanup = cleanup;
+        state.revocation.cleanup = cleanup;
         tombstones.sort_unstable();
         tombstones.dedup();
         state.listed_at = doc.body().apps.iter().map(|a| (a.app_id, 0)).collect();
@@ -1770,12 +1361,12 @@ impl Signer {
             });
         }
         state.epoch_through = claimed.min(most);
-        state.deletion_checks = tombstones
+        state.revocation.deletion_checks = tombstones
             .iter()
             .copied()
-            .filter(|app| doc.listed_cert(app).is_none() && !state.cleanup.contains(app))
+            .filter(|app| doc.listed_cert(app).is_none() && !state.revocation.cleanup.contains(app))
             .collect();
-        state.tombstones = tombstones;
+        state.revocation.tombstones = tombstones;
         // A revocation the records named but no version carried out yet: its App ID is a
         // tombstone the document still lists. It is pending again, sent to the Dispatch and
         // completed by the version removing the app, its alert shown meanwhile (Dispatch spec
@@ -1790,8 +1381,8 @@ impl Signer {
             .collect();
         keep_found_removals(&mut state, doc, &found, &view.pending_distrust);
         // In App ID order, as a restore has always kept them: the owed checks run in it.
-        state.tombstones.sort_unstable();
-        state.deletion_checks.sort_unstable();
+        state.revocation.tombstones.sort_unstable();
+        state.revocation.deletion_checks.sort_unstable();
         state
     }
 
@@ -2039,7 +1630,7 @@ impl Signer {
         };
         let bytes = serde_json::to_vec(&backup).map_err(|_| RecordsFault::Encode)?;
         let written = self.put_backup(bytes, kept).await.is_ok();
-        let confirmed = if written && self.state.handover_outcome {
+        let confirmed = if written && self.state.handover.outcome {
             // A hand-over take-over or abort reads the Homeserver signer backup back to
             // confirm its own document stands before publishing or signing again (Dispatch
             // spec 12.8; wire 3.12, 3.13). Only a read back holding every removal the backup
@@ -2085,7 +1676,7 @@ impl Signer {
             // Written, and confirmed where a hand-over's outcome asks it.
             state.backed_up = holds;
             state.backup_owed = false;
-            state.key_loss = None;
+            state.recovery.key_loss = None;
             state.retain_alerts(|a| *a != Alert::BackupNotWritten);
         } else {
             state.alert(Alert::BackupNotWritten);
@@ -2100,16 +1691,17 @@ impl Signer {
     /// on the Homeserver, and owe its deletion if it is (Dispatch spec 12.2 step 4). A read that
     /// fails postpones the rest to the next run.
     pub(super) async fn check_owed_deletions(&mut self) -> Result<()> {
-        if self.state.deletion_checks.is_empty() {
+        if self.state.revocation.deletion_checks.is_empty() {
             return Ok(());
         }
         // The run's budget, shared with every other check this run makes.
         let allowed = self.allowance().checks;
-        if self.state.deletion_checks.len() > allowed {
+        if self.state.revocation.deletion_checks.len() > allowed {
             self.left.deletions_left = true;
         }
         let mut state = self.state.clone();
         let batch: Vec<[u8; 16]> = state
+            .revocation
             .deletion_checks
             .iter()
             .take(allowed)
@@ -2120,16 +1712,16 @@ impl Signer {
             tried += 1;
             match self.env.homeserver.get(&app_record_path(&app_id)).await {
                 Ok(found) => {
-                    state.deletion_checks.retain(|a| *a != app_id);
-                    if found.is_some() && !state.cleanup.contains(&app_id) {
-                        state.cleanup.push(app_id);
+                    state.revocation.deletion_checks.retain(|a| *a != app_id);
+                    if found.is_some() && !state.revocation.cleanup.contains(&app_id) {
+                        state.revocation.cleanup.push(app_id);
                     }
                 }
                 // The Homeserver failed: the rest wait for the next run, and this one goes
                 // behind them, so a path that keeps failing holds none of them back.
                 Err(_) => {
-                    state.deletion_checks.retain(|a| *a != app_id);
-                    state.deletion_checks.push(app_id);
+                    state.revocation.deletion_checks.retain(|a| *a != app_id);
+                    state.revocation.deletion_checks.push(app_id);
                     break;
                 }
             }
@@ -2268,12 +1860,18 @@ impl Signer {
     /// The alarm the reads before that revocation raised, which ends the flow in progress; the
     /// store's errors, and those of [`Signer::revoke_at_dispatch`].
     pub(super) async fn keep_verified(&mut self, copies: VerifiedCopies) -> Result<Option<Kept>> {
-        let known: Vec<[u8; 16]> = self.state.revoking.iter().map(|r| r.app_id).collect();
+        let known: Vec<[u8; 16]> = self
+            .state
+            .revocation
+            .revoking
+            .iter()
+            .map(|r| r.app_id)
+            .collect();
         let mut state = self.state.clone();
         self.keep_shown(&mut state, copies)?;
         // A version in flight ends first; the next one carries the time as every version does.
-        if state.publish_after_backup
-            && !state.handover_outcome
+        if state.handover.publish_after_backup
+            && !state.handover.outcome
             && self.flow.is_none()
             && earlier_times_not_shown(&state)? != earlier_times_not_shown(&self.state)?
         {
@@ -2285,6 +1883,7 @@ impl Signer {
         }
         let revokes_more = self
             .state
+            .revocation
             .revoking
             .iter()
             .any(|revoking| !known.contains(&revoking.app_id));
@@ -2331,34 +1930,40 @@ impl Signer {
         // record of an app the enrollment doesn't yet refuse; the declaration keeps both.
         // A loss declared with the key alone reads the backup it gave up once more after its
         // delivery: a removal there that its enrollment had no room for is held apart too.
-        let base = match &state.recovery_base {
-            Some(base) if self.state.recovering => {
+        let base = match &state.recovery.base {
+            Some(base) if self.state.recovery.recovering => {
                 Some(state::stored_identity(base, &state.identity)?)
             }
-            _ if self.state.key_loss.is_some() => state.newest_doc()?,
+            _ if self.state.recovery.key_loss.is_some() => state.newest_doc()?,
             _ => None,
         };
         if let Some(base) = base {
             let withheld: Vec<[u8; 16]> = state
+                .revocation
                 .tombstones
                 .iter()
                 .filter(|app| {
-                    !self.state.tombstones.contains(app) && base.listed_cert(app).is_none()
+                    !self.state.revocation.tombstones.contains(app)
+                        && base.listed_cert(app).is_none()
                 })
                 .copied()
                 .collect();
-            state.tombstones.retain(|app| !withheld.contains(app));
             state
-                .deletion_checks
-                .retain(|app| self.state.deletion_checks.contains(app) || !withheld.contains(app));
-            state.withheld_removals.extend(withheld);
-            state.withheld_removals.sort_unstable();
-            state.withheld_removals.dedup();
+                .revocation
+                .tombstones
+                .retain(|app| !withheld.contains(app));
+            state.revocation.deletion_checks.retain(|app| {
+                self.state.revocation.deletion_checks.contains(app) || !withheld.contains(app)
+            });
+            state.revocation.withheld_removals.extend(withheld);
+            state.revocation.withheld_removals.sort_unstable();
+            state.revocation.withheld_removals.dedup();
         }
         // A removal held apart is revoked in no backup written so far, and the one that showed
         // it may not stay: a backup revoking it is owed, which a delivery's own, still to be
         // written, settles (Dispatch spec 12.8; wire 3.13).
-        state.backup_owed |= state.withheld_removals != before.withheld_removals;
+        state.backup_owed |=
+            state.revocation.withheld_removals != before.revocation.withheld_removals;
         Ok(())
     }
 }
@@ -2396,13 +2001,16 @@ pub(super) fn keep_found_removals(
     for &app in found {
         let listed = newest.listed_cert(&app).is_some();
         if !state.revoked().any(|kept| *kept == app) {
-            state.tombstones.push(app);
-            if !listed && !state.cleanup.contains(&app) && !state.deletion_checks.contains(&app) {
-                state.deletion_checks.push(app);
+            state.revocation.tombstones.push(app);
+            if !listed
+                && !state.revocation.cleanup.contains(&app)
+                && !state.revocation.deletion_checks.contains(&app)
+            {
+                state.revocation.deletion_checks.push(app);
             }
         }
-        if listed && !state.revoking.iter().any(|r| r.app_id == app) {
-            state.revoking.push(Revoking {
+        if listed && !state.revocation.revoking.iter().any(|r| r.app_id == app) {
+            state.revocation.revoking.push(Revoking {
                 app_id: app,
                 distrust_from: None,
                 revoked_at: None,
@@ -2417,6 +2025,7 @@ pub(super) fn keep_found_removals(
     for time in picked {
         let listed = newest.listed_cert(&time.app_id).is_some();
         if let Some(revoking) = state
+            .revocation
             .revoking
             .iter_mut()
             .find(|r| r.app_id == time.app_id)
@@ -2436,12 +2045,13 @@ pub(super) fn keep_found_removals(
             .any(|r| r.app_id == time.app_id && time.distrust_from < r.distrust_from)
         {
             match state
+                .revocation
                 .earlier_distrust
                 .iter_mut()
                 .find(|e| e.app_id == time.app_id)
             {
                 Some(e) => e.distrust_from = e.distrust_from.min(time.distrust_from),
-                None => state.earlier_distrust.push(*time),
+                None => state.revocation.earlier_distrust.push(*time),
             }
         }
     }
@@ -2462,7 +2072,7 @@ fn owe_again_where_not_taken(
     held: Option<&IdentityDoc>,
 ) {
     let mut owed = Vec::new();
-    for revoking in &mut state.revoking {
+    for revoking in &mut state.revocation.revoking {
         let app = revoking.app_id;
         let served = super::revocation::served_in(&answer.apps, &app);
         let elsewhere = doc.listed_cert(&app).is_some() && !revoking.taken_by(here);

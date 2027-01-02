@@ -77,7 +77,7 @@ impl Stored {
     async fn read(store: &OwnedStoreHandle, identity: &[u8; 32]) -> Result<Self> {
         match state::load(store, identity).await {
             Ok(Some((_, Some(flow)))) if flow.is_undecided_take_over() => Ok(Self::Replaced),
-            Ok(Some((state, _))) if state.handed_over_to.is_none() => Ok(Self::Usable),
+            Ok(Some((state, _))) if state.handover.handed_over_to.is_none() => Ok(Self::Usable),
             Ok(_) => Ok(Self::Nothing),
             Err(error) => local_damage(error).map(|()| Self::Replaced),
         }
@@ -280,9 +280,10 @@ impl Signer {
     /// up elsewhere, what a pending recovery was confirmed on changed, or the service holds
     /// another account than the records name or a provider loss was declared on.
     async fn go_on_or_restore(&mut self, kept_id: Option<[u8; 16]>) -> Result<Vec<[u8; 16]>> {
-        self.restores_next = true;
-        let gone_on = Box::pin(self.go_on()).await;
-        self.restores_next = false;
+        let gone_on = {
+            let _restores_next = self.with_restores_next();
+            Box::pin(self.go_on()).await
+        };
         match gone_on {
             Err(
                 SignerError::NotNamed { .. }
@@ -315,7 +316,7 @@ impl Signer {
         // its status says how to go on (Dispatch spec 12.6 step 1). One that another install
         // named, or a newer version of this install's own, holds back is no such signer: its
         // gate's refusal says so, also once an earlier call met it.
-        if self.state.recovering {
+        if self.state.recovery.recovering {
             if let Some(refused) = gate::recovery_refusal(&self.state, gate::Step::Routine)? {
                 return Err(refused);
             }

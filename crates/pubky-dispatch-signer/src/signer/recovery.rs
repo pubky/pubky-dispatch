@@ -160,7 +160,7 @@ impl Signer {
             self.keep_removals(read.clone()).await?;
             kept.push(read);
         }
-        let held_apart = !self.state.withheld_removals.is_empty();
+        let held_apart = !self.state.revocation.withheld_removals.is_empty();
         if goes_to || self.taken_under_an_earlier_key(origin, false).await? {
             // A recovery delivered under an earlier key ends the enrollment that couldn't
             // refuse what a read here, or an earlier one, held apart: the records keep it
@@ -211,7 +211,7 @@ impl Signer {
             read.keep_in(&mut merged)?;
         }
         // With those an earlier read held apart, all or none (Dispatch spec 12.6 step 1).
-        let withheld = std::mem::take(&mut merged.withheld_removals);
+        let withheld = std::mem::take(&mut merged.revocation.withheld_removals);
         restore::keep_found_removals(&mut merged, &newest, &withheld, &[]);
         let mut state =
             match self.recovery_body_in(&merged, Some(&base), lost, origin, [0; 32], until) {
@@ -228,6 +228,7 @@ impl Signer {
         // revocation not signed into a version yet is completed at the service once it
         // took the recovery's version, which can't also rotate (Dispatch spec 12.6 step 1).
         let mut revoked: Vec<[u8; 16]> = state
+            .revocation
             .tombstones
             .iter()
             .copied()
@@ -252,15 +253,15 @@ impl Signer {
         // account's, enrolled again with those apps (Dispatch spec 12.7 step 4).
         self.end_erasure_in(&mut state)?;
         if state.erased {
-            let reminded = state.grant_reminded.clone();
+            let reminded = state.revocation.grant_reminded.clone();
             withdraw_reminders(&mut state, &reminded)?;
         }
         state.erased = false;
-        state.recovering = true;
-        state.recovery_base = Some(base.signed().clone());
-        state.lost_generation = Some(lost);
-        state.homeserver_copy_waived = waived;
-        state.recovery_origin = Some(origin.to_owned());
+        state.recovery.recovering = true;
+        state.recovery.base = Some(base.signed().clone());
+        state.recovery.lost_generation = Some(lost);
+        state.recovery.homeserver_copy_waived = waived;
+        state.recovery.origin = Some(origin.to_owned());
         let flow = Flow::Recover {
             origin: origin.to_owned(),
             enrollment,
@@ -292,18 +293,18 @@ impl Signer {
         if self.flow.is_some() {
             return Err(Refusal::FlowInProgress.into());
         }
-        if self.state.recovering {
+        if self.state.recovery.recovering {
             return Err(Refusal::Recovering.into());
         }
         let mut state = self.state.clone();
-        state.admission_owed = true;
+        state.recovery.admission_owed = true;
         self.commit(state, None).await?;
         self.end_owed_admission().await
     }
 
     /// Whether the recovery's already signed version is in flight to `origin`.
     fn recovery_goes_to(&self, origin: &str) -> bool {
-        if !self.state.recovering {
+        if !self.state.recovery.recovering {
             return false;
         }
         match &self.flow {
@@ -326,7 +327,7 @@ impl Signer {
         origin: &str,
         skip_pinned: bool,
     ) -> Result<bool> {
-        if !self.state.recovering {
+        if !self.state.recovery.recovering {
             return Ok(false);
         }
         let pinned = self
@@ -337,7 +338,8 @@ impl Signer {
             .filter(|_| skip_pinned);
         let earlier: Vec<Service> = self
             .state
-            .recovery_services
+            .recovery
+            .services
             .iter()
             .filter(|s| s.origin == origin && Some(s.service_key) != pinned)
             .cloned()
@@ -363,7 +365,7 @@ impl Signer {
             if let Some(copy) = copy.filter(|copy| self.own_recovery_version(copy)) {
                 let mut state = self.state.clone();
                 state.service = Some(service);
-                state.recovery_origin = Some(origin.to_owned());
+                state.recovery.origin = Some(origin.to_owned());
                 self.commit(state, self.flow.clone()).await?;
                 self.own_recovery_held(copy).await?;
                 return Ok(true);
@@ -415,8 +417,8 @@ impl Signer {
     /// 12.8), and before the first version.
     pub(super) fn recovery_base(&self) -> Result<Option<IdentityDoc>> {
         let identity = self.state.identity;
-        if self.state.recovering
-            && let Some(base) = &self.state.recovery_base
+        if self.state.recovery.recovering
+            && let Some(base) = &self.state.recovery.base
         {
             return state::stored_identity(base, &identity).map(Some);
         }
@@ -442,8 +444,9 @@ impl Signer {
     /// already, else `base`'s.
     fn lost_generation(&self, base: Option<&IdentityDoc>) -> Result<u64> {
         self.state
+            .recovery
             .lost_generation
-            .filter(|_| self.state.recovering)
+            .filter(|_| self.state.recovery.recovering)
             .or_else(|| base.map(IdentityDoc::generation))
             .ok_or_else(|| RecordsFault::Invariant("a recovery declares no generation lost").into())
     }
@@ -507,7 +510,7 @@ impl Signer {
         for app in &owed {
             body.close_renewals(app, until);
         }
-        if let Some(loss) = &state.key_loss {
+        if let Some(loss) = &state.recovery.key_loss {
             super::key_recovery::take_earliest_ends(&mut body, &loss.ends);
         }
         Self::apply_earlier_distrust(state, &mut body);
@@ -579,8 +582,8 @@ impl Signer {
             limits: answer.limits,
             created: answer.created,
         };
-        if !state.recovery_services.contains(&service) {
-            state.recovery_services.push(service.clone());
+        if !state.recovery.services.contains(&service) {
+            state.recovery.services.push(service.clone());
         }
         // In place, the service keeps the one key it served the lost generation with, which
         // its enrollment answers name again (Dispatch wire 3.7, 7.4.1), and the signer checks
@@ -594,7 +597,7 @@ impl Signer {
         // the version the recovery builds on, or, when that is a restored recovery's own
         // version, the Homeserver's copy, as the restore takes it (Dispatch wire 3.13). A
         // delivery whose answer shows that key no longer serves drops it.
-        state.recovery_serving = match self.state.recovery_serving.clone() {
+        state.recovery.serving = match self.state.recovery.serving.clone() {
             Some(kept) => Some(kept),
             None => {
                 let earlier = match &base {
@@ -627,7 +630,7 @@ impl Signer {
         // below its version only once it has won. And one declared with the key alone leaves
         // the backup it read until then, which nothing else may show any more.
         let after_delivery = self.names_unheld(&doc)?
-            || state.key_loss.is_some()
+            || state.recovery.key_loss.is_some()
             || base
                 .as_ref()
                 .is_none_or(|base| base.body().signer != self.state.install);
@@ -756,7 +759,7 @@ impl Signer {
         if let Some(read) = self.read_backup_copy().await? {
             self.keep_removals(read).await?;
         }
-        if !self.state.homeserver_copy_waived {
+        if !self.state.recovery.homeserver_copy_waived {
             let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
             self.check_homeserver_copy(&newest, false).await?;
         }
@@ -792,7 +795,7 @@ impl Signer {
         self.state
             .service
             .iter()
-            .chain(self.state.recovery_services.iter().rev())
+            .chain(self.state.recovery.services.iter().rev())
             .find(|service| service.origin == origin)
             .map(|service| service.service_key)
     }
@@ -847,12 +850,13 @@ impl Signer {
         let newest = self.state.newest_doc()?.ok_or(Refusal::NotSetUp)?;
         let pending: Vec<[u8; 16]> = self
             .state
+            .revocation
             .revoking
             .iter()
             .map(|r| r.app_id)
             .filter(|app| newest.listed_cert(app).is_some())
             .collect();
-        self.conflict_judged = false;
+        let _conflict_judged = self.scope_conflict_judged();
         match self.complete_removals().await {
             Ok(_) => return Ok(()),
             Err(error) if self.ends_the_call(&error) => return Err(error),
@@ -910,7 +914,7 @@ impl Signer {
     /// stays owed and is signed next with it: the public copy shows that time only then.
     pub(super) fn own_recovery_in_force(state: &mut SignerState, doc: &IdentityDoc) {
         state.backup_owed = true;
-        state.publish_after_backup = true;
+        state.handover.publish_after_backup = true;
         state.owes_own_version = !super::revocation::earlier_picks(state, doc).is_empty();
     }
 
@@ -919,13 +923,13 @@ impl Signer {
     /// goes, its alarms, an unconfirmed Dispatch and the revocations it took among them, which
     /// are sent to the new service again. An alert for a revocation `doc` completed goes.
     pub(super) fn recovered_in(state: &mut SignerState, doc: &IdentityDoc) {
-        state.recovering = false;
-        state.recovery_base = None;
-        state.lost_generation = None;
-        state.homeserver_copy_waived = false;
-        state.recovery_origin = None;
-        state.recovery_services.clear();
-        state.recovery_serving = None;
+        state.recovery.recovering = false;
+        state.recovery.base = None;
+        state.recovery.lost_generation = None;
+        state.recovery.homeserver_copy_waived = false;
+        state.recovery.origin = None;
+        state.recovery.services.clear();
+        state.recovery.serving = None;
         // A version naming another install, a restore's from a backup written mid-recovery,
         // leaves the version naming this one owed; `delivered` settles it once that has won.
         if doc.body().signer != state.install {

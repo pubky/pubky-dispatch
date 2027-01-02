@@ -846,6 +846,44 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
     runtime::run(move || C::finish(opening, Box::pin(open_native(env, vault, call, stop)))).await
 }
 
+/// Run `call` as one counted signer call on its own blocking thread, stopping at any
+/// checkpoint if `stop` asks it to close: while waiting for a place among the signer calls,
+/// after `call_key` and `prepare_env`, or mid-execution via [`StopAsked::unless_asked`].
+/// `finish_native` runs on the same blocking thread before returning.
+pub(crate) async fn run_store_call<C, Prepare, Finish, Fut>(
+    vault: Box<dyn HostVault>,
+    mut call: C,
+    stop: StopAsked,
+    #[cfg(test)] place_gate: Option<runtime::PlaceGate>,
+    prepare_env: Prepare,
+    finish_native: Finish,
+) -> Result<C::Native, SignerFfiError>
+where
+    C: StoreCall,
+    Prepare: FnOnce(&C, &CallKey, &StopAsked) -> Result<HostEnv, SignerFfiError> + Send + 'static,
+    Finish: FnOnce(C::Native) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<C::Native, SignerFfiError>> + Send + 'static,
+{
+    let waiter = stop.clone();
+    let opened = runtime::run_call_unless(
+        async move {
+            let key = call
+                .call_key(vault)
+                .map_err(|failure| stop.or_closed(failure))?;
+            stop.check()?;
+            let env = prepare_env(&call, &key, &stop)?;
+            let native = stop
+                .unless_asked(call.run_with(env.of(key.public_key()), key))
+                .await?;
+            finish_native(native).await
+        },
+        async move { waiter.asked().await },
+    );
+    #[cfg(test)]
+    let opened = runtime::PLACE_GATE.scope(place_gate, opened);
+    opened.await?.ok_or_else(closed)?
+}
+
 /// The native call, which sets up, opens or restores a signer or reads a survey, as one
 /// signer call: counted among the calls, with the vault read on the call's own thread. The
 /// environment, and with it the store's handle, is gone when this has answered a failure.
@@ -858,22 +896,19 @@ pub(crate) async fn bind_on_host<C: StoreCall>(
 async fn open_native<C: StoreCall>(
     env: HostEnv,
     vault: Box<dyn HostVault>,
-    mut call: C,
+    call: C,
     stop: StopAsked,
 ) -> Result<C::Native, SignerFfiError> {
-    let waiter = stop.clone();
-    let opened = runtime::run_call_unless(
-        async move {
-            let key = call
-                .call_key(vault)
-                .map_err(|failure| stop.or_closed(failure))?;
-            stop.check()?;
-            stop.unless_asked(call.run_with(env.of(key.public_key()), key))
-                .await
-        },
-        async move { waiter.asked().await },
-    );
-    opened.await?.ok_or_else(closed)?
+    run_store_call(
+        vault,
+        call,
+        stop,
+        #[cfg(test)]
+        None,
+        move |_, _, _| Ok(env),
+        |native| async move { Ok(native) },
+    )
+    .await
 }
 
 /// An entry being opened, until it is open. If it goes before then, for a failure or

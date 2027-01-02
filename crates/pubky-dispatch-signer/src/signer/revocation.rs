@@ -106,7 +106,7 @@ impl Signer {
         // The hand-over was sealed before this revocation: one the Dispatch hadn't taken when it
         // took effect would be lost with these records. The user aborts first, then revokes
         // (Dispatch wire 3.12).
-        if let Some(handing) = &self.state.handing_over {
+        if let Some(handing) = &self.state.handover.handing_over {
             return Err(Refusal::HandingOver {
                 to_app: handing.to_app,
             }
@@ -114,7 +114,7 @@ impl Signer {
         }
         // Nor while taking over: a revocation at the Dispatch can't be undone, and this install
         // isn't the signer until its first delivery has won (Dispatch wire 3.12).
-        if self.state.taking_over {
+        if self.state.handover.taking_over {
             return Err(Refusal::TakingOver.into());
         }
         // Nor during an erasure, which signs nothing else: an app to cut off meanwhile is the
@@ -129,9 +129,13 @@ impl Signer {
         }
         let mut state = self.state.clone();
         if !state.revoked().any(|kept| *kept == app_id) {
-            state.tombstones.push(app_id);
+            state.revocation.tombstones.push(app_id);
         }
-        let held = state.revoking.iter().find(|r| r.app_id == app_id);
+        let held = state
+            .revocation
+            .revoking
+            .iter()
+            .find(|r| r.app_id == app_id);
         let (revoked_at, taken_at) = (
             held.and_then(|r| r.revoked_at),
             held.and_then(|r| r.taken_at.clone()),
@@ -140,8 +144,8 @@ impl Signer {
             (Some(earlier), Some(retry)) => Some(earlier.min(retry)),
             (earlier, retry) => earlier.or(retry),
         };
-        state.revoking.retain(|r| r.app_id != app_id);
-        state.revoking.push(Revoking {
+        state.revocation.revoking.retain(|r| r.app_id != app_id);
+        state.revocation.revoking.push(Revoking {
             app_id,
             distrust_from,
             revoked_at,
@@ -150,7 +154,7 @@ impl Signer {
         // During a recovery it is kept for the new service, which is sent it once it takes the
         // recovery's version; nothing goes to the lost one (Dispatch spec 12.6 step 1). Its alert
         // goes in the same commit, so it is never kept without one.
-        if state.recovering {
+        if state.recovery.recovering {
             state.alert(Alert::RevocationPending {
                 app_id,
                 at_dispatch: false,
@@ -370,10 +374,10 @@ impl Signer {
         super::renewal::renewals_taken_in(&mut state, &cut);
         for removed in &removing {
             if !state.revoked().any(|kept| *kept == removed.app_id) {
-                state.tombstones.push(removed.app_id);
+                state.revocation.tombstones.push(removed.app_id);
             }
-            if !state.cleanup.contains(&removed.app_id) {
-                state.cleanup.push(removed.app_id);
+            if !state.revocation.cleanup.contains(&removed.app_id) {
+                state.revocation.cleanup.push(removed.app_id);
             }
         }
         self.commit_batches(state, newest, statuses, left_out, batches, &doc, flow)
@@ -407,7 +411,13 @@ impl Signer {
     /// revocation was asked for, and each one whose alert is held, its count of attempts
     /// open or `unknown`, the alert gone at none (Dispatch spec 12.2).
     async fn note_revoked_open_attempts(&mut self, statuses: &[AppStatus]) -> Result<()> {
-        let mut apps: Vec<[u8; 16]> = self.state.revoking.iter().map(|r| r.app_id).collect();
+        let mut apps: Vec<[u8; 16]> = self
+            .state
+            .revocation
+            .revoking
+            .iter()
+            .map(|r| r.app_id)
+            .collect();
         for alert in self.alerts() {
             if let Alert::RevokedWithOpenAttempts { app_id, .. } = alert
                 && !apps.contains(app_id)
@@ -472,7 +482,7 @@ impl Signer {
         // Nor does one go out during a recovery: the lost service can't be asked, and the new
         // one is sent each revocation the recovery's version still lists, right after it takes
         // that version (Dispatch spec 12.6 step 1).
-        if self.state.recovering {
+        if self.state.recovery.recovering {
             return Ok(Vec::new());
         }
         let failures = self.send_revocations().await?;
@@ -569,6 +579,7 @@ impl Signer {
                 return Ok(Vec::new());
             };
             Ok(state
+                .revocation
                 .revoking
                 .iter()
                 .map(|r| r.app_id)
@@ -597,6 +608,7 @@ impl Signer {
             .filter(|app| {
                 let timed = self
                     .state
+                    .revocation
                     .revoking
                     .iter()
                     .any(|r| &r.app_id == app && r.revoked_at.is_some());
@@ -638,27 +650,26 @@ impl Signer {
                     continue;
                 }
             };
-            let mut state = self.state.clone();
-            for revoking in state.revoking.iter_mut().filter(|r| &r.app_id == app_id) {
-                revoking.taken_at = Some(to.clone());
-            }
-            if state.revoking != self.state.revoking {
-                self.commit(state, self.flow.clone()).await?;
-            }
             // The proof the client verified dates the revocation; one sent again gets none.
             let at = answer
                 .proofs
                 .first()
                 .and_then(|proof| proof.body().chain.open().ok())
                 .map(|envelope| envelope.server_time);
-            if let Some(at) = at {
-                let mut state = self.state.clone();
-                for revoking in state.revoking.iter_mut().filter(|r| &r.app_id == app_id) {
+            let mut state = self.state.clone();
+            for revoking in state
+                .revocation
+                .revoking
+                .iter_mut()
+                .filter(|r| &r.app_id == app_id)
+            {
+                revoking.taken_at = Some(to.clone());
+                if let Some(at) = at {
                     revoking.revoked_at.get_or_insert(at);
                 }
-                if state.revoking != self.state.revoking {
-                    self.commit(state, self.flow.clone()).await?;
-                }
+            }
+            if state.revocation.revoking != self.state.revocation.revoking {
+                self.commit(state, self.flow.clone()).await?;
             }
         }
         Ok(failures)
@@ -672,7 +683,7 @@ impl Signer {
     /// delivery waits: the first failure is returned. During a recovery nothing goes out
     /// before the new service takes its version (Dispatch spec 12.6 step 1).
     pub(super) async fn revoke_before_removing(&mut self, doc: &SignedDoc) -> Result<()> {
-        if self.state.recovering {
+        if self.state.recovery.recovering {
             return Ok(());
         }
         let doc = state::stored_identity(doc, &self.state.identity)?;
@@ -689,6 +700,7 @@ impl Signer {
         // resumed after the service forgot the revocation ([`owe_again_where_served`]).
         if self
             .state
+            .revocation
             .revoking
             .iter()
             .any(|r| has_receipt(r) && removes(&r.app_id))
@@ -697,6 +709,7 @@ impl Signer {
         }
         let pending: Vec<[u8; 16]> = self
             .state
+            .revocation
             .revoking
             .iter()
             .filter(|r| !has_receipt(r))
@@ -756,7 +769,11 @@ impl Signer {
         for listed in &newest.body().apps {
             let app_id = listed.app_id;
             let status = statuses.iter().find(|s| s.app_id == app_id);
-            let asked = state.revoking.iter().find(|r| r.app_id == app_id);
+            let asked = state
+                .revocation
+                .revoking
+                .iter()
+                .find(|r| r.app_id == app_id);
             let reported = status.and_then(|s| reported_time(s.revoked_at, s.departed_at));
             let at = match (asked.and_then(|r| r.revoked_at), reported) {
                 (Some(own), _) => own,
@@ -806,10 +823,10 @@ impl Signer {
         };
         let owed = earlier_picks(&self.state, &newest);
         let mut state = self.state.clone();
-        state.revoking.retain(|r| {
+        state.revocation.revoking.retain(|r| {
             newest.listed_cert(&r.app_id).is_some() || owed.iter().any(|e| e.app_id == r.app_id)
         });
-        if state.revoking != self.state.revoking {
+        if state.revocation.revoking != self.state.revocation.revoking {
             self.commit(state, self.flow.clone()).await?;
         }
         Ok(())
@@ -826,7 +843,7 @@ impl Signer {
     async fn clean_up_removed_steps(&mut self) -> Result<()> {
         // Only the signer writes the identity's Homeserver; an install that took over owes
         // these deletions again from its own records.
-        if self.check_named().is_err() || self.state.cleanup.is_empty() {
+        if self.check_named().is_err() || self.state.revocation.cleanup.is_empty() {
             return Ok(());
         }
         // A fresh check before deleting: an install that took over since the records were
@@ -843,6 +860,7 @@ impl Signer {
         };
         let done: Vec<[u8; 16]> = self
             .state
+            .revocation
             .cleanup
             .iter()
             .copied()
@@ -853,9 +871,9 @@ impl Signer {
         // or not its record goes in this run.
         let mut state = self.state.clone();
         for app_id in &done {
-            if !state.grant_reminded.contains(app_id) {
+            if !state.revocation.grant_reminded.contains(app_id) {
                 state.alert(Alert::GrantRevocationOwed { app_id: *app_id });
-                state.grant_reminded.push(*app_id);
+                state.revocation.grant_reminded.push(*app_id);
             }
         }
         if state != self.state {
@@ -880,14 +898,14 @@ impl Signer {
                 .await
                 .is_ok();
             let mut state = self.state.clone();
-            state.cleanup.retain(|a| *a != app_id);
+            state.revocation.cleanup.retain(|a| *a != app_id);
             if deleted {
                 if !owed.iter().any(|e| e.app_id == app_id) {
-                    state.revoking.retain(|r| r.app_id != app_id);
+                    state.revocation.revoking.retain(|r| r.app_id != app_id);
                 }
-                state.grant_reminded.retain(|a| *a != app_id);
+                state.revocation.grant_reminded.retain(|a| *a != app_id);
             } else {
-                state.cleanup.push(app_id);
+                state.revocation.cleanup.push(app_id);
             }
             if state != self.state {
                 self.commit(state, self.flow.clone()).await?;
@@ -1129,7 +1147,7 @@ pub(super) fn owe_again_where_served(
     listing: &[&IdentityDoc],
 ) {
     let mut owed = Vec::new();
-    for revoking in &mut state.revoking {
+    for revoking in &mut state.revocation.revoking {
         if has_receipt(revoking) && served_in(apps, &revoking.app_id) {
             revoking.owed_again_at_service();
             owed.push(revoking.app_id);
@@ -1151,7 +1169,7 @@ pub(super) fn owe_again_where_served(
 /// The earlier times to distrust apps from that `newest` removes from a later time, the
 /// earliest for each app: a revocation asked for again, with an earlier time, once the version
 /// removing the app was signed, and a time a recovery, a provider loss, a restore or a repair
-/// found ([`SignerState::earlier_distrust`]). The next version takes them, as
+/// found ([`crate::state::RevocationState::earlier_distrust`]). The next version takes them, as
 /// [`Signer::apply_earlier_distrust`] reads the same two: it only ever trusts the app less
 /// (Dispatch spec 12.2, 12.8). Every check of whether such a time is still owed asks this.
 pub(super) fn earlier_picks(state: &SignerState, newest: &IdentityDoc) -> Vec<RemovedApp> {

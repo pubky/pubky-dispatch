@@ -243,8 +243,8 @@ pub(super) fn delivery_measure(
 }
 
 /// The future cooperative move's enrollment (`POST /enroll`) measure carrying `body` and every
-/// revoked App ID (those in `state.tombstones`, `body.removed`, and `body.apps` as if revoked
-/// already), at the longest origin a Dispatch may have (Dispatch wire 3.7, 7.1).
+/// revoked App ID (those in `state.revocation.tombstones`, `body.removed`, and `body.apps` as if
+/// revoked already), at the longest origin a Dispatch may have (Dispatch wire 3.7, 7.1).
 pub(super) fn move_enrollment_measure(
     state: &SignerState,
     body: &IdentityBody,
@@ -253,7 +253,7 @@ pub(super) fn move_enrollment_measure(
         return Ok(None);
     };
     let doc = signed_placeholder(body)?;
-    let mut revoked = state.tombstones.clone();
+    let mut revoked = state.revocation.tombstones.clone();
     revoked.extend(body.removed.iter().map(|removed| removed.app_id));
     // And every app the version lists, as if revoked already: a later removal moves its
     // App ID into `revoked_apps`, which an enrollment carries whatever the version shrinks
@@ -280,6 +280,7 @@ pub(super) fn loss_enrollment_measure(
         return Ok(None);
     };
     let mut revoked: Vec<[u8; 16]> = state
+        .revocation
         .tombstones
         .iter()
         .copied()
