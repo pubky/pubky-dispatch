@@ -3463,7 +3463,9 @@ async fn at_the_size_edge(world: &World, other: bool) -> (Arc<MemoryStore>, Iden
     let limit = body_cap("PUT", "/v1/id/identity").unwrap();
     let mut body = base.body().clone();
     body.version += 1;
-    body.signer = [0x0e; 16];
+    if other {
+        body.signer = [0x0e; 16];
+    }
     let delivery = |body: &pubky_dispatch_core::records::IdentityBody| {
         IdentityDelivery {
             identity: IdentityDoc::sign(&world.key, body.clone())
