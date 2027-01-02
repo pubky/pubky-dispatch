@@ -24,8 +24,8 @@
 //! failure rolls the whole step back.
 //!
 //! Each run reads the oldest kept stub first and stops there when it can't go, so a request
-//! with nothing to drop reads one stub, not `retention_per_request`; it still reads the held
-//! `identity.json` and the apps' cursors for that.
+//! with nothing to drop reads one stub, not `retention_per_request`; it still reads the apps'
+//! cursors for that.
 //!
 //! Current state never depends on a dropped row: records, claim entries and key bundle parts
 //! keep their own signed operations and proofs, and the feed reads current documents through
@@ -55,8 +55,6 @@ pub(super) enum Cursor {
 /// The cursors of the current apps: those the held `identity.json` lists, listed or in an
 /// open renewal, neither revoked nor departed (Dispatch wire 7.4.4, 9.1).
 pub(super) struct CurrentCursors {
-    /// The held `identity.json`, verified.
-    pub(super) held: IdentityDoc,
     /// Each current app's cursor.
     pub(super) cursors: Vec<([u8; 16], Cursor)>,
 }
@@ -109,18 +107,13 @@ fn deletes_passed(cursors: &[([u8; 16], Cursor)], head: &crate::store::AccountHe
 }
 
 impl Service {
-    /// The current apps' cursors, `None` while no `identity.json` is held. Forgetting deleted
-    /// keys and dropping chain stubs wait for the same apps.
+    /// The current apps' cursors for the already-verified held `identity.json`. Forgetting
+    /// deleted keys and dropping chain stubs wait for the same apps.
     pub(super) async fn current_cursors(
         &self,
         txn: &mut AccountTxn,
-    ) -> Result<Option<CurrentCursors>, StoreError> {
-        let identity_key = txn.head().identity_key;
-        let Some(held) = txn.held_identity().await? else {
-            return Ok(None);
-        };
-        let held = IdentityDoc::verify(&held.doc, &identity_key)
-            .map_err(|_| StoreError::Corrupt("the held identity.json"))?;
+        held: &IdentityDoc,
+    ) -> Result<CurrentCursors, StoreError> {
         let kept = txn.kept_app_ids().await?;
         let listed: Vec<[u8; 16]> = held
             .body()
@@ -141,16 +134,18 @@ impl Service {
                 (*app, cursor)
             })
             .collect();
-        Ok(Some(CurrentCursors { held, cursors }))
+        Ok(CurrentCursors { cursors })
     }
 
     /// Step 4's chain stub retention at service time `base` (the module's doc), with
-    /// `signer`, the key the verdict answers the account with; `healthy` when the verdict
-    /// finds its state at or past its mark (Dispatch wire 7.3 step 10).
+    /// `signer`, the key the verdict answers the account with; `held`, the already-verified
+    /// `identity.json`; and `healthy` when the verdict finds its state at or past its mark
+    /// (Dispatch wire 7.3 step 10).
     pub(super) async fn retain_chain(
         &self,
         txn: &mut AccountTxn,
         signer: &ServiceSigner,
+        held: Option<&IdentityDoc>,
         healthy: bool,
         base: u64,
     ) -> Result<(), StoreError> {
@@ -159,20 +154,17 @@ impl Service {
         if !self.limits.chain_retention || !healthy || !self.lock_is_fresh() {
             return Ok(());
         }
+        let Some(held) = held else {
+            return Ok(());
+        };
+        if !super::rules::names_this_service(Some(held), &self.origin, &signer.public_key()) {
+            return Ok(());
+        }
         let head = txn.head().clone();
         let Some(head_mark) = head.head_tip() else {
             return Ok(());
         };
-        let Some(current) = self.current_cursors(txn).await? else {
-            return Ok(());
-        };
-        if !super::rules::names_this_service(
-            Some(&current.held),
-            &self.origin,
-            &signer.public_key(),
-        ) {
-            return Ok(());
-        }
+        let current = self.current_cursors(txn, held).await?;
         let retained = txn.chain_retention().await?;
         let after = retained.dropped.map_or(0, |(seq, _)| seq);
         let limits = &self.limits;
@@ -232,12 +224,7 @@ impl Service {
         };
         if let Some(at) = at {
             #[cfg(any(test, feature = "test-util"))]
-            {
-                let pause = self.checkpoint_sign_pause.lock().take();
-                if let Some(pause) = pause {
-                    pause.wait().await;
-                }
-            }
+            super::TestHooks::wait_pause(&self.test_hooks.checkpoint_sign_pause).await;
             // The storage reads above may have outlived the last confirmed instance lock.
             // Check at the signature itself, without an intervening await (Dispatch spec 6.5).
             if !self.lock_is_fresh() {

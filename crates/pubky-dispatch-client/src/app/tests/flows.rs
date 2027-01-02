@@ -7151,7 +7151,7 @@ async fn test_deny_list_owed_calls_at_a_restore_in_place_keep_feed_order() {
 /// the second owed: `x` denied, then undenied, or, with `denied_at_end`, undenied (denied
 /// before the backup), then denied. It is restored in place from that backup, its
 /// reconcile ended, not read yet. With the second change's seq.
-async fn restored_with_a_carried_deny_change(
+async fn restored_over_owed_deny_change(
     w: &World,
     store: &Arc<MemoryStore>,
     kinds: &Arc<KindsProtocol>,
@@ -7194,8 +7194,8 @@ async fn restored_with_a_carried_deny_change(
 
 /// After the restored reader's reads: nothing owed, the copy of the lists and the
 /// protocol's state agree on `x`, and the protocol was handed the deny list changes in
-/// feed order, the carried one at `seq` last.
-async fn assert_carried_deny_change_taken(
+/// feed order, the replayed one at `seq` last.
+async fn assert_replayed_deny_change_taken(
     restored: &App,
     kinds: &KindsProtocol,
     x: [u8; 32],
@@ -7224,71 +7224,212 @@ async fn assert_carried_deny_change_taken(
 }
 
 #[tokio::test]
-async fn test_deny_list_carried_change_keeps_the_copy_of_the_lists_right() {
-    // Deny, then an undeny the protocol couldn't take, carried by a restore in place from
+async fn test_deny_list_dropped_owed_change_keeps_the_copy_of_the_lists_right() {
+    // Deny, then an undeny the protocol couldn't take, replaced by a restore in place from
     // a backup before both: the feed hands the deny again and the queue the undeny, and the
     // copy of the lists, which admission works from, ends with the undeny too.
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
     let x = [7; 32];
-    let (mut restored, seq) =
-        restored_with_a_carried_deny_change(&w, &store, &kinds, x, false).await;
+    let (mut restored, seq) = restored_over_owed_deny_change(&w, &store, &kinds, x, false).await;
     for _ in 0..4 {
         restored.receive(None).await.unwrap();
     }
-    assert_carried_deny_change_taken(&restored, &kinds, x, seq, false).await;
+    assert_replayed_deny_change_taken(&restored, &kinds, x, seq, false).await;
 }
 
 #[tokio::test]
-async fn test_deny_list_carried_change_keeps_the_copy_of_the_lists_right_for_a_deny() {
+async fn test_deny_list_dropped_owed_change_keeps_the_copy_of_the_lists_right_for_a_deny() {
     // The mirror case: an undeny, then a deny the protocol couldn't take. The copy ends
     // with the pubky denied, as the service and the protocol have it.
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
     let x = [7; 32];
-    let (mut restored, seq) =
-        restored_with_a_carried_deny_change(&w, &store, &kinds, x, true).await;
+    let (mut restored, seq) = restored_over_owed_deny_change(&w, &store, &kinds, x, true).await;
     for _ in 0..4 {
         restored.receive(None).await.unwrap();
     }
-    assert_carried_deny_change_taken(&restored, &kinds, x, seq, true).await;
+    assert_replayed_deny_change_taken(&restored, &kinds, x, seq, true).await;
 }
 
-/// The walk hands over a deny before it reaches a retained undeny on a later
-/// page. It stops there, and the reader loaded again takes that call once.
+/// A restore in place drops the replaced store's retained deny list change: the feed hands
+/// both post-backup changes across single-item pages in order with nothing owed, and a
+/// reload delivers nothing again.
 #[tokio::test]
-async fn test_deny_list_carried_change_on_a_later_page_survives_a_reload() {
+async fn test_deny_list_dropped_owed_change_on_a_later_page_replays_once_across_reload() {
     let w = World::new();
     let store = Arc::new(MemoryStore::new());
     let kinds = Arc::new(KindsProtocol::default());
     let x = [7; 32];
-    let (mut restored, seq) =
-        restored_with_a_carried_deny_change(&w, &store, &kinds, x, false).await;
+    let (mut restored, seq) = restored_over_owed_deny_change(&w, &store, &kinds, x, false).await;
+    assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
     kinds.log.lock().unwrap().clear();
     kinds.sample.denies.lock().unwrap().clear();
     restored.config.page_size = 1;
     let before = w.dispatch.lock().feed_reads;
     let report = restored.receive(None).await.unwrap();
     assert!(w.dispatch.lock().feed_reads >= before + 2);
-    assert!(report.stopped, "{report:?}");
-    assert_eq!(report.cursor.seq, seq);
-    assert_eq!(restored.owed_protocol_calls().await.unwrap(), 1);
-    assert_eq!(denies(&kinds.sample), [(x, true)]);
+    assert!(!report.stopped, "{report:?}");
+    assert!(report.cursor.seq >= seq, "{report:?} seq={seq}");
+    assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
+    assert_eq!(denies(&kinds.sample), [(x, true), (x, false)]);
 
     let id = restored.app_id();
     drop(restored);
     let mut loaded = App::load(w.env_on(store), kinds.clone(), World::config(), id)
         .await
         .unwrap();
-    carried_deny_change_reads(&mut loaded).await.unwrap();
-    assert_carried_deny_change_taken(&loaded, &kinds, x, seq, false).await;
+    replayed_deny_change_reads(&mut loaded).await.unwrap();
+    assert_replayed_deny_change_taken(&loaded, &kinds, x, seq, false).await;
     assert_eq!(denies(&kinds.sample), [(x, true), (x, false)]);
 }
 
+#[tokio::test]
+async fn test_deny_list_checkpoint_dropped_undeny_does_not_overwrite_newer_deny() {
+    // Deny X at c1, undeny X at k1 = c1 + 1, deny X again at k_mid = c1 + 2, deny Y at k2.
+    // After an in-place restore from b1_a leaves k1 owed, a checkpoint drops the feed through
+    // k_mid while retaining k2, and an in-place restore from a distinct backup b1_b at c1
+    // installs the checkpointed position: the replaced store's owed undeny at k1 = c1 + 1 must
+    // never be replayed to unblock X, even if /allow or /feed fails once after restore
+    // (Dispatch spec 8.3).
+    for fail_path in [None, Some("/allow"), Some("/feed")] {
+        let w = World::new();
+        let mut manager = manager_of(&w).await;
+        let store = Arc::new(MemoryStore::new());
+        let protocol = Arc::new(LayeredDenyProtocol::default());
+        let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
+        reader.receive(None).await.unwrap();
+        reader.flush_cursor().await.unwrap();
+
+        let (x, y) = ([1; 32], [2; 32]);
+        manager.deny(&x).await.unwrap();
+        reader.receive(None).await.unwrap();
+        let c1 = reader.cursor().seq;
+        assert!(layer_denies(&reader, &x).await, "fail_path={fail_path:?}");
+        let b1_a = reader.backup_layered().await.unwrap();
+        // Distinct layered backup bytes at the same cursor c1 so the second restore preserves
+        // the protocol's denied state on /allow failure without hitting identical-backup
+        // idempotency.
+        w.clock.advance_ms(1_000);
+        let b1_b = reader.backup_layered().await.unwrap();
+        assert_ne!(
+            b1_a.to_bytes().unwrap(),
+            b1_b.to_bytes().unwrap(),
+            "fail_path={fail_path:?}"
+        );
+
+        manager.undeny(&x).await.unwrap();
+        manager.deny(&x).await.unwrap();
+        reader.receive(None).await.unwrap();
+        let k_mid = reader.cursor().seq;
+        let k1 = c1 + 1;
+        assert_eq!(k_mid, k1 + 1);
+        assert!(layer_denies(&reader, &x).await);
+        reader.flush_cursor().await.unwrap();
+
+        manager.deny(&y).await.unwrap();
+        let k2 = k_mid + 1;
+        let id = reader.app_id();
+        assert_eq!(w.dispatch.app(&id).cursor, k_mid);
+        drop(reader);
+
+        let mut restored1 = restore_on(&w, protocol.clone(), store.clone(), &b1_a)
+            .await
+            .unwrap();
+        *protocol.sample.failing_deny.lock().unwrap() = 1;
+        restored1.receive(None).await.unwrap();
+        assert_eq!(restored1.cursor().seq, k1);
+        assert_eq!(restored1.owed_protocol_calls().await.unwrap(), 1);
+        manager.receive(None).await.unwrap();
+        manager.flush_cursor().await.unwrap();
+        drop(restored1);
+
+        w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+
+        let mut restored2 = restore_on(&w, protocol.clone(), store.clone(), &b1_b)
+            .await
+            .unwrap();
+        assert_eq!(restored2.cursor().seq, c1, "fail_path={fail_path:?}");
+        protocol.sample.denies.lock().unwrap().clear();
+
+        if let Some(path) = fail_path {
+            w.dispatch.fail_next(Fault::Error {
+                path: path.into(),
+                code: ErrorCode::Unavailable,
+                current: serde_json::Value::Null,
+            });
+            let result = restored2.receive(None).await;
+            if path == "/feed" {
+                assert!(result.is_err(), "expected /feed unavailable error");
+            } else {
+                assert!(
+                    result.as_ref().is_ok_and(|report| report.stopped),
+                    "expected /allow unavailable to hold the read: {result:?}"
+                );
+            }
+            assert!(
+                restored2.lists_copy().await.unwrap().deny.contains(&x),
+                "fail_path={fail_path:?}"
+            );
+            assert!(
+                layer_denies(&restored2, &x).await,
+                "stale undeny at c1 + 1 unblocked X on {path} failure"
+            );
+            assert!(
+                !denies(&protocol.sample).contains(&(x, false)),
+                "stale undeny at c1 + 1 delivered on {path} failure"
+            );
+        }
+
+        // Read 1 tells the restore gap (X and Y denied) and accepts the honest checkpoint at
+        // k_mid, dropping k1 and k_mid while retaining k2.
+        restored2.receive(None).await.unwrap();
+        assert_eq!(w.dispatch.retained().1, k_mid, "fail_path={fail_path:?}");
+        assert!(
+            layer_denies(&restored2, &x).await,
+            "fail_path={fail_path:?}"
+        );
+        assert!(
+            !denies(&protocol.sample).contains(&(x, false)),
+            "stale undeny at c1 + 1 was delivered (fail_path={fail_path:?})"
+        );
+
+        drop(restored2);
+        let mut reloaded = App::load(w.env_on(store), protocol.clone(), World::config(), id)
+            .await
+            .unwrap();
+        replayed_deny_change_reads(&mut reloaded).await.unwrap();
+
+        assert_eq!(
+            reloaded.owed_protocol_calls().await.unwrap(),
+            0,
+            "fail_path={fail_path:?}"
+        );
+        assert!(reloaded.cursor().seq >= k2, "fail_path={fail_path:?}");
+        let copy = reloaded.lists_copy().await.unwrap();
+        assert!(
+            copy.deny.contains(&x) && copy.deny.contains(&y),
+            "fail_path={fail_path:?}"
+        );
+        assert!(
+            layer_denies(&reloaded, &x).await,
+            "stale undeny at k1 overwrote checkpoint-dropped deny at k_mid (fail_path={fail_path:?})"
+        );
+        assert!(layer_denies(&reloaded, &y).await, "fail_path={fail_path:?}");
+        assert!(
+            !denies(&protocol.sample).contains(&(x, false)),
+            "stale undeny at k1 was delivered after restore (fail_path={fail_path:?})"
+        );
+    }
+}
+
 /// The restored reader's reads after a restore in place.
-async fn carried_deny_change_reads(app: &mut App) -> Result<(), AppError> {
+async fn replayed_deny_change_reads(app: &mut App) -> Result<(), AppError> {
     for _ in 0..4 {
         app.receive_known(None).await?;
     }
@@ -7438,7 +7579,7 @@ async fn test_deny_list_owed_change_behind_the_cursor_crash_at_each_commit_point
             )
             .await
             .unwrap();
-            carried_deny_change_reads(&mut app).await.unwrap();
+            replayed_deny_change_reads(&mut app).await.unwrap();
             counting.commits()
         };
         assert!(commits > 2, "the reads commit {commits} times");
@@ -7467,7 +7608,7 @@ async fn test_deny_list_owed_change_behind_the_cursor_crash_at_each_commit_point
                 )
                 .await
                 {
-                    let _ = carried_deny_change_reads(&mut app).await;
+                    let _ = replayed_deny_change_reads(&mut app).await;
                 }
                 assert!(fault.stopped(), "commit {n} of {commits} is reached");
                 let mut app = App::load(
@@ -7478,7 +7619,7 @@ async fn test_deny_list_owed_change_behind_the_cursor_crash_at_each_commit_point
                 )
                 .await
                 .unwrap();
-                carried_deny_change_reads(&mut app)
+                replayed_deny_change_reads(&mut app)
                     .await
                     .unwrap_or_else(|e| panic!("restart after commit {n} ({stop_after}): {e}"));
                 assert_behind_the_cursor_taken_as_a_gap(&app, &kinds, x, denied_at_end).await;
@@ -7488,7 +7629,7 @@ async fn test_deny_list_owed_change_behind_the_cursor_crash_at_each_commit_point
 }
 
 #[tokio::test]
-async fn test_deny_list_carried_change_crash_at_each_commit_point_keeps_the_copy_right() {
+async fn test_deny_list_dropped_owed_change_crash_at_each_commit_point_keeps_the_copy_right() {
     // A crash at each commit of the restored reader's reads, before or after it, then a
     // restart on what the store holds: the copy of the lists and the protocol's state end
     // the same, and nothing stays owed.
@@ -7499,7 +7640,7 @@ async fn test_deny_list_carried_change_crash_at_each_commit_point_keeps_the_copy
             let store = Arc::new(MemoryStore::new());
             let kinds = Arc::new(KindsProtocol::default());
             let (restored, _) =
-                restored_with_a_carried_deny_change(&w, &store, &kinds, x, denied_at_end).await;
+                restored_over_owed_deny_change(&w, &store, &kinds, x, denied_at_end).await;
             let id = restored.app_id();
             drop(restored);
             let counting = Arc::new(FaultStore::new(
@@ -7514,7 +7655,7 @@ async fn test_deny_list_carried_change_crash_at_each_commit_point_keeps_the_copy
             )
             .await
             .unwrap();
-            carried_deny_change_reads(&mut app).await.unwrap();
+            replayed_deny_change_reads(&mut app).await.unwrap();
             counting.commits()
         };
         assert!(commits > 2, "the reads commit {commits} times");
@@ -7524,7 +7665,7 @@ async fn test_deny_list_carried_change_crash_at_each_commit_point_keeps_the_copy
                 let store = Arc::new(MemoryStore::new());
                 let kinds = Arc::new(KindsProtocol::default());
                 let (restored, seq) =
-                    restored_with_a_carried_deny_change(&w, &store, &kinds, x, denied_at_end).await;
+                    restored_over_owed_deny_change(&w, &store, &kinds, x, denied_at_end).await;
                 let id = restored.app_id();
                 drop(restored);
                 let fault = Arc::new(FaultStore::new(
@@ -7543,7 +7684,7 @@ async fn test_deny_list_carried_change_crash_at_each_commit_point_keeps_the_copy
                 )
                 .await
                 {
-                    let _ = carried_deny_change_reads(&mut app).await;
+                    let _ = replayed_deny_change_reads(&mut app).await;
                 }
                 assert!(fault.stopped(), "commit {n} of {commits} is reached");
                 let mut app = App::load(
@@ -7554,10 +7695,10 @@ async fn test_deny_list_carried_change_crash_at_each_commit_point_keeps_the_copy
                 )
                 .await
                 .unwrap();
-                carried_deny_change_reads(&mut app)
+                replayed_deny_change_reads(&mut app)
                     .await
                     .unwrap_or_else(|e| panic!("restart after commit {n} ({stop_after}): {e}"));
-                assert_carried_deny_change_taken(&app, &kinds, x, seq, denied_at_end).await;
+                assert_replayed_deny_change_taken(&app, &kinds, x, seq, denied_at_end).await;
             }
         }
     }
@@ -8803,6 +8944,56 @@ async fn test_deny_list_restore_without_lists_read_notes_no_gap() {
             .unwrap()
     );
     restored.receive(None).await.unwrap();
+    assert!(protocol.deny_gaps.lock().unwrap().is_empty());
+
+    // In-place restore without `lists.read` writes no gap, so a retained valid deny call must
+    // stay carried and apply its copy-only update to `lc/deny/*` without handing it to the
+    // protocol (Dispatch spec 8.3).
+    let w = World::new();
+    let store = Arc::new(MemoryStore::new());
+    let protocol = Arc::new(SampleProtocol::default());
+    let mut reader = join_reader(&w, store.clone(), protocol.clone()).await;
+    reader.receive(None).await.unwrap();
+    renew_with(&w, &mut reader, &[]).await;
+    let backup = reader.backup().await.unwrap();
+    let x = [9; 32];
+    let cursor = reader.cursor();
+    let call = crate::app::feed::OwedCall::Deny {
+        generation: cursor.generation,
+        seq: cursor.seq,
+        pubky: x,
+        added: true,
+        at_ms: w.clock.now_ms(),
+    };
+    let mut tx = reader.tx().unwrap();
+    tx.put(
+        &crate::app::state::key::owed(cursor.generation, cursor.seq),
+        &crate::app::feed::Owed {
+            to: vec!["sample".into()],
+            call,
+        },
+    )
+    .unwrap();
+    reader.commit(tx).await.unwrap();
+    drop(reader);
+
+    let mut restored = restore_on(&w, protocol.clone(), store, &backup)
+        .await
+        .unwrap();
+    assert!(
+        !restored
+            .reader()
+            .exists(crate::app::feed::DENY_GAP)
+            .await
+            .unwrap()
+    );
+    assert_eq!(restored.owed_protocol_calls().await.unwrap(), 1);
+    protocol.denies.lock().unwrap().clear();
+    protocol.deny_gaps.lock().unwrap().clear();
+    restored.receive(None).await.unwrap();
+    assert_eq!(restored.owed_protocol_calls().await.unwrap(), 0);
+    assert!(restored.lists_copy().await.unwrap().deny.contains(&x));
+    assert!(denies(&protocol).is_empty());
     assert!(protocol.deny_gaps.lock().unwrap().is_empty());
 }
 

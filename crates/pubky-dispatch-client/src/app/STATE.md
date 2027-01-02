@@ -997,8 +997,11 @@ the same commit that replaces the namespace.
 
 - A resend present in both snapshots uses the store's value and the union of the
   remaining owners. An owner that answered after backup must answer again if restore
-  replaced those writes. A store-only resend or deny list call past the backup cursor
-  is owed to every registered protocol.
+  replaced those writes. A store-only resend past the backup cursor is owed to every
+  registered protocol. For an app holding `lists.read`, whole retained deny list calls with
+  valid owners from the replaced store are dropped rather than carried, because restore owes
+  a fresh deny list gap at the backup's position and the feed hands over later changes;
+  without `lists.read`, valid deny calls stay carried for copy-only list updates.
 - A missed notice keeps the authenticated time of the original page, including zero.
   Restore uses the installed layer's progress to decide which owners still need the
   notice. An owner named by the backup gets its backed-up notice. An independently

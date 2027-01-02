@@ -12,7 +12,7 @@ use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::joined;
 use super::recovery::{expect_staged, expect_upload, follow_recovery};
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, debug_word, ended};
 use crate::{FlowResult, World};
 
 /// Where the signer stands in an erasure in doubt, for the trace: how its run ended, its
@@ -47,22 +47,6 @@ fn standing(signer: &Signer, expected: &str, holds: bool) -> FlowResult {
     }
 }
 
-/// How a call ended, for the trace: nothing of an error but its kinds.
-fn ended<T, E: std::fmt::Debug>(result: &Result<T, E>) -> Value {
-    match result {
-        Ok(_) => json!({ "ok": true }),
-        Err(error) => {
-            let shown = super::recovery::shown_without_messages(error);
-            let kinds: Vec<&str> = shown
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .take(4)
-                .collect();
-            json!({ "ok": false, "error": kinds.join(" ") })
-        }
-    }
-}
-
 /// One read of an app whose account was erased, for the trace: how it ended, the events it
 /// raised, where the app stands with its service, and whether the identity's
 /// `identity.json` is on the Homeserver. Returns whether the read raised `AccountGone`.
@@ -88,8 +72,8 @@ async fn read_once_erased(
             "stopped": stopped,
             "events": events(&raised),
             "provider": match &provider {
-                Ok(status) => ended_word(&format!("{status:?}")),
-                Err(error) => ended_word(&format!("{error:?}")),
+                Ok(status) => debug_word(status),
+                Err(error) => debug_word(error),
             },
             "provider_events": events(&provider_events),
             "app": app_status(app),
@@ -99,15 +83,6 @@ async fn read_once_erased(
     Ok(raised
         .iter()
         .any(|event| matches!(event, AppEvent::AccountGone { .. })))
-}
-
-/// The first word of a `Debug` text: a status's or an error's name.
-fn ended_word(shown: &str) -> String {
-    shown
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .next()
-        .unwrap_or_default()
-        .to_owned()
 }
 
 /// Fail the flow when a read of the app's wait raised `AccountGone` or not, against what

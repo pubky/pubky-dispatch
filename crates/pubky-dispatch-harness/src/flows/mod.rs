@@ -430,6 +430,113 @@ pub(crate) fn number_written_alerts(held: &mut serde_json::Value) -> Result<(), 
     Ok(())
 }
 
+/// An error as `Debug` shows it, without the Dispatch's `message`s: a message is for people,
+/// not for programs (Dispatch wire 7.6), and the two Dispatches word theirs apart, so the
+/// trace keeps none, here as in an answer's body.
+pub(crate) fn shown_without_messages(error: &impl std::fmt::Debug) -> String {
+    const MESSAGE: &str = "message: \"";
+    let shown = format!("{error:?}");
+    let mut kept = String::with_capacity(shown.len());
+    let mut rest = shown.as_str();
+    while let Some(at) = rest.find(MESSAGE) {
+        kept.push_str(&rest[..at]);
+        let text = &rest[at + MESSAGE.len()..];
+        // The message ends at the first quote `Debug` didn't escape.
+        let mut escaped = false;
+        let end = text
+            .char_indices()
+            .find(|&(_, c)| {
+                let ends = c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                ends
+            })
+            .map_or(text.len(), |(index, _)| index + 1);
+        rest = text[end..].strip_prefix(", ").unwrap_or(&text[end..]);
+    }
+    kept.push_str(rest);
+    kept
+}
+
+/// The first alphanumeric word of a `Debug` text: a status's, event's, outcome's or error's
+/// variant name without any fields it carries.
+pub(crate) fn debug_word(value: &impl std::fmt::Debug) -> String {
+    format!("{value:?}")
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .next()
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// Up to `max` CamelCase words of `shown`, joined by spaces.
+fn debug_kinds(shown: &str, max: usize) -> String {
+    shown
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
+        .take(max)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// How a call ended, for the trace: nothing of an error but up to `max` of its kinds, without
+/// any Dispatch `message` text.
+pub(crate) fn ended_kinds<T, E: std::fmt::Debug>(
+    result: &Result<T, E>,
+    max: usize,
+) -> serde_json::Value {
+    match result {
+        Ok(_) => serde_json::json!({ "ok": true }),
+        Err(error) => {
+            let shown = shown_without_messages(error);
+            serde_json::json!({ "ok": false, "error": debug_kinds(&shown, max) })
+        }
+    }
+}
+
+/// How a call ended, for the trace: nothing of an error but up to four of its kinds, without
+/// any Dispatch `message` text.
+pub(crate) fn ended<T, E: std::fmt::Debug>(result: &Result<T, E>) -> serde_json::Value {
+    ended_kinds(result, 4)
+}
+
+/// How a party's call ended, for the trace: up to four of the error's kinds and the HTTP
+/// status a Dispatch refused with, without any Dispatch `message` text.
+pub(crate) fn ended_with_status<T, E: std::fmt::Debug>(result: &Result<T, E>) -> serde_json::Value {
+    match result {
+        Ok(_) => serde_json::json!({ "ok": true }),
+        Err(error) => {
+            let shown = shown_without_messages(error);
+            let status = shown.split_once("status: ").and_then(|(_, rest)| {
+                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+                digits.parse::<u16>().ok()
+            });
+            serde_json::json!({
+                "ok": false,
+                "error": debug_kinds(&shown, 4),
+                "status": status,
+            })
+        }
+    }
+}
+
+/// How an app call ended, for the trace: up to `max` of the error's kinds and its code at the
+/// Dispatch, without any Dispatch `message` text.
+pub(crate) fn ended_app<T>(
+    result: &Result<T, pubky_dispatch_client::app::AppError>,
+    max: usize,
+) -> serde_json::Value {
+    match result {
+        Ok(_) => serde_json::json!({ "ok": true }),
+        Err(error) => {
+            let shown = shown_without_messages(error);
+            serde_json::json!({
+                "ok": false,
+                "error": debug_kinds(&shown, max),
+                "code": error.code().map(|code| code.as_str().to_owned()),
+            })
+        }
+    }
+}
+
 /// The occurrence of `alert` the signer holds, as a host that showed it clears it; for an
 /// alert not held, a number no occurrence has, whose clear changes nothing.
 pub(crate) fn occurrence(

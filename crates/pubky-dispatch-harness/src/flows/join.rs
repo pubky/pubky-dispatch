@@ -7,7 +7,7 @@ use pubky_dispatch_client::store::MemoryStore;
 use serde_json::{Value, json};
 
 use super::enrollment::{enroll, status};
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, debug_word};
 use crate::parties::{Asking, notes_protocol};
 use crate::{FlowResult, World};
 
@@ -94,17 +94,13 @@ pub(crate) fn events(events: &[AppEvent]) -> Vec<String> {
     events
         .iter()
         .map(|event| {
-            let shown = format!("{event:?}");
-            let name = shown
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .next()
-                .unwrap_or_default();
+            let name = debug_word(event);
             match event {
                 AppEvent::ClaimChanged { claim_key }
                 | AppEvent::ClaimPinDiffers { claim_key, .. } => {
                     format!("{name} {}", pubky_dispatch_core::enc::b64(claim_key))
                 }
-                _ => name.to_owned(),
+                _ => name,
             }
         })
         .collect()

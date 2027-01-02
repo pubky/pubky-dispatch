@@ -8,7 +8,7 @@ use pubky_dispatch_client::store::{
 use std::{
     collections::BTreeMap,
     fmt,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
 };
 use tokio::{runtime::Handle, sync::mpsc};
 
@@ -310,6 +310,13 @@ struct StoreAdapter {
 /// Where a release is owed: a store, by its id, and a namespace in it.
 type OwedKey = (String, String);
 
+/// One unconfirmed release owed under an [`OwedKey`].
+struct OwedEntry {
+    owner: StoreOwner,
+    /// True while a thread is currently executing `host.release` for this `(key, owner)`.
+    in_flight: bool,
+}
+
 /// The releases owed: for each store and namespace, the owners whose release the host
 /// hasn't confirmed. A set, each owner settled only by its own confirmed release, so none
 /// is lost to another. It holds at most this process's leases on the key: an owner is
@@ -317,14 +324,18 @@ type OwedKey = (String, String);
 /// acquisition is asked of the host only once nothing is owed for its key. Entries of a
 /// store never seen again stay until the process ends, when its locks end too (Dispatch spec
 /// 3.1). Nothing retries in the background.
-static OWED: Mutex<BTreeMap<OwedKey, Vec<StoreOwner>>> = Mutex::new(BTreeMap::new());
+static OWED: Mutex<BTreeMap<OwedKey, Vec<OwedEntry>>> = Mutex::new(BTreeMap::new());
+
+/// Notified whenever an in-flight release finishes (settled or returned to pending), so
+/// concurrent callers serialize per `(key, owner)` without duplicate `host.release` calls.
+static OWED_DONE: Condvar = Condvar::new();
 
 /// One lock per key, held for an acquisition's whole sequence: settle what is owed, ask the
 /// host, record what it answered. Two acquisitions of a key never interleave. Weak entries
 /// are pruned once no acquisition holds them.
 static ACQUIRING: Mutex<BTreeMap<OwedKey, Weak<Mutex<()>>>> = Mutex::new(BTreeMap::new());
 
-fn owed() -> MutexGuard<'static, BTreeMap<OwedKey, Vec<StoreOwner>>> {
+fn owed() -> MutexGuard<'static, BTreeMap<OwedKey, Vec<OwedEntry>>> {
     OWED.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -333,33 +344,94 @@ fn owed() -> MutexGuard<'static, BTreeMap<OwedKey, Vec<StoreOwner>>> {
 fn owe(key: &OwedKey, owner: StoreOwner) {
     let mut owed = owed();
     let owners = owed.entry(key.clone()).or_default();
-    if !owners.contains(&owner) {
-        owners.push(owner);
+    if !owners.iter().any(|entry| entry.owner == owner) {
+        owners.push(OwedEntry {
+            owner,
+            in_flight: false,
+        });
     }
 }
 
-/// `owner`'s release under `key` is confirmed: it stops being owed.
-fn settle(key: &OwedKey, owner: StoreOwner) {
-    let mut owed = owed();
+fn remove_owed(owed: &mut BTreeMap<OwedKey, Vec<OwedEntry>>, key: &OwedKey, owner: StoreOwner) {
     if let Some(owners) = owed.get_mut(key) {
-        owners.retain(|owed| *owed != owner);
+        owners.retain(|entry| entry.owner != owner);
         if owners.is_empty() {
             owed.remove(key);
         }
     }
 }
 
-/// Release `owner` under `key` through `host`: settled only by the host's confirmation for
-/// that same owner, or its NotOwner, which says the owner holds nothing. A panicking host
-/// is an unconfirmed release.
+/// RAII claim on a single `(key, owner)` in-flight release. On success [`Self::settle`]
+/// removes the entry and wakes waiters; otherwise dropping the guard clears `in_flight`,
+/// keeps the owner owed, and wakes waiters.
+struct InFlightRelease {
+    key: OwedKey,
+    owner: StoreOwner,
+    settled: bool,
+}
+
+impl InFlightRelease {
+    fn settle(mut self) {
+        self.settled = true;
+        let mut owed = owed();
+        remove_owed(&mut owed, &self.key, self.owner);
+        OWED_DONE.notify_all();
+    }
+}
+
+impl Drop for InFlightRelease {
+    fn drop(&mut self) {
+        if !self.settled {
+            let mut owed = owed();
+            if let Some(entry) = owed
+                .get_mut(&self.key)
+                .and_then(|owners| owners.iter_mut().find(|entry| entry.owner == self.owner))
+            {
+                entry.in_flight = false;
+            }
+            OWED_DONE.notify_all();
+        }
+    }
+}
+
+/// Claim `(key, owner)` for a release attempt, waiting if another caller is already
+/// running `host.release` for that exact `(key, owner)`. Returns `None` if the owner was
+/// already settled (no longer owed).
+fn claim_owed(key: &OwedKey, owner: StoreOwner) -> Option<InFlightRelease> {
+    let mut owed = owed();
+    loop {
+        let entry = owed
+            .get_mut(key)
+            .and_then(|owners| owners.iter_mut().find(|entry| entry.owner == owner))?;
+        if !entry.in_flight {
+            entry.in_flight = true;
+            return Some(InFlightRelease {
+                key: key.clone(),
+                owner,
+                settled: false,
+            });
+        }
+        owed = OWED_DONE.wait(owed).unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Release `owner` under `key` through `host` if it is still owed: serialized per
+/// `(key, owner)` so concurrent drop, acquisition and retry paths never invoke
+/// `host.release` twice for the same owner, and an owner already settled while queued
+/// succeeds without calling `host`. Settled only by the host's confirmation for that same
+/// owner, or its NotOwner, which says the owner holds nothing. A panicking host is an
+/// unconfirmed release.
 fn release(host: &dyn HostStore, key: &OwedKey, owner: StoreOwner) -> Result<(), StoreFailure> {
+    let Some(claim) = claim_owed(key, owner) else {
+        return Ok(());
+    };
     let answer = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         host_call(|| host.release(key.1.clone(), owner.as_bytes().to_vec()))
     }))
     .unwrap_or(Err(StoreFailure::Unknown));
     match answer {
         Ok(()) | Err(StoreFailure::NotOwner) => {
-            settle(key, owner);
+            claim.settle();
             Ok(())
         }
         Err(failure) => Err(failure),
@@ -369,7 +441,10 @@ fn release(host: &dyn HostStore, key: &OwedKey, owner: StoreOwner) -> Result<(),
 /// Try every release owed under `key` once, through `host`, a handle of the same store.
 /// The first failure, typed as the host gave it.
 fn retry(host: &dyn HostStore, key: &OwedKey) -> Result<(), StoreFailure> {
-    let pending = owed().get(key).cloned().unwrap_or_default();
+    let pending: Vec<StoreOwner> = owed()
+        .get(key)
+        .map(|entries| entries.iter().map(|entry| entry.owner).collect())
+        .unwrap_or_default();
     let mut first = Ok(());
     for owner in pending {
         let answer = release(host, key, owner);
@@ -718,6 +793,8 @@ mod tests {
         closed: AtomicBool,
         blocked: Mutex<Option<sync_channel::Receiver<()>>>,
         entered: Notify,
+        release_blocked: Mutex<Option<sync_channel::Receiver<()>>>,
+        release_entered: Notify,
     }
 
     impl TestHost {
@@ -759,7 +836,10 @@ mod tests {
         /// The owners owed under `namespace` of this store.
         fn owed_all(&self, namespace: &str) -> Vec<StoreOwner> {
             let key = (self.store_id().unwrap(), namespace.to_owned());
-            owed().get(&key).cloned().unwrap_or_default()
+            owed()
+                .get(&key)
+                .map(|entries| entries.iter().map(|entry| entry.owner).collect())
+                .unwrap_or_default()
         }
 
         /// The first owner owed under `namespace` of this store, if any.
@@ -869,6 +949,13 @@ mod tests {
         fn release(&self, ns: String, owner: Vec<u8>) -> Result<(), StoreFailure> {
             let owner = token(owner)?;
             let mut state = self.call("release");
+            let blocked = self.release_blocked.lock().unwrap().take();
+            if let Some(blocked) = blocked {
+                drop(state);
+                self.release_entered.notify_one();
+                blocked.recv_timeout(WAIT).unwrap();
+                state = self.state.lock().unwrap();
+            }
             if self.closed.load(Ordering::SeqCst) {
                 return Err(StoreFailure::Unavailable);
             }
@@ -1619,5 +1706,132 @@ mod tests {
         drop(map);
         drop(live_a);
         drop(live_b);
+    }
+
+    #[tokio::test]
+    async fn test_store_concurrent_drop_acquire_and_retry_release_once() {
+        // When `HostLease::drop` is mid-flight inside `host.release`, concurrent `acquire()`
+        // and `release_owed_now()` wait for the in-flight release to finish rather than
+        // issuing duplicate `host.release` calls for the same owner.
+        let host = Arc::new(TestHost::default());
+        let (notice, mut released) = mpsc::unbounded_channel();
+        let owner = blocking_store(host.clone(), Some(notice), None)
+            .acquire("race-in-flight")
+            .await
+            .unwrap();
+        let (resume, wait) = sync_channel::channel();
+        *host.release_blocked.lock().unwrap() = Some(wait);
+        drop(owner);
+        tokio::time::timeout(WAIT, host.release_entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(host.releases(), 1);
+
+        let acquiring = tokio::spawn({
+            let shared = Arc::new(host.sharing());
+            async move { store_handle(shared).acquire("race-in-flight").await }
+        });
+        let retrying = tokio::spawn({
+            let shared = Arc::new(host.sharing());
+            async move { end(&shared).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(host.releases(), 1);
+        assert!(!acquiring.is_finished());
+        assert!(!retrying.is_finished());
+
+        resume.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(WAIT, released.recv()).await.unwrap(),
+            Some(Ok(()))
+        );
+        let _reopened = tokio::time::timeout(WAIT, acquiring)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            tokio::time::timeout(WAIT, retrying).await.unwrap().unwrap(),
+            Ok(())
+        );
+        assert_eq!(host.releases(), 1);
+        assert_eq!(host.owed("race-in-flight"), None);
+
+        // If the in-flight drop release fails on a closed handle, a waiting `acquire()` on
+        // a healthy handle retries once after it finishes and succeeds, while the drop
+        // notice reports the closed handle's failure.
+        let closed = Arc::new(TestHost::default());
+        let (notice, mut released) = mpsc::unbounded_channel();
+        let owner = blocking_store(closed.clone(), Some(notice), None)
+            .acquire("race-fail-then-retry")
+            .await
+            .unwrap();
+        closed.closed.store(true, Ordering::SeqCst);
+        let (resume, wait) = sync_channel::channel();
+        *closed.release_blocked.lock().unwrap() = Some(wait);
+        drop(owner);
+        tokio::time::timeout(WAIT, closed.release_entered.notified())
+            .await
+            .unwrap();
+        assert_eq!(closed.releases(), 1);
+
+        let healthy = Arc::new(closed.sharing());
+        let acquiring = tokio::spawn({
+            let healthy = healthy.clone();
+            async move { store_handle(healthy).acquire("race-fail-then-retry").await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(closed.releases(), 1);
+        assert!(!acquiring.is_finished());
+
+        resume.send(()).unwrap();
+        assert_eq!(
+            tokio::time::timeout(WAIT, released.recv()).await.unwrap(),
+            Some(Err(StoreFailure::Unavailable))
+        );
+        let _reopened = tokio::time::timeout(WAIT, acquiring)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(healthy.releases(), 2);
+        assert_eq!(healthy.owed("race-fail-then-retry"), None);
+    }
+
+    #[test]
+    fn test_store_acquire_settling_before_drop_task_runs_skips_duplicate_release() {
+        // Hold `HostLease::drop`'s spawned release task queued on a single-threaded runtime
+        // while a healthy handle on another runtime settles the owed owner via `acquire()`.
+        // Once the drop task runs on the closed handle, it sees the owner is already
+        // settled, skips `host.release`, and delivers `Ok(())` on `ReleaseNotice`.
+        let drop_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let other_rt = tokio::runtime::Runtime::new().unwrap();
+
+        let closed_host = Arc::new(TestHost::default());
+        let (notice, mut released) = mpsc::unbounded_channel();
+        let owner = drop_rt
+            .block_on(
+                blocking_store(closed_host.clone(), Some(notice), None).acquire("race-settled"),
+            )
+            .unwrap();
+        closed_host.closed.store(true, Ordering::SeqCst);
+        drop(owner);
+        assert!(closed_host.owed("race-settled").is_some());
+
+        let healthy_host = Arc::new(closed_host.sharing());
+        let _reopened = other_rt
+            .block_on(store_handle(healthy_host.clone()).acquire("race-settled"))
+            .unwrap();
+        assert_eq!(healthy_host.releases(), 1);
+        assert_eq!(healthy_host.owed("race-settled"), None);
+
+        let outcome = drop_rt
+            .block_on(async { tokio::time::timeout(WAIT, released.recv()).await })
+            .unwrap();
+        assert_eq!(outcome, Some(Ok(())));
+        assert_eq!(healthy_host.releases(), 1);
     }
 }

@@ -141,7 +141,8 @@ impl Inbox {
 }
 
 /// Whether `url` is a Dispatch origin: `https://host[:port]`, with no path, query, fragment,
-/// user information or trailing slash (Dispatch wire 3.3).
+/// user information or trailing slash (Dispatch wire 3.3). IPv6 address literals are refused;
+/// IPv6 deployments name a DNS host in `inbox.url`.
 pub fn is_origin(url: &str) -> bool {
     if url.len() > crate::net::MAX_ORIGIN_LEN {
         return false;
@@ -149,19 +150,13 @@ pub fn is_origin(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
-    let (host, port) = match rest.rsplit_once(':') {
-        Some((host, port)) => (host, Some(port)),
-        None => (rest, None),
-    };
-    let host_ok = crate::net::valid_host_labels(host);
-    // A port of 1 to 65535 written without leading zeros, as the connecting side reads it
-    // (Dispatch wire 7.1).
-    let port_ok = port.is_none_or(|p| {
-        p.bytes().all(|b| b.is_ascii_digit())
-            && !p.starts_with('0')
-            && p.parse::<u16>().is_ok_and(|n| n != 0)
-    });
-    host_ok && port_ok
+    matches!(
+        crate::net::parse_https_authority(rest),
+        Ok((
+            crate::net::ParsedHost::Domain(_) | crate::net::ParsedHost::Ipv4(_),
+            _
+        ))
+    )
 }
 
 /// A key of a later suite, as a certificate's or a receive key record's `suite_keys` carries
@@ -416,6 +411,7 @@ mod tests {
             "https://inbox.example",
             "https://inbox.example:8443",
             "https://127.0.0.1",
+            "https://127.0.0.1:8443",
         ] {
             assert!(is_origin(ok), "{ok}");
         }
@@ -429,11 +425,30 @@ mod tests {
             "https://inbox.example:99999",
             "https://inbox.example:0",
             "https://inbox.example:00443",
+            "https://inbox.example:+443",
             "https://-",
             "https://.",
             "https://inbox..example",
             "https://-inbox.example",
             "https://",
+            "https://127.1",
+            "https://2130706433",
+            "https://0x7f000001",
+            "https://999.999.999.999",
+            "https://0177.0.0.1",
+            "https://127.000.0.1",
+            "https://inbox.123",
+            "https://[2606:4700::1111]",
+            "https://[2001:db8::1]",
+            "https://[2001:db8::1]:8443",
+            "https://[::1]",
+            "https://[::1",
+            "https://::1]",
+            "https://[2606:4700::1111]:",
+            "https://[2606:4700::1111]:0",
+            "https://[2606:4700::1111]:08443",
+            "https://[2606:4700::1111]:+443",
+            "https://[2606:4700::1111]/",
         ] {
             assert!(!is_origin(bad), "{bad}");
         }

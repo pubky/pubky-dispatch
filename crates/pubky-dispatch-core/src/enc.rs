@@ -2,7 +2,6 @@
 //! `derive()`, base64url, z-base-32, Pubky IDs, App IDs and kids.
 
 use base64::Engine as _;
-use serde_json::Value;
 use zeroize::Zeroize;
 
 use crate::error::{Error, Result, invalid};
@@ -16,9 +15,15 @@ pub(crate) struct Obj {
     first: bool,
 }
 
+/// Write a JSON string, escaped as JSON escapes it, directly into `out`.
+fn write_quoted(out: &mut Vec<u8>, text: &str) {
+    // Serializing `&str` to a `Vec<u8>` is infallible in `serde_json`.
+    let _ = serde_json::to_writer(out, text);
+}
+
 /// A JSON string, escaped as JSON escapes it.
 pub(crate) fn quote(text: &str) -> String {
-    Value::String(text.to_owned()).to_string()
+    serde_json::to_string(text).unwrap_or_default()
 }
 
 impl Obj {
@@ -35,14 +40,14 @@ impl Obj {
             self.out.push(b',');
         }
         self.first = false;
-        self.out.extend_from_slice(quote(name).as_bytes());
+        write_quoted(&mut self.out, name);
         self.out.push(b':');
     }
 
     /// A string member.
     pub(crate) fn str(&mut self, name: &str, value: &str) -> &mut Self {
         self.key(name);
-        self.out.extend_from_slice(quote(value).as_bytes());
+        write_quoted(&mut self.out, value);
         self
     }
 
@@ -89,8 +94,15 @@ pub(crate) fn array(items: &[Vec<u8>]) -> Vec<u8> {
 
 /// A JSON array of strings.
 pub(crate) fn string_array(items: &[String]) -> Vec<u8> {
-    let quoted: Vec<Vec<u8>> = items.iter().map(|s| quote(s).into_bytes()).collect();
-    array(&quoted)
+    let mut out = vec![b'['];
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_quoted(&mut out, item);
+    }
+    out.push(b']');
+    out
 }
 
 /// A signed document's carrying form `{"body":...,"sig":...}` (Dispatch wire 2.2).

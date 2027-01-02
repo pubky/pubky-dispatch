@@ -2,42 +2,21 @@
 //! "Accepting a write", 7.4.9): what becomes of a record the app wrote under the scope it
 //! lost, for the readers that held it and for one that joins afterwards.
 
-use pubky_dispatch_client::app::{App, AppError, AppEvent, RecordTarget};
+use pubky_dispatch_client::app::{App, AppEvent, RecordTarget};
 use pubky_dispatch_core::records::IDENTITY_PATH;
 use pubky_dispatch_signer::CertChange;
-use serde_json::{Value, json};
+use serde_json::json;
 
 use super::enrollment::{enroll, status};
 use super::join::{app_status, events};
 use super::messaging::{joined_as, joined_with_records};
 use super::records::{look, shown};
-use super::{ORIGIN, STEP_MS};
+use super::{ORIGIN, STEP_MS, ended_app};
 use crate::parties::{Asking, NOTES, NOTES_LISTS, notes_collection, notes_protocol_with_records};
 use crate::{FlowResult, World};
 
 /// A day in milliseconds.
 const DAY_MS: u64 = 24 * 3_600_000;
-
-/// How a call ended, for the trace: the error's kind and its code at the Dispatch, never its
-/// text.
-fn ended<T>(result: &Result<T, AppError>) -> Value {
-    match result {
-        Ok(_) => json!({ "ok": true }),
-        Err(error) => {
-            let shown = format!("{error:?}");
-            let kinds: Vec<&str> = shown
-                .split(|c: char| !c.is_ascii_alphanumeric())
-                .filter(|word| word.chars().next().is_some_and(|c| c.is_ascii_uppercase()))
-                .take(3)
-                .collect();
-            json!({
-                "ok": false,
-                "error": kinds.join(" "),
-                "code": error.code().map(|code| code.as_str().to_owned()),
-            })
-        }
-    }
-}
 
 /// The events' names, and of a flagged write the rule that flagged it, which is what this
 /// flow is about.
@@ -65,7 +44,7 @@ async fn record_at(world: &World, name: &str, app: &mut App, target: &RecordTarg
     world.outcome(
         &format!("what {name} reads of the record"),
         &json!({
-            "ended": ended(&read),
+            "ended": ended_app(&read, 3),
             "record": shown(read.as_ref().ok().and_then(Option::as_ref)),
             "events": raised(&app.take_events()),
         }),
@@ -141,7 +120,7 @@ pub async fn renewal_drops_scope(world: &World) -> FlowResult {
     world.outcome(
         "the wallet after the renewal",
         &json!({
-            "ended": ended(&read),
+            "ended": ended_app(&read, 3),
             "events": events(&read.as_ref().map_or_else(|_| wallet.take_events(), |report| report.events.clone())),
             "scopes": wallet.cert().body().scopes.clone(),
             "app": app_status(&mut wallet),
@@ -153,7 +132,7 @@ pub async fn renewal_drops_scope(world: &World) -> FlowResult {
         .await;
     world.outcome(
         "the wallet tried to write the record without the scope",
-        &json!({ "ended": ended(&again), "events": events(&wallet.take_events()) }),
+        &json!({ "ended": ended_app(&again, 3), "events": events(&wallet.take_events()) }),
     );
     world.advance_ms(STEP_MS);
 
@@ -166,7 +145,7 @@ pub async fn renewal_drops_scope(world: &World) -> FlowResult {
     let fetched = phone.fetch_key_bundle().await;
     world.outcome(
         "the phone fetched its keys",
-        &json!({ "ended": ended(&fetched), "app": app_status(&mut phone) }),
+        &json!({ "ended": ended_app(&fetched, 3), "app": app_status(&mut phone) }),
     );
     world.advance_ms(STEP_MS);
     record_at(world, "the phone, after the renewal,", &mut phone, &target).await?;
@@ -295,7 +274,7 @@ pub async fn reduction_unpublished(world: &World) -> FlowResult {
     world.outcome(
         "the wallet after the renewal",
         &json!({
-            "ended": ended(&read),
+            "ended": ended_app(&read, 3),
             "scopes": wallet.cert().body().scopes.clone(),
             "app": app_status(&mut wallet),
         }),

@@ -171,14 +171,7 @@ impl SqliteStore {
 
         // Enforce private permissions on the SQLite database file on Unix.
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Ok(meta) = std::fs::metadata(&db_path) {
-                let mut perms = meta.permissions();
-                perms.set_mode(0o600);
-                let _ = std::fs::set_permissions(&db_path, perms);
-            }
-        }
+        set_unix_mode(&db_path, 0o600)?;
 
         let journal_mode: String = conn
             .query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))
@@ -259,9 +252,10 @@ impl SqliteStore {
     /// # Errors
     ///
     /// Returns [`SqliteStoreError::NotFound`] if `dir`, its locks directory, or a non-empty
-    /// database file does not exist, [`SqliteStoreError::WrongKeyOrCorrupt`] if the database
-    /// header is missing, corrupt, or does not match `key`, [`SqliteStoreError::Busy`] if the
-    /// store is busy within the configured timeout, or I/O / SQLite errors.
+    /// database file does not exist, [`SqliteStoreError::WrongKeyOrCorrupt`] if the database is
+    /// not in WAL mode or its header is missing, corrupt, or does not match `key`,
+    /// [`SqliteStoreError::Busy`] if the store is busy within the configured timeout, or I/O /
+    /// SQLite errors.
     pub fn open_existing(dir: impl AsRef<Path>, key: StoreKey) -> Result<Self, SqliteStoreError> {
         Self::open_existing_with_config(dir, key, SqliteStoreConfig::default())
     }
@@ -272,9 +266,9 @@ impl SqliteStore {
     /// # Errors
     ///
     /// Returns [`SqliteStoreError::NotFound`] if no initialized database exists in `dir`,
-    /// [`SqliteStoreError::WrongKeyOrCorrupt`] if the database header is missing, corrupt, or
-    /// does not match `key`, [`SqliteStoreError::Busy`] if the store is busy within `config`'s
-    /// timeouts, or I/O / SQLite errors.
+    /// [`SqliteStoreError::WrongKeyOrCorrupt`] if the database is not in WAL mode or its header
+    /// is missing, corrupt, or does not match `key`, [`SqliteStoreError::Busy`] if the store is
+    /// busy within `config`'s timeouts, or I/O / SQLite errors.
     pub fn open_existing_with_config(
         dir: impl AsRef<Path>,
         key: StoreKey,
@@ -338,6 +332,15 @@ impl SqliteStore {
         let keys = key.derive();
         let conn = open_existing_connection(&db_path, config.busy_timeout)
             .map_err(map_open_sqlite_error)?;
+
+        // WAL mode is part of the initialized-store contract (`open` sets it, and `connect`
+        // relies on WAL concurrency and checkpointing rather than mutating journal mode per op).
+        let journal_mode: String = conn
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .map_err(map_open_sqlite_error)?;
+        if !journal_mode.eq_ignore_ascii_case("wal") {
+            return Err(SqliteStoreError::WrongKeyOrCorrupt);
+        }
 
         let existing_header: Option<Vec<u8>> = conn
             .query_row(
@@ -416,29 +419,12 @@ impl SqliteStore {
         }
     }
 
-    fn apply_batch(&self, batch: WriteBatch) -> Result<(), StoreError> {
-        // Prepare encrypted keys and values before starting the write transaction so a size or
+    fn prepare_batch(&self, batch: WriteBatch) -> Result<PreparedBatch, StoreError> {
+        // Prepare encrypted keys and values before taking locks or starting the write
+        // transaction so CPU-bound encryption never stalls unrelated namespaces and a size or
         // encryption error never touches SQLite.
-        enum PreparedWrite {
-            Put {
-                ns_id: [u8; 32],
-                kid: [u8; 32],
-                k_enc: Vec<u8>,
-                v_enc: Vec<u8>,
-            },
-            Delete {
-                ns_id: [u8; 32],
-                kid: [u8; 32],
-            },
-            DeletePrefix {
-                ns: String,
-                ns_id: [u8; 32],
-                prefix: Vec<u8>,
-            },
-        }
-
         let mut needs_scrub = false;
-        let mut prepared = Vec::with_capacity(batch.writes().len());
+        let mut writes = Vec::with_capacity(batch.writes().len());
         for write in batch.into_writes() {
             match write {
                 Write::Put { ns, key, value } => {
@@ -446,7 +432,7 @@ impl SqliteStore {
                     let kid = self.keys.key_id(&ns, &key);
                     let k_enc = self.keys.seal_key(&ns_id, &kid, &key)?;
                     let v_enc = self.keys.seal_value(&ns, &key, &value)?;
-                    prepared.push(PreparedWrite::Put {
+                    writes.push(PreparedWrite::Put {
                         ns_id,
                         kid,
                         k_enc,
@@ -457,22 +443,33 @@ impl SqliteStore {
                     needs_scrub = true;
                     let ns_id = self.keys.namespace_id(&ns);
                     let kid = self.keys.key_id(&ns, &key);
-                    prepared.push(PreparedWrite::Delete { ns_id, kid });
+                    writes.push(PreparedWrite::Delete { ns_id, kid });
                 }
                 Write::DeletePrefix { ns, prefix } => {
                     needs_scrub = true;
                     let ns_id = self.keys.namespace_id(&ns);
-                    prepared.push(PreparedWrite::DeletePrefix { ns, ns_id, prefix });
+                    writes.push(PreparedWrite::DeletePrefix { ns, ns_id, prefix });
                 }
             }
         }
+        Ok(PreparedBatch {
+            writes,
+            needs_scrub,
+        })
+    }
+
+    fn apply_prepared(&self, prepared: PreparedBatch) -> Result<(), StoreError> {
+        let PreparedBatch {
+            writes,
+            mut needs_scrub,
+        } = prepared;
 
         let mut conn = self.connect()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(map_pre_commit_error)?;
 
-        for write in prepared {
+        for write in writes {
             match write {
                 PreparedWrite::Put {
                     ns_id,
@@ -482,55 +479,53 @@ impl SqliteStore {
                 } => {
                     if !needs_scrub {
                         let existed: bool = tx
-                            .query_row(
+                            .prepare_cached(
                                 "SELECT EXISTS(SELECT 1 FROM entry_keys WHERE ns = ?1 AND kid = ?2)",
-                                params![ns_id.as_slice(), kid.as_slice()],
-                                |row| row.get(0),
                             )
+                            .map_err(map_pre_commit_error)?
+                            .query_row(params![ns_id.as_slice(), kid.as_slice()], |row| row.get(0))
                             .map_err(map_pre_commit_error)?;
                         if existed {
                             needs_scrub = true;
                         }
                     }
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT OR REPLACE INTO entry_keys (ns, kid, k_enc) VALUES (?1, ?2, ?3)",
-                        params![ns_id.as_slice(), kid.as_slice(), k_enc],
                     )
+                    .map_err(map_pre_commit_error)?
+                    .execute(params![ns_id.as_slice(), kid.as_slice(), k_enc])
                     .map_err(map_pre_commit_error)?;
-                    tx.execute(
+                    tx.prepare_cached(
                         "INSERT OR REPLACE INTO entry_values (ns, kid, v_enc) VALUES (?1, ?2, ?3)",
-                        params![ns_id.as_slice(), kid.as_slice(), v_enc],
                     )
+                    .map_err(map_pre_commit_error)?
+                    .execute(params![ns_id.as_slice(), kid.as_slice(), v_enc])
                     .map_err(map_pre_commit_error)?;
                 }
                 PreparedWrite::Delete { ns_id, kid } => {
-                    tx.execute(
-                        "DELETE FROM entry_keys WHERE ns = ?1 AND kid = ?2",
-                        params![ns_id.as_slice(), kid.as_slice()],
-                    )
-                    .map_err(map_pre_commit_error)?;
-                    tx.execute(
-                        "DELETE FROM entry_values WHERE ns = ?1 AND kid = ?2",
-                        params![ns_id.as_slice(), kid.as_slice()],
-                    )
-                    .map_err(map_pre_commit_error)?;
+                    tx.prepare_cached("DELETE FROM entry_keys WHERE ns = ?1 AND kid = ?2")
+                        .map_err(map_pre_commit_error)?
+                        .execute(params![ns_id.as_slice(), kid.as_slice()])
+                        .map_err(map_pre_commit_error)?;
+                    tx.prepare_cached("DELETE FROM entry_values WHERE ns = ?1 AND kid = ?2")
+                        .map_err(map_pre_commit_error)?
+                        .execute(params![ns_id.as_slice(), kid.as_slice()])
+                        .map_err(map_pre_commit_error)?;
                 }
                 PreparedWrite::DeletePrefix { ns, ns_id, prefix } => {
                     if prefix.is_empty() {
-                        tx.execute(
-                            "DELETE FROM entry_keys WHERE ns = ?1",
-                            params![ns_id.as_slice()],
-                        )
-                        .map_err(map_pre_commit_error)?;
-                        tx.execute(
-                            "DELETE FROM entry_values WHERE ns = ?1",
-                            params![ns_id.as_slice()],
-                        )
-                        .map_err(map_pre_commit_error)?;
+                        tx.prepare_cached("DELETE FROM entry_keys WHERE ns = ?1")
+                            .map_err(map_pre_commit_error)?
+                            .execute(params![ns_id.as_slice()])
+                            .map_err(map_pre_commit_error)?;
+                        tx.prepare_cached("DELETE FROM entry_values WHERE ns = ?1")
+                            .map_err(map_pre_commit_error)?
+                            .execute(params![ns_id.as_slice()])
+                            .map_err(map_pre_commit_error)?;
                     } else {
                         let matching_kids = {
                             let mut stmt = tx
-                                .prepare("SELECT kid, k_enc FROM entry_keys WHERE ns = ?1")
+                                .prepare_cached("SELECT kid, k_enc FROM entry_keys WHERE ns = ?1")
                                 .map_err(map_pre_commit_error)?;
                             let iter = stmt
                                 .query_map(params![ns_id.as_slice()], read_kid_and_blob)
@@ -546,15 +541,15 @@ impl SqliteStore {
                             kids
                         };
                         for kid in matching_kids {
-                            tx.execute(
-                                "DELETE FROM entry_keys WHERE ns = ?1 AND kid = ?2",
-                                params![ns_id.as_slice(), kid.as_slice()],
-                            )
-                            .map_err(map_pre_commit_error)?;
-                            tx.execute(
+                            tx.prepare_cached("DELETE FROM entry_keys WHERE ns = ?1 AND kid = ?2")
+                                .map_err(map_pre_commit_error)?
+                                .execute(params![ns_id.as_slice(), kid.as_slice()])
+                                .map_err(map_pre_commit_error)?;
+                            tx.prepare_cached(
                                 "DELETE FROM entry_values WHERE ns = ?1 AND kid = ?2",
-                                params![ns_id.as_slice(), kid.as_slice()],
                             )
+                            .map_err(map_pre_commit_error)?
+                            .execute(params![ns_id.as_slice(), kid.as_slice()])
                             .map_err(map_pre_commit_error)?;
                         }
                     }
@@ -573,6 +568,29 @@ impl SqliteStore {
 
         Ok(())
     }
+}
+
+enum PreparedWrite {
+    Put {
+        ns_id: [u8; 32],
+        kid: [u8; 32],
+        k_enc: Vec<u8>,
+        v_enc: Vec<u8>,
+    },
+    Delete {
+        ns_id: [u8; 32],
+        kid: [u8; 32],
+    },
+    DeletePrefix {
+        ns: String,
+        ns_id: [u8; 32],
+        prefix: Vec<u8>,
+    },
+}
+
+struct PreparedBatch {
+    writes: Vec<PreparedWrite>,
+    needs_scrub: bool,
 }
 
 impl StateStore for SqliteStore {
@@ -664,8 +682,13 @@ impl StateStore for SqliteStore {
             .into_iter()
             .map(|ns| (ns.to_owned(), self.keys.lock_filename(ns)))
             .collect();
+        // Prepare encrypted keys and values before taking namespace locks so CPU-bound
+        // encryption never holds `transaction.lock` or blocks unrelated namespaces. Lock
+        // ordering (`transaction.lock -> active -> sorted <ns>.lock -> SQLite BEGIN IMMEDIATE`)
+        // is preserved unchanged.
+        let prepared = self.prepare_batch(batch)?;
         let _guards = self.locks.lock_unowned(&namespaces)?;
-        self.apply_batch(batch)
+        self.apply_prepared(prepared)
     }
 
     fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
@@ -680,11 +703,14 @@ impl StateStore for SqliteStore {
         batch: WriteBatch,
     ) -> Result<CommitOutcome, StoreError> {
         check_owned_batch(ns, &batch)?;
+        // Check ownership before encrypting so a displaced owner returns `NotOwner` without
+        // doing encryption work, keeping the OS lease held until SQLite commits.
         let Some(lease) = self.locks.hold_owner(ns, owner) else {
             return Ok(CommitOutcome::NotOwner);
         };
         if !batch.is_empty() {
-            self.apply_batch(batch)?;
+            let prepared = self.prepare_batch(batch)?;
+            self.apply_prepared(prepared)?;
         }
         // Keep the OS lock alive until after the transaction commits.
         drop(lease);
@@ -700,7 +726,16 @@ fn create_private_dir(path: &Path) -> std::io::Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         builder.mode(0o700);
     }
-    builder.create(path)
+    builder.create(path)?;
+    #[cfg(unix)]
+    set_unix_mode(path, 0o700)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
 }
 
 fn open_connection(db_path: &Path, busy_timeout: Duration) -> rusqlite::Result<Connection> {
