@@ -15,6 +15,10 @@ use crate::http::source::NetworkSource;
 /// A minute in milliseconds.
 const MINUTE_MS: u64 = 60_000;
 
+/// Baseline map capacity retained after window rollover or pruning so a traffic spike does
+/// not pin peak allocation forever.
+const RETAINED_CAPACITY: usize = 1024;
+
 /// Counts per key in the current fixed minute.
 #[derive(Debug)]
 pub struct MinuteWindows<K> {
@@ -54,6 +58,9 @@ impl<K: Eq + Hash> MinuteWindows<K> {
         if minute > window.minute {
             window.minute = minute;
             window.counts.clear();
+            if window.counts.capacity() > RETAINED_CAPACITY {
+                window.counts.shrink_to(RETAINED_CAPACITY);
+            }
         }
         window
     }
@@ -94,6 +101,9 @@ impl<K: Eq + Hash> MinuteWindows<K> {
     /// the next window; a refusal doesn't count.
     pub fn take(&self, key: K, limit: u32, now_ms: u64) -> Result<(), u64> {
         let window = &mut *self.at(now_ms);
+        if limit == 0 {
+            return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
+        }
         let count = window.counts.entry(key).or_insert(0);
         if *count >= limit {
             return Err(retry_after_s(window.minute, MINUTE_MS, now_ms));
@@ -183,6 +193,17 @@ impl<K: Eq + Hash> KeyedWindows<K> {
             state
                 .windows
                 .retain(|_, (at, _)| at.saturating_add(1) >= minute);
+            let retained = state.windows.len();
+            if state.windows.capacity() > retained.saturating_mul(2).max(RETAINED_CAPACITY) {
+                state.windows.shrink_to(retained.max(RETAINED_CAPACITY));
+            }
+        }
+        if limit == 0 {
+            let window_at = state
+                .windows
+                .get(&key)
+                .map_or(minute, |(at, _)| (*at).max(minute));
+            return Err(retry_after_s(window_at, self.window_ms, now_ms));
         }
         let (at, count) = state.windows.entry(key).or_insert((minute, 0));
         if minute > *at {
@@ -344,6 +365,23 @@ mod tests {
     }
 
     #[test]
+    fn test_minute_windows_zero_limit_inserts_nothing_and_rollover_shrinks() {
+        let windows = MinuteWindows::default();
+        assert_eq!(windows.take(0u32, 0, T0), Err(60));
+        assert!(windows.is_empty());
+
+        for key in 0..(RETAINED_CAPACITY as u32 * 4) {
+            assert_eq!(windows.take(key, 1, T0), Ok(()));
+        }
+        let peak_cap = windows.state.lock().counts.capacity();
+        assert!(peak_cap > RETAINED_CAPACITY * 2);
+
+        assert_eq!(windows.take(0u32, 1, T0 + MINUTE_MS), Ok(()));
+        let shrunk_cap = windows.state.lock().counts.capacity();
+        assert!(shrunk_cap < peak_cap, "peak={peak_cap} shrunk={shrunk_cap}");
+    }
+
+    #[test]
     fn test_failed_authentications_refuse_the_source_past_the_limit() {
         let limiter = FailedAuthentications::new(60);
         for _ in 0..60 {
@@ -416,5 +454,24 @@ mod tests {
         // The third in the hour waits for the next one.
         assert_eq!(windows.take("app", 2, hour + 59 * MINUTE_MS), Err(60));
         assert!(windows.take("app", 2, 2 * hour).is_ok());
+    }
+
+    #[test]
+    fn test_keyed_windows_zero_limit_inserts_nothing_and_prune_shrinks() {
+        let minute = |m: u64| m * MINUTE_MS;
+        let windows = KeyedWindows::default();
+        assert_eq!(windows.take(0u32, 0, minute(10)), Err(60));
+        assert!(windows.is_empty());
+
+        for key in 0..(KEYED_PRUNE_AT as u32 + 512) {
+            assert_eq!(windows.take(key, 1, minute(10)), Ok(()));
+        }
+        let peak_cap = windows.state.lock().windows.capacity();
+        assert!(peak_cap >= KEYED_PRUNE_AT);
+
+        assert_eq!(windows.take(999_999u32, 1, minute(12)), Ok(()));
+        assert_eq!(windows.len(), 1);
+        let shrunk_cap = windows.state.lock().windows.capacity();
+        assert!(shrunk_cap < peak_cap, "peak={peak_cap} shrunk={shrunk_cap}");
     }
 }
