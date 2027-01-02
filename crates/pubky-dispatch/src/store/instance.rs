@@ -76,24 +76,44 @@ impl LockTiming {
         self.every.saturating_mul(2)
     }
 
-    /// The lock session's settings, so the server closes it once its client is gone, but
-    /// only after the client would have stopped: an idle timeout of three checks; TCP
+    /// The portable lock session settings, so the server closes it once its client is gone,
+    /// but only after the client would have stopped: an idle timeout of three checks; TCP
     /// keepalives after one quiet check, one a second, as many as the seconds of three
-    /// checks; a user timeout of three checks, which on Linux closes a peer that stopped
-    /// answering, keepalives or data, after it (a server that doesn't take it closes on the
-    /// keepalives, after four checks); and no statement past one check.
+    /// checks; and no statement past one check.
     fn session_settings(self) -> String {
         let every_ms = self.every.as_millis().max(1);
         let keepalive_s = self.every.as_secs().max(1);
         format!(
             "SET idle_session_timeout = {idle}; SET tcp_keepalives_idle = {keepalive_s}; \
              SET tcp_keepalives_interval = 1; SET tcp_keepalives_count = {count}; \
-             SET tcp_user_timeout = {user}; SET statement_timeout = {every_ms}",
+             SET statement_timeout = {every_ms}",
             idle = self.idle().as_millis().max(1),
             count = keepalive_s.saturating_mul(3),
-            user = every_ms.saturating_mul(3),
         )
     }
+
+    /// The Linux-only user timeout of three checks, which closes a peer that stopped
+    /// answering, keepalives or data, after it; executed separately so servers that return
+    /// SQLSTATE `0A000` (`feature_not_supported`) still keep the portable keepalive settings
+    /// (closing on keepalives after four checks).
+    fn tcp_user_timeout_setting(self) -> String {
+        let user = self.every.as_millis().max(1).saturating_mul(3);
+        format!("SET tcp_user_timeout = {user}")
+    }
+}
+
+/// PostgreSQL SQLSTATE `0A000` (`feature_not_supported`).
+const SQLSTATE_FEATURE_NOT_SUPPORTED: &str = "0A000";
+
+/// Ensure the unsupported `tcp_user_timeout` warning is logged once per process.
+static WARN_TCP_USER_TIMEOUT: std::sync::Once = std::sync::Once::new();
+
+/// Whether `error` is PostgreSQL database error SQLSTATE `0A000` (`feature_not_supported`).
+fn is_feature_not_supported(error: &sqlx::Error) -> bool {
+    error
+        .as_database_error()
+        .and_then(sqlx::error::DatabaseError::code)
+        .is_some_and(|code| code == SQLSTATE_FEATURE_NOT_SUPPORTED)
 }
 
 /// Why [`InstanceLock::keep`] ended: the process can no longer tell that it holds the
@@ -350,6 +370,21 @@ impl InstanceLock {
         conn.execute(timing.session_settings().as_str())
             .await
             .map_err(StoreError::from_db)?;
+        if let Err(error) = conn
+            .execute(timing.tcp_user_timeout_setting().as_str())
+            .await
+        {
+            if is_feature_not_supported(&error) {
+                WARN_TCP_USER_TIMEOUT.call_once(|| {
+                    tracing::warn!(
+                        "database server does not support tcp_user_timeout (SQLSTATE 0A000); \
+                         continuing with TCP keepalives"
+                    );
+                });
+            } else {
+                return Err(StoreError::from_db(error).into());
+            }
+        }
         let asked = clock();
         let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
             .bind(INSTANCE_LOCK_KEY)
@@ -798,14 +833,77 @@ mod tests {
             timing.session_settings(),
             "SET idle_session_timeout = 15000; SET tcp_keepalives_idle = 5; \
              SET tcp_keepalives_interval = 1; SET tcp_keepalives_count = 15; \
-             SET tcp_user_timeout = 15000; SET statement_timeout = 5000"
+             SET statement_timeout = 5000"
+        );
+        assert_eq!(
+            timing.tcp_user_timeout_setting(),
+            "SET tcp_user_timeout = 15000"
+        );
+    }
+
+    #[test]
+    fn test_store_instance_lock_tcp_user_timeout_sqlstate_0a000() {
+        #[derive(Debug)]
+        struct FakeDbError(Option<&'static str>);
+
+        impl std::fmt::Display for FakeDbError {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "fake database error {:?}", self.0)
+            }
+        }
+
+        impl std::error::Error for FakeDbError {}
+
+        impl sqlx::error::DatabaseError for FakeDbError {
+            fn message(&self) -> &str {
+                "fake database error"
+            }
+
+            fn code(&self) -> Option<std::borrow::Cow<'_, str>> {
+                self.0.map(std::borrow::Cow::Borrowed)
+            }
+
+            fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+
+            fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+                self
+            }
+
+            fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+                self
+            }
+
+            fn kind(&self) -> sqlx::error::ErrorKind {
+                sqlx::error::ErrorKind::Other
+            }
+        }
+
+        let db_err = |code| sqlx::Error::Database(Box::new(FakeDbError(code)));
+
+        assert!(is_feature_not_supported(&db_err(Some("0A000"))));
+        assert!(!is_feature_not_supported(&db_err(Some("42501"))));
+        assert!(!is_feature_not_supported(&db_err(Some("57P01"))));
+        assert!(!is_feature_not_supported(&db_err(None)));
+        assert!(!is_feature_not_supported(&sqlx::Error::RowNotFound));
+        assert!(!is_feature_not_supported(&sqlx::Error::Io(
+            std::io::Error::other("io"),
+        )));
+
+        let portable = LockTiming::SERVICE.session_settings();
+        assert!(!portable.contains("tcp_user_timeout"));
+        assert_eq!(
+            LockTiming::SERVICE.tcp_user_timeout_setting(),
+            "SET tcp_user_timeout = 15000"
         );
     }
 
     #[tokio::test]
     async fn test_store_instance_lock_session_has_its_settings_on_tcp() {
-        // Over TCP the server takes every setting, so it closes the session itself once its
-        // client is gone.
+        // Over TCP the server takes every portable setting, and takes `tcp_user_timeout`
+        // wherever the host OS supports it, so it closes the session itself once its client
+        // is gone.
         let Some(db) = crate::store::testing::test_database().await else {
             return;
         };
@@ -825,7 +923,6 @@ mod tests {
             ("tcp_keepalives_idle", "5"),
             ("tcp_keepalives_interval", "1"),
             ("tcp_keepalives_count", "15"),
-            ("tcp_user_timeout", "15000"),
             ("statement_timeout", "5s"),
         ] {
             let shown: String = sqlx::query_scalar(&format!("SHOW {name}"))
@@ -833,6 +930,20 @@ mod tests {
                 .await
                 .expect("show");
             assert_eq!(shown, value, "{name}");
+        }
+        let shown: String = sqlx::query_scalar("SHOW tcp_user_timeout")
+            .fetch_one(&mut *conn)
+            .await
+            .expect("show tcp_user_timeout");
+        match conn
+            .execute(LockTiming::SERVICE.tcp_user_timeout_setting().as_str())
+            .await
+        {
+            Ok(_) => assert_eq!(shown, "15000", "tcp_user_timeout"),
+            Err(error) => assert!(
+                is_feature_not_supported(&error),
+                "unexpected tcp_user_timeout error: {error}"
+            ),
         }
         drop(held);
         db.drop_database().await.expect("drop");
