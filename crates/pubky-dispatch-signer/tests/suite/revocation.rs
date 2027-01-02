@@ -22,15 +22,11 @@ use pubky_dispatch_signer::Alert;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     ApprovedRequest, CertChange, KeyRecoveryConfirmed, RecordsDiscarded, Refusal, Signer,
-    SignerError, SignerStatus, UserConfirmed,
+    SignerError, SignerStatus,
 };
 use serde_json::Value;
 
 const DAY_MS: u64 = 86_400_000;
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 /// The bundle parts the Dispatch holds for `app`, opened with its bundle secret.
 fn opened(world: &World, app: &App) -> Vec<KeyBundleContents> {
@@ -2435,9 +2431,9 @@ async fn test_full_bundle_lost_answer_is_resumed_with_the_same_parts() {
     let landed = world.dispatch.bundle_parts_of(&id);
     assert_eq!(key_bundle_puts(&world, &id), before + landed.len());
     // A later run: the flow goes first, with the same bytes.
-    assert!(
-        signer.serve_full_bundles().await.is_err(),
-        "a flow in progress"
+    assert_eq!(
+        signer.serve_full_bundles().await.unwrap_err(),
+        SignerError::Refused(Refusal::FlowInProgress)
     );
     signer.resume().await.unwrap();
     assert_eq!(
@@ -2527,10 +2523,7 @@ async fn test_revocation_shows_and_warns_of_the_open_attempts_it_orphans() {
     world.dispatch.open_attempt([2; 32], [2; 16], id).unwrap();
     assert_eq!(signer.open_attempts(id).await.unwrap(), 2);
     let picked = pubky_dispatch_client::clock::Clock::now_ms(&*world.clock) - 1_000;
-    let removed = signer
-        .revoke(id, Some(picked), UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap();
+    let removed = signer.revoke(id, Some(picked), confirmed()).await.unwrap();
     assert!(removed.listed_cert(&id).is_none(), "never held back");
     let warning = |open_attempts| Alert::RevokedWithOpenAttempts {
         app_id: id,
@@ -2601,10 +2594,7 @@ async fn test_revocation_without_open_attempts_warns_of_none() {
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
     assert_eq!(signer.open_attempts(id).await.unwrap(), 0);
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap();
+    signer.revoke(id, None, confirmed()).await.unwrap();
     assert!(
         !signer
             .alerts()
@@ -2645,10 +2635,7 @@ async fn test_revocation_goes_on_when_the_removal_read_fails() {
         path: "/apps".into(),
         after: 2,
     });
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap_err();
+    signer.revoke(id, None, confirmed()).await.unwrap_err();
     assert!(
         world.dispatch.app(&id).revoked_at.is_some(),
         "taken at the Dispatch"
@@ -2677,10 +2664,7 @@ async fn test_revocation_warning_stays_current_once_the_app_is_removed() {
     let id = app.keys.app_id_bytes();
     world.dispatch.open_attempt([1; 32], [1; 16], id).unwrap();
     world.dispatch.open_attempt([2; 32], [2; 16], id).unwrap();
-    signer
-        .revoke(id, None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap();
+    signer.revoke(id, None, confirmed()).await.unwrap();
     assert_eq!(revoked_warnings(&signer), vec![(id, 2)]);
     signer.complete_removals().await.unwrap();
     signer.complete_removals().await.unwrap();
@@ -2714,10 +2698,7 @@ async fn test_revocation_warning_keeps_its_place_among_the_alerts() {
     world.dispatch.open_attempt([2; 32], [2; 16], a).unwrap();
     world.dispatch.open_attempt([3; 32], [3; 16], b).unwrap();
     for id in [a, b] {
-        signer
-            .revoke(id, None, UserConfirmed::shown_and_confirmed())
-            .await
-            .unwrap();
+        signer.revoke(id, None, confirmed()).await.unwrap();
     }
     assert_eq!(revoked_warnings(&signer), vec![(a, 2), (b, 1)]);
     let place = |signer: &Signer| {

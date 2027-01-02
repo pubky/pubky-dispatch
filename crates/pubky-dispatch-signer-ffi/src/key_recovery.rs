@@ -1305,7 +1305,10 @@ mod tests {
                 Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
             ));
             // A closed signer surveys nothing.
-            assert!(old.survey_key_recovery().await.is_err());
+            assert!(matches!(
+                old.survey_key_recovery().await,
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+            ));
             recovered.shutdown().await.unwrap();
         })
         .await;
@@ -1324,7 +1327,13 @@ mod tests {
                 .await
                 .unwrap();
             service.lose_next_enroll_answer();
-            assert!(recovery.recover(Vec::new(), CONFIRMED).await.is_err());
+            assert!(matches!(
+                recovery.recover(Vec::new(), CONFIRMED).await,
+                Err(SignerFfiError::Service {
+                    kind: crate::ServiceFailure::Transport,
+                    ..
+                })
+            ));
             let pending = service
                 .open_signer(Box::new(Vault), host.boxed())
                 .await
@@ -1362,7 +1371,10 @@ mod tests {
             );
             assert_eq!(signer.status().unwrap(), SignerStatus::Signing);
             signer.shutdown().await.unwrap();
-            assert!(signer.pending_key_recovery().await.is_err());
+            assert!(matches!(
+                signer.pending_key_recovery().await,
+                Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
+            ));
         })
         .await;
     }
@@ -1510,7 +1522,13 @@ mod tests {
             let host = MemoryHost::default();
             let loss = loss_surveyed(&service, Vault, &host).await.unwrap();
             service.lose_next_enroll_answer();
-            assert!(loss.declare(Vec::new(), CONFIRMED).await.is_err());
+            assert!(matches!(
+                loss.declare(Vec::new(), CONFIRMED).await,
+                Err(SignerFfiError::Service {
+                    kind: crate::ServiceFailure::Transport,
+                    ..
+                })
+            ));
             let pending = service
                 .open_signer(Box::new(Vault), host.boxed())
                 .await
@@ -1554,21 +1572,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_survey_provider_loss_with_key_refuses_a_malformed_origin_before_the_store() {
+    async fn test_surveys_refuse_a_malformed_origin_before_the_store() {
+        // Both key-recovery and provider-loss surveys refuse a malformed origin before the
+        // host store is asked anything.
         bounded(async {
             let home = Home::default();
             let (service, old, _) = enrolled(&home).await;
             let host = MemoryHost::default();
             let origin = "not a valid origin".to_owned();
-            let survey =
-                service.survey_provider_loss_with_key(Box::new(Vault), host.boxed(), origin);
             assert!(matches!(
-                survey.await,
+                service
+                    .survey_provider_loss_with_key(Box::new(Vault), host.boxed(), origin.clone())
+                    .await,
                 Err(SignerFfiError::InvalidData {
                     kind: crate::CoreFailure::Invalid
                 })
             ));
-            assert_eq!(host.state().calls, 0);
+            assert!(matches!(
+                service
+                    .survey_key_recovery_new(Box::new(Vault), host.boxed(), Some(origin))
+                    .await,
+                Err(SignerFfiError::InvalidData {
+                    kind: crate::CoreFailure::Invalid
+                })
+            ));
+            {
+                let state = host.state();
+                assert_eq!(state.calls, 0);
+                assert!(state.store_id_threads.is_empty());
+            }
             old.shutdown().await.unwrap();
         })
         .await;
@@ -1650,7 +1682,13 @@ mod tests {
                 .await
                 .unwrap();
             service_b.lose_next_enroll_answer();
-            assert!(b_recovery.recover(Vec::new(), CONFIRMED).await.is_err());
+            assert!(matches!(
+                b_recovery.recover(Vec::new(), CONFIRMED).await,
+                Err(SignerFfiError::Service {
+                    kind: crate::ServiceFailure::Transport,
+                    ..
+                })
+            ));
             let pending_b = records_of(&host, SEED_B);
             assert!(!pending_b.is_empty());
             // The test identity's survey on the same store; then the vault holds the other
@@ -1859,32 +1897,6 @@ mod tests {
             release_owed_locks(host.boxed()).await.unwrap();
             assert!(!host.held());
             *home.files.lock().unwrap() = saved;
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    async fn test_survey_key_recovery_new_refuses_a_malformed_origin_before_the_store() {
-        // As the built-in store does, before the host store is asked anything.
-        bounded(async {
-            let home = Home::default();
-            let (service, _, _) = enrolled(&home).await;
-            let host = MemoryHost::default();
-            assert!(matches!(
-                service
-                    .survey_key_recovery_new(
-                        Box::new(Vault),
-                        host.boxed(),
-                        Some("not a valid origin".into())
-                    )
-                    .await,
-                Err(SignerFfiError::InvalidData {
-                    kind: crate::CoreFailure::Invalid
-                })
-            ));
-            let state = host.state();
-            assert_eq!(state.calls, 0);
-            assert!(state.store_id_threads.is_empty());
         })
         .await;
     }

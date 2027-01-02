@@ -22,14 +22,9 @@ use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     AbortOutcome, AddOutcome, Alert, CertChange, IdentityKeyring, IdentitySecret, KeyError,
     KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal, SecretVault,
-    Signer, SignerEnv, SignerError, SignerStatus, UserAction, UserConfirmed, VaultError,
-    new_handover_key,
+    Signer, SignerEnv, SignerError, SignerStatus, UserAction, VaultError, new_handover_key,
 };
 use serde_json::json;
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 /// Approve `app` and have it join, returning its certificate.
 async fn approved(world: &World, signer: &mut Signer, app: &App) -> AppCert {
@@ -383,10 +378,7 @@ async fn test_hand_over_to_another_app_after_an_abort_won() {
 
     // The new signer manages the identity from the records it took: it revokes the first
     // target, whose keys rotate away.
-    let revoked = new
-        .revoke(s.app_id(), None, UserConfirmed::shown_and_confirmed())
-        .await
-        .unwrap();
+    let revoked = new.revoke(s.app_id(), None, confirmed()).await.unwrap();
     assert!(revoked.listed_cert(&s.app_id()).is_none());
     assert_eq!(revoked.data_epoch(), first.data_epoch() + 1);
     assert_eq!(revoked.body().signer, new.install_id());
@@ -588,7 +580,20 @@ async fn test_take_over_ambiguous_answers_delete_nothing() {
         } else {
             resume_receiving(world.env(store.clone()), identity, vault.clone()).await
         };
-        assert!(result.is_err(), "fault {i}");
+        let error = result
+            .err()
+            .unwrap_or_else(|| panic!("fault {i}: expected error"));
+        if i < 3 {
+            assert!(
+                matches!(error, SignerError::Dispatch(_)),
+                "fault {i}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, SignerError::InvalidData(_)),
+                "fault {i}: {error:?}"
+            );
+        }
         assert!(holds_records(&store).await, "fault {i}: kept");
         assert!(!vault_holds(&vault), "fault {i}");
     }
@@ -1064,7 +1069,12 @@ async fn test_dispatch_showing_each_side_the_other_leaves_the_old_key() {
     assert_eq!(lost, SignerError::Refused(Refusal::TakeOverCancelled));
     assert!(!vault_holds(&vault));
     // The old install still holds the key, and still deletes nothing.
-    assert!(s.old.resume().await.is_err());
+    assert_eq!(
+        s.old.resume().await.unwrap_err(),
+        SignerError::Refused(Refusal::SuccessorUnproven {
+            install: new_version.body().signer,
+        })
+    );
     assert!(vault_holds(&world.vault));
     assert!(holds_records(&s.old_store).await);
 }
@@ -3022,11 +3032,12 @@ async fn take_back_raced_by_live_new_signer(world: &World, s: &mut Setup) -> (Si
 }
 
 #[tokio::test]
-async fn test_take_back_that_loses_keeps_the_key_and_stops() {
+async fn test_take_back_that_loses_keeps_the_key_stops_and_survives_reopen() {
     // A take-back that loses to the new signer's next version leaves the old install
     // stopped, keeping its key and records, even with the new signer's backup there as proof:
-    // the user said the new signer was lost (Dispatch wire 3.12). It signs nothing, and its
-    // take-back is never sent again.
+    // the user said the new signer was lost (Dispatch wire 3.12). It signs nothing, its
+    // take-back is never sent again, and the reopened install stays stopped until restored
+    // on the user's word.
     let world = World::new();
     let mut s = setup(&world).await;
     let (new, vault) = take_back_raced_by_live_new_signer(&world, &mut s).await;
@@ -3064,18 +3075,6 @@ async fn test_take_back_that_loses_keeps_the_key_and_stops() {
         "the stopped install sends nothing"
     );
     assert!(vault_holds(&world.vault));
-}
-
-#[tokio::test]
-async fn test_take_back_that_loses_keeps_the_key_after_a_reopen() {
-    // The same, read again from the store: the reopened install keeps the key, stays
-    // stopped, and can take the identity over again from the new signer's backup on the
-    // user's word.
-    let world = World::new();
-    let mut s = setup(&world).await;
-    let (new, _vault) = take_back_raced_by_live_new_signer(&world, &mut s).await;
-    let new_install = new.install_id();
-    s.old.resume().await.unwrap_err();
     drop(s.old);
 
     let mut old = Signer::open(world.env(s.old_store.clone()), world.keyring())
@@ -3204,53 +3203,41 @@ async fn take_back_refused_for_good(world: &World, s: &mut Setup) -> Signer {
 }
 
 #[tokio::test]
-async fn test_take_back_signed_keeps_the_key_when_proof_follows_on_resume() {
+async fn test_take_back_signed_keeps_the_key_when_proof_follows() {
     // The take-back's delivery ended without landing, and the new signer, alive after all,
     // writes its backup at its first version. The proof no longer deletes the key: once the
-    // user took the identity back, this install stops as one that isn't named, keeping it
-    // (Dispatch wire 3.12).
-    let world = World::new();
-    let mut s = setup(&world).await;
-    let mut new = take_back_refused_for_good(&world, &mut s).await;
-    new.resume().await.unwrap();
-    assert_eq!(
-        world.backup().identity_doc().body().signer,
-        new.install_id()
-    );
+    // user took the identity back, this install stops as one that isn't named, keeping it,
+    // whether resumed or asked for a take-back again (Dispatch wire 3.12).
+    for via_take_back in [false, true] {
+        let world = World::new();
+        let mut s = setup(&world).await;
+        let mut new = take_back_refused_for_good(&world, &mut s).await;
+        new.resume().await.unwrap();
+        assert_eq!(
+            world.backup().identity_doc().body().signer,
+            new.install_id()
+        );
 
-    assert_eq!(
-        s.old.resume().await.unwrap_err(),
-        SignerError::NotNamed {
-            install: new.install_id()
-        }
-    );
-    assert!(vault_holds(&world.vault));
-    assert!(holds_records(&s.old_store).await);
-    assert_eq!(
-        s.old.status(),
-        SignerStatus::ManagedBy {
-            install: new.install_id()
-        }
-    );
-}
-
-#[tokio::test]
-async fn test_take_back_signed_keeps_the_key_when_proof_follows_on_take_back() {
-    // The same, with the user asking for the take-back again: the proof that the new signer
-    // runs ends the take-back, and the key stays.
-    let world = World::new();
-    let mut s = setup(&world).await;
-    let mut new = take_back_refused_for_good(&world, &mut s).await;
-    new.resume().await.unwrap();
-
-    assert_eq!(
-        s.old.take_back(confirmed()).await.unwrap_err(),
-        SignerError::NotNamed {
-            install: new.install_id()
-        }
-    );
-    assert!(vault_holds(&world.vault));
-    assert!(holds_records(&s.old_store).await);
+        let error = if via_take_back {
+            s.old.take_back(confirmed()).await.unwrap_err()
+        } else {
+            s.old.resume().await.unwrap_err()
+        };
+        assert_eq!(
+            error,
+            SignerError::NotNamed {
+                install: new.install_id()
+            }
+        );
+        assert!(vault_holds(&world.vault));
+        assert!(holds_records(&s.old_store).await);
+        assert_eq!(
+            s.old.status(),
+            SignerStatus::ManagedBy {
+                install: new.install_id()
+            }
+        );
+    }
 }
 
 #[tokio::test]
@@ -4844,92 +4831,91 @@ async fn test_take_over_never_signs_at_a_version_spent_by_one_that_ended() {
 }
 
 #[tokio::test]
-async fn test_restore_new_signs_above_a_version_spent_by_a_take_over_that_ended() {
-    let world = World::new();
-    let s = ended_with_a_version_spent(&world, false, false).await;
-    let new = Signer::restore_new(world.env(s.store), world.keyring(), confirmed())
-        .await
-        .unwrap();
-    assert_eq!(new.status(), SignerStatus::Signing);
-    let own = new.identity_doc().unwrap().unwrap();
-    assert_eq!(own.version(), s.version + 1);
-}
-
-#[tokio::test]
-async fn test_key_recovery_signs_above_a_version_spent_by_a_take_over_that_ended() {
-    // With no backup, the identity key alone goes on from the service's copy.
-    let world = World::new();
-    let s = ended_with_a_version_spent(&world, false, false).await;
-    let files = &world.homeserver.files;
-    files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
-    let env = || world.env(s.store.clone());
-    let shown = Signer::survey_key_recovery_new(env(), world.keyring())
-        .await
-        .unwrap();
-    let key = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
-    let before = world.sent_docs().len();
-    let new = Signer::restore_new(env(), world.keyring(), key)
-        .await
-        .unwrap();
-    assert_eq!(new.status(), SignerStatus::Signing);
-    let own = &world.sent_docs()[before];
-    assert_eq!(own.body().signer, new.install_id());
-    assert_eq!(own.version(), s.version + 1);
-}
-
-#[tokio::test]
-async fn test_take_over_signing_signs_above_a_version_spent_by_a_take_over_that_ended() {
-    let world = World::new();
-    let s = ended_with_a_version_spent(&world, false, false).await;
-    let env = world.env(s.store);
-    let new = Signer::take_over_signing(env, world.keyring(), UserAction::started())
-        .await
-        .unwrap();
-    assert!(!new.records_replaced);
-    assert_eq!(new.signer.status(), SignerStatus::Signing);
-    let own = new.signer.identity_doc().unwrap().unwrap();
-    assert_eq!(own.version(), s.version + 1);
-}
-
-#[tokio::test]
-async fn test_restore_own_signs_above_a_version_spent_by_a_take_over_that_ended() {
-    let world = World::new();
-    let s = ended_with_a_version_spent(&world, false, false).await;
-    let (env, named) = (world.env(s.store), s.old.install_id());
-    let new = Signer::restore_own(env, world.keyring(), named, UserAction::started())
-        .await
-        .unwrap();
-    assert_eq!(new.signer.status(), SignerStatus::Signing);
-    let own = new.signer.identity_doc().unwrap().unwrap();
-    assert_eq!(own.version(), s.version + 1);
-}
-
-#[tokio::test]
-async fn test_provider_loss_with_key_signs_above_a_version_spent_by_a_take_over_that_ended() {
+async fn test_recovery_paths_sign_above_a_version_spent_by_a_take_over_that_ended() {
     use pubky_dispatch_client::testing::{Router, ScriptedDispatch};
 
-    let origin = "https://recovery.example";
-    let world = World::new();
-    let s = ended_with_a_version_spent(&world, false, false).await;
-    let service =
-        ScriptedDispatch::unenrolled_at(&world.key, [0x5e; 32], Arc::clone(&world.clock), origin);
-    let router = Arc::new(Router::new());
-    router.add_dispatch(origin, &service);
-    let env = || {
-        let mut env = world.env(s.store.clone());
-        env.transport = router.clone();
-        env
-    };
-    let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), origin)
-        .await
-        .unwrap();
-    let key = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
-    let new = Signer::declare_provider_loss_with_key(env(), world.keyring(), key)
-        .await
-        .unwrap();
-    assert_eq!(new.status(), SignerStatus::Signing);
-    let own = service.identity_doc().unwrap();
-    assert_eq!((own.generation(), own.version()), (2, s.version + 1));
+    // Every recovery path on a store whose ended take-over spent a version signs above it.
+    {
+        let world = World::new();
+        let s = ended_with_a_version_spent(&world, false, false).await;
+        let new = Signer::restore_new(world.env(s.store), world.keyring(), confirmed())
+            .await
+            .unwrap();
+        assert_eq!(new.status(), SignerStatus::Signing);
+        let own = new.identity_doc().unwrap().unwrap();
+        assert_eq!(own.version(), s.version + 1);
+    }
+    {
+        // With no backup, the identity key alone goes on from the service's copy.
+        let world = World::new();
+        let s = ended_with_a_version_spent(&world, false, false).await;
+        let files = &world.homeserver.files;
+        files.lock().unwrap().remove(SIGNER_BACKUP_PATH);
+        let env = || world.env(s.store.clone());
+        let shown = Signer::survey_key_recovery_new(env(), world.keyring())
+            .await
+            .unwrap();
+        let key = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let before = world.sent_docs().len();
+        let new = Signer::restore_new(env(), world.keyring(), key)
+            .await
+            .unwrap();
+        assert_eq!(new.status(), SignerStatus::Signing);
+        let own = &world.sent_docs()[before];
+        assert_eq!(own.body().signer, new.install_id());
+        assert_eq!(own.version(), s.version + 1);
+    }
+    {
+        let world = World::new();
+        let s = ended_with_a_version_spent(&world, false, false).await;
+        let env = world.env(s.store);
+        let new = Signer::take_over_signing(env, world.keyring(), UserAction::started())
+            .await
+            .unwrap();
+        assert!(!new.records_replaced);
+        assert_eq!(new.signer.status(), SignerStatus::Signing);
+        let own = new.signer.identity_doc().unwrap().unwrap();
+        assert_eq!(own.version(), s.version + 1);
+    }
+    {
+        let world = World::new();
+        let s = ended_with_a_version_spent(&world, false, false).await;
+        let (env, named) = (world.env(s.store), s.old.install_id());
+        let new = Signer::restore_own(env, world.keyring(), named, UserAction::started())
+            .await
+            .unwrap();
+        assert_eq!(new.signer.status(), SignerStatus::Signing);
+        let own = new.signer.identity_doc().unwrap().unwrap();
+        assert_eq!(own.version(), s.version + 1);
+    }
+    {
+        let origin = "https://recovery.example";
+        let world = World::new();
+        let s = ended_with_a_version_spent(&world, false, false).await;
+        let service = ScriptedDispatch::unenrolled_at(
+            &world.key,
+            [0x5e; 32],
+            Arc::clone(&world.clock),
+            origin,
+        );
+        let router = Arc::new(Router::new());
+        router.add_dispatch(origin, &service);
+        let env = || {
+            let mut env = world.env(s.store.clone());
+            env.transport = router.clone();
+            env
+        };
+        let shown = Signer::survey_provider_loss_with_key(env(), world.keyring(), origin)
+            .await
+            .unwrap();
+        let key = KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]);
+        let new = Signer::declare_provider_loss_with_key(env(), world.keyring(), key)
+            .await
+            .unwrap();
+        assert_eq!(new.status(), SignerStatus::Signing);
+        let own = service.identity_doc().unwrap();
+        assert_eq!((own.generation(), own.version()), (2, s.version + 1));
+    }
 }
 
 #[tokio::test]

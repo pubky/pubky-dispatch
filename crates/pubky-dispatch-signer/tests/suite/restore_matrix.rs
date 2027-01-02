@@ -18,9 +18,7 @@ use pubky_dispatch_core::records::{
     SignerBackup, SignerRecords,
 };
 use pubky_dispatch_core::sig::SignedDoc;
-use pubky_dispatch_signer::{
-    Alert, KeyRecoveryConfirmed, Signer, SignerError, SignerStatus, UserConfirmed,
-};
+use pubky_dispatch_signer::{Alert, KeyRecoveryConfirmed, Signer, SignerError, SignerStatus};
 use tokio::sync::OnceCell;
 
 /// How the install was restored.
@@ -92,10 +90,6 @@ enum Call {
 
 const OTHER: [u8; 16] = [7; 16];
 const TAKER: [u8; 16] = [9; 16];
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 fn app(seed: u8) -> App {
     App::with_keys(

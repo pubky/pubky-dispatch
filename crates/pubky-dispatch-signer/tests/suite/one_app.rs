@@ -13,7 +13,6 @@ use pubky_dispatch_core::records::app_record_path;
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{
     CertChange, GrantPath, Protocol, Protocols, Refusal, ScopeDef, Signer, SignerError,
-    UserConfirmed,
 };
 
 const DAY_MS: u64 = 86_400_000;
@@ -118,10 +117,6 @@ async fn approve_renewal(signer: &mut Signer, app: &App) {
     let review = signer.review(&app.request, &app.auth).unwrap();
     assert!(review.renews);
     signer.approve(review).await.unwrap();
-}
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
 }
 
 #[tokio::test]

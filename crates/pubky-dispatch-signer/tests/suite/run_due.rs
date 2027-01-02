@@ -7,10 +7,124 @@ use std::sync::Arc;
 use crate::common::*;
 use crate::run_due_setup::*;
 use pubky_dispatch_client::clock::Clock;
-use pubky_dispatch_client::store::MemoryStore;
-use pubky_dispatch_client::testing::Fault as DispatchFault;
-use pubky_dispatch_core::records::app_record_path;
-use pubky_dispatch_signer::{Signer, UserConfirmed};
+use pubky_dispatch_client::store::{KeyValue, MemoryStore, StateStore, WriteBatch};
+use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
+use pubky_dispatch_core::ops::OpKind;
+use pubky_dispatch_core::records::{AppRecord, AppRecordBody, IdentityDoc, app_record_path};
+use pubky_dispatch_core::sig::SignedDoc;
+use pubky_dispatch_signer::Signer;
+use pubky_dispatch_signer::state::signer_namespace;
+use tokio::sync::OnceCell;
+
+struct ManyAppsSnapshot {
+    doc: IdentityDoc,
+    records: Vec<SignedDoc>,
+    homeserver: Vec<(String, Vec<u8>)>,
+    store: Vec<KeyValue>,
+}
+
+struct ManyAppsCache {
+    n32: ManyAppsSnapshot,
+    n33: ManyAppsSnapshot,
+    n34: ManyAppsSnapshot,
+    n35: ManyAppsSnapshot,
+}
+
+static MANY_APPS: OnceCell<ManyAppsCache> = OnceCell::const_new();
+
+impl ManyAppsCache {
+    async fn build() -> Self {
+        let world = World::new();
+        allow_many_apps(&world);
+        let store = Arc::new(MemoryStore::new());
+        let mut signer = Signer::create(world.env(store.clone()), world.keyring(), DISPATCH_ORIGIN)
+            .await
+            .unwrap();
+        signer.resume().await.unwrap();
+        let ns = signer_namespace(&world.key.public());
+        let all = apps(35);
+        let mut records = Vec::with_capacity(all.len());
+        let mut snapshots: [Option<ManyAppsSnapshot>; 4] = [None, None, None, None];
+        for (index, app) in all.iter().enumerate() {
+            let review = signer.review(&app.request, &app.auth).unwrap();
+            let approved = signer.approve(review).await.unwrap();
+            signer.claim_delivered(&approved.request).await.unwrap();
+            let cert = world.join(app, &approved);
+            let record =
+                AppRecord::sign(&app.keys, AppRecordBody::new(&cert, Vec::new(), START_MS))
+                    .unwrap();
+            records.push(record.signed().clone());
+            let count = index + 1;
+            if (32..=35).contains(&count) {
+                let entries = store.scan(&ns, b"", None, 1_000).unwrap();
+                assert!(entries.len() < 1_000);
+                let homeserver: Vec<(String, Vec<u8>)> = world
+                    .homeserver
+                    .files
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                snapshots[count - 32] = Some(ManyAppsSnapshot {
+                    doc: signer.identity_doc().unwrap().unwrap(),
+                    records: records.clone(),
+                    homeserver,
+                    store: entries,
+                });
+            }
+        }
+        let [n32, n33, n34, n35] = snapshots.map(Option::unwrap);
+        Self { n32, n33, n34, n35 }
+    }
+
+    fn snapshot(&self, n: u8) -> &ManyAppsSnapshot {
+        match n {
+            32 => &self.n32,
+            33 => &self.n33,
+            34 => &self.n34,
+            35 => &self.n35,
+            _ => panic!("no cached snapshot for {n} apps"),
+        }
+    }
+}
+
+/// Hydrate a fresh `world` with `n` (`32..=35`) joined apps from the cached snapshot,
+/// avoiding repeated sequential approval crypto across the 32-record budget tests.
+async fn hydrate_many_apps(world: &World, n: u8) -> (Signer, Vec<App>) {
+    let cache = MANY_APPS.get_or_init(ManyAppsCache::build).await;
+    let snap = cache.snapshot(n);
+    allow_many_apps(world);
+    let created = world.create_staged_account().await;
+    assert_eq!(created, START_MS);
+    world.dispatch.deliver_identity(&snap.doc).unwrap();
+    let all = apps(n);
+    for (app, record) in all.iter().zip(&snap.records) {
+        world
+            .dispatch
+            .app_op(
+                &app.keys,
+                OpKind::AppPut {
+                    record: record.clone(),
+                },
+            )
+            .unwrap();
+    }
+    for (path, bytes) in &snap.homeserver {
+        world.homeserver.set(path, bytes.clone());
+    }
+    let store = Arc::new(MemoryStore::new());
+    let ns = signer_namespace(&world.key.public());
+    let mut batch = WriteBatch::new();
+    for (key, value) in &snap.store {
+        batch.put(&ns, key.clone(), value.clone()).unwrap();
+    }
+    store.commit(batch).unwrap();
+    let signer = Signer::open(world.env(store), world.keyring())
+        .await
+        .unwrap();
+    (signer, all)
+}
 
 #[tokio::test]
 async fn test_run_due_renews_four_a_run_the_soonest_to_expire_first() {
@@ -62,16 +176,9 @@ async fn test_run_due_answers_four_full_bundle_requests_a_run_the_oldest_first()
 }
 
 /// `n` apps whose records are on the Homeserver leave at once: their removal owes `n` record
-/// deletions. Returns how many of those records are still held.
-async fn leaving_with_records(
-    world: &World,
-    signer: &mut Signer,
-    n: u8,
-) -> impl Fn() -> usize + use<> {
-    let apps = apps(n);
-    for app in &apps {
-        world.approve(signer, app).await;
-    }
+/// deletions. Returns the signer and how many of those records are still held.
+async fn leaving_with_records(world: &World, n: u8) -> (Signer, impl Fn() -> usize + use<>) {
+    let (signer, apps) = hydrate_many_apps(world, n).await;
     let paths: Vec<String> = apps
         .iter()
         .map(|app| {
@@ -82,12 +189,13 @@ async fn leaving_with_records(
         })
         .collect();
     let homeserver = Arc::clone(&world.homeserver);
-    move || {
+    let held = move || {
         paths
             .iter()
             .filter(|p| homeserver.file(p).is_some())
             .count()
-    }
+    };
+    (signer, held)
 }
 
 #[tokio::test]
@@ -95,8 +203,7 @@ async fn test_run_due_deletes_32_records_a_run() {
     // Thirty-three apps leave at once: of the 33 record deletions owed, a run makes 32, and
     // the next the last.
     let world = World::new();
-    let mut signer = enrolled_for_many(&world).await;
-    let held = leaving_with_records(&world, &mut signer, 33).await;
+    let (mut signer, held) = leaving_with_records(&world, 33).await;
     let report = signer.run_due().await.unwrap();
     assert_eq!(held(), 1);
     assert!(report.deletions_left && report.more_due());
@@ -108,8 +215,7 @@ async fn test_run_due_deletes_32_records_a_run() {
 #[tokio::test]
 async fn test_run_due_deleting_exactly_32_records_says_nothing_more_is_due() {
     let world = World::new();
-    let mut signer = enrolled_for_many(&world).await;
-    let held = leaving_with_records(&world, &mut signer, 32).await;
+    let (mut signer, held) = leaving_with_records(&world, 32).await;
     let report = signer.run_due().await.unwrap();
     assert_eq!(held(), 0);
     assert!(!report.deletions_left && !report.more_due());
@@ -250,11 +356,7 @@ async fn test_run_due_with_a_clock_that_goes_back_counts_its_time_passed() {
 /// checks, in App ID order, wait for the next run. Returns the restored signer and the apps
 /// that stay, then the apps that left.
 async fn restored_owing_checks(world: &World, n: u8, stays: u8) -> (Signer, Vec<App>) {
-    let mut signer = enrolled_for_many(world).await;
-    let all = apps(stays + n);
-    for app in &all {
-        world.approve(&mut signer, app).await;
-    }
+    let (mut signer, all) = hydrate_many_apps(world, stays + n).await;
     let apps = &all[usize::from(stays)..];
     for app in apps {
         world.dispatch.leave(app.keys.app_id_bytes()).unwrap();
@@ -265,7 +367,7 @@ async fn restored_owing_checks(world: &World, n: u8, stays: u8) -> (Signer, Vec<
     let smallest = apps.iter().map(|a| a.keys.app_id_bytes()).min().unwrap();
     *world.homeserver.failing_read_path.lock().unwrap() = Some(app_record_path(&smallest));
     let env = world.env(Arc::new(MemoryStore::new()));
-    let restored = Signer::restore_new(env, world.keyring(), UserConfirmed::shown_and_confirmed())
+    let restored = Signer::restore_new(env, world.keyring(), confirmed())
         .await
         .unwrap();
     *world.homeserver.failing_read_path.lock().unwrap() = None;
@@ -360,11 +462,7 @@ async fn test_run_due_failing_deletions_hold_back_no_other_record() {
     // Thirty-three apps leave; every deletion fails in the first run, which tries 32 and
     // reminds of every grant. The next run tries the one left first, and it goes.
     let world = World::new();
-    let mut signer = enrolled_for_many(&world).await;
-    let apps = apps(33);
-    for app in &apps {
-        world.approve(&mut signer, app).await;
-    }
+    let (mut signer, apps) = hydrate_many_apps(&world, 33).await;
     let paths: Vec<String> = apps
         .iter()
         .map(|a| app_record_path(&a.keys.app_id_bytes()))
@@ -406,11 +504,7 @@ async fn test_run_due_deletes_32_records_however_its_steps_nest() {
     // Thirty-three apps leave while another app's renewal is due: the renewal's own run of
     // the owed steps doesn't start a budget of its own, so the run deletes 32 records.
     let world = World::new();
-    let mut signer = enrolled_for_many(&world).await;
-    let apps = apps(34);
-    for app in &apps {
-        world.approve(&mut signer, app).await;
-    }
+    let (mut signer, apps) = hydrate_many_apps(&world, 34).await;
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
     for app in &apps[..33] {
         let id = app.keys.app_id_bytes();
@@ -437,11 +531,7 @@ async fn test_run_due_a_check_that_keeps_failing_holds_back_no_other() {
     // the read of one keeps failing. It goes behind the others, so the first run checks and
     // deletes the other 32.
     let world = World::new();
-    let mut signer = enrolled_for_many(&world).await;
-    let apps = apps(33);
-    for app in &apps {
-        world.approve(&mut signer, app).await;
-    }
+    let (mut signer, apps) = hydrate_many_apps(&world, 33).await;
     for app in &apps {
         world.dispatch.leave(app.keys.app_id_bytes()).unwrap();
     }
@@ -459,13 +549,9 @@ async fn test_run_due_a_check_that_keeps_failing_holds_back_no_other() {
     let failing = app_record_path(&smallest);
     *world.homeserver.failing_read_path.lock().unwrap() = Some(failing.clone());
     let env = world.env(Arc::new(MemoryStore::new()));
-    let mut restored = Signer::restore_new(
-        env,
-        world.keyring(),
-        pubky_dispatch_signer::UserConfirmed::shown_and_confirmed(),
-    )
-    .await
-    .unwrap();
+    let mut restored = Signer::restore_new(env, world.keyring(), confirmed())
+        .await
+        .unwrap();
     restored.run_due().await.unwrap();
     let held: Vec<&String> = paths
         .iter()
@@ -495,11 +581,7 @@ async fn test_renew_expiring_renews_a_joined_app_behind_four_being_cut_off() {
     for (n, app) in apps[..4].iter().enumerate() {
         (0..=n).for_each(|_| unreachable());
         signer
-            .revoke(
-                app.keys.app_id_bytes(),
-                None,
-                UserConfirmed::shown_and_confirmed(),
-            )
+            .revoke(app.keys.app_id_bytes(), None, confirmed())
             .await
             .unwrap_err();
     }

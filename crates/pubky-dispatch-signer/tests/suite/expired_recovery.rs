@@ -14,18 +14,12 @@ use pubky_dispatch_core::records::{
     ACCOUNT_OBSERVATION_VALIDITY_MS, Enrollment, EnrollmentBody, EnrollmentIntent, IDENTITY_PATH,
     IdentityDoc, IdentityPolicy, SIGNER_BACKUP_PATH,
 };
-use pubky_dispatch_signer::{
-    Alert, Refusal, Signer, SignerError, SignerStatus, Source, UserConfirmed,
-};
+use pubky_dispatch_signer::{Alert, Refusal, Signer, SignerError, SignerStatus, Source};
 
 /// The service the signer recovers at.
 const NEW_ORIGIN: &str = "https://recovery.example";
 const NEW_SECRET: [u8; 32] = [0x5e; 32];
 const ENROLL: &str = "/v1/enroll";
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 /// The world's transport reaches the service at [`NEW_ORIGIN`] and nothing else.
 fn reach(world: &mut World, service: &Arc<ScriptedDispatch>) {
