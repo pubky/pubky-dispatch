@@ -10,9 +10,13 @@ use inbox_http::redirect::Policy;
 use inbox_http::{Client, ClientBuilder, Method, RequestBuilder};
 use pubky_dispatch_client::approval::{Error as RelayError, InboxHttp};
 use pubky_dispatch_core::net::{UrlUse, check_addresses, check_url};
+#[cfg(feature = "test-fixtures")]
+use std::collections::BTreeSet;
 use std::io;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
+#[cfg(feature = "test-fixtures")]
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use url::{Host, Url};
@@ -106,10 +110,43 @@ fn unbuilt() -> SignerFfiError {
     }
 }
 
-/// Whether `url` is the test relay on loopback, over plain HTTP.
+/// Bound loopback ports of live [`crate::FixtureRelay`] instances.
+#[cfg(feature = "test-fixtures")]
+static TEST_RELAY_PORTS: Mutex<BTreeSet<u16>> = Mutex::new(BTreeSet::new());
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn register_test_relay_port(port: u16) {
+    TEST_RELAY_PORTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(port);
+}
+
+#[cfg(feature = "test-fixtures")]
+pub(crate) fn unregister_test_relay_port(port: u16) {
+    TEST_RELAY_PORTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .remove(&port);
+}
+
+/// Whether `url` targets a live [`crate::FixtureRelay`] on loopback over plain HTTP.
 #[cfg(feature = "test-fixtures")]
 fn is_test_relay(url: &Url) -> bool {
-    url.scheme() == "http" && url.host_str() == Some("127.0.0.1")
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return false;
+    }
+    let Some(port) = url.port_or_known_default() else {
+        return false;
+    };
+    TEST_RELAY_PORTS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(&port)
 }
 
 /// Refuse a sign-in `link` whose relay the client never contacts, before the user reviews the
@@ -171,15 +208,24 @@ fn built(builder: ClientBuilder) -> Result<Client, SignerFfiError> {
 
 impl InboxHttp for RelayClient {
     async fn request(&self, method: Method, url: Url) -> Result<RequestBuilder, RelayError> {
-        #[cfg(feature = "test-fixtures")]
-        if is_test_relay(&url) {
-            return Ok(self.loopback.request(method, url));
-        }
-        // An address literal reaches no resolver, so it is checked here too. It stays refused,
-        // so this ends the approval ([`InboxHttp::request`]).
-        check_url(url.as_str(), &UrlUse::Relay).map_err(|_| RelayError::InvalidInbox)?;
         let deletes = method == Method::DELETE;
-        let request = self.client.request(method, url);
+        #[cfg(feature = "test-fixtures")]
+        let client = if is_test_relay(&url) {
+            &self.loopback
+        } else {
+            // An address literal reaches no resolver, so it is checked here too. It stays
+            // refused, so this ends the approval ([`InboxHttp::request`]).
+            check_url(url.as_str(), &UrlUse::Relay).map_err(|_| RelayError::InvalidInbox)?;
+            &self.client
+        };
+        #[cfg(not(feature = "test-fixtures"))]
+        let client = {
+            // An address literal reaches no resolver, so it is checked here too. It stays
+            // refused, so this ends the approval ([`InboxHttp::request`]).
+            check_url(url.as_str(), &UrlUse::Relay).map_err(|_| RelayError::InvalidInbox)?;
+            &self.client
+        };
+        let request = client.request(method, url);
         Ok(if deletes {
             request.timeout(DELETE_TIMEOUT)
         } else {
@@ -332,5 +378,75 @@ mod tests {
         // A TLS handshake record that holds a ClientHello.
         assert_eq!((hello[0], hello[1], hello[5]), (22, 3, 1));
         assert!(rustls::crypto::CryptoProvider::get_default().is_none());
+    }
+
+    #[cfg(feature = "test-fixtures")]
+    #[tokio::test]
+    async fn test_relay_loopback_bypass_is_scoped_to_live_fixture_relays() {
+        let client = RelayClient::new().unwrap();
+        let link_for = |relay_url: &str| {
+            let mut link = Url::parse("pubkyauth://signin_grant").unwrap();
+            link.query_pairs_mut()
+                .append_pair("secret", "hidden")
+                .append_pair("relay", relay_url);
+            link.to_string()
+        };
+
+        // Keep an unregistered loopback listener bound so no live FixtureRelay can claim
+        // its port concurrently while this test runs.
+        let unregistered = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let unregistered_port = unregistered.local_addr().unwrap().port();
+        let unregistered_url: Url = format!("http://127.0.0.1:{unregistered_port}/inbox/a")
+            .parse()
+            .unwrap();
+        assert!(matches!(
+            client.request(Method::POST, unregistered_url.clone()).await,
+            Err(RelayError::InvalidInbox)
+        ));
+        assert!(check_relay(&link_for(unregistered_url.as_str())).is_err());
+
+        // A live FixtureRelay's bound URL is accepted while alive and enforces
+        // DELETE_TIMEOUT on DELETE requests; userinfo on the same port is refused.
+        let relay = crate::FixtureRelay::new().unwrap();
+        let live_url: Url = format!("{}a", relay.url()).parse().unwrap();
+        let live_link = relay.sign_in_link(true).unwrap();
+        assert!(check_relay(&live_link).is_ok());
+
+        let post = client
+            .request(Method::POST, live_url.clone())
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(post.timeout(), None);
+
+        let delete = client
+            .request(Method::DELETE, live_url.clone())
+            .await
+            .unwrap()
+            .build()
+            .unwrap();
+        assert_eq!(delete.timeout(), Some(&DELETE_TIMEOUT));
+
+        let with_userinfo: Url = format!(
+            "http://user@127.0.0.1:{}/inbox/a",
+            live_url.port_or_known_default().unwrap()
+        )
+        .parse()
+        .unwrap();
+        assert!(matches!(
+            client.request(Method::POST, with_userinfo).await,
+            Err(RelayError::InvalidInbox)
+        ));
+
+        // Dropping the FixtureRelay unregisters its port so both check_relay and
+        // RelayClient::request refuse it again.
+        drop(relay);
+        assert!(matches!(
+            client.request(Method::POST, live_url).await,
+            Err(RelayError::InvalidInbox)
+        ));
+        assert!(check_relay(&live_link).is_err());
+        drop(unregistered);
     }
 }
