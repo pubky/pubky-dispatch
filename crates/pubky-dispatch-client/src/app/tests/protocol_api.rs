@@ -1841,8 +1841,20 @@ async fn test_outbox_record_crossing_value_limit_only_with_failure_text_stays_qu
         .unwrap()
         .1
         .len();
-    app.withdraw_message(&probe_id).await.unwrap();
-    app.take_events();
+    let _ = app.take_events();
+    assert!(app.withdraw_message("sample", &probe_id).await.unwrap());
+    let probe_events = app.take_events();
+    let probe_event_id = match probe_events.as_slice() {
+        [
+            AppEvent::MessageUndelivered {
+                id,
+                msg_id,
+                resend: false,
+            },
+        ] if msg_id == &probe_id => *id,
+        other => panic!("expected only withdrawn probe duty event, got {other:?}"),
+    };
+    app.ack_events(probe_event_id).await.unwrap();
 
     let cap = usize::try_from(crate::store::MAX_VALUE_BYTES).unwrap();
     let pad = ((cap - probe_len - 8) / 4) * 4;
