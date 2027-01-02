@@ -440,13 +440,22 @@ impl CommitWriter<'_> {
         if save_needs_reload && tx.staged_next_duty().is_some() {
             return Err(AppError::Store(StoreError::Unavailable));
         }
-        let sub_scopes = std::mem::take(&mut tx.sub_scopes);
-        // Note staged history sub-scopes before awaiting the store commit so an uncertain
-        // outcome (`StoreError::Unknown` or cancellation after apply) cannot leave the
-        // cached scope set stale across reload.
-        if let Some(history_index) = &mut self.sub_scopes {
-            history_index.note_scopes(sub_scopes);
+        struct SubScopeGuard<'a> {
+            history_index: Option<&'a mut HistoryIndex>,
+            sub_scopes: Vec<(String, String)>,
         }
+
+        impl Drop for SubScopeGuard<'_> {
+            fn drop(&mut self) {
+                if !self.sub_scopes.is_empty()
+                    && let Some(history_index) = &mut self.history_index
+                {
+                    history_index.note_scopes(std::mem::take(&mut self.sub_scopes));
+                }
+            }
+        }
+
+        let sub_scopes = std::mem::take(&mut tx.sub_scopes);
         // Box the list checks and store write so a nested receive step can save on a small stack.
         let result = Box::pin(async {
             if !(tx.is_empty()
@@ -487,8 +496,23 @@ impl CommitWriter<'_> {
             // duties above the committed counter before writing the batch.
             tx.rebind_duties(self.next_duty(), self.duty_epoch())?;
             let duties = tx.take_duties();
-            tx.commit(&self.session.store).await?;
-            Ok(duties)
+            // Arm sub-scope noting right before awaiting the store commit: if the commit
+            // succeeds, returns `StoreError::Unknown`, or is cancelled mid-await, the guard
+            // notes the scopes so cached history sub-scopes never lag durable storage; on a
+            // definite pre-commit failure, disarm it so uncommitted scopes are not recorded.
+            let mut scope_guard = SubScopeGuard {
+                history_index: self.sub_scopes.as_deref_mut(),
+                sub_scopes,
+            };
+            match tx.commit(&self.session.store).await {
+                Ok(()) => Ok(duties),
+                Err(error) => {
+                    if !matches!(error, AppError::Store(StoreError::Unknown)) {
+                        scope_guard.sub_scopes.clear();
+                    }
+                    Err(error)
+                }
+            }
         })
         .await;
         match result {
@@ -923,8 +947,9 @@ mod tests {
             None
         );
 
-        // Failing/uncertain commit through a scoped writer conservatively records staged
-        // `tx.sub_scopes` before the commit await so reload cannot leave cached scopes stale.
+        // Definite pre-commit failure (`StoreError::Unavailable`) disarms `SubScopeGuard` so
+        // uncommitted `tx.sub_scopes` are not recorded; uncertain `StoreError::Unknown` is
+        // covered separately in `test_commit_notes_sub_scopes_before_uncertain_failure_and_tracks_dirty_time`.
         let mut history_index = HistoryIndex::default();
         history_index.seed_scanned_collection_for_test("sample");
         let mut tx_fail = session.tx();
@@ -948,7 +973,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, AppError::Store(StoreError::Unavailable)));
-        assert!(history_index.has_sub_scope_for_test("sample", "sample/child"));
+        assert!(!history_index.has_sub_scope_for_test("sample", "sample/child"));
 
         // Retry succeeds and leaves `HistoryIndex` recording the scope cleanly.
         session.clear_reloaded();

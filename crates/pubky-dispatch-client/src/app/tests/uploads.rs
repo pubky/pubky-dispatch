@@ -2278,16 +2278,30 @@ async fn test_upload_held_record_reread_with_mismatched_outer_collection_preserv
             .next()
             .expect("the record");
         let genuine = lost2.next.lock().shared.records[&key2].op.clone();
+        let peer = app_keys("phone");
+        let peer_cert = lost2
+            .w
+            .dispatch
+            .lock()
+            .apps
+            .get(&peer.app_id_bytes())
+            .and_then(|app| app.cert.as_ref())
+            .expect("phone certificate")
+            .signed()
+            .clone();
         let mut body2 = SignedOp::peek(&genuine).unwrap().body().clone();
+        body2.app_id = Some(peer.app_id_bytes());
         if let OpKind::RecordPut(ref mut put) = body2.kind {
             put.collection = [7; 32];
         }
-        let resigned = SignedOp::sign(&app_keys("wallet"), body2).unwrap();
+        let resigned = SignedOp::sign(&peer, body2).unwrap();
         {
             let mut next = lost2.next.lock();
             let held = next.shared.records.get_mut(&key2).unwrap();
             held.op = resigned.signed().clone();
             held.revision.item_hash = resigned.item_hash().unwrap();
+            held.writer = peer.app_id_bytes();
+            held.cert = Some(peer_cert);
             held.proof = None;
         }
         let changes = UploadChanges {

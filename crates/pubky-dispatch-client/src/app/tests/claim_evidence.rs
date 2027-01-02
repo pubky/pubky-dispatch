@@ -1831,7 +1831,12 @@ async fn test_claim_404_absent_and_unreadable_view_preserve_base_lookup_behavior
         let ns2 = client_namespace(&app2.app_id());
         let raw = w2.store.get(&ns2, claim_k.as_bytes()).unwrap().unwrap();
         let mut json: serde_json::Value = serde_json::from_slice(&raw).unwrap();
-        json["view"] = serde_json::json!({ "corrupt": true });
+        let data = json
+            .get_mut("d")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("schema envelope data object");
+        assert!(data.contains_key("view"), "stored claim must hold view");
+        data.insert("view".into(), serde_json::json!({ "corrupt": true }));
         let mut corrupt = WriteBatch::new();
         corrupt
             .put(&ns2, claim_k.as_bytes(), serde_json::to_vec(&json).unwrap())
@@ -1846,9 +1851,14 @@ async fn test_claim_404_absent_and_unreadable_view_preserve_base_lookup_behavior
                 .expect("clseen/<key> after provider loss");
             let mut seen_json: serde_json::Value = serde_json::from_slice(&seen_raw).unwrap();
             let beside = seen_json
-                .get_mut("beside")
+                .get_mut("d")
+                .and_then(|d| d.get_mut("beside"))
                 .and_then(serde_json::Value::as_object_mut)
                 .expect("beside view after post-loss read");
+            assert!(
+                beside.contains_key("view"),
+                "stored beside entry must hold view"
+            );
             beside.insert("view".into(), serde_json::json!({ "corrupt": true }));
             let mut seen_corrupt = WriteBatch::new();
             seen_corrupt
