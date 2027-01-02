@@ -1368,6 +1368,43 @@ mod tests {
         );
         let missing = serde_json::json!({"server_time_in": {"start": null}});
         assert!(Condition::read(&missing).is_err());
+        let extra_claim_step =
+            serde_json::json!({"claim_step": {"claim_key": b64(&[1; 32]), "step": 0, "x": 1}});
+        assert!(matches!(
+            Condition::read(&extra_claim_step),
+            Err(crate::Error::Invalid(_))
+        ));
+        let extra_outer =
+            serde_json::json!({"claim_step": {"claim_key": b64(&[1; 32]), "step": 0}, "x": 1});
+        assert!(matches!(
+            Condition::read(&extra_outer),
+            Err(crate::Error::Invalid(_))
+        ));
+        let mut op_with_extra: Value =
+            serde_json::from_slice(&body(attempt()).to_json().unwrap()).unwrap();
+        op_with_extra["conditions"] = serde_json::json!([extra_claim_step]);
+        assert_eq!(
+            OpBody::parse(&serde_json::to_vec(&op_with_extra).unwrap())
+                .unwrap_err()
+                .status(),
+            400
+        );
+        op_with_extra["conditions"] = serde_json::json!([extra_outer]);
+        assert_eq!(
+            OpBody::parse(&serde_json::to_vec(&op_with_extra).unwrap())
+                .unwrap_err()
+                .status(),
+            400
+        );
+        let valid_claim_step =
+            serde_json::json!({"claim_step": {"claim_key": b64(&[1; 32]), "step": 0}});
+        assert_eq!(
+            Condition::read(&valid_claim_step).unwrap(),
+            Condition::ClaimStep {
+                claim_key: [1; 32],
+                step: 0,
+            }
+        );
         let two = serde_json::json!({"claim_step": {"claim_key": b64(&[1; 32]), "step": 0}, "server_time_in": {"start": null, "end": null}});
         assert!(Condition::read(&two).is_err());
         assert!(Condition::read(&serde_json::json!({})).is_err());

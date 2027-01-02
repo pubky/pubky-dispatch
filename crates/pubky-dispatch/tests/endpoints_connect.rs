@@ -716,8 +716,9 @@ async fn test_connect_denied_and_removed_indistinguishable_from_stranger() {
     );
     replay.db.drop_database().await.expect("drop");
 
-    // Full list (max_pending 0): stranger, denied stranger, and denied kept peer all get
-    // the exact same `429 quota_exceeded` naming `connect_requests`.
+    // Full list (max_pending 0): stranger, kept-then-denied peer, denied stranger, and
+    // denied-then-kept peer all get the exact same `429 quota_exceeded` naming
+    // `connect_requests`.
     let Some(replay) = serving(Limits::default(), 0).await else {
         return;
     };
@@ -732,18 +733,52 @@ async fn test_connect_denied_and_removed_indistinguishable_from_stranger() {
         ),
         (json!(0), json!(true))
     );
-    wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 71).await;
-    assert_eq!(status_body(&ask(&replay).await), status_body(&asked));
+    // Keep Bob first, then deny Bob at a full list.
     wallet_op(
         &replay,
         OpKind::AllowPut {
             pubky: bob(),
             reason: PeerReason::Kept,
         },
-        72,
+        71,
     )
     .await;
+    wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 72).await;
     assert_eq!(status_body(&ask(&replay).await), status_body(&asked));
+    // Denied stranger, then also added as kept, at the same full list.
+    let denied_peer = fresh(43);
+    assert_eq!(
+        denied_peer
+            .deliver(&replay, &denied_peer.doc(1, |_| {}))
+            .await
+            .status,
+        200
+    );
+    wallet_op(
+        &replay,
+        OpKind::DenyPut {
+            pubky: denied_peer.pubky(),
+        },
+        73,
+    )
+    .await;
+    assert_eq!(
+        status_body(&denied_peer.ask(&replay).await),
+        status_body(&asked)
+    );
+    wallet_op(
+        &replay,
+        OpKind::AllowPut {
+            pubky: denied_peer.pubky(),
+            reason: PeerReason::Kept,
+        },
+        74,
+    )
+    .await;
+    assert_eq!(
+        status_body(&denied_peer.ask(&replay).await),
+        status_body(&asked)
+    );
     replay.db.drop_database().await.expect("drop");
 }
 

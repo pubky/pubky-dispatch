@@ -399,6 +399,8 @@ impl Drop for InFlightRelease {
 /// already settled (no longer owed).
 fn claim_owed(key: &OwedKey, owner: StoreOwner) -> Option<InFlightRelease> {
     let mut owed = owed();
+    #[cfg(test)]
+    let mut signaled_wait = false;
     loop {
         let entry = owed
             .get_mut(key)
@@ -410,6 +412,11 @@ fn claim_owed(key: &OwedKey, owner: StoreOwner) -> Option<InFlightRelease> {
                 owner,
                 settled: false,
             });
+        }
+        #[cfg(test)]
+        if !signaled_wait {
+            signaled_wait = true;
+            tests::note_claim_wait(key);
         }
         owed = OWED_DONE.wait(owed).unwrap_or_else(PoisonError::into_inner);
     }
@@ -1708,6 +1715,54 @@ mod tests {
         drop(live_b);
     }
 
+    static CLAIM_WAITERS: Mutex<BTreeMap<OwedKey, mpsc::UnboundedSender<()>>> =
+        Mutex::new(BTreeMap::new());
+
+    pub(super) fn note_claim_wait(key: &OwedKey) {
+        if let Some(tx) = CLAIM_WAITERS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(key)
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    struct ClaimWaitObserver {
+        key: OwedKey,
+        rx: mpsc::UnboundedReceiver<()>,
+    }
+
+    impl ClaimWaitObserver {
+        fn watch(host: &TestHost, namespace: &str) -> Self {
+            let key = (host.store_id().unwrap(), namespace.to_owned());
+            let (tx, rx) = mpsc::unbounded_channel();
+            CLAIM_WAITERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(key.clone(), tx);
+            Self { key, rx }
+        }
+
+        async fn wait_for(&mut self, count: usize) {
+            for _ in 0..count {
+                assert_eq!(
+                    tokio::time::timeout(WAIT, self.rx.recv()).await.unwrap(),
+                    Some(())
+                );
+            }
+        }
+    }
+
+    impl Drop for ClaimWaitObserver {
+        fn drop(&mut self) {
+            CLAIM_WAITERS
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&self.key);
+        }
+    }
+
     #[tokio::test]
     async fn test_store_concurrent_drop_acquire_and_retry_release_once() {
         // When `HostLease::drop` is mid-flight inside `host.release`, concurrent `acquire()`
@@ -1727,6 +1782,7 @@ mod tests {
             .unwrap();
         assert_eq!(host.releases(), 1);
 
+        let mut waiting = ClaimWaitObserver::watch(&host, "race-in-flight");
         let acquiring = tokio::spawn({
             let shared = Arc::new(host.sharing());
             async move { store_handle(shared).acquire("race-in-flight").await }
@@ -1735,7 +1791,7 @@ mod tests {
             let shared = Arc::new(host.sharing());
             async move { end(&shared).await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiting.wait_for(2).await;
         assert_eq!(host.releases(), 1);
         assert!(!acquiring.is_finished());
         assert!(!retrying.is_finished());
@@ -1754,6 +1810,7 @@ mod tests {
             tokio::time::timeout(WAIT, retrying).await.unwrap().unwrap(),
             Ok(())
         );
+        drop(waiting);
         assert_eq!(host.releases(), 1);
         assert_eq!(host.owed("race-in-flight"), None);
 
@@ -1775,12 +1832,13 @@ mod tests {
             .unwrap();
         assert_eq!(closed.releases(), 1);
 
+        let mut waiting = ClaimWaitObserver::watch(&closed, "race-fail-then-retry");
         let healthy = Arc::new(closed.sharing());
         let acquiring = tokio::spawn({
             let healthy = healthy.clone();
             async move { store_handle(healthy).acquire("race-fail-then-retry").await }
         });
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        waiting.wait_for(1).await;
         assert_eq!(closed.releases(), 1);
         assert!(!acquiring.is_finished());
 

@@ -3008,6 +3008,22 @@ fn expiring(days: u64) -> CertChange {
 }
 
 #[tokio::test]
+async fn test_renewal_refused_reduction_stays_through_the_users_renewal_that_keeps_the_scope() {
+    // A later renewal the user asks for that only extends the expiry keeps `notes`, which the
+    // refused reduction asked to remove: the alert stays (Dispatch spec 3.2).
+    let world = World::new();
+    let (mut signer, _) = world.enrolled().await;
+    let (a, _) = two_apps(&["notes", "notes_sync"], &["notes"]);
+    world.approve(&mut signer, &a).await;
+    let id = a.keys.app_id_bytes();
+    world.dispatch.fail_next(refusal_fault("/ops"));
+    signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
+    world.clock.advance_ms(1_000);
+    signer.renew(id, expiring(400)).await.unwrap();
+    assert_eq!(refused_renewals(&signer), [(id, true)]);
+}
+
+#[tokio::test]
 async fn test_renewal_refused_reduction_is_judged_by_the_listed_certificate() {
     // The refused reduction asked to remove `notes`. A later request removing `notes_tags`
     // only leaves `notes` held, and the alert stays; another that removes `notes`, whatever

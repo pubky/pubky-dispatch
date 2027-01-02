@@ -1420,6 +1420,10 @@ async fn test_erase_record_that_cant_be_written_deletes_nothing() {
     assert_eq!(rows(&replay, &alice_id()).await, before);
     assert_eq!(record_of(&replay).await, None, "no erasure record landed");
     assert_eq!(durable_record(&replay), None, "no erasure file landed");
+    assert!(
+        !ledger.join(alice_id()).exists(),
+        "no erasure attempt file landed"
+    );
     assert_same_but_floor(held_mark(&replay, &alice_id()).await, mark);
     let apps = replay
         .service

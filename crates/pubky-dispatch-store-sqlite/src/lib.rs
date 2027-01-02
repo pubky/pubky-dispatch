@@ -458,6 +458,31 @@ impl SqliteStore {
         })
     }
 
+    fn commit_with_prepare(
+        &self,
+        batch: WriteBatch,
+        prepare: impl FnOnce(WriteBatch) -> Result<PreparedBatch, StoreError>,
+    ) -> Result<(), StoreError> {
+        check_unowned_batch(&batch)?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let unique: BTreeSet<&str> = batch.writes().iter().map(Write::ns).collect();
+        let namespaces: Vec<(String, String)> = unique
+            .into_iter()
+            .map(|ns| (ns.to_owned(), self.keys.lock_filename(ns)))
+            .collect();
+        // Prepare encrypted keys and values before taking namespace locks so CPU-bound
+        // encryption never holds `transaction.lock` or blocks unrelated namespaces. Propagate
+        // any preparation error only after `lock_unowned` succeeds so `StoreError::InUse` is
+        // never masked when another writer owns a touched namespace. Lock ordering
+        // (`transaction.lock -> active -> sorted <ns>.lock -> SQLite BEGIN IMMEDIATE`) is
+        // preserved unchanged.
+        let prepared = prepare(batch);
+        let _guards = self.locks.lock_unowned(&namespaces)?;
+        self.apply_prepared(prepared?)
+    }
+
     fn apply_prepared(&self, prepared: PreparedBatch) -> Result<(), StoreError> {
         let PreparedBatch {
             writes,
@@ -673,22 +698,7 @@ impl StateStore for SqliteStore {
     }
 
     fn commit(&self, batch: WriteBatch) -> Result<(), StoreError> {
-        check_unowned_batch(&batch)?;
-        if batch.is_empty() {
-            return Ok(());
-        }
-        let unique: BTreeSet<&str> = batch.writes().iter().map(Write::ns).collect();
-        let namespaces: Vec<(String, String)> = unique
-            .into_iter()
-            .map(|ns| (ns.to_owned(), self.keys.lock_filename(ns)))
-            .collect();
-        // Prepare encrypted keys and values before taking namespace locks so CPU-bound
-        // encryption never holds `transaction.lock` or blocks unrelated namespaces. Lock
-        // ordering (`transaction.lock -> active -> sorted <ns>.lock -> SQLite BEGIN IMMEDIATE`)
-        // is preserved unchanged.
-        let prepared = self.prepare_batch(batch)?;
-        let _guards = self.locks.lock_unowned(&namespaces)?;
-        self.apply_prepared(prepared)
+        self.commit_with_prepare(batch, |batch| self.prepare_batch(batch))
     }
 
     fn acquire(&self, ns: &str, owner: StoreOwner) -> Result<AcquireOutcome, StoreError> {
@@ -882,5 +892,54 @@ fn sanitize_sqlite_error(err: &rusqlite::Error) -> String {
             format!("code {:?} (extended {})", inner.code, inner.extended_code)
         }
         other => format!("{other}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pubky_dispatch_client::store::StoreHandle;
+
+    #[tokio::test]
+    async fn test_commit_reports_in_use_ahead_of_prepare_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(SqliteStore::open(dir.path(), StoreKey::from_bytes([47; 32])).unwrap());
+        let handle = StoreHandle::new(store.clone());
+        let owned = handle.acquire("owned").await.unwrap();
+
+        let mut batch = WriteBatch::new();
+        batch.put("owned", b"k", b"v").unwrap();
+        let mut prepare_ran = false;
+        let mut tx_lock_was_free = false;
+        let err = store
+            .commit_with_prepare(batch, |_batch| {
+                prepare_ran = true;
+                tx_lock_was_free = BoundedLockGuard::lock_timeout(
+                    &store.dir.join(LOCKS_DIRNAME).join("transaction.lock"),
+                    Duration::ZERO,
+                )
+                .is_ok();
+                Err(StoreError::Other("prepare failed".into()))
+            })
+            .unwrap_err();
+        assert!(prepare_ran);
+        assert!(
+            tx_lock_was_free,
+            "prepare must run outside transaction.lock"
+        );
+        assert_eq!(err, StoreError::InUse);
+
+        drop(owned);
+
+        let mut batch = WriteBatch::new();
+        batch.put("owned", b"k", b"v").unwrap();
+        let err = store
+            .commit_with_prepare(batch, |_batch| {
+                Err(StoreError::Other("prepare failed".into()))
+            })
+            .unwrap_err();
+        assert_eq!(err, StoreError::Other("prepare failed".into()));
+        assert_eq!(store.get("owned", b"k").unwrap(), None);
     }
 }

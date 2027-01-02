@@ -1347,20 +1347,50 @@ mod tests {
     #[tokio::test]
     async fn test_wait_until_held_back_wakes_and_respects_cancellation() {
         use futures_util::FutureExt as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::task::{Context, Poll, Wake, Waker};
+
+        struct RecordingWaker(AtomicUsize);
+
+        impl Wake for RecordingWaker {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
 
         let (recorder, inner) = recorder();
         recorder.hold_back("POST", "/ops");
 
+        let counter = Arc::new(RecordingWaker(AtomicUsize::new(0)));
+        let waker = Waker::from(Arc::clone(&counter));
+        let mut cx = Context::from_waker(&waker);
+
         let mut waiter = std::pin::pin!(recorder.wait_until_held_back());
-        assert!(
-            waiter.as_mut().now_or_never().is_none(),
+        assert_eq!(
+            waiter.as_mut().poll(&mut cx),
+            Poll::Pending,
             "waiter must stay pending while nothing is held"
+        );
+        assert_eq!(
+            counter.0.load(Ordering::SeqCst),
+            0,
+            "waiter must not be woken while nothing is held"
         );
 
         let held = held_post(&recorder);
-        tokio::time::timeout(std::time::Duration::from_secs(5), waiter)
-            .await
-            .expect("waiter wakes once a request is held");
+        assert!(
+            counter.0.load(Ordering::SeqCst) >= 1,
+            "holding a request must wake the parked waiter"
+        );
+        assert_eq!(
+            waiter.as_mut().poll(&mut cx),
+            Poll::Ready(()),
+            "waiter must complete once woken"
+        );
         // Calling again while already held returns immediately.
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
