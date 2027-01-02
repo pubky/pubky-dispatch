@@ -5063,6 +5063,53 @@ impl App {
             }
             other => other,
         };
+        // Only the writer's standing speaks against this write, and the `identity.json` held isn't
+        // confirmed: a later read looks again and judges it then (Dispatch spec 10.3).
+        if !confirmed
+            && grant != WriteGrant::Unheld
+            && !delete_forbidden
+            && !own
+            && standing == Standing::None
+            && self.state.cert.holds_scope(&put.policy.read_scope)
+        {
+            // The delete of a record held from a history stays beside the copy (Dispatch spec 8.2).
+            let delete = grants::unnamed_delete(read, has_history, has_role).filter(|_| has_copy);
+            let already_marked = may_have_unconfirmed
+                && self
+                    .read_in::<UnconfirmedWrite>(&unconfirmed_key(&put.key), tx)
+                    .await?
+                    .is_some_and(|u| u.item_hash == item_hash);
+            let waits = already_marked
+                || checked.as_ref().is_some_and(|(w, p)| {
+                    p.at.is_some()
+                        && p.historical.is_none()
+                        && (held.is_none()
+                            || held.as_ref().is_some_and(|h| {
+                                h.follow
+                                    .as_ref()
+                                    .is_some_and(|f| f.applied.item_hash == w.applied.item_hash)
+                            })
+                            || (p.selects_base && p.base != Order::Equal))
+                });
+            let first = !already_marked && (held.is_none() || held_unconfirmed);
+            let refused = if waits {
+                Refused::Unconfirmed {
+                    item_hash,
+                    checked: checked.map(|write| {
+                        if first {
+                            refused_version(write, Unopened::Unconfirmed, false, false)
+                        } else {
+                            followed(write, delete)
+                        }
+                    }),
+                }
+            } else {
+                checked.map_or(Refused::Ignored, |write| {
+                    Refused::Unnamed(followed(write, delete))
+                })
+            };
+            return Ok((Err(refused), may_have_unconfirmed));
+        }
         let doubtful = match decision {
             StandingDecision::Accept => false,
             StandingDecision::Doubtful => true,
@@ -5071,65 +5118,6 @@ impl App {
                     time.is_some() && held.as_ref().is_some_and(|h| h.item_hash == item_hash);
                 if own && !retires_provisional {
                     return Ok((Err(Refused::Ignored), may_have_unconfirmed));
-                }
-                if !confirmed
-                    && !delete_forbidden
-                    && !own
-                    && standing == Standing::None
-                    && self.state.cert.holds_scope(&put.policy.read_scope)
-                {
-                    let already_marked = may_have_unconfirmed
-                        && self
-                            .read_in::<UnconfirmedWrite>(&unconfirmed_key(&put.key), tx)
-                            .await?
-                            .is_some_and(|u| u.item_hash == item_hash);
-                    if already_marked {
-                        let follow = checked.map(|(mut write, placement)| {
-                            write.named = false;
-                            RefusedVersion::Follow(Box::new((write, placement)))
-                        });
-                        return Ok((
-                            Err(Refused::Unconfirmed {
-                                item_hash,
-                                checked: follow,
-                            }),
-                            may_have_unconfirmed,
-                        ));
-                    }
-                    let mut checked = checked;
-                    let unconfirmed_follow = checked.take_if(|(w, p)| {
-                        p.at.is_some()
-                            && p.historical.is_none()
-                            && (held.is_none()
-                                || held.as_ref().is_some_and(|h| {
-                                    h.follow
-                                        .as_ref()
-                                        .is_some_and(|f| f.applied.item_hash == w.applied.item_hash)
-                                })
-                                || (p.selects_base && p.base != Order::Equal))
-                    });
-                    if let Some((mut write, placement)) = unconfirmed_follow {
-                        let refused = if held.is_none() || held_unconfirmed {
-                            refused_version((write, placement), Unopened::Unconfirmed, false, false)
-                        } else {
-                            write.named = false;
-                            RefusedVersion::Follow(Box::new((write, placement)))
-                        };
-                        return Ok((
-                            Err(Refused::Unconfirmed {
-                                item_hash,
-                                checked: Some(refused),
-                            }),
-                            may_have_unconfirmed,
-                        ));
-                    }
-                    return Ok((
-                        Err(checked.map_or(Refused::Ignored, |(mut write, placement)| {
-                            write.named = false;
-                            Refused::Unnamed(RefusedVersion::Follow(Box::new((write, placement))))
-                        })),
-                        may_have_unconfirmed,
-                    ));
                 }
                 return Ok((
                     Err(Refused::invalid(
@@ -6961,7 +6949,9 @@ impl App {
         let version = self.state.own_doc.version();
         let paced = self.own_doc_paced();
         let already_confirmed = paced && self.last_try_confirmed();
-        let can_refresh = !already_confirmed && !paced && !self.spent(budget);
+        // Waiting on a quiet feed can spend the whole time of every read, so this look doesn't
+        // depend on it.
+        let can_refresh = !already_confirmed && !paced && !budget.gives_way();
         let can_confirm = already_confirmed || can_refresh;
         let (newer, same): (Vec<_>, Vec<_>) = rows
             .into_iter()

@@ -3,6 +3,7 @@
 
 use std::sync::atomic::Ordering::SeqCst;
 
+use super::writer_standing::marked_write;
 use super::*;
 use crate::app::SharedRecord;
 
@@ -867,6 +868,7 @@ async fn test_moved_record_delete_counts_once_its_certificate_is_listed() {
         assert!(phone.flagged_writes().await.unwrap().is_empty());
         assert_eq!(phone.alarm(), None);
         assert_eq!(uploaded(&phone, &key).await, Some(true));
+        assert!(marked_write(&phone, &key).await.is_some());
         late.take_events();
         late.read_record_fresh(&target).await.unwrap();
         assert!(flagged_rules(&late.take_events()).is_empty());
@@ -878,8 +880,8 @@ async fn test_moved_record_delete_counts_once_its_certificate_is_listed() {
             RecordContent::Unreadable(Unopened::Unconfirmed)
         );
         s.w.homeserver.set_down(false);
-        phone.read_record_fresh(&target).await.unwrap();
-        let events = phone.take_events();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        let events = phone.receive(None).await.unwrap().events;
         assert!(events.contains(&AppEvent::RecordChanged { key }));
         let record = held(&phone, &key).await;
         assert!(record.deleted && !record.not_taken);
@@ -890,6 +892,34 @@ async fn test_moved_record_delete_counts_once_its_certificate_is_listed() {
         assert!(!late_record.not_taken && !late_record.flagged);
         assert!(late.flagged_writes().await.unwrap().is_empty());
     }
+}
+
+/// The delete by an app that `identity.json` doesn't list yet stays beside the copy while the
+/// Homeserver is unreachable, however often it is read. The app takes it by itself afterwards.
+#[tokio::test]
+async fn test_moved_record_delete_by_a_new_app_counts_once_the_app_is_listed() {
+    let (s, _reader, mut phone, target, delete) = Box::pin(guarded_record()).await;
+    let key = phone.record_key(&target).unwrap();
+    s.w.clock.advance_ms(HOUR);
+    let _late = join_scoped(&s, "late", &["sample-a", "sample-c"]).await;
+    s.w.dispatch.app_op(&app_keys("late"), delete).unwrap();
+    s.w.homeserver.set_down(true);
+    phone.take_events();
+    phone.read_record_fresh(&target).await.unwrap();
+    let events = phone.take_events();
+    assert_not_taken(&phone, &key, &events, true).await;
+    phone.read_record_fresh(&target).await.unwrap();
+    let record = held(&phone, &key).await;
+    assert!(record.may_be_deleted && !record.flagged && !record.deleted);
+    assert_eq!(uploaded(&phone, &key).await, Some(true));
+
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.receive(None).await.unwrap();
+    let record = held(&phone, &key).await;
+    assert!(record.deleted && !record.not_taken && !record.flagged);
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+    assert_eq!(marked_write(&phone, &key).await, None);
 }
 
 /// A delete that counts under the listed certificate of its writer is taken, though the service

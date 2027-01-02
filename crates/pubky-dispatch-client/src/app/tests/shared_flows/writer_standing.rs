@@ -1190,7 +1190,7 @@ async fn test_records_unnamed_write_follows_the_version_its_proof_gives() {
 }
 
 /// The item hash of the write the `unconf/` mark of `key` keeps for a re-read, if it has one.
-async fn marked_write(app: &App, key: &[u8; 32]) -> Option<[u8; 32]> {
+pub(super) async fn marked_write(app: &App, key: &[u8; 32]) -> Option<[u8; 32]> {
     #[derive(serde::Deserialize)]
     struct Mark {
         item_hash: [u8; 32],
@@ -1432,6 +1432,30 @@ async fn test_unconfirmed_writer_recovers_after_homeserver_returns() {
         s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
         phone.receive(None).await.unwrap();
         assert!(record_reads(&s.log()[after..]).is_empty());
+    }
+}
+
+/// A read that spent its whole time waiting on a quiet feed still looks once. Otherwise a host that
+/// only waits for messages would never learn the write.
+#[tokio::test]
+async fn test_unconfirmed_writer_recovers_when_every_read_spends_its_time() {
+    let s = Setup::new();
+    let targets = [s.target("quiet-1"), s.target("quiet-2")];
+    let (mut phone, _writer, keys) =
+        unconfirmed_new_writer(&s, &[(&targets[0], &["v1"]), (&targets[1], &["v2"])]).await;
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.config.call_budget_ms = 0;
+    let mut left = Vec::new();
+    for _ in 0..2 {
+        left.push(phone.receive(None).await.unwrap().more);
+    }
+    assert_eq!(left, [true, false]);
+    for (key, expected) in keys.iter().zip(["v1", "v2"]) {
+        let held = phone.shared_record(key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), [expected]);
+        assert!(!held.flagged && !held.not_taken);
+        assert_eq!(marked_write(&phone, key).await, None);
     }
 }
 
@@ -2623,6 +2647,12 @@ async fn test_unconfirmed_writer_same_version_upload_stays_unflagged_and_rereads
         for _ in 0..4 {
             phone.receive(None).await.unwrap();
         }
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert_eq!(held.authenticated, proved);
         phone.take_events();
 
         // Competing same-version upload W1 shown as current must follow W1 with `named = false`
@@ -2900,7 +2930,12 @@ async fn test_unconfirmed_writer_refused_or_regressed_first_write_preserves_late
             .unwrap();
         phone.commit(tx).await.unwrap();
         *s.protocol.forbidden.lock().unwrap() = None;
-        assert!(!phone.flagged_writes().await.unwrap().is_empty());
+        let flagged = phone.flagged_writes().await.unwrap();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(
+            (flagged[0].key, flagged[0].writer),
+            (key, app_keys("writer-a").app_id_bytes())
+        );
 
         // B stays the followed next-write base AND its `unconf/` mark survives for reread.
         assert_eq!(
@@ -3180,7 +3215,13 @@ async fn test_unconfirmed_writer_unopenable_write_is_flagged_once_confirmed() {
     }
     let held = phone.shared_record(&key).await.unwrap().unwrap();
     assert!(held.flagged && !held.not_taken, "{:?}", held.content);
-    assert_eq!(phone.flagged_writes().await.unwrap().len(), 1);
+    assert_eq!(
+        held.content,
+        RecordContent::Unreadable(Unopened::DoesNotOpen)
+    );
+    let flagged = phone.flagged_writes().await.unwrap();
+    assert_eq!(flagged.len(), 1);
+    assert!(flagged[0].reason.starts_with("Dispatch wire 6.2 step 7"));
     assert_eq!(marked_write(&phone, &key).await, None);
     let before = s.log().len();
     phone.receive(None).await.unwrap();
