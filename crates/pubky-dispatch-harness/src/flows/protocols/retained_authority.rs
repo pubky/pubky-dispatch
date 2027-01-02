@@ -86,14 +86,10 @@ async fn test_restore_layers_match_processed_messages_at_both_dispatches() {
 #[tokio::test]
 async fn test_restore_complete_layers_keep_processed_effects_at_both_dispatches() {
     for backend in [Backend::Scripted, Backend::Service] {
-        assert!(
-            Box::pin(run_here(backend, async |world: &World| backup_layer(
-                world, false
-            )
-            .await))
-            .await
-            .unwrap()
-            .is_some()
-        );
+        let result = Box::pin(run_here(backend, async |world: &World| {
+            backup_layer(world, false).await
+        }))
+        .await;
+        crate::flows::assert_run_ok(backend, result, format!("{backend:?}"));
     }
 }

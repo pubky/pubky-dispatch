@@ -51,6 +51,23 @@ use std::pin::Pin;
 pub use pubky_dispatch::http::route::CALLS;
 use pubky_dispatch::http::route::Call;
 
+/// Assert that `run_here(backend, ...)` succeeded, requiring `Some(_)` for
+/// [`crate::Backend::Scripted`] and permitting `Ok(None)` for [`crate::Backend::Service`] when
+/// no test database is configured (`PUBKY_DISPATCH_REQUIRE_DB` is still enforced by
+/// [`crate::service::database_configured`], which returns `Err` when required).
+#[cfg(test)]
+pub(crate) fn assert_run_ok(
+    backend: crate::Backend,
+    result: Result<Option<crate::trace::Trace>, crate::HarnessError>,
+    context: impl std::fmt::Display,
+) {
+    match result {
+        Ok(Some(_)) => {}
+        Ok(None) if backend == crate::Backend::Service => {}
+        other => panic!("{context}: {other:?}"),
+    }
+}
+
 pub use admission::{deny_list, invite_code};
 pub use awaiting::{awaiting_current_key, awaiting_key};
 pub use claim::claim;

@@ -18,15 +18,10 @@ use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     AddOutcome, Alert, AlertOccurrence, AppFate, BackupFound, CertChange, IdentitySecret, KeyError,
     KeyRecoveryConfirmed, KeyRecoveryKind, KeyRecoveryStop, KeyRecoverySurvey, ReceivingApp,
-    Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus, UserAction, UserConfirmed,
-    VaultError,
+    Refusal, SecretVault, Signer, SignerEnv, SignerError, SignerStatus, UserAction, VaultError,
 };
 
 const NEW_ORIGIN: &str = "https://recovery.example";
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 fn refused(stop: KeyRecoveryStop) -> SignerError {
     SignerError::Refused(Refusal::KeyRecovery(stop))
@@ -887,13 +882,10 @@ async fn rejects_changed_account(store_id: [u8; 16], erased: bool) {
 }
 
 #[tokio::test]
-async fn test_key_provider_loss_refuses_a_changed_store() {
-    rejects_changed_account([2; 16], false).await;
-}
-
-#[tokio::test]
-async fn test_key_provider_loss_refuses_a_changed_erasure() {
-    rejects_changed_account([1; 16], true).await;
+async fn test_key_provider_loss_refuses_a_changed_store_or_erasure() {
+    for (store_id, erased) in [([2; 16], false), ([1; 16], true)] {
+        rejects_changed_account(store_id, erased).await;
+    }
 }
 
 #[tokio::test]
@@ -2444,13 +2436,10 @@ async fn key_provider_loss_over_an_undelivered_removal(path: &str) {
 }
 
 #[tokio::test]
-async fn test_key_provider_loss_keeps_a_revocation_alert_until_its_removal_is_delivered() {
-    key_provider_loss_over_an_undelivered_removal("/identity").await;
-}
-
-#[tokio::test]
-async fn test_key_provider_loss_keeps_a_revocation_alert_when_its_enrollment_fails() {
-    key_provider_loss_over_an_undelivered_removal("/enroll").await;
+async fn test_key_provider_loss_keeps_a_revocation_alert_when_delivery_or_enrollment_fails() {
+    for path in ["/identity", "/enroll"] {
+        key_provider_loss_over_an_undelivered_removal(path).await;
+    }
 }
 
 /// The service at the account's own origin started empty: the same key, another store.

@@ -48,7 +48,7 @@ async fn check_race(backend: Backend) {
             Box::pin(race(world, order)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "{order:?}: {result:?}");
+        crate::flows::assert_run_ok(backend, result, format!("{order:?}"));
     }
 }
 
@@ -160,10 +160,7 @@ async fn check_new_install_lost(backend: Backend) {
             Box::pin(new_install_lost(world, late_backup)).await
         }))
         .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "late backup {late_backup}: {result:?}"
-        );
+        crate::flows::assert_run_ok(backend, result, format!("late backup {late_backup}"));
     }
 }
 
@@ -243,7 +240,7 @@ async fn check_restored(backend: Backend) {
             Box::pin(restored(world, returns)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "{returns:?}: {result:?}");
+        crate::flows::assert_run_ok(backend, result, format!("{returns:?}"));
     }
 }
 
@@ -319,7 +316,7 @@ async fn check_run(backend: Backend, flow: impl AsyncFn(&World) -> FlowResult) {
         Box::pin(flow(world)).await
     }))
     .await;
-    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+    crate::flows::assert_run_ok(backend, result, format!("{backend:?}"));
 }
 
 /// A restore delivers the first version from the backup of the install that created the
@@ -603,10 +600,7 @@ async fn test_finished_setup_is_found_after_a_service_key_change() {
             Box::pin(finished_under_an_earlier_key(world, files_left)).await
         }))
         .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "files left {files_left}: {result:?}"
-        );
+        crate::flows::assert_run_ok(Backend::Service, result, format!("files left {files_left}"));
     }
 }
 
@@ -769,10 +763,7 @@ async fn check_erased_meanwhile(backend: Backend) {
             Box::pin(erased_meanwhile(world, backup_left)).await
         }))
         .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "backup left {backup_left}: {result:?}"
-        );
+        crate::flows::assert_run_ok(backend, result, format!("backup left {backup_left}"));
     }
 }
 

@@ -1036,6 +1036,7 @@ impl App {
             // What a fetch between pages owes, such as at a `missed` item's listing, before
             // the entries a key brought are tried again.
             self.reopen_if_due().await?;
+            let mut unconf_stopped = false;
             match end.upkeep(&report, published) {
                 AfterFeed::Done => {}
                 AfterFeed::PublishWithoutFeed => {
@@ -1054,16 +1055,40 @@ impl App {
                     let claims_left = self.reread_claims(Some(budget)).await?;
                     let records_left = self.reread_records(Some(budget)).await?;
                     report.more |= claims_left || records_left;
-                    self.fetch_entry_writers().await?;
-                    if publish {
-                        self.publish_owed(false, true).await?;
+                    if matches!(end, FeedEnd::Reached { .. })
+                        && !report.more
+                        && !report.stopped
+                        && !report.page_kept
+                        && self.state.alarm.is_none()
+                        && self.state.pause.is_none()
+                        && self.state.leave.is_none()
+                        && self.not_current_here().is_none()
+                    {
+                        let (unconf_more, stopped) =
+                            Box::pin(self.reread_unconfirmed(budget)).await?;
+                        report.more |= unconf_more;
+                        if stopped {
+                            if let Some(stop) = self.not_current_here() {
+                                self.events.push_once(stop);
+                            }
+                            report.stopped = true;
+                            unconf_stopped = true;
+                        }
+                    }
+                    if !unconf_stopped {
+                        self.fetch_entry_writers().await?;
+                        if publish {
+                            self.publish_owed(false, true).await?;
+                        }
                     }
                 }
             }
-            self.delete_retired_keys().await?;
-            self.forget_chain_behind_cursor().await?;
-            self.maybe_rotate(end.feed_left()).await?;
-            self.flush_cursor_if_due().await?;
+            if !unconf_stopped && self.state.alarm.is_none() {
+                self.delete_retired_keys().await?;
+                self.forget_chain_behind_cursor().await?;
+                self.maybe_rotate(end.feed_left()).await?;
+                self.flush_cursor_if_due().await?;
+            }
         }
         // Held entries and failed callbacks need another read even when another protocol
         // reached the end of the feed and nothing new arrives (Dispatch spec 8.3).

@@ -1,6 +1,7 @@
 //! Restored delivery deadlines while a lagging app prepares an append (Dispatch spec 11).
 use std::sync::{Arc, Mutex};
 
+use crate::common::{ORIGIN, enroll_and_join};
 use pubky_dispatch_client::app::{App, AppConfig, OutgoingMessage};
 use pubky_dispatch_client::clock::{Clock, TestClock};
 use pubky_dispatch_client::store::MemoryStore;
@@ -8,12 +9,10 @@ use pubky_dispatch_client::testing::{TestIdentity, TestProtocol};
 use pubky_dispatch_client::transport::{BoxFuture, Request, Response, Transport, TransportError};
 use pubky_dispatch_core::enc::pubky_id;
 use pubky_dispatch_core::records::{CLOCK_TOLERANCE_MS, DAY_MS};
-use pubky_dispatch_harness::parties::{Asking, NOTE_KIND, notes_protocol};
+use pubky_dispatch_harness::parties::{NOTE_KIND, notes_protocol};
 use pubky_dispatch_harness::{Backend, World};
-use pubky_dispatch_signer::Signer;
 use serde_json::json;
 
-const ORIGIN: &str = "https://dispatch.example";
 const DEVICE_LAG_MS: u64 = 120_000;
 
 struct Behind(Arc<TestClock>);
@@ -53,30 +52,15 @@ impl Transport for SlowDirectory {
 }
 
 async fn join(world: &World, who: &TestIdentity, name: &str) -> (App, Arc<TestProtocol>) {
-    let mut signer = Box::pin(Signer::create(
-        world.signer_env(who, Arc::new(MemoryStore::new())).unwrap(),
-        world.keyring(who).unwrap(),
-        ORIGIN,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
-    let asking = Asking::new(world.app_keys(who, name).unwrap()).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
     let protocol = notes_protocol();
-    let mut app = Box::pin(App::join(
-        world.app_env(Arc::new(MemoryStore::new())),
+    let app = Box::pin(enroll_and_join(
+        world,
+        who,
+        name,
         protocol.clone(),
-        AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
+        Arc::new(MemoryStore::new()),
     ))
-    .await
-    .unwrap();
-    Box::pin(app.receive_and_look_up(None)).await.unwrap();
+    .await;
     (app, protocol)
 }
 

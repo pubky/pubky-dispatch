@@ -1544,60 +1544,32 @@ async fn test_records_damaged_renewal_binding_and_batch_keep_signed_floors() {
 }
 
 #[tokio::test]
-async fn test_records_restore_interrupted_epoch_after_the_bundles_are_stored() {
-    check_interrupted_rotation(RotationCut::StoredEpoch).await;
+async fn test_records_restore_interrupted_epoch_cuts() {
+    for cut in [
+        RotationCut::StoredEpoch,
+        RotationCut::MissingParts,
+        RotationCut::MissingUnjoinedParts,
+    ] {
+        check_interrupted_rotation(cut).await;
+    }
 }
 
 #[tokio::test]
-async fn test_records_restore_interrupted_epoch_requires_the_stored_parts() {
-    check_interrupted_rotation(RotationCut::MissingParts).await;
-    check_interrupted_rotation(RotationCut::MissingUnjoinedParts).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_a_departure_before_the_remaining_bundle_is_stored() {
-    check_pending_removal(PendingRemoval::Departure).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_a_revocation_after_a_lost_bundle_answer() {
-    check_pending_removal(PendingRemoval::Revocation).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_removal_with_a_listed_app_that_never_joined() {
-    check_pending_removal(PendingRemoval::UnjoinedSurvivor).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_removal_with_a_lapsed_app_that_never_joined() {
-    // The certificate the app would join with expired before the removal, which sends the app
-    // no part (Dispatch wire 3.8): the removal is repaired without one.
-    check_pending_removal(PendingRemoval::LapsedUnjoined).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_removal_with_a_skipped_app_that_never_joined() {
-    // The removal gives an app no part when no registered protocol owns one of its scopes
-    // (design note, decision 2): it is repaired without one, but not without the part of the
-    // app whose scopes are owned.
-    check_pending_removal(PendingRemoval::SkippedUnjoined).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_removal_whose_backup_revokes_an_app_id_held_apart() {
-    // The records hold apart an App ID a recovery couldn't refuse, and the backup this install
-    // wrote revokes it too: the backup is still the records' own, and the removal is repaired.
-    check_pending_removal(PendingRemoval::HeldApart).await;
-}
-
-#[tokio::test]
-async fn test_records_restore_removal_with_a_skipped_app_whose_protocol_returned() {
-    // The host registers the missing protocol again before the repair, as the alert asks: the
-    // signed removal still holds no part for the app, joined or not, and is repaired without
-    // one.
-    check_pending_removal(PendingRemoval::SkippedThenOwned).await;
-    check_pending_removal(PendingRemoval::JoinedSkippedThenOwned).await;
+async fn test_records_restore_pending_removal_variants() {
+    // Pending removals repaired across departures, lost bundle answers, unjoined/lapsed/skipped
+    // survivors, held-apart App IDs, and returning protocols (Dispatch spec 12.2; wire 3.8).
+    for case in [
+        PendingRemoval::Departure,
+        PendingRemoval::Revocation,
+        PendingRemoval::UnjoinedSurvivor,
+        PendingRemoval::LapsedUnjoined,
+        PendingRemoval::SkippedUnjoined,
+        PendingRemoval::HeldApart,
+        PendingRemoval::SkippedThenOwned,
+        PendingRemoval::JoinedSkippedThenOwned,
+    ] {
+        check_pending_removal(case).await;
+    }
 }
 
 #[tokio::test]

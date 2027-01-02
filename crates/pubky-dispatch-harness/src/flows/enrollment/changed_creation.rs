@@ -312,16 +312,14 @@ async fn check_changed_creation(backend: Backend) {
             Box::pin(restore_changed_creation(world, backup, expired)).await
         }))
         .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "backup {backup}, expired {expired}: {result:?}"
+        crate::flows::assert_run_ok(
+            backend,
+            result,
+            format!("backup {backup}, expired {expired}"),
         );
     }
     let result = Box::pin(crate::run_here(backend, restore_original_receipt)).await;
-    assert!(
-        matches!(result, Ok(Some(_))),
-        "original receipt: {result:?}"
-    );
+    crate::flows::assert_run_ok(backend, result, "original receipt");
 }
 
 async fn restore_changed_creation(world: &World, backup: bool, expired: bool) -> FlowResult {

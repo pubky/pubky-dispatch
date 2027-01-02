@@ -2,6 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
+use crate::common::{ORIGIN, app_client, approve_and_join, enroll};
 use pubky_dispatch_client::TransportError;
 use pubky_dispatch_client::app::{App, AppConfig, ClaimOp, Protocol, RecordTarget};
 use pubky_dispatch_client::client::{Batch, CheckedResponse, Credentials, DispatchClient};
@@ -22,7 +23,7 @@ use pubky_dispatch_core::sealed::SealedValue;
 use pubky_dispatch_core::shared::ApplicationRef;
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_harness::parties::{
-    Asking, NOTES, notes_collection, notes_protocol, notes_protocol_with_records,
+    NOTES, notes_collection, notes_protocol, notes_protocol_with_records,
 };
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{Signer, UserConfirmed};
@@ -31,7 +32,6 @@ use serde_json::{Value, json};
 mod opaque;
 use opaque::{held_policy, read_scope, wire_names};
 
-const ORIGIN: &str = "https://dispatch.example";
 const COLLECTION: &str = "example.items";
 
 struct Writer {
@@ -52,16 +52,7 @@ async fn writer(world: &World) -> Writer {
 async fn writer_with(world: &World, scopes: &[&str], protocol: Arc<dyn Protocol>) -> Writer {
     let who = world.identity("alice").unwrap();
     world.add_dispatch(ORIGIN, &[&who]).await.unwrap();
-    let mut signer = Box::pin(Signer::create(
-        world
-            .signer_env(&who, Arc::new(MemoryStore::new()))
-            .unwrap(),
-        world.keyring(&who).unwrap(),
-        ORIGIN,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
+    let mut signer = Box::pin(enroll(world, &who)).await;
     let (keys, app, client) =
         Box::pin(joined(world, &who, &mut signer, "wallet", scopes, protocol)).await;
     Writer {
@@ -86,35 +77,20 @@ async fn joined(
     scopes: &[&str],
     protocol: Arc<dyn Protocol>,
 ) -> (AppKeys, App, DispatchClient) {
-    let asking = Asking::for_scopes(world.app_keys(who, name).unwrap(), scopes).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let mut app = Box::pin(App::join(
-        world.app_env(Arc::new(MemoryStore::new())),
+    let (mut app, keys) = Box::pin(approve_and_join(
+        world,
+        signer,
+        who,
+        name,
+        Some(scopes),
         protocol,
         AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
+        Arc::new(MemoryStore::new()),
     ))
-    .await
-    .unwrap();
+    .await;
     Box::pin(app.receive(None)).await.unwrap();
-    let client = DispatchClient::new(
-        ORIGIN,
-        who.public(),
-        Credentials::App {
-            identity: who.public(),
-            keys: asking.keys.clone(),
-            cert: app.cert().clone(),
-        },
-        Some(app.own_identity().inbox().service_key),
-        world.transport(),
-        world.clock().clone(),
-    )
-    .unwrap();
-    (asking.keys, app, client)
+    let client = app_client(world, who, &keys, &app, ORIGIN);
+    (keys, app, client)
 }
 
 impl Writer {
@@ -740,20 +716,6 @@ async fn current_collection(world: &World) {
         .unwrap();
     assert_eq!(current.live.len(), 1);
     assert!(current.uncertain_keys.is_empty());
-}
-
-macro_rules! backend_test {
-    ($name:ident, $backend:expr, $flow:ident) => {
-        #[tokio::test]
-        async fn $name() {
-            let Some(world) = World::start($backend).unwrap() else {
-                return;
-            };
-            // The flow runs on this test's native stack, with no larger harness thread.
-            Box::pin($flow(&world)).await;
-            world.close().await.unwrap();
-        }
-    };
 }
 
 backend_test!(

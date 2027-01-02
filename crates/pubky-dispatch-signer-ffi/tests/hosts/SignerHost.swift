@@ -196,11 +196,39 @@ private func signerClosedCalls(_ root: URL) async throws {
 // Holds its first write until it is let go, and tells whether that write was left to run.
 private actor HeldHomeserver: HostHomeserver {
     private let home = MemoryHomeserver()
+    private var entered = false
+    private var enteredWaiter: CheckedContinuation<Void, Never>?
     private var released = false
-    private(set) var entered = false
-    private(set) var leftToRun: Bool?
+    private var releaseWaiter: CheckedContinuation<Void, Never>?
+    private var leftToRun: Bool?
+    private var leftWaiter: CheckedContinuation<Bool, Never>?
 
-    func release() { released = true }
+    func waitEntered() async {
+        if entered { return }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            enteredWaiter = c
+        }
+    }
+
+    func release() {
+        released = true
+        let waiter = releaseWaiter
+        releaseWaiter = nil
+        waiter?.resume()
+    }
+
+    private func cancelWait() {
+        let waiter = releaseWaiter
+        releaseWaiter = nil
+        waiter?.resume()
+    }
+
+    func waitLeftToRun() async -> Bool {
+        if let result = leftToRun { return result }
+        return await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            leftWaiter = c
+        }
+    }
 
     func get(path: String, limit: UInt64) async throws -> Data? {
         try await home.get(path: path, limit: limit)
@@ -209,10 +237,28 @@ private actor HeldHomeserver: HostHomeserver {
     func put(path: String, bytes: Data) async throws {
         if !entered {
             entered = true
-            while !released && !Task.isCancelled { try? await Task.sleep(nanoseconds: 5_000_000) }
-            leftToRun = !Task.isCancelled
+            let waiter = enteredWaiter
+            enteredWaiter = nil
+            waiter?.resume()
+            await withTaskCancellationHandler {
+                await waitRelease()
+            } onCancel: {
+                Task { await self.cancelWait() }
+            }
+            let ran = !Task.isCancelled
+            leftToRun = ran
+            let done = leftWaiter
+            leftWaiter = nil
+            done?.resume(returning: ran)
         }
         try await home.put(path: path, bytes: bytes)
+    }
+
+    private func waitRelease() async {
+        if released || Task.isCancelled { return }
+        await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
+            releaseWaiter = c
+        }
     }
 
     func delete(path: String) async throws { try await home.delete(path: path) }
@@ -230,12 +276,11 @@ private func signerLateWrite(_ root: URL) async throws {
             try await signer.resume()
         }
     }
-    while await !home.entered { try await Task.sleep(nanoseconds: 5_000_000) }
+    await home.waitEntered()
     try await signerEnd(signer)
     try await stopped.value
     await home.release()
-    while await home.leftToRun == nil { try await Task.sleep(nanoseconds: 5_000_000) }
-    check(await home.leftToRun == true, "a late write is never cancelled")
+    check(await home.waitLeftToRun(), "a late write is never cancelled")
     let reopened = try await service.openSigner(vault: vault, store: FileStore(root))
     try await reopened.resume()
     check(try reopened.status() == .signing, "resumed after a late write")

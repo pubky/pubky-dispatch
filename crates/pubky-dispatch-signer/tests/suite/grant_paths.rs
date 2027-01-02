@@ -199,13 +199,6 @@ fn app_choosing(scopes: &[&str], further: &[(&str, PathAccess)], secret: [u8; 32
     App::new(scopes, Some(caps.join(",")), secret)
 }
 
-fn refusal(error: SignerError) -> Refusal {
-    match error {
-        SignerError::Refused(refusal) => refusal,
-        other => panic!("not a refusal: {other:?}"),
-    }
-}
-
 #[tokio::test]
 async fn test_grant_paths_declined_are_left_out_of_the_caps() {
     let world = World::new();
@@ -420,46 +413,37 @@ async fn test_grant_paths_a_later_request_leaving_a_path_out_declines_nothing() 
 
 #[tokio::test]
 async fn test_grant_paths_declined_stay_out_after_a_crash_before_the_claim() {
-    // The approval was committed but its version wasn't published: a reopened signer gives
-    // the claim with the capabilities the user allowed, not the ones asked for.
-    let world = World::new();
-    let (mut signer, store) = enrolled(&world).await;
-    let app = app(&["media"], &[PROFILE, FILES, FEED], [9; 32]);
-    let id = app.keys.app_id_bytes();
-    let mut review = signer.review(&app.request, &app.auth).unwrap();
-    review.decline(&[FEED]).unwrap();
-    let request = review.request_hash();
-    *world.homeserver.failing_puts.lock().unwrap() = true;
-    signer.approve(review).await.unwrap_err();
-    drop(signer);
-    *world.homeserver.failing_puts.lock().unwrap() = false;
-    let env = world.env_with(store, protocols());
-    let mut reopened = Signer::open(env, world.keyring()).await.unwrap();
-    reopened.resume().await.unwrap();
-    let approved = reopened.approved(&request).unwrap().unwrap();
-    assert_eq!(approved.caps, caps(&id, &[PROFILE, FILES]));
-}
-
-#[tokio::test]
-async fn test_grant_paths_declined_stay_out_of_a_renewal_after_a_crash() {
-    let world = World::new();
-    let (mut signer, store) = enrolled(&world).await;
-    let first = app(&["media"], &[PROFILE, FILES, FEED], [9; 32]);
-    let id = first.keys.app_id_bytes();
-    world.approve(&mut signer, &first).await;
-    let again = app(&["media"], &[PROFILE, FILES, FEED], [10; 32]);
-    let mut review = signer.review(&again.request, &again.auth).unwrap();
-    review.decline(&[PROFILE, FILES]).unwrap();
-    let request = review.request_hash();
-    *world.homeserver.failing_puts.lock().unwrap() = true;
-    signer.approve(review).await.unwrap_err();
-    drop(signer);
-    *world.homeserver.failing_puts.lock().unwrap() = false;
-    let env = world.env_with(store, protocols());
-    let mut reopened = Signer::open(env, world.keyring()).await.unwrap();
-    reopened.resume().await.unwrap();
-    let approved = reopened.approved(&request).unwrap().unwrap();
-    assert_eq!(approved.caps, caps(&id, &[FEED]));
+    // The approval (initial or renewal) was committed but its version wasn't published: a
+    // reopened signer gives the claim with the capabilities the user allowed, not the ones
+    // asked for.
+    for is_renewal in [false, true] {
+        let world = World::new();
+        let (mut signer, store) = enrolled(&world).await;
+        let first = app(&["media"], &[PROFILE, FILES, FEED], [9; 32]);
+        let id = first.keys.app_id_bytes();
+        let (target, declined, kept): (App, &[&str], &[&str]) = if is_renewal {
+            world.approve(&mut signer, &first).await;
+            (
+                app(&["media"], &[PROFILE, FILES, FEED], [10; 32]),
+                &[PROFILE, FILES],
+                &[FEED],
+            )
+        } else {
+            (first, &[FEED], &[PROFILE, FILES])
+        };
+        let mut review = signer.review(&target.request, &target.auth).unwrap();
+        review.decline(declined).unwrap();
+        let request = review.request_hash();
+        *world.homeserver.failing_puts.lock().unwrap() = true;
+        signer.approve(review).await.unwrap_err();
+        drop(signer);
+        *world.homeserver.failing_puts.lock().unwrap() = false;
+        let env = world.env_with(store, protocols());
+        let mut reopened = Signer::open(env, world.keyring()).await.unwrap();
+        reopened.resume().await.unwrap();
+        let approved = reopened.approved(&request).unwrap().unwrap();
+        assert_eq!(approved.caps, caps(&id, kept), "is_renewal={is_renewal}");
+    }
 }
 
 #[tokio::test]

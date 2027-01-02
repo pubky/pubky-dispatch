@@ -11,13 +11,9 @@ use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::Fault as DispatchFault;
 use pubky_dispatch_client::transport::{MockTransport, Response};
 use pubky_dispatch_core::http::ErrorCode;
-use pubky_dispatch_signer::{Alert, Refusal, Signer, SignerError, SignerStatus, UserConfirmed};
+use pubky_dispatch_signer::{Alert, Refusal, Signer, SignerError, SignerStatus};
 
 const H: u64 = 3_600_000;
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 fn erase_requests(transport: &MockTransport) -> usize {
     transport
@@ -68,155 +64,203 @@ fn posts(transport: &MockTransport) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn test_erasure_wait_signed_check_with_homeserver_down_ends_the_wait() {
-    // T0: 404. T0+2h: the Dispatch answers GET /apps signed (the account is there), but the
-    // Homeserver is down, so the check fails after the signed read. An answer the pinned key
-    // signs ends the wait (12.7 step 5). T0+24h: the intermediary's 404 again: the wait
-    // starts again from then, and doesn't conclude.
-    let world = World::new();
-    let (mut signer, _, intermediary, t0, transport) = waiting_behind_an_intermediary(&world).await;
-    world.clock.advance_ms(2 * H);
-    *intermediary.lock().unwrap() = None;
-    *world.homeserver.down.lock().unwrap() = true;
-    signer.resume().await.unwrap_err();
-    let signed_get = transport
-        .requests()
-        .iter()
-        .rev()
-        .any(|r| r.method == "GET" && r.path_and_query.ends_with("/apps"));
-    assert!(signed_get);
-    let status_after_signed = signer.status();
-    *world.homeserver.down.lock().unwrap() = false;
-    *intermediary.lock().unwrap() = Some(404);
-    world.clock.advance_ms(22 * H);
-    let now = world.clock.now_ms();
-    let result = signer.resume().await;
-    assert_eq!(
-        status_after_signed,
-        SignerStatus::Erasing,
-        "a signed answer ends the wait (since {t0})"
-    );
-    assert_eq!(
-        result.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: now })
-    );
-}
+async fn test_erasure_wait_signed_answers_end_the_wait_and_restart_on_next_404() {
+    // Any Dispatch-signed answer during the 404 wait (a 200 check with Homeserver down, a
+    // signed 503 or unknown code on GET /apps, a signed rollback on GET /apps, a clone's
+    // newer version on GET /apps, a signed check followed by an unreachable retry, or a
+    // signed 503 on POST /erase) clears the wait so the next 404 starts a fresh 24-hour
+    // clock (Dispatch spec 12.7 step 5, Dispatch wire 7.4.16).
+    #[derive(Clone, Copy, Debug)]
+    enum SignedAnswer {
+        CheckHomeserverDown,
+        CheckUnavailable,
+        CheckUnknownCode,
+        CheckRollback,
+        CheckRecordsBehind,
+        CheckThenRetryUnreachable,
+        RetryUnavailable,
+    }
 
-#[tokio::test]
-async fn test_erasure_wait_signed_error_to_the_check_ends_the_wait() {
-    // T0: 404. T0+2h: the Dispatch answers GET /apps with a signed 503, or a signed code the
-    // signer doesn't know, which ends the wait (12.7 step 5). T0+24h: 404 again: the wait
-    // starts again, and doesn't conclude.
-    for fault in [
-        DispatchFault::Error {
-            path: "/apps".into(),
-            code: ErrorCode::Unavailable,
-            current: serde_json::Value::Null,
-        },
-        DispatchFault::UnknownCode {
-            path: "/apps".into(),
-            status: 403,
-            code: "teapot".into(),
-            retry_after: None,
-        },
+    for case in [
+        SignedAnswer::CheckHomeserverDown,
+        SignedAnswer::CheckUnavailable,
+        SignedAnswer::CheckUnknownCode,
+        SignedAnswer::CheckRollback,
+        SignedAnswer::CheckRecordsBehind,
+        SignedAnswer::CheckThenRetryUnreachable,
+        SignedAnswer::RetryUnavailable,
     ] {
         let world = World::new();
-        let (mut signer, _, intermediary, _t0, _) = waiting_behind_an_intermediary(&world).await;
+        let (mut signer, _, intermediary, t0, transport) =
+            waiting_behind_an_intermediary(&world).await;
         world.clock.advance_ms(2 * H);
         *intermediary.lock().unwrap() = None;
-        world.dispatch.fail_next(fault);
-        *world.homeserver.down.lock().unwrap() = true;
-        signer.resume().await.unwrap_err();
-        *world.homeserver.down.lock().unwrap() = false;
-        let status_after_signed = signer.status();
-        *intermediary.lock().unwrap() = Some(404);
-        world.clock.advance_ms(22 * H);
-        let now = world.clock.now_ms();
-        let result = signer.resume().await;
-        assert_eq!(status_after_signed, SignerStatus::Erasing);
+        match case {
+            SignedAnswer::CheckHomeserverDown => {
+                *world.homeserver.down.lock().unwrap() = true;
+                signer.resume().await.unwrap_err();
+                assert!(
+                    transport
+                        .requests()
+                        .iter()
+                        .rev()
+                        .any(|r| r.method == "GET" && r.path_and_query.ends_with("/apps"))
+                );
+                *world.homeserver.down.lock().unwrap() = false;
+            }
+            SignedAnswer::CheckUnavailable => {
+                world.dispatch.fail_next(DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::Unavailable,
+                    current: serde_json::Value::Null,
+                });
+                *world.homeserver.down.lock().unwrap() = true;
+                signer.resume().await.unwrap_err();
+                *world.homeserver.down.lock().unwrap() = false;
+            }
+            SignedAnswer::CheckUnknownCode => {
+                world.dispatch.fail_next(DispatchFault::UnknownCode {
+                    path: "/apps".into(),
+                    status: 403,
+                    code: "teapot".into(),
+                    retry_after: None,
+                });
+                *world.homeserver.down.lock().unwrap() = true;
+                signer.resume().await.unwrap_err();
+                *world.homeserver.down.lock().unwrap() = false;
+            }
+            SignedAnswer::CheckRollback => {
+                world.dispatch.lose_identity();
+                signer.resume().await.unwrap_err();
+            }
+            SignedAnswer::CheckRecordsBehind => {
+                a_clone_delivers_and_backs_up(&world, &signer);
+                for _ in 0..3 {
+                    world.clock.advance_ms(H);
+                    signer.resume().await.unwrap_err();
+                }
+            }
+            SignedAnswer::CheckThenRetryUnreachable => {
+                world.dispatch.fail_next(DispatchFault::Unreachable {
+                    path: "/erase".into(),
+                    after: 0,
+                });
+                signer.resume().await.unwrap_err();
+            }
+            SignedAnswer::RetryUnavailable => {
+                world.dispatch.fail_next(DispatchFault::Error {
+                    path: "/erase".into(),
+                    code: ErrorCode::Unavailable,
+                    current: serde_json::Value::Null,
+                });
+                signer.resume().await.unwrap_err();
+            }
+        }
         assert_eq!(
-            result.unwrap_err(),
-            SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: now })
+            signer.status(),
+            SignerStatus::Erasing,
+            "{case:?}: a signed answer ends the wait (since {t0})"
         );
+        *intermediary.lock().unwrap() = Some(404);
+        match case {
+            SignedAnswer::CheckThenRetryUnreachable => {
+                world.clock.advance_ms(H);
+                let t1 = world.clock.now_ms();
+                assert_eq!(
+                    signer.resume().await.unwrap_err(),
+                    SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: t1 })
+                );
+                world.clock.advance_ms(21 * H);
+                assert_eq!(
+                    signer.resume().await.unwrap_err(),
+                    SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: t1 })
+                );
+                world.clock.advance_ms(3 * H);
+                signer.resume().await.unwrap();
+                assert_eq!(signer.status(), SignerStatus::Erased);
+                assert!(!world.dispatch.erased(), "the stated residual");
+            }
+            _ => {
+                world.clock.set_ms(t0 + 24 * H);
+                let since_ms = world.clock.now_ms();
+                assert_eq!(
+                    signer.resume().await.unwrap_err(),
+                    SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms }),
+                    "{case:?}"
+                );
+                assert_eq!(
+                    signer.status(),
+                    SignerStatus::ErasedUnconfirmed { since_ms },
+                    "{case:?}"
+                );
+            }
+        }
     }
 }
 
 #[tokio::test]
-async fn test_erasure_wait_signed_rollback_to_the_check_ends_the_wait() {
-    // T0: 404. T0+2h: the Dispatch answers GET /apps signed, with no copy: a rollback alarm,
-    // the erasure kept. The answer was signed: the wait ends. T0+24h: 404 again.
-    let world = World::new();
-    let (mut signer, _, intermediary, _t0, _) = waiting_behind_an_intermediary(&world).await;
-    world.clock.advance_ms(2 * H);
-    *intermediary.lock().unwrap() = None;
-    world.dispatch.lose_identity();
-    signer.resume().await.unwrap_err();
-    let status_after_signed = signer.status();
-    *intermediary.lock().unwrap() = Some(404);
-    world.clock.advance_ms(22 * H);
-    let now = world.clock.now_ms();
-    let result = signer.resume().await;
-    assert_eq!(status_after_signed, SignerStatus::Erasing);
-    assert_eq!(
-        result.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: now })
-    );
-}
-
-#[tokio::test]
-async fn test_erasure_wait_revoke_during_the_wait_with_a_signed_dispatch_sends_nothing() {
-    // Erased but unconfirmed; the Dispatch answers signed again; the user revokes. Revocations
-    // are refused during any erasure, and the signer signs nothing else during the wait (12.7
-    // step 5).
-    let world = World::new();
-    let (mut signer, id, intermediary, _t0, transport) =
-        waiting_behind_an_intermediary(&world).await;
-    *intermediary.lock().unwrap() = None;
-    let before = posts(&transport);
-    let error = signer.revoke(id, None, confirmed()).await.unwrap_err();
-    let after = posts(&transport);
-    assert!(
-        matches!(error, SignerError::Refused(Refusal::FlowInProgress)),
-        "{error:?}"
-    );
-    assert!(
-        !signer
-            .alerts()
-            .iter()
-            .any(|a| matches!(a, Alert::RevocationPending { .. })),
-        "nothing kept"
-    );
-    assert_eq!(after.len(), before.len(), "nothing sent but reads");
-}
-
-#[tokio::test]
-async fn test_erasure_wait_revoke_while_erasing_sends_nothing() {
-    // Erasing after a signed 503 to the request (not in doubt): revocations are refused as
-    // during any erasure (12.7 step 5).
-    let world = World::new();
-    let (mut signer, id, _) = with_an_app(&world).await;
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/erase".into(),
-        code: ErrorCode::Unavailable,
-        current: serde_json::Value::Null,
-    });
-    signer.close_account(confirmed()).await.unwrap_err();
-    assert_eq!(signer.status(), SignerStatus::Erasing);
-    let before = posts(&world.transport);
-    let error = signer.revoke(id, None, confirmed()).await.unwrap_err();
-    let after = posts(&world.transport);
-    assert!(
-        matches!(error, SignerError::Refused(Refusal::FlowInProgress)),
-        "{error:?}"
-    );
-    assert!(
-        !signer
-            .alerts()
-            .iter()
-            .any(|a| matches!(a, Alert::RevocationPending { .. })),
-        "nothing kept"
-    );
-    assert_eq!(after.len(), before.len(), "nothing sent but reads");
+async fn test_erasure_wait_revoke_during_erasure_sends_nothing() {
+    // Revocations are refused during any erasure -- while erasing after a signed 503, during
+    // continuing unsigned 404s (leaving the signer ErasedUnconfirmed), and during an
+    // unconfirmed-404 wait once signed responses return -- leaving no pending revocation
+    // alert and sending no mutating requests (12.7 step 5).
+    for mode in ["erasing", "wait_unsigned_404", "wait_signed_again"] {
+        let world = World::new();
+        let (mut signer, id, transport, _guard) = match mode {
+            "wait_unsigned_404" => {
+                let (signer, id, intermediary, _t0, transport) =
+                    waiting_behind_an_intermediary(&world).await;
+                assert!(matches!(
+                    signer.status(),
+                    SignerStatus::ErasedUnconfirmed { .. }
+                ));
+                (signer, id, transport, Some(intermediary))
+            }
+            "wait_signed_again" => {
+                let (signer, id, intermediary, _t0, transport) =
+                    waiting_behind_an_intermediary(&world).await;
+                *intermediary.lock().unwrap() = None;
+                (signer, id, transport, Some(intermediary))
+            }
+            _ => {
+                let (mut signer, id, _) = with_an_app(&world).await;
+                world.dispatch.fail_next(DispatchFault::Error {
+                    path: "/erase".into(),
+                    code: ErrorCode::Unavailable,
+                    current: serde_json::Value::Null,
+                });
+                signer.close_account(confirmed()).await.unwrap_err();
+                assert_eq!(signer.status(), SignerStatus::Erasing);
+                (signer, id, Arc::clone(&world.transport), None)
+            }
+        };
+        let before = posts(&transport);
+        let error = signer.revoke(id, None, confirmed()).await.unwrap_err();
+        let after = posts(&transport);
+        assert_eq!(
+            error,
+            SignerError::Refused(Refusal::FlowInProgress),
+            "mode={mode}"
+        );
+        if mode == "wait_unsigned_404" {
+            assert!(
+                matches!(signer.status(), SignerStatus::ErasedUnconfirmed { .. }),
+                "signer must stay ErasedUnconfirmed during continuing unsigned 404s"
+            );
+        }
+        assert!(
+            !signer
+                .alerts()
+                .iter()
+                .any(|a| matches!(a, Alert::RevocationPending { .. })),
+            "nothing kept (mode={mode})"
+        );
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "nothing sent but reads (mode={mode})"
+        );
+    }
 }
 
 #[tokio::test]
@@ -358,122 +402,88 @@ async fn test_erasure_wait_with_no_mark_runs_on_the_retrys_404_alone() {
 }
 
 #[tokio::test]
-async fn test_erasure_wait_records_behind_signed_reads_dont_end_the_wait() {
-    // The design note's case: records behind (a clone delivered), request in doubt. T0: a
-    // stray 404 starts the wait. T0+1h..T0+23h: every run reads the Dispatch, signed, showing
-    // the clone's version (the account lives). T0+24h: one more stray 404. The wait ended
-    // at the first signed read, so this 404 starts it again: not Erased.
-    let world = World::new();
-    let (mut signer, _, intermediary, t0, _) = waiting_behind_an_intermediary(&world).await;
-    *intermediary.lock().unwrap() = None;
-    a_clone_delivers_and_backs_up(&world, &signer);
-    for _ in 0..3 {
-        world.clock.advance_ms(H);
+async fn test_erasure_wait_non_404_unsigned_or_unreachable_answers_neither_start_nor_end_wait() {
+    // Transport unreachability or an intermediary's unsigned 503 during a wait keeps the
+    // existing wait intact and sends no extra erase; before any 404 (on either GET /apps or
+    // POST /erase) an unsigned 503 never starts the wait (Dispatch wire 7.4.16).
+    for unsigned_503 in [false, true] {
+        let world = World::new();
+        let (mut signer, _, intermediary, t0, transport) =
+            waiting_behind_an_intermediary(&world).await;
+        world.clock.advance_ms(5 * H);
+        if unsigned_503 {
+            *intermediary.lock().unwrap() = Some(503);
+        } else {
+            *intermediary.lock().unwrap() = None;
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: "/apps".into(),
+                after: 0,
+            });
+        }
         signer.resume().await.unwrap_err();
+        assert_eq!(
+            signer.status(),
+            SignerStatus::ErasedUnconfirmed { since_ms: t0 }
+        );
+        assert_eq!(erase_requests(&transport), 1);
+        *intermediary.lock().unwrap() = Some(404);
+        world.clock.advance_ms(19 * H);
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Erased);
+        assert_eq!(erase_requests(&transport), 1);
     }
-    let status_after_signed = signer.status();
-    world.clock.set_ms(t0 + 24 * H);
-    *intermediary.lock().unwrap() = Some(404);
-    let now = world.clock.now_ms();
-    let result = signer.resume().await;
-    assert_eq!(status_after_signed, SignerStatus::Erasing);
-    assert_eq!(
-        result.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: now })
-    );
-}
 
-#[tokio::test]
-async fn test_erasure_wait_no_answer_neither_counts_nor_ends() {
-    // T0: 404. T0+5h: Dispatch unreachable at GET /apps. Wait unchanged. T0+24h: 404: Erased.
-    let world = World::new();
-    let (mut signer, _, intermediary, t0, transport) = waiting_behind_an_intermediary(&world).await;
-    world.clock.advance_ms(5 * H);
-    *intermediary.lock().unwrap() = None;
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/apps".into(),
-        after: 0,
-    });
-    signer.resume().await.unwrap_err();
-    assert_eq!(
-        signer.status(),
-        SignerStatus::ErasedUnconfirmed { since_ms: t0 }
-    );
-    *intermediary.lock().unwrap() = Some(404);
-    world.clock.advance_ms(19 * H);
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Erased);
-    assert_eq!(erase_requests(&transport), 1);
-}
-
-#[tokio::test]
-async fn test_erasure_wait_unsigned_503_neither_counts_nor_ends() {
-    // T0: 404. T0+5h: an intermediary's unsigned 503 to GET /apps. Wait unchanged.
-    let world = World::new();
-    let (signer, _, store) = with_an_app(&world).await;
-    drop(signer);
-    let (env, transport, mode) = apps_answers(&world, store);
-    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/erase".into(),
-        after: 0,
-    });
-    signer.close_account(confirmed()).await.unwrap_err();
-    *mode.lock().unwrap() = Some(404);
-    let t0 = world.clock.now_ms();
-    signer.resume().await.unwrap_err();
-    assert_eq!(
-        signer.status(),
-        SignerStatus::ErasedUnconfirmed { since_ms: t0 }
-    );
-    world.clock.advance_ms(5 * H);
-    *mode.lock().unwrap() = Some(503);
-    signer.resume().await.unwrap_err();
-    assert_eq!(
-        signer.status(),
-        SignerStatus::ErasedUnconfirmed { since_ms: t0 }
-    );
-    assert_eq!(
-        erase_requests(&transport),
-        1,
-        "no request goes out on an unsigned 503"
-    );
-    *mode.lock().unwrap() = Some(404);
-    world.clock.advance_ms(19 * H);
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Erased);
-}
-
-#[tokio::test]
-async fn test_erasure_wait_signed_answer_then_404_restarts_from_the_later_404() {
-    // T0: 404. T0+2h: signed check (wait ends), request unreachable again. T0+3h: 404
-    // (since = T0+3h). T0+24h: still unconfirmed; T0+27h: Erased.
-    let world = World::new();
-    let (mut signer, _, intermediary, _t0, _) = waiting_behind_an_intermediary(&world).await;
-    world.clock.advance_ms(2 * H);
-    *intermediary.lock().unwrap() = None;
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/erase".into(),
-        after: 0,
-    });
-    signer.resume().await.unwrap_err();
-    assert_eq!(signer.status(), SignerStatus::Erasing);
-    world.clock.advance_ms(H);
-    *intermediary.lock().unwrap() = Some(404);
-    let t1 = world.clock.now_ms();
-    assert_eq!(
-        signer.resume().await.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: t1 })
-    );
-    world.clock.advance_ms(21 * H);
-    assert_eq!(
-        signer.resume().await.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: t1 })
-    );
-    world.clock.advance_ms(3 * H);
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Erased);
-    assert!(!world.dispatch.erased(), "the stated residual");
+    for on_retry in [false, true] {
+        let world = World::new();
+        let (signer, _, store) = with_an_app(&world).await;
+        drop(signer);
+        let (mut signer, transport) = if on_retry {
+            let dispatch = Arc::clone(&world.dispatch);
+            let transport = Arc::new(MockTransport::with_handler(move |request| {
+                if request.method == "POST" && request.path_and_query.ends_with("/erase") {
+                    return Ok(Response {
+                        status: 503,
+                        headers: Vec::new(),
+                        body: b"{}".to_vec(),
+                    });
+                }
+                dispatch.handle(request)
+            }));
+            let mut env = world.env(store);
+            env.transport = transport.clone();
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            signer.close_account(confirmed()).await.unwrap_err();
+            (signer, transport)
+        } else {
+            let (env, transport, on) = apps_answers(&world, store);
+            let mut signer = Signer::open(env, world.keyring()).await.unwrap();
+            world.dispatch.fail_next(DispatchFault::Unreachable {
+                path: "/erase".into(),
+                after: 0,
+            });
+            signer.close_account(confirmed()).await.unwrap_err();
+            *on.lock().unwrap() = Some(503);
+            (signer, transport)
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                signer.resume().await.unwrap_err(),
+                SignerError::Dispatch(pubky_dispatch_client::ClientError::BadServiceSignature {
+                    status: 503
+                })
+            );
+            assert_eq!(signer.status(), SignerStatus::Erasing);
+            world.clock.advance_ms(24 * H);
+        }
+        if on_retry {
+            assert_eq!(
+                signer.abort_erasure().await.unwrap_err(),
+                SignerError::Refused(Refusal::ErasureUnanswered)
+            );
+        } else {
+            assert_eq!(erase_requests(&transport), 1);
+        }
+    }
 }
 
 #[tokio::test]
@@ -502,19 +512,32 @@ async fn test_erasure_wait_backup_of_another_install_on_the_concluding_run_ends_
 }
 
 #[tokio::test]
-async fn test_erasure_wait_clock_back_then_max() {
-    // Clock set back below since: restart from now. Clock at u64::MAX: no overflow, Erased.
-    let world = World::new();
-    let (mut signer, _, _i, t0, _) = waiting_behind_an_intermediary(&world).await;
-    world.clock.set_ms(t0 - 1);
-    let now = world.clock.now_ms();
-    assert_eq!(
-        signer.resume().await.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: now })
-    );
-    world.clock.set_ms(u64::MAX);
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Erased);
+async fn test_erasure_wait_clock_set_back_restarts_and_clamps_at_max() {
+    // Clock set back below `since`: wait restarts from the new time and concludes exactly 24h
+    // later (not at 24h - 1 ms); jumping to `u64::MAX` concludes without overflow
+    // (Dispatch wire 7.4.16).
+    for jump_to_max in [false, true] {
+        let world = World::new();
+        let (mut signer, _, _i, t0, _) = waiting_behind_an_intermediary(&world).await;
+        world.clock.set_ms(t0 - H);
+        let again = world.clock.now_ms();
+        assert_eq!(
+            signer.resume().await.unwrap_err(),
+            SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: again })
+        );
+        if jump_to_max {
+            world.clock.set_ms(u64::MAX);
+        } else {
+            world.clock.set_ms(again + 24 * H - 1);
+            assert_eq!(
+                signer.resume().await.unwrap_err(),
+                SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: again })
+            );
+            world.clock.set_ms(again + 24 * H);
+        }
+        signer.resume().await.unwrap();
+        assert_eq!(signer.status(), SignerStatus::Erased);
+    }
 }
 
 #[tokio::test]
@@ -668,99 +691,4 @@ async fn test_erasure_wait_retry_404_after_a_signed_check_starts_a_fresh_wait() 
     world.clock.advance_ms(22 * H);
     signer.resume().await.unwrap();
     assert_eq!(signer.status(), SignerStatus::Erased);
-}
-
-#[tokio::test]
-async fn test_erasure_wait_signed_error_to_the_retry_ends_the_wait() {
-    // T0: 404. T0+2h: signed check, the retry gets a signed 503: the wait is over, the
-    // request remains in doubt. T0+24h: 404 again starts a fresh wait.
-    let world = World::new();
-    let (mut signer, _, intermediary, _t0, _) = waiting_behind_an_intermediary(&world).await;
-    world.clock.advance_ms(2 * H);
-    *intermediary.lock().unwrap() = None;
-    world.dispatch.fail_next(DispatchFault::Error {
-        path: "/erase".into(),
-        code: ErrorCode::Unavailable,
-        current: serde_json::Value::Null,
-    });
-    signer.resume().await.unwrap_err();
-    assert_eq!(signer.status(), SignerStatus::Erasing);
-    *intermediary.lock().unwrap() = Some(404);
-    world.clock.advance_ms(22 * H);
-    let since_ms = world.clock.now_ms();
-    assert_eq!(
-        signer.resume().await.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms })
-    );
-    assert_eq!(
-        signer.status(),
-        SignerStatus::ErasedUnconfirmed { since_ms }
-    );
-}
-
-#[tokio::test]
-async fn test_erasure_wait_unsigned_503_to_the_retry_doesnt_count() {
-    // Every POST /erase gets an intermediary's unsigned 503: in doubt, but never the 404's
-    // wait; the checks are signed.
-    let world = World::new();
-    let (signer, _, store) = with_an_app(&world).await;
-    drop(signer);
-    let dispatch = Arc::clone(&world.dispatch);
-    let transport = Arc::new(MockTransport::with_handler(move |request| {
-        if request.method == "POST" && request.path_and_query.ends_with("/erase") {
-            return Ok(Response {
-                status: 503,
-                headers: Vec::new(),
-                body: b"{}".to_vec(),
-            });
-        }
-        dispatch.handle(request)
-    }));
-    let mut env = world.env(store);
-    env.transport = transport;
-    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-    signer.close_account(confirmed()).await.unwrap_err();
-    for _ in 0..2 {
-        let error = signer.resume().await.unwrap_err();
-        assert_eq!(
-            error,
-            SignerError::Dispatch(pubky_dispatch_client::ClientError::BadServiceSignature {
-                status: 503
-            })
-        );
-        assert_eq!(signer.status(), SignerStatus::Erasing);
-        world.clock.advance_ms(24 * H);
-    }
-    assert_eq!(
-        signer.abort_erasure().await.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnanswered)
-    );
-}
-
-#[tokio::test]
-async fn test_erasure_wait_unsigned_503_to_the_check_doesnt_start_the_wait() {
-    // A request in doubt, no 404 yet: an intermediary's unsigned 503 to the check neither
-    // starts the wait nor sends anything.
-    let world = World::new();
-    let (signer, _, store) = with_an_app(&world).await;
-    drop(signer);
-    let (env, transport, on) = apps_answers(&world, store);
-    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-    world.dispatch.fail_next(DispatchFault::Unreachable {
-        path: "/erase".into(),
-        after: 0,
-    });
-    signer.close_account(confirmed()).await.unwrap_err();
-    *on.lock().unwrap() = Some(503);
-    for _ in 0..2 {
-        assert_eq!(
-            signer.resume().await.unwrap_err(),
-            SignerError::Dispatch(pubky_dispatch_client::ClientError::BadServiceSignature {
-                status: 503
-            })
-        );
-        assert_eq!(signer.status(), SignerStatus::Erasing);
-        world.clock.advance_ms(24 * H);
-    }
-    assert_eq!(erase_requests(&transport), 1);
 }

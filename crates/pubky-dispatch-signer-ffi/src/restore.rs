@@ -520,12 +520,13 @@ pub(crate) mod tests {
             let apps = old.apps().await.unwrap();
             old.shutdown().await.unwrap();
             damage(&host);
-            assert!(
-                service
-                    .open_signer(Box::new(Vault), host.boxed())
-                    .await
-                    .is_err()
-            );
+            assert!(matches!(
+                service.open_signer(Box::new(Vault), host.boxed()).await,
+                Err(SignerFfiError::Records {
+                    kind: crate::RecordsFailure::Undecodable,
+                    ..
+                })
+            ));
             let restored = service
                 .restore_signer_over_unusable(Box::new(Vault), host.boxed(), DISCARDED)
                 .await
@@ -742,10 +743,8 @@ pub(crate) mod tests {
             })
             .await;
         }
-    }
-
-    #[tokio::test]
-    async fn test_shutdown_stops_a_restore_over_unusable_records() {
+        // Also over unusable records: stopped before committing, leaving damaged records and
+        // the Homeserver intact so the same restore can run to completion.
         bounded(async {
             let home = Home::default();
             let (service, old, host) = enrolled(&home).await;
@@ -773,8 +772,6 @@ pub(crate) mod tests {
                 Err(SignerFfiError::InvalidInput { reason }) if reason.contains("closed")
             ));
             home.release.notify_one();
-            // The damaged records and the Homeserver are as they were, and the same restore
-            // runs to its end.
             assert_eq!(records(&host), damaged);
             assert_eq!(*home.files.lock().unwrap(), files);
             let restored = service

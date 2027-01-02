@@ -182,18 +182,18 @@ func checkSecret() async {
     do {
         _ = try await HostSecret(bytes: seed().prefix(31)).publicIdentity()
         check(false, "a short secret was taken")
-    } catch SignerFfiError.Key(let kind) {
-        check(kind == .malformed, "a malformed secret")
-    } catch {
-        check(false, "an untyped failure")
-    }
-    do {
-        _ = try await HostSecret(bytes: seed().prefix(31)).publicIdentity()
-    } catch {
+    } catch let error as SignerFfiError {
+        if case .Key(let kind) = error {
+            check(kind == .malformed, "a malformed secret")
+        } else {
+            check(false, "a malformed secret")
+        }
         for text in [String(describing: error), String(reflecting: error), "\(error)",
                      error.localizedDescription] {
             check(!text.contains(shown) && !text.contains(bytes), "the error's text")
         }
+    } catch {
+        check(false, "an untyped failure")
     }
     // A value and an error off the public list are described as redacted only.
     let fixture = redactionFixture()

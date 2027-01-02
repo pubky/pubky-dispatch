@@ -968,13 +968,13 @@ mod tests {
     #[tokio::test]
     async fn test_restore_damaged_account_binding_scripted() {
         let result = crate::run_here(Backend::Scripted, restore_damaged_binding).await;
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        crate::flows::assert_run_ok(Backend::Scripted, result, "scripted");
     }
 
     #[tokio::test]
     async fn test_restore_damaged_account_binding_service() {
         let result = crate::run_here(Backend::Service, restore_damaged_binding).await;
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        crate::flows::assert_run_ok(Backend::Service, result, "service");
     }
 
     async fn restore_damaged_binding(world: &World) -> FlowResult {
