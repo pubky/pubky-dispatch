@@ -139,7 +139,8 @@ impl Service {
         match admitted {
             Admitted::Listed => {}
             Admitted::InviteCode(hash) => {
-                self.invite_rate
+                self.rates
+                    .invite_rate
                     .take(
                         (account.id.clone(), hash),
                         self.limits.invite_reads_per_min,
@@ -153,7 +154,8 @@ impl Service {
             // would pass for a stranger: a stranger waits too (Dispatch spec 12.6 step 2).
             Admitted::ConnectRequests if staged => return Err(refused()),
             Admitted::ConnectRequests => {
-                self.stranger_rate
+                self.rates
+                    .stranger_rate
                     .take(account.id.clone(), self.limits.stranger_per_min, time_ms)
                     .map_err(|retry_after| {
                         ApiError::rate_limited("9.4: strangers at this account", retry_after)

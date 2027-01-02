@@ -491,13 +491,12 @@ pub fn relay_origin(relay_url: &str) -> Result<String> {
 pub fn webhook_body(handle: &str, sent_at_ms: u64, nonce: &[u8; 16]) -> Vec<u8> {
     // The members in the order Dispatch wire 8.2 shows them; the handle is escaped as a JSON
     // string.
-    let handle = serde_json::Value::String(handle.to_owned());
-    format!(
-        "{{\"v\":1,\"handle\":{handle},\"ts\":\"{}\",\"nonce\":\"{}\"}}",
-        crate::time::rfc3339(sent_at_ms),
-        crate::enc::b64(nonce)
-    )
-    .into_bytes()
+    let mut obj = crate::enc::Obj::new();
+    obj.int("v", 1)
+        .str("handle", handle)
+        .str("ts", &crate::time::rfc3339(sent_at_ms))
+        .str("nonce", &crate::enc::b64(nonce));
+    obj.finish()
 }
 
 /// Sign a webhook with the registration's push key, never the service key, over
@@ -1926,6 +1925,21 @@ mod tests {
     fn test_webhook_signature_round_trips() {
         let key = AppKeys::from_secrets([5; 32], [6; 32]);
         let body = webhook_body("handle", 1_767_225_960_000, &[9; 16]);
+        assert_eq!(
+            String::from_utf8(body.clone()).unwrap(),
+            format!(
+                r#"{{"v":1,"handle":"handle","ts":"2026-01-01T00:06:00.000Z","nonce":"{}"}}"#,
+                crate::enc::b64(&[9; 16])
+            )
+        );
+        let escaped = webhook_body("a\"b\\c\n", 1_767_225_960_000, &[9; 16]);
+        assert_eq!(
+            String::from_utf8(escaped).unwrap(),
+            format!(
+                r#"{{"v":1,"handle":"a\"b\\c\n","ts":"2026-01-01T00:06:00.000Z","nonce":"{}"}}"#,
+                crate::enc::b64(&[9; 16])
+            )
+        );
         let url = "https://push.example/v1/hook";
         let signature = sign_webhook(&key, url, &body).unwrap();
         assert!(verify_webhook(&key.signing_public(), url, &body, &signature).is_ok());
