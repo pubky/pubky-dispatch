@@ -759,6 +759,8 @@ where
         if tokio::time::Instant::now() >= deadline {
             return Ok(page);
         }
+        #[cfg(any(test, feature = "test-util"))]
+        let _parked = hub.park_guard();
         tokio::select! {
             changed = changes.changed() => {
                 // The hub went away: answer with the page as it is.

@@ -596,6 +596,8 @@ mod tests {
 
     /// Set in a child run of one of these tests: the child does the stalled part.
     const STALLED_CHILD: &str = "PUBKY_DISPATCH_TEST_STALLED_CHILD";
+    /// Set in a child run of the timeout-harness test: the child parks without a deadline.
+    const PARKED_CHILD: &str = "PUBKY_DISPATCH_TEST_PARKED_CHILD";
     const CHILD_WAIT: Duration = Duration::from_secs(10);
 
     fn run_child_with_timeout(test: &str, marker: &str, wait: Duration) -> std::process::Output {
@@ -760,5 +762,27 @@ mod tests {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(output.status.success(), "{stdout} {stderr}");
         assert!(stdout.contains("test result: ok"), "{stdout} {stderr}");
+    }
+
+    #[test]
+    fn test_child_wait_deadline_kills_parked_child() {
+        const TEST: &str = "test_child_wait_deadline_kills_parked_child";
+        if std::env::var_os(PARKED_CHILD).is_some() {
+            let mut stderr = std::io::stderr();
+            std::io::Write::write_all(&mut stderr, b"parked child ready\n")
+                .expect("child diagnostic");
+            stall();
+        }
+        let failure = std::panic::catch_unwind(|| {
+            let _ = run_child_with_timeout(TEST, PARKED_CHILD, Duration::from_millis(500));
+        })
+        .expect_err("parked child timed out");
+        let message = failure
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| failure.downcast_ref::<&'static str>().copied())
+            .expect("panic message");
+        assert!(message.contains(TEST), "{message}");
+        assert!(message.contains("parked child ready"), "{message}");
     }
 }

@@ -1921,11 +1921,11 @@ pub async fn chain_document_kept(replay: &Replay, account: &str, seq: u64) -> (b
     kept
 }
 
-/// Wait until a long-poll waits on an account, its initial commit and mark move done.
+/// Wait until a long-poll has completed its initial empty read and is parked waiting on an account.
 pub async fn until_held(replay: &Replay) {
     let changes = replay.service.changes();
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        while changes.waiting() == 0 {
+        while changes.parked() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
     })

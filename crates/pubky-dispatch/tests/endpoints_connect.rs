@@ -635,6 +635,12 @@ async fn answer_to(asker: Asker, max_pending: Option<u64>, copy: bool) -> Option
         wallet_op(&replay, OpKind::DenyPut { pubky: bob() }, 90).await;
     }
     let asked = ask(&replay).await;
+    if matches!(asker, Asker::Denied) && max_pending.is_some() {
+        assert!(
+            requested(&list(&replay, "wallet").await).is_empty(),
+            "denied sender listed in GET /connect (max_pending={max_pending:?}, copy={copy})"
+        );
+    }
     replay.db.drop_database().await.expect("drop");
     Some((asked.status, asked.body.to_vec()))
 }
