@@ -3680,12 +3680,13 @@ async fn test_restore_of_its_own_version_that_cant_be_signed_owes_nothing_more()
         let (memory, _, b_id) = at_the_size_edge(&world, false).await;
         // The restore stops after its first commit, as when the app is closed.
         use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
-        let stopping: Arc<dyn StateStore> =
-            Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
-        let mut signer = Signer::open(world.env(stopping), world.keyring())
+        let stopping = Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+        let store: Arc<dyn StateStore> = Arc::clone(&stopping) as Arc<dyn StateStore>;
+        let mut signer = Signer::open(world.env(store), world.keyring())
             .await
             .unwrap();
         signer.restore(confirmed()).await.unwrap_err();
+        assert!(stopping.stopped(), "{call}");
         drop(signer);
         let mut signer = reopen(&world, memory).await.unwrap();
         let answer = match call {
