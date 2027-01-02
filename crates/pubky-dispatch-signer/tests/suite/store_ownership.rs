@@ -39,7 +39,10 @@ async fn test_store_ownership_separate_handles_and_atomic_refusals() {
     assert_eq!(raw.commit(mixed), Err(StoreError::InUse));
     assert_eq!(raw.get("other", b"a").unwrap(), None);
     assert_eq!(owner.get(b"a").await.unwrap(), Some(b"one".to_vec()));
-    assert!(owner.commit(batch("other", b"bad")).await.is_err());
+    assert!(matches!(
+        owner.commit(batch("other", b"bad")).await,
+        Err(StoreError::Other(_))
+    ));
     raw.fault.store(1, Ordering::SeqCst);
     assert_eq!(
         owner.commit(batch("ns", b"two")).await,
@@ -134,6 +137,7 @@ fn child(directory: &Path, mode: &str) -> ChildProcess {
             .args([
                 "--exact",
                 "store_ownership::test_store_ownership_child",
+                "--ignored",
                 "--nocapture",
                 "--test-threads=1",
             ])
@@ -213,6 +217,7 @@ async fn test_store_ownership_process_death_releases_exact_durable_flow() {
 }
 
 #[tokio::test]
+#[ignore = "run by test_store_ownership_process_death_releases_exact_durable_flow in a child process"]
 async fn test_store_ownership_child() {
     let Ok(mode) = std::env::var("DISPATCH_STORE_CHILD") else {
         return;

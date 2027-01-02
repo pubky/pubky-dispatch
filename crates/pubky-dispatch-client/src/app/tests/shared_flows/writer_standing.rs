@@ -1196,3 +1196,2047 @@ async fn test_records_unnamed_write_follows_the_version_its_proof_gives() {
     assert!(!shared.flagged);
     assert!(shared.not_taken);
 }
+
+/// The item hash of the write the `unconf/` mark of `key` keeps for a re-read, if it has one.
+pub(super) async fn marked_write(app: &App, key: &[u8; 32]) -> Option<[u8; 32]> {
+    #[derive(serde::Deserialize)]
+    struct Mark {
+        item_hash: [u8; 32],
+    }
+    let path = format!("unconf/{}", pubky_dispatch_core::enc::b64(key));
+    let mark = app.reader().get::<Mark>(&path).await.unwrap();
+    mark.map(|mark| mark.item_hash)
+}
+
+/// Phone joins before `writer`; `writer` writes each target, then a checkpoint drops the
+/// `identity.json` delivery while leaving `writer`'s records live. `phone` reads while the
+/// Homeserver is silent, leaving unnamed `Unreadable(Unconfirmed)` records and `unconf/` marks.
+async fn unconfirmed_new_writer(
+    s: &Setup,
+    writes: &[(&RecordTarget, &[&str])],
+) -> (App, App, Vec<[u8; 32]>) {
+    let mut phone = s.join("phone").await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+    let phone_seq = phone.cursor().seq;
+    let mut writer = s.join("writer").await;
+    let mut keys = Vec::new();
+    for (target, vals) in writes {
+        put_items(&mut writer, target, vals).await;
+        keys.push(writer.record_key(target).unwrap());
+    }
+    s.w.clock.advance_ms(31 * DAY_MS);
+    s.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    writer.keep_peer(&[0xaa; 32]).await.unwrap();
+    writer.receive(None).await.unwrap();
+    writer.flush_cursor().await.unwrap();
+    assert!(s.w.dispatch.retained().1 > phone_seq);
+
+    s.w.homeserver.set_down(true);
+    for _ in 0..4 {
+        phone.receive(None).await.unwrap();
+    }
+    for key in &keys {
+        let held = phone.shared_record(key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert!(!held.flagged && held.not_taken);
+    }
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+    (phone, writer, keys)
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_recovers_after_homeserver_returns() {
+    // 1. Recovery via `receive()` after `DOC_CACHE_MS` without any re-write.
+    {
+        let s = Setup::new();
+        let target = s.target("plain-receive");
+        let (mut phone, _writer, keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+        let key = keys[0];
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.receive(None).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["a"]);
+        assert!(!held.flagged && !held.not_taken);
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+        let before = s.log().len();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+
+    // 1b. Update onto a record `phone` already holds recovers after Homeserver returns.
+    {
+        let s = Setup::new();
+        let target = s.target("plain-already-held");
+        let mut phone = s.join("phone").await;
+        put_items(&mut phone, &target, &["a"]).await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let key = phone.record_key(&target).unwrap();
+
+        let mut writer = s.join("writer").await;
+        writer.receive(None).await.unwrap();
+        put_items(&mut writer, &target, &["a", "b"]).await;
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer.receive(None).await.unwrap();
+        writer.flush_cursor().await.unwrap();
+
+        s.w.homeserver.set_down(true);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["a"]);
+        assert!(!held.flagged && held.not_taken);
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.receive(None).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["a", "b"]);
+        assert!(!held.flagged && !held.not_taken);
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+        let before = s.log().len();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+
+    // 2. Immediate recovery via explicit `refresh_identity()` before `DOC_CACHE_MS`.
+    {
+        let s = Setup::new();
+        let target = s.target("plain-refresh");
+        let (mut phone, _writer, keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+        let key = keys[0];
+        s.w.homeserver.set_down(false);
+        assert!(matches!(
+            phone.refresh_identity().await.unwrap(),
+            IdentityRefresh::Newer { .. }
+        ));
+        phone.receive(None).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["a"]);
+        assert!(!held.flagged && !held.not_taken);
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+
+    // 3. Genuine unlisted writer confirmed `Current` is named and clears `unconf/`.
+    {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let doc_before = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+        let mut writer = s.join("writer").await;
+        let writer_id = writer.app_id();
+        let target = s.target("unlisted");
+        put_items(&mut writer, &target, &["a"]).await;
+        let key = writer.record_key(&target).unwrap();
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer.receive(None).await.unwrap();
+        writer.flush_cursor().await.unwrap();
+
+        s.w.homeserver.publish(&doc_before).unwrap();
+        s.w.homeserver.set_down(true);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert!(!held.flagged && held.not_taken);
+
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.receive(None).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Unreadable(Unopened::Refused));
+        assert!(held.flagged && !held.not_taken);
+        assert!(
+            phone
+                .flagged_writes()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.writer == writer_id)
+        );
+        let before = s.log().len();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+
+    // 4. Undated write under a certificate renewed and closed since ends as `Unnamed` on
+    //    re-read and clears `unconf/`, so later reads do not re-fetch the key.
+    {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+
+        let mut writer = s.join("writer").await;
+        let earlier = writer.cert().clone();
+        let target = s.target("unnamed-renewed-closed");
+        put_items(&mut writer, &target, &["a"]).await;
+        let key = writer.record_key(&target).unwrap();
+
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer.receive(None).await.unwrap();
+        writer.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+
+        s.w.dispatch.lock().shared.hide_proofs = true;
+        s.w.homeserver.set_down(true);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert!(!held.flagged && held.not_taken);
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+        s.w.homeserver.set_down(false);
+        let renewed = renewed_cert(&s, "writer", &["sample-c"]);
+        let until = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+        s.w.next_doc(|body| list_renewal(body, &earlier, &renewed, Some(until)));
+
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert_eq!(record_reads(&s.log()[before..]).len(), 1);
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert!(!held.flagged && held.not_taken);
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+        let after = s.log().len();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[after..]).is_empty());
+    }
+}
+
+/// A read that spent its whole time waiting on a quiet feed still looks once. Otherwise a host that
+/// only waits for messages would never learn the write.
+#[tokio::test]
+async fn test_unconfirmed_writer_recovers_when_every_read_spends_its_time() {
+    let s = Setup::new();
+    let targets = [s.target("quiet-1"), s.target("quiet-2")];
+    let (mut phone, _writer, keys) =
+        unconfirmed_new_writer(&s, &[(&targets[0], &["v1"]), (&targets[1], &["v2"])]).await;
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.config.call_budget_ms = 0;
+    let mut left = Vec::new();
+    for _ in 0..2 {
+        left.push(phone.receive(None).await.unwrap().more);
+    }
+    assert_eq!(left, [true, false]);
+    for (key, expected) in keys.iter().zip(["v1", "v2"]) {
+        let held = phone.shared_record(key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), [expected]);
+        assert!(!held.flagged && !held.not_taken);
+        assert_eq!(marked_write(&phone, key).await, None);
+    }
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_deleted_record_retained_and_forgotten() {
+    // 1. Retained delete on a history collection takes the delete instead of keeping an
+    //    unconfirmed refusal as a copy.
+    {
+        let s = Setup::new();
+        s.protocol.has_history.store(true, SeqCst);
+        let target = s.target("hist-del");
+        let (mut phone, mut writer, keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+        let key = keys[0];
+        s.protocol.has_history.store(false, SeqCst);
+        writer.delete_record(&target, vec![]).await.unwrap();
+        s.protocol.has_history.store(true, SeqCst);
+        s.w.homeserver.set_down(false);
+        phone.refresh_identity().await.unwrap();
+        phone.receive(None).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(held.content, RecordContent::Deleted);
+        assert!(!held.deleted);
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+
+    // 2. Forgotten delete (404) after a newer chain item settles absence without a rollback
+    //    alarm, even on a permanent collection.
+    {
+        let s = Setup::new();
+        *s.protocol.collections.lock().unwrap() = Some(vec![items(), kept_items()]);
+        let target = RecordTarget::new(kept_items(), b"perm-gone");
+        let other = s.target("other");
+        let (mut phone, mut writer, keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+        let key = keys[0];
+        s.w.dispatch.drop_record(&key).unwrap();
+        put_items(&mut writer, &other, &["b"]).await;
+        s.w.homeserver.set_down(false);
+        phone.refresh_identity().await.unwrap();
+        phone.receive(None).await.unwrap();
+        assert!(phone.alarm().is_none());
+        assert_eq!(stored_record(&phone, &key).await["gone"], true);
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_recovers_after_restart() {
+    let s = Setup::new();
+    let target = s.target("restart");
+    let (phone, _writer, keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+    let key = keys[0];
+    let phone_id = phone.app_id();
+    drop(phone);
+
+    s.w.homeserver.set_down(false);
+    let mut phone = s.load(phone_id).await.unwrap();
+    phone.receive(None).await.unwrap();
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["a"]);
+    assert!(!held.flagged && !held.not_taken);
+    let before = s.log().len();
+    phone.receive(None).await.unwrap();
+    assert!(record_reads(&s.log()[before..]).is_empty());
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_superseded_by_newer_write() {
+    let s = Setup::new();
+    let target = s.target("superseded");
+    let (mut phone, mut writer, keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+    let key = keys[0];
+
+    s.w.homeserver.set_down(false);
+    phone.refresh_identity().await.unwrap();
+    put_items(&mut writer, &target, &["a", "b"]).await;
+    let before = s.log().len();
+    phone.receive(None).await.unwrap();
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["a", "b"]);
+    assert!(!held.flagged && !held.not_taken);
+    assert!(
+        record_reads(&s.log()[before..]).is_empty(),
+        "superseding feed write must clear unconf/ without a key fetch"
+    );
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_recovers_or_clears_across_provider_loss() {
+    // 1. Listed writer's permanent record recovers cleanly across provider loss without alarm.
+    {
+        let s = Setup::new();
+        *s.protocol.collections.lock().unwrap() = Some(vec![items(), kept_items()]);
+        let kept_target = RecordTarget::new(kept_items(), b"loss-kept");
+        let (mut phone, mut writer, keys) =
+            unconfirmed_new_writer(&s, &[(&kept_target, &["a"])]).await;
+
+        lose_service(&s, 1);
+        s.w.homeserver.set_down(false);
+        writer.refresh_identity().await.unwrap();
+        writer.receive_known(None).await.unwrap();
+
+        phone.refresh_identity().await.unwrap();
+        phone.receive_known(None).await.unwrap();
+        phone.receive_known(None).await.unwrap();
+        assert!(phone.alarm().is_none());
+        let kept = phone.shared_record(&keys[0]).await.unwrap().unwrap();
+        assert_eq!(ids(kept.content.value()), vec!["a"]);
+        assert!(!kept.flagged && !kept.not_taken);
+
+        let before = s.log().len();
+        phone.receive_known(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+
+    // 2. Permanent record whose writer was distrusted before provider loss is not uploaded on
+    //    the new service and clears `unconf/` cleanly as absent without a rollback alarm.
+    {
+        let s = Setup::new();
+        *s.protocol.collections.lock().unwrap() = Some(vec![items(), kept_items()]);
+        let gone_target = RecordTarget::new(kept_items(), b"loss-gone");
+        let (mut phone, writer, keys) = unconfirmed_new_writer(&s, &[(&gone_target, &["b"])]).await;
+        let writer_id = writer.app_id();
+
+        let prev = s.w.dispatch.identity_doc().unwrap().hash();
+        let doc =
+            s.w.signer
+                .sign_next(|body| {
+                    body.generation = 2;
+                    body.recovery_from = Some(1);
+                    body.apps.retain(|a| a.app_id != writer_id);
+                    body.removed.push(RemovedApp {
+                        app_id: writer_id,
+                        distrust_from: START - HOUR,
+                    });
+                })
+                .unwrap();
+        s.w.dispatch.recover_in_place(&doc, prev).unwrap();
+        s.w.homeserver.set_down(false);
+
+        phone.refresh_identity().await.unwrap();
+        phone.receive_known(None).await.unwrap();
+        phone.receive_known(None).await.unwrap();
+        assert!(phone.alarm().is_none());
+        assert_eq!(stored_record(&phone, &keys[0]).await["gone"], true);
+
+        let before = s.log().len();
+        phone.receive_known(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_long_outage_sends_no_key_reads_and_paces_homeserver() {
+    let s = Setup::new();
+    let target = s.target("outage");
+    let (mut phone, _writer, keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+    let key = keys[0];
+
+    let before_log = s.log().len();
+    let before_hs = s.w.homeserver.identity_reads(&s.w.alice.public());
+    for _ in 0..3 {
+        s.w.clock.advance_ms(crate::app::SENDER_REREAD_MS);
+        phone.receive(None).await.unwrap();
+    }
+    assert_eq!(
+        s.w.homeserver.identity_reads(&s.w.alice.public()),
+        before_hs,
+        "receive() within DOC_CACHE_MS must not retry Homeserver"
+    );
+    assert!(record_reads(&s.log()[before_log..]).is_empty());
+
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.receive(None).await.unwrap();
+    phone.receive(None).await.unwrap();
+    assert_eq!(
+        s.w.homeserver.identity_reads(&s.w.alice.public()),
+        before_hs + 1
+    );
+    assert!(record_reads(&s.log()[before_log..]).is_empty());
+
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.receive(None).await.unwrap();
+    assert_eq!(
+        s.w.homeserver.identity_reads(&s.w.alice.public()),
+        before_hs + 2
+    );
+    assert!(record_reads(&s.log()[before_log..]).is_empty());
+
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.receive(None).await.unwrap();
+    assert_eq!(record_reads(&s.log()[before_log..]).len(), 1);
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["a"]);
+    assert!(!held.flagged && !held.not_taken);
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_reread_cancellation_does_not_leak_confirmation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use crate::transport::{BoxFuture, Request, Response};
+    use futures_util::FutureExt;
+
+    struct PauseRecordGet {
+        dispatch: Arc<ScriptedDispatch>,
+        key_path: String,
+        paused: Arc<AtomicBool>,
+    }
+
+    impl Transport for PauseRecordGet {
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            let match_key =
+                request.method == "GET" && request.path_and_query.ends_with(&self.key_path);
+            let dispatch = Arc::clone(&self.dispatch);
+            let paused = Arc::clone(&self.paused);
+            Box::pin(async move {
+                if match_key {
+                    paused.store(true, Ordering::SeqCst);
+                    std::future::pending::<()>().await;
+                }
+                dispatch.handle(&request)
+            })
+        }
+    }
+
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+    let phone_seq = phone.cursor().seq;
+    let doc_before = s.w.dispatch.identity_doc().unwrap();
+
+    let mut w1 = s.join("w1").await;
+    let w1_id = w1.app_id();
+    let target1 = s.target("cancel-unconfirmed-1");
+    put_items(&mut w1, &target1, &["v1"]).await;
+    let key1 = w1.record_key(&target1).unwrap();
+
+    s.w.clock.advance_ms(31 * DAY_MS);
+    s.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    w1.keep_peer(&[0xaa; 32]).await.unwrap();
+    w1.receive(None).await.unwrap();
+    w1.flush_cursor().await.unwrap();
+    assert!(s.w.dispatch.retained().1 > phone_seq);
+
+    // Keep w1 unlisted on the Homeserver and hold target1 unconfirmed while Homeserver is down.
+    s.w.homeserver.publish(&doc_before).unwrap();
+    s.w.homeserver.set_down(true);
+    for _ in 0..4 {
+        phone.receive(None).await.unwrap();
+    }
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+    // Bring Homeserver up so reread_unconfirmed confirms identity.json (`Current`), then cancel
+    // the receive() future while GET /records/<key1> is suspended.
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    let paused = Arc::new(AtomicBool::new(false));
+    let key_path = format!("/records/{}", pubky_dispatch_core::enc::b64(&key1));
+    s.router.add(
+        ORIGIN,
+        Arc::new(PauseRecordGet {
+            dispatch: Arc::clone(&s.w.dispatch),
+            key_path,
+            paused: Arc::clone(&paused),
+        }),
+    );
+    {
+        let mut reading = Box::pin(phone.receive(None));
+        assert!(reading.as_mut().now_or_never().is_none());
+        assert!(
+            paused.load(Ordering::SeqCst),
+            "receive() must reach GET /records/<key1> after confirming identity.json"
+        );
+    }
+    s.router.add_dispatch(ORIGIN, &s.w.dispatch);
+
+    // A different newly enrolled writer writes target2 while Homeserver goes down again.
+    // Reading target2 on the same App must NOT inherit the cancelled reread's confirmation.
+    let mut w2 = s.join("w2").await;
+    let target2 = s.target("cancel-unconfirmed-2");
+    put_items(&mut w2, &target2, &["v2"]).await;
+    let key2 = w2.record_key(&target2).unwrap();
+    s.w.homeserver.set_down(true);
+
+    phone.read_record_fresh(&target2).await.unwrap();
+    assert!(
+        phone.flagged_writes().await.unwrap().is_empty(),
+        "cancelled reread must not leak confirmed=true to a different writer"
+    );
+    let held2 = phone.shared_record(&key2).await.unwrap().unwrap();
+    assert!(!held2.flagged && held2.not_taken);
+
+    // Once Homeserver recovers (listing w2 and w1), receive() accepts target2 cleanly.
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.receive(None).await.unwrap();
+    let held2 = phone.shared_record(&key2).await.unwrap().unwrap();
+    assert_eq!(ids(held2.content.value()), vec!["v2"]);
+    assert!(!held2.flagged && !held2.not_taken);
+    assert!(
+        !phone
+            .flagged_writes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|f| f.writer != w1_id)
+    );
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_reread_supersession_rechecks_identity() {
+    use std::sync::Mutex;
+
+    use crate::transport::{BoxFuture, Request, Response};
+
+    type OnRecordGet = Box<dyn FnOnce() + Send>;
+
+    struct InterceptRecordGet {
+        dispatch: Arc<ScriptedDispatch>,
+        key_path: String,
+        hook: Mutex<Option<OnRecordGet>>,
+    }
+
+    impl Transport for InterceptRecordGet {
+        fn sleep(&self, _: u64) -> BoxFuture<'static, ()> {
+            Box::pin(std::future::pending())
+        }
+
+        fn send(&self, request: Request) -> BoxFuture<'_, Result<Response, TransportError>> {
+            if request.method == "GET"
+                && request.path_and_query.ends_with(&self.key_path)
+                && let Some(hook) = self.hook.lock().unwrap().take()
+            {
+                hook();
+            }
+            let dispatch = Arc::clone(&self.dispatch);
+            Box::pin(async move { dispatch.handle(&request) })
+        }
+    }
+
+    for homeserver_up_for_superseding in [false, true] {
+        let case = format!("homeserver_up_for_superseding={homeserver_up_for_superseding}");
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+        let doc_before = s.w.dispatch.identity_doc().unwrap();
+
+        let mut w1 = s.join("w1").await;
+        let target = s.target("supersede-during-get");
+        put_items(&mut w1, &target, &["v1"]).await;
+        let key = w1.record_key(&target).unwrap();
+
+        // Enroll w2 and build its superseding write over v1 without submitting it yet.
+        let mut w2 = s.join("w2").await;
+        let doc_with_w2 = s.w.dispatch.identity_doc().unwrap();
+        w2.receive(None).await.unwrap();
+        let (_, supersede_op) = w2
+            .record_op(&target, Some(&value(&["v2"])), vec![])
+            .await
+            .unwrap();
+
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        w1.keep_peer(&[0xaa; 32]).await.unwrap();
+        w1.receive(None).await.unwrap();
+        w1.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+
+        // Publish doc_before (neither w1 nor w2 listed) and take Homeserver down so phone
+        // holds w1's write unconfirmed.
+        s.w.homeserver.publish(&doc_before).unwrap();
+        s.w.homeserver.set_down(true);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        assert!(phone.flagged_writes().await.unwrap().is_empty(), "{case}");
+
+        // Bring Homeserver up with doc_before so reread_unconfirmed confirms identity.json
+        // for w1's item_hash, then supersede the record with w2's write right before GET.
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        let key_path = format!("/records/{}", pubky_dispatch_core::enc::b64(&key));
+        let dispatch = Arc::clone(&s.w.dispatch);
+        let homeserver = Arc::clone(&s.w.homeserver);
+        let doc_with_w2_hook = doc_with_w2.clone();
+        s.router.add(
+            ORIGIN,
+            Arc::new(InterceptRecordGet {
+                dispatch: Arc::clone(&s.w.dispatch),
+                key_path,
+                hook: Mutex::new(Some(Box::new(move || {
+                    dispatch
+                        .app_op(&app_keys("w2"), supersede_op)
+                        .expect("w2 supersedes target before GET");
+                    if homeserver_up_for_superseding {
+                        homeserver.publish(&doc_with_w2_hook).unwrap();
+                    } else {
+                        homeserver.set_down(true);
+                    }
+                }))),
+            }),
+        );
+
+        phone.receive(None).await.unwrap();
+        s.router.add_dispatch(ORIGIN, &s.w.dispatch);
+
+        if homeserver_up_for_superseding {
+            // Re-checking identity.json discovers w2 and accepts v2 immediately.
+            let held = phone.shared_record(&key).await.unwrap().unwrap();
+            assert_eq!(ids(held.content.value()), vec!["v2"], "{case}");
+            assert!(!held.flagged && !held.not_taken, "{case}");
+            assert!(phone.flagged_writes().await.unwrap().is_empty(), "{case}");
+        } else {
+            // Homeserver went down before GET: w2's superseding write must stay unconfirmed
+            // rather than falsely refused under w1's earlier confirmation.
+            let held = phone.shared_record(&key).await.unwrap().unwrap();
+            assert!(!held.flagged && held.not_taken, "{case}");
+            assert!(phone.flagged_writes().await.unwrap().is_empty(), "{case}");
+
+            s.w.homeserver.publish(&doc_with_w2).unwrap();
+            s.w.homeserver.set_down(false);
+            s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+            phone.receive(None).await.unwrap();
+            let held = phone.shared_record(&key).await.unwrap().unwrap();
+            assert_eq!(ids(held.content.value()), vec!["v2"], "{case}");
+            assert!(!held.flagged && !held.not_taken, "{case}");
+            assert!(phone.flagged_writes().await.unwrap().is_empty(), "{case}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_host_refresh_identity_confirms_without_starving() {
+    // 1. A host that calls `refresh_identity()` itself (confirmed `Current` for an unlisted
+    //    writer, both proved and undated) must not starve `reread_unconfirmed` by resetting
+    //    `own_doc_tried`, and `receive()` reuses that confirmation with no extra Homeserver read.
+    for hide_proofs in [false, true] {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let doc_before = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+        let mut writer = s.join("writer").await;
+        let writer_id = writer.app_id();
+        let target = s.target("host-refresh-unlisted");
+        put_items(&mut writer, &target, &["a"]).await;
+        let key = writer.record_key(&target).unwrap();
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer.receive(None).await.unwrap();
+        writer.flush_cursor().await.unwrap();
+
+        s.w.dispatch.lock().shared.hide_proofs = hide_proofs;
+        s.w.homeserver.publish(&doc_before).unwrap();
+        s.w.homeserver.set_down(true);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed),
+            "hide_proofs={hide_proofs}"
+        );
+        assert!(!held.flagged && held.not_taken);
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+        s.w.homeserver.set_down(false);
+        assert!(matches!(
+            phone.refresh_identity().await.unwrap(),
+            IdentityRefresh::Current { .. }
+        ));
+        let hs_before = s.w.homeserver.identity_reads(&s.w.alice.public());
+        let log_before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert_eq!(
+            s.w.homeserver.identity_reads(&s.w.alice.public()),
+            hs_before,
+            "receive() must reuse the host's fresh confirmation without an extra Homeserver read"
+        );
+        assert_eq!(record_reads(&s.log()[log_before..]).len(), 1);
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Refused),
+            "confirmed refusal must upgrade Unconfirmed to Refused (hide_proofs={hide_proofs})"
+        );
+        assert!(held.flagged && !held.not_taken);
+        assert!(
+            phone
+                .flagged_writes()
+                .await
+                .unwrap()
+                .iter()
+                .any(|f| f.writer == writer_id)
+        );
+        let after = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[after..]).is_empty());
+    }
+
+    // 2. A confirmation from before a failed look must NEVER count, even at the exact same
+    //    clock millisecond.
+    {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+        let doc_before = s.w.homeserver.identity_doc(&s.w.alice.public()).unwrap();
+        let mut writer = s.join("writer").await;
+        let target = s.target("same-ms-prior-confirm");
+        put_items(&mut writer, &target, &["a"]).await;
+        let key = writer.record_key(&target).unwrap();
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer.receive(None).await.unwrap();
+        writer.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+        s.w.homeserver.publish(&doc_before).unwrap();
+
+        // Confirm identity.json while Homeserver is up, then take Homeserver down at the
+        // exact same millisecond before reading writer's record.
+        assert!(matches!(
+            phone.refresh_identity().await.unwrap(),
+            IdentityRefresh::Current { .. }
+        ));
+        s.w.homeserver.set_down(true);
+        phone.read_record_fresh(&target).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert!(!held.flagged && held.not_taken);
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+        // Subsequent receive() at the same millisecond must not treat the pre-failure
+        // confirmation as valid.
+        let before = s.log().len();
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        assert!(record_reads(&s.log()[before..]).is_empty());
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert!(!held.flagged && held.not_taken);
+    }
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_list_before_feed_keeps_mark_across_older_and_historical() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    let mut known = s.join("known").await;
+    let target = s.target("list-before-feed");
+    let other = s.target("advance-head");
+    put_items(&mut phone, &target, &["a"]).await;
+    let key = phone.record_key(&target).unwrap();
+    let older_record =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .get(&key)
+            .cloned()
+            .unwrap();
+    known.receive(None).await.unwrap();
+    put_items(&mut known, &target, &["a", "b"]).await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+    let phone_seq = phone.cursor().seq;
+
+    // Join `writer`, then checkpoint past `writer`'s identity.json delivery while leaving
+    // subsequent writes on the feed.
+    let mut writer = s.join("writer").await;
+    // Cache `writer`'s certificate on `phone` (as a prior app record or directory read does
+    // before `identity.json` catches up) so the feed item for H2 verifies `writer`'s signature
+    // and reaches `accept_write`'s standing check directly without calling `/directory`.
+    let mut tx = phone.tx().unwrap();
+    crate::app::records::store::keep_cert(writer.cert(), &mut tx).unwrap();
+    phone.commit(tx).await.unwrap();
+
+    known.receive(None).await.unwrap();
+    known.flush_cursor().await.unwrap();
+    s.w.clock.advance_ms(31 * DAY_MS);
+    s.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    known.keep_peer(&[0xaa; 32]).await.unwrap();
+    known.receive(None).await.unwrap();
+    known.flush_cursor().await.unwrap();
+    assert!(s.w.dispatch.retained().1 > phone_seq);
+
+    // Disable further retention drops so H2 (unconfirmed writer's write) stays on the feed
+    // behind a later head.
+    s.w.dispatch.set_retention(None);
+    writer.receive(None).await.unwrap();
+    put_items(&mut writer, &target, &["a", "b", "c"]).await;
+    let current_record =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .get(&key)
+            .cloned()
+            .unwrap();
+    put_items(&mut known, &other, &["x"]).await;
+
+    // Homeserver is down when phone hits the checkpoint: list runs first at the later head
+    // (marking H2 unconfirmed on phone's held copy ["a", "b"]), then the feed walks past H2
+    // at its historical placement before the listing head.
+    s.w.homeserver.set_down(true);
+    for _ in 0..4 {
+        phone.receive(None).await.unwrap();
+    }
+    assert!(
+        phone.flagged_writes().await.unwrap().is_empty(),
+        "historical feed item for marked H2 must not name writer"
+    );
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["a", "b"]);
+    assert!(!held.flagged && held.not_taken);
+
+    // An older unauthenticated view (H0) of the same key shown while H2 is marked must also
+    // leave the `unconf/` mark intact.
+    s.w.dispatch.lock().shared.hide_proofs = true;
+    s.w.dispatch.lock().shared.records.insert(key, older_record);
+    let older_read = phone.read_record_fresh(&target).await.unwrap();
+    assert!(matches!(
+        older_read,
+        RecordRead::Kept {
+            reason: KeptReason::Older(_),
+            ..
+        }
+    ));
+    s.w.dispatch.lock().shared.hide_proofs = false;
+    s.w.dispatch
+        .lock()
+        .shared
+        .records
+        .insert(key, current_record);
+
+    // Once Homeserver returns, the preserved `unconf/` mark triggers a key re-read and
+    // accepts H2 cleanly.
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    let before = s.log().len();
+    phone.receive(None).await.unwrap();
+    assert_eq!(record_reads(&s.log()[before..]).len(), 1);
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["a", "b", "c"]);
+    assert!(!held.flagged && !held.not_taken);
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+
+    let after = s.log().len();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    phone.receive(None).await.unwrap();
+    assert!(record_reads(&s.log()[after..]).is_empty());
+
+    // 2. Taking an unconfirmed first write A at its older position (`!selects_base`) after a
+    //    later write B replaced A's follow must preserve B's follow and next-write base.
+    {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+
+        let mut writer_a = s.join("writer-a").await;
+        let mut writer_b = join_scoped(&s, "writer-b", &["sample-a", "sample-c"]).await;
+        let earlier_b = writer_b.cert().clone();
+        writer_b.receive(None).await.unwrap();
+        writer_b.flush_cursor().await.unwrap();
+
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer_b.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer_b.receive(None).await.unwrap();
+        writer_b.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+        s.w.dispatch.set_retention(None);
+
+        let target = s.target("preserve-follow-b");
+        put_items(&mut writer_a, &target, &["a"]).await;
+        let key = writer_a.record_key(&target).unwrap();
+        let (op_a, proof_a, env_a) = {
+            let guard = s.w.dispatch.lock();
+            match guard.items.last().expect("write A item") {
+                crate::testing::Item::Chain {
+                    stub, item, proof, ..
+                } => (
+                    pubky_dispatch_core::ops::SignedOp::peek(item).unwrap(),
+                    proof.clone(),
+                    pubky_dispatch_core::chain::ChainEnvelope::parse(&stub.envelope).unwrap(),
+                ),
+                _ => panic!("expected chain item for write A"),
+            }
+        };
+
+        // Hold A as `Unopened::Unconfirmed` while Homeserver is silent.
+        s.w.homeserver.set_down(true);
+        phone.read_record_fresh(&target).await.unwrap();
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert!(!held.flagged && held.not_taken);
+
+        // B updates the record under `earlier_b`, which is then renewed and closed.
+        writer_b.receive(None).await.unwrap();
+        put_items(&mut writer_b, &target, &["a", "b"]).await;
+        let seq_b = s.w.dispatch.lock().seq;
+        let renewed_b = renewed_cert(&s, "writer-b", &["sample-c"]);
+        let until_b = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+        s.w.homeserver.set_down(false);
+        s.w.next_doc(|body| list_renewal(body, &earlier_b, &renewed_b, Some(until_b)));
+        phone.refresh_identity().await.unwrap();
+
+        // Reading undated B replaces the followed write on `held` with B (unnamed) while
+        // `held.content` remains `Unopened::Unconfirmed` (pointing to A).
+        s.w.dispatch.lock().shared.hide_proofs = true;
+        phone.read_record_fresh(&target).await.unwrap();
+        s.w.dispatch.lock().shared.hide_proofs = false;
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert!(!held.flagged && held.not_taken);
+        assert_eq!(
+            phone
+                .records()
+                .held_for(&key, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .base_application()
+                .seq,
+            seq_b
+        );
+
+        // Now the feed delivers A at its older position (`!selects_base`) while `identity.json`
+        // lists `writer_a`: A's content is accepted AND B's follow/base stays preserved.
+        let mut tx = phone.tx().unwrap();
+        phone
+            .feed_record_write(&op_a, proof_a.as_ref(), &env_a, s.w.clock.now_ms(), &mut tx)
+            .await
+            .unwrap();
+        phone.commit(tx).await.unwrap();
+
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["a"]);
+        assert!(
+            held.not_taken && !held.flagged,
+            "follow of later write B must not be dropped when taking A historically"
+        );
+        assert_eq!(
+            phone
+                .records()
+                .held_for(&key, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .base_application()
+                .seq,
+            seq_b,
+            "next write must still build on followed write B, not A"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_owed_deny_stop_still_flushes_deferred_cursor() {
+    let s = Setup::new();
+    let sample = Arc::new(SampleProtocol::default());
+    let req_phone = s.approve(&app_keys("phone"), &ALL_PERMISSIONS);
+    let mut phone = App::join(
+        s.env_on(Arc::new(MemoryStore::new()) as Arc<dyn StateStore>),
+        sample.clone(),
+        World::config(),
+        req_phone,
+    )
+    .await
+    .unwrap();
+    let mut manager = s.join("manager").await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+
+    // Advance phone's local cursor without flushing it to Dispatch, then let the defer
+    // window elapse so `flush_cursor_if_due` is ready.
+    manager.deny(&[0x44; 32]).await.unwrap();
+    phone.receive(None).await.unwrap();
+    let before_seq = phone.cursor().seq;
+    assert!(s.w.dispatch.app(&phone.app_id()).cursor < before_seq);
+    s.w.clock.advance_ms(crate::app::MAX_CURSOR_DEFER_MS + 1);
+
+    // An owed deny change stops the feed (`FeedEnd::Stopped`), which must still flush the
+    // due deferred cursor just as on main.
+    manager.deny(&[0x55; 32]).await.unwrap();
+    *sample.failing_deny.lock().unwrap() = 1;
+    let report = phone.receive(None).await.unwrap();
+    assert!(report.stopped);
+    assert!(
+        s.w.dispatch.app(&phone.app_id()).cursor >= before_seq,
+        "owed deny stop must still flush a due deferred cursor"
+    );
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_stop_skips_post_feed_work() {
+    let s = Setup::new();
+    let target = s.target("stop-skips-tail");
+    let (mut phone, _writer, _keys) = unconfirmed_new_writer(&s, &[(&target, &["a"])]).await;
+    let phone_id = phone.app_id();
+
+    // Publish a newer identity.json on Homeserver that revokes `phone` while Dispatch has
+    // not yet received that document; leave a deferred cursor ready to flush.
+    s.w.homeserver.set_down(false);
+    let revoked_doc =
+        s.w.signer
+            .sign_next(|body| {
+                body.apps.retain(|app| app.app_id != phone_id);
+                body.removed.push(RemovedApp {
+                    app_id: phone_id,
+                    distrust_from: START + 40 * DAY_MS,
+                });
+            })
+            .unwrap();
+    s.w.homeserver.publish(&revoked_doc).unwrap();
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+
+    let before = s.log().len();
+    let report = phone.receive(None).await.unwrap();
+    assert!(report.stopped);
+    assert!(report.events.iter().any(|e| matches!(e, AppEvent::Removed)));
+    let after_feed = &s.log()[before..];
+    assert!(
+        record_reads(after_feed).is_empty(),
+        "stopped turn must not re-read unconfirmed keys: {after_feed:?}"
+    );
+    assert!(
+        !after_feed
+            .iter()
+            .any(|line| line.starts_with("POST ") && line.contains("/ops")),
+        "stopped turn must not run post-feed cursor flush: {after_feed:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_ordinary_record_reads_do_not_touch_unconfirmed_store_keys() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct UnconfWatcherStore {
+        inner: MemoryStore,
+        unconf_gets: AtomicUsize,
+        unconf_writes: AtomicUsize,
+    }
+
+    impl UnconfWatcherStore {
+        fn new() -> Self {
+            Self {
+                inner: MemoryStore::new(),
+                unconf_gets: AtomicUsize::new(0),
+                unconf_writes: AtomicUsize::new(0),
+            }
+        }
+
+        fn count_batch(&self, batch: &crate::store::WriteBatch) {
+            for write in batch.writes() {
+                let key = match write {
+                    crate::store::Write::Put { key, .. }
+                    | crate::store::Write::Delete { key, .. }
+                    | crate::store::Write::DeletePrefix { prefix: key, .. } => key.as_slice(),
+                };
+                if key.starts_with(b"unconf/") {
+                    self.unconf_writes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        fn reset(&self) {
+            self.unconf_gets.store(0, Ordering::SeqCst);
+            self.unconf_writes.store(0, Ordering::SeqCst);
+        }
+    }
+
+    impl StateStore for UnconfWatcherStore {
+        fn get(&self, ns: &str, key: &[u8]) -> Result<Option<Vec<u8>>, crate::error::StoreError> {
+            if key.starts_with(b"unconf/") {
+                self.unconf_gets.fetch_add(1, Ordering::SeqCst);
+            }
+            self.inner.get(ns, key)
+        }
+
+        fn scan(
+            &self,
+            ns: &str,
+            prefix: &[u8],
+            after: Option<&[u8]>,
+            limit: u32,
+        ) -> Result<Vec<crate::store::KeyValue>, crate::error::StoreError> {
+            self.inner.scan(ns, prefix, after, limit)
+        }
+
+        fn commit(&self, batch: crate::store::WriteBatch) -> Result<(), crate::error::StoreError> {
+            self.count_batch(&batch);
+            self.inner.commit(batch)
+        }
+
+        fn acquire(
+            &self,
+            ns: &str,
+            owner: crate::store::StoreOwner,
+        ) -> Result<crate::store::AcquireOutcome, crate::error::StoreError> {
+            self.inner.acquire(ns, owner)
+        }
+
+        fn commit_if(
+            &self,
+            ns: &str,
+            owner: crate::store::StoreOwner,
+            batch: crate::store::WriteBatch,
+        ) -> Result<crate::store::CommitOutcome, crate::error::StoreError> {
+            self.count_batch(&batch);
+            self.inner.commit_if(ns, owner, batch)
+        }
+    }
+
+    let s = Setup::new();
+    let watched = Arc::new(UnconfWatcherStore::new());
+    let req = s.approve(&app_keys("phone"), &ALL_PERMISSIONS);
+    let mut phone = App::join(
+        s.env_on(Arc::clone(&watched) as Arc<dyn StateStore>),
+        s.protocol.clone(),
+        World::config(),
+        req,
+    )
+    .await
+    .unwrap();
+    let mut peer = s.join("peer").await;
+    phone.receive(None).await.unwrap();
+    watched.reset();
+
+    // 1. Ordinary accepted record read (feed + key read) and ordinary own write.
+    let ordinary = s.target("ordinary-read");
+    put_items(&mut peer, &ordinary, &["a"]).await;
+    phone.receive(None).await.unwrap();
+    phone.read_record_fresh(&ordinary).await.unwrap();
+    put_items(&mut phone, &ordinary, &["a", "own"]).await;
+
+    // 2. First write refused by protocol regression (`forbidden`, named) and by missing
+    //    qualified proof (`qualify_items` + `hide_proofs`, unnamed) both stay
+    //    `Unopened::Refused` with `flagged == true` (matching main) and touch no `unconf/`
+    //    keys.
+    let regressed = s.target("first-regression");
+    *s.protocol.forbidden.lock().unwrap() = Some("bad".into());
+    put_items(&mut peer, &regressed, &["bad"]).await;
+    phone.read_record_fresh(&regressed).await.unwrap();
+    *s.protocol.forbidden.lock().unwrap() = None;
+    let reg_key = phone.record_key(&regressed).unwrap();
+    let reg_held = phone.shared_record(&reg_key).await.unwrap().unwrap();
+    assert_eq!(
+        reg_held.content,
+        RecordContent::Unreadable(Unopened::Refused)
+    );
+    assert!(reg_held.flagged && !reg_held.not_taken);
+
+    let unqualified = s.target("first-unqualified");
+    s.protocol.qualify_items.store(true, SeqCst);
+    s.w.dispatch.lock().shared.hide_proofs = true;
+    put_items(&mut peer, &unqualified, &["first-unqualified"]).await;
+    phone.read_record_fresh(&unqualified).await.unwrap();
+    s.w.dispatch.lock().shared.hide_proofs = false;
+    s.protocol.qualify_items.store(false, SeqCst);
+    let unq_key = phone.record_key(&unqualified).unwrap();
+    let unq_held = phone.shared_record(&unq_key).await.unwrap().unwrap();
+    assert_eq!(
+        unq_held.content,
+        RecordContent::Unreadable(Unopened::Refused)
+    );
+    assert!(unq_held.flagged && unq_held.not_taken);
+
+    // 3. Ordinary 404 key read touches no `unconf/` keys.
+    let absent = s.target("ordinary-404");
+    phone.read_record_fresh(&absent).await.unwrap();
+
+    assert_eq!(watched.unconf_gets.load(Ordering::SeqCst), 0);
+    assert_eq!(watched.unconf_writes.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_older_view_over_unconfirmed_keeps_mark_and_rereads() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    let mut known = s.join("known").await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+    let phone_seq = phone.cursor().seq;
+
+    let mut writer_a = s.join("writer-a").await;
+    let mut writer_b = s.join("writer-b").await;
+    let target = s.target("older-over-unconfirmed");
+    let key = phone.record_key(&target).unwrap();
+    writer_a.receive(None).await.unwrap();
+    put_items(&mut writer_a, &target, &["a"]).await;
+    let older_record =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .get(&key)
+            .cloned()
+            .unwrap();
+    writer_b.receive(None).await.unwrap();
+    put_items(&mut writer_b, &target, &["a", "b"]).await;
+    let current_record =
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .get(&key)
+            .cloned()
+            .unwrap();
+
+    let current_item = current_record.revision.item_hash;
+
+    // The checkpoint covers the writes, so the phone meets them only in the gap listing.
+    known.receive(None).await.unwrap();
+    known.flush_cursor().await.unwrap();
+    s.w.clock.advance_ms(31 * DAY_MS);
+    s.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    known.keep_peer(&[0xaa; 32]).await.unwrap();
+    known.receive(None).await.unwrap();
+    known.flush_cursor().await.unwrap();
+    assert!(s.w.dispatch.retained().1 > phone_seq);
+    s.w.dispatch.set_retention(None);
+
+    // Hold W2 as `Unopened::Unconfirmed` while Homeserver is silent.
+    s.w.homeserver.set_down(true);
+    for _ in 0..4 {
+        phone.receive(None).await.unwrap();
+    }
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(
+        held.content,
+        RecordContent::Unreadable(Unopened::Unconfirmed)
+    );
+    assert!(!held.flagged && held.not_taken);
+
+    // An older unauthenticated view W1 by an unlisted writer at current head must neither
+    // flag W1 nor overwrite `unconf/<key>` (which tracks W2).
+    s.w.dispatch.lock().shared.hide_proofs = true;
+    s.w.dispatch.lock().shared.records.insert(key, older_record);
+    phone.read_record_fresh(&target).await.unwrap();
+    s.w.dispatch.lock().shared.hide_proofs = false;
+    s.w.dispatch
+        .lock()
+        .shared
+        .records
+        .insert(key, current_record);
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(
+        held.content,
+        RecordContent::Unreadable(Unopened::Unconfirmed)
+    );
+    assert!(!held.flagged && held.not_taken);
+
+    assert_eq!(marked_write(&phone, &key).await, Some(current_item));
+
+    // Once Homeserver returns, one read by key takes W2 and its mark is gone.
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    let before = s.log().len();
+    phone.receive(None).await.unwrap();
+    assert_eq!(record_reads(&s.log()[before..]).len(), 1);
+    assert_eq!(marked_write(&phone, &key).await, None);
+    let before = s.log().len();
+    phone.receive(None).await.unwrap();
+    assert!(record_reads(&s.log()[before..]).is_empty());
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["a", "b"]);
+    assert!(!held.flagged && !held.not_taken);
+    assert!(phone.flagged_writes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_same_version_upload_stays_unflagged_and_rereads() {
+    for proved in [false, true] {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        let mut known = s.join("known").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+
+        let mut writer_b = s.join("writer-b").await;
+        let mut writer_a = s.join("writer-a").await;
+        let target = s.target("same-version-upload");
+        let key = phone.record_key(&target).unwrap();
+        writer_b.receive(None).await.unwrap();
+        put_items(&mut writer_b, &target, &["b"]).await;
+        let mut record_b =
+            s.w.dispatch
+                .lock()
+                .shared
+                .records
+                .get(&key)
+                .cloned()
+                .unwrap();
+        if !proved {
+            record_b.proof = None;
+            record_b.uploaded = Some(false);
+        }
+
+        // Drop the record so `writer_a` creates a competing write, shown at the same version as
+        // two recovery uploads can be.
+        s.w.dispatch.drop_record(&key).unwrap();
+        writer_a.receive(None).await.unwrap();
+        put_items(&mut writer_a, &target, &["a"]).await;
+        let mut record_a =
+            s.w.dispatch
+                .lock()
+                .shared
+                .records
+                .get(&key)
+                .cloned()
+                .unwrap();
+        record_a.proof = None;
+        record_a.uploaded = Some(false);
+        record_a.state.version = record_b.state.version;
+        let item_a = record_a.revision.item_hash;
+        assert!(record_a.revision.seq > record_b.revision.seq);
+
+        // The checkpoint covers the writes, so the phone meets them only in the gap listing.
+        known.receive(None).await.unwrap();
+        known.flush_cursor().await.unwrap();
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        known.keep_peer(&[0xaa; 32]).await.unwrap();
+        known.receive(None).await.unwrap();
+        known.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+        s.w.dispatch.set_retention(None);
+
+        // Hold upload W2 as `Unopened::Unconfirmed` while Homeserver is silent.
+        s.w.homeserver.set_down(true);
+        s.w.dispatch.lock().shared.records.insert(key, record_b);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(
+            held.content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+        assert_eq!(held.authenticated, proved);
+        phone.take_events();
+
+        // Competing same-version upload W1 shown as current must follow W1 with `named = false`
+        // (`flagged == false`, no `FlaggedWrite`) and keep `unconf/` tracking W1.
+        s.w.dispatch.lock().shared.records.insert(key, record_a);
+        phone.read_record_fresh(&target).await.unwrap();
+        let events = phone.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, AppEvent::WriteFlagged { .. })),
+            "{events:?}"
+        );
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert!(!held.flagged && held.not_taken);
+
+        assert_eq!(marked_write(&phone, &key).await, Some(item_a));
+
+        // Once Homeserver returns, one read by key settles W1: it is taken over an unproved W2, and
+        // a proved W2 stays the newest write known.
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert_eq!(record_reads(&s.log()[before..]).len(), 1);
+        assert_eq!(marked_write(&phone, &key).await, None);
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        if proved {
+            assert_eq!(
+                held.content,
+                RecordContent::Unreadable(Unopened::Unconfirmed)
+            );
+            assert!(!held.flagged && held.not_taken);
+        } else {
+            assert_eq!(ids(held.content.value()), vec!["a"]);
+            assert!(!held.flagged && !held.not_taken);
+        }
+        assert!(phone.flagged_writes().await.unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_refused_or_regressed_first_write_preserves_later_follow() {
+    for confirmed_grant_refusal in [false, true] {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+
+        let mut writer_a = s.join("writer-a").await;
+        let writer_a_id = writer_a.app_id();
+        let mut writer_b = join_scoped(&s, "writer-b", &["sample-a", "sample-c"]).await;
+        let earlier_b = writer_b.cert().clone();
+        writer_b.receive(None).await.unwrap();
+        writer_b.flush_cursor().await.unwrap();
+
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        writer_b.keep_peer(&[0xaa; 32]).await.unwrap();
+        writer_b.receive(None).await.unwrap();
+        writer_b.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+        s.w.dispatch.set_retention(None);
+
+        let target = s.target("preserve-follow-refused-a");
+        put_items(&mut writer_a, &target, &["a"]).await;
+        let key = writer_a.record_key(&target).unwrap();
+        let record_a =
+            s.w.dispatch
+                .lock()
+                .shared
+                .records
+                .get(&key)
+                .cloned()
+                .unwrap();
+        let (op_a, proof_a, env_a) = {
+            let guard = s.w.dispatch.lock();
+            match guard.items.last().expect("write A item") {
+                crate::testing::Item::Chain {
+                    stub, item, proof, ..
+                } => (
+                    pubky_dispatch_core::ops::SignedOp::peek(item).unwrap(),
+                    proof.clone(),
+                    pubky_dispatch_core::chain::ChainEnvelope::parse(&stub.envelope).unwrap(),
+                ),
+                _ => panic!("expected chain item for write A"),
+            }
+        };
+
+        // Hold A as `Unopened::Unconfirmed` while Homeserver is silent.
+        s.w.homeserver.set_down(true);
+        phone.read_record_fresh(&target).await.unwrap();
+        assert_eq!(
+            phone.shared_record(&key).await.unwrap().unwrap().content,
+            RecordContent::Unreadable(Unopened::Unconfirmed)
+        );
+
+        // B updates the record under `earlier_b`, which is renewed and closed.
+        writer_b.receive(None).await.unwrap();
+        put_items(&mut writer_b, &target, &["a", "b"]).await;
+        let seq_b = s.w.dispatch.lock().seq;
+        let renewed_b = renewed_cert(&s, "writer-b", &["sample-c"]);
+        let until_b = s.w.clock.now_ms() + CLOCK_TOLERANCE_MS;
+        s.w.homeserver.set_down(false);
+        s.w.next_doc(|body| {
+            list_renewal(body, &earlier_b, &renewed_b, Some(until_b));
+            if confirmed_grant_refusal {
+                body.apps.retain(|app| app.app_id != writer_a_id);
+                body.removed.push(RemovedApp {
+                    app_id: writer_a_id,
+                    distrust_from: START,
+                });
+            }
+        });
+        phone.refresh_identity().await.unwrap();
+
+        // Reading undated B sets `held.follow = Some(B)` while `held.content` stays
+        // `Unopened::Unconfirmed` (A).
+        s.w.dispatch.lock().shared.hide_proofs = true;
+        phone.read_record_fresh(&target).await.unwrap();
+        s.w.dispatch.lock().shared.hide_proofs = false;
+        assert_eq!(
+            phone
+                .records()
+                .held_for(&key, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .base_application()
+                .seq,
+            seq_b
+        );
+
+        if confirmed_grant_refusal {
+            // Older view of A failing confirmed grant check (`refused_version`) must not
+            // replace `held.follow = Some(B)` with A.
+            s.w.dispatch.lock().shared.hide_proofs = true;
+            s.w.dispatch.lock().shared.records.insert(key, record_a);
+            phone.read_record_fresh(&target).await.unwrap();
+            s.w.dispatch.lock().shared.hide_proofs = false;
+        } else {
+            // Historical feed delivery of A failing `record_regression` (`take_write`
+            // regression branch) must not replace `held.follow = Some(B)` with A.
+            *s.protocol.forbidden.lock().unwrap() = Some("a".into());
+            let mut tx = phone.tx().unwrap();
+            phone
+                .feed_record_write(&op_a, proof_a.as_ref(), &env_a, s.w.clock.now_ms(), &mut tx)
+                .await
+                .unwrap();
+            phone.commit(tx).await.unwrap();
+            *s.protocol.forbidden.lock().unwrap() = None;
+        }
+
+        assert_eq!(
+            phone
+                .records()
+                .held_for(&key, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .base_application()
+                .seq,
+            seq_b,
+            "confirmed_grant_refusal={confirmed_grant_refusal}: later followed write B must stay the next-write base"
+        );
+    }
+
+    // Sub-case 3: when competing unconfirmed write B is both followed and marked in
+    // `unconf/`, re-evaluating original unconfirmed A through the regression branch
+    // (`Taken::Flagged`) must neither overwrite `held.follow = B` nor clear B's `unconf/`
+    // reread mark.
+    {
+        let s = Setup::new();
+        let mut phone = s.join("phone").await;
+        let mut known = s.join("known").await;
+        phone.receive(None).await.unwrap();
+        phone.flush_cursor().await.unwrap();
+        let phone_seq = phone.cursor().seq;
+
+        let mut writer_a = s.join("writer-a").await;
+        let doc_with_a = s.w.dispatch.identity_doc().unwrap();
+        let mut writer_b = s.join("writer-b").await;
+        let doc_with_b = s.w.dispatch.identity_doc().unwrap();
+        let target = s.target("preserve-marked-follow-b");
+        let key = phone.record_key(&target).unwrap();
+        writer_a.receive(None).await.unwrap();
+        put_items(&mut writer_a, &target, &["a"]).await;
+        let mut record_a =
+            s.w.dispatch
+                .lock()
+                .shared
+                .records
+                .get(&key)
+                .cloned()
+                .unwrap();
+        let (op_a, proof_a, env_a) = {
+            let guard = s.w.dispatch.lock();
+            match guard.items.last().expect("write A item") {
+                crate::testing::Item::Chain {
+                    stub, item, proof, ..
+                } => (
+                    pubky_dispatch_core::ops::SignedOp::peek(item).unwrap(),
+                    proof.clone(),
+                    pubky_dispatch_core::chain::ChainEnvelope::parse(&stub.envelope).unwrap(),
+                ),
+                _ => panic!("expected chain item for write A"),
+            }
+        };
+        record_a.proof = None;
+        record_a.uploaded = Some(false);
+        let version_a = record_a.state.version;
+
+        s.w.dispatch.drop_record(&key).unwrap();
+        writer_b.receive(None).await.unwrap();
+        put_items(&mut writer_b, &target, &["b"]).await;
+        let seq_b = s.w.dispatch.lock().seq;
+        let mut record_b =
+            s.w.dispatch
+                .lock()
+                .shared
+                .records
+                .get(&key)
+                .cloned()
+                .unwrap();
+        record_b.proof = None;
+        record_b.uploaded = Some(false);
+        record_b.state.version = version_a;
+        let item_b = record_b.revision.item_hash;
+
+        // The checkpoint covers the writes, so the phone meets them only in the gap listing.
+        known.receive(None).await.unwrap();
+        known.flush_cursor().await.unwrap();
+        s.w.clock.advance_ms(31 * DAY_MS);
+        s.w.dispatch.set_retention(Some(crate::testing::Retention {
+            checkpoint_behind: 1,
+            ..crate::testing::Retention::default()
+        }));
+        known.keep_peer(&[0xaa; 32]).await.unwrap();
+        known.receive(None).await.unwrap();
+        known.flush_cursor().await.unwrap();
+        assert!(s.w.dispatch.retained().1 > phone_seq);
+        s.w.dispatch.set_retention(None);
+
+        // Hold A as `Unopened::Unconfirmed`, then follow competing same-version upload B so
+        // `held.item_hash == A`, `held.follow == Some(B, !named)`, and `unconf/<key> == B`.
+        s.w.homeserver.set_down(true);
+        s.w.dispatch.lock().shared.records.insert(key, record_a);
+        for _ in 0..4 {
+            phone.receive(None).await.unwrap();
+        }
+        s.w.dispatch
+            .lock()
+            .shared
+            .records
+            .insert(key, record_b.clone());
+        phone.read_record_fresh(&target).await.unwrap();
+
+        // Publish `doc_with_a` (listing `writer_a`, not `writer_b`) and refresh phone, then
+        // re-evaluate A through `take_write`'s regression branch (`Taken::Flagged`).
+        s.w.homeserver.publish(&doc_with_a).unwrap();
+        s.w.homeserver.set_down(false);
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        phone.refresh_identity().await.unwrap();
+        *s.protocol.forbidden.lock().unwrap() = Some("a".into());
+        let mut tx = phone.tx().unwrap();
+        phone
+            .feed_record_write(&op_a, proof_a.as_ref(), &env_a, s.w.clock.now_ms(), &mut tx)
+            .await
+            .unwrap();
+        phone.commit(tx).await.unwrap();
+        *s.protocol.forbidden.lock().unwrap() = None;
+        let flagged = phone.flagged_writes().await.unwrap();
+        assert_eq!(flagged.len(), 1);
+        assert_eq!(
+            (flagged[0].key, flagged[0].writer),
+            (key, app_keys("writer-a").app_id_bytes())
+        );
+
+        // B stays the followed next-write base AND its `unconf/` mark survives for reread.
+        assert_eq!(
+            phone
+                .records()
+                .held_for(&key, None)
+                .await
+                .unwrap()
+                .unwrap()
+                .base_application()
+                .seq,
+            seq_b
+        );
+        assert_eq!(marked_write(&phone, &key).await, Some(item_b));
+        s.w.homeserver.publish(&doc_with_b).unwrap();
+        s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert_eq!(record_reads(&s.log()[before..]).len(), 1);
+        assert_eq!(marked_write(&phone, &key).await, None);
+        let before = s.log().len();
+        phone.receive(None).await.unwrap();
+        assert!(record_reads(&s.log()[before..]).is_empty());
+        let held = phone.shared_record(&key).await.unwrap().unwrap();
+        assert_eq!(ids(held.content.value()), vec!["b"]);
+        assert!(!held.flagged && !held.not_taken);
+    }
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_historical_write_while_homeserver_silent_is_not_flagged() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    let mut known = s.join("known").await;
+    phone.receive(None).await.unwrap();
+    phone.flush_cursor().await.unwrap();
+    let phone_seq = phone.cursor().seq;
+
+    let mut writer = s.join("writer").await;
+    let mut tx = phone.tx().unwrap();
+    crate::app::records::store::keep_cert(writer.cert(), &mut tx).unwrap();
+    phone.commit(tx).await.unwrap();
+
+    known.receive(None).await.unwrap();
+    known.flush_cursor().await.unwrap();
+    s.w.clock.advance_ms(31 * DAY_MS);
+    s.w.dispatch.set_retention(Some(crate::testing::Retention {
+        checkpoint_behind: 1,
+        ..crate::testing::Retention::default()
+    }));
+    known.keep_peer(&[0xaa; 32]).await.unwrap();
+    known.receive(None).await.unwrap();
+    known.flush_cursor().await.unwrap();
+    assert!(s.w.dispatch.retained().1 > phone_seq);
+    s.w.dispatch.set_retention(None);
+
+    // Unlisted `writer` writes W1, then `known` supersedes it with W2, and head moves past.
+    let target = s.target("historical-silent-hs");
+    let other = s.target("historical-silent-hs-head");
+    let key = phone.record_key(&target).unwrap();
+    writer.receive(None).await.unwrap();
+    put_items(&mut writer, &target, &["a"]).await;
+    known.receive(None).await.unwrap();
+    put_items(&mut known, &target, &["a", "b"]).await;
+    put_items(&mut known, &other, &["x"]).await;
+
+    // With Homeserver silent, phone hits the checkpoint: gap listing sees W2 first, then the
+    // feed walks W1 at its historical/overtaken position. Spec 8.2/10.3 forbids naming `writer`
+    // while `identity.json` cannot be read.
+    s.w.homeserver.set_down(true);
+    let mut events = Vec::new();
+    for _ in 0..4 {
+        events.extend(phone.receive(None).await.unwrap().events);
+    }
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AppEvent::WriteFlagged { .. })),
+        "historical write while Homeserver silent must not emit WriteFlagged: {events:?}"
+    );
+    assert!(
+        phone.flagged_writes().await.unwrap().is_empty(),
+        "historical write while Homeserver silent must not record a FlaggedWrite"
+    );
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(ids(held.content.value()), vec!["a", "b"]);
+    assert!(!held.flagged && !held.not_taken);
+}
+
+#[tokio::test]
+async fn test_unconfirmed_writer_rereads_past_inbox_entry_after_gap_listing() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Form {
+        QualifiedMark,
+        UndatedUpdate,
+        DatedObserved,
+    }
+
+    for refresh_then_expire in [false, true] {
+        for form in [
+            Form::QualifiedMark,
+            Form::UndatedUpdate,
+            Form::DatedObserved,
+        ] {
+            let s = Setup::new();
+            if form == Form::QualifiedMark {
+                s.protocol.qualify_items.store(true, SeqCst);
+            }
+            if form == Form::DatedObserved {
+                s.protocol.observe_values.store(true, SeqCst);
+            }
+            let mut phone = s.join("phone").await;
+            let mut known = s.join("known").await;
+            let target = s.target("n1");
+            let key = phone.record_key(&target).unwrap();
+            if form == Form::UndatedUpdate {
+                put_items(&mut known, &target, &["n1"]).await;
+            }
+            phone.receive(None).await.unwrap();
+            phone.flush_cursor().await.unwrap();
+            let phone_seq = phone.cursor().seq;
+
+            // Join unlisted `writer`, write `target`, and checkpoint past `writer`'s `identity.json`.
+            let mut writer = s.join("writer").await;
+            writer.receive(None).await.unwrap();
+            let expected_items: Vec<&str> = match form {
+                Form::QualifiedMark | Form::DatedObserved => vec!["n1"],
+                Form::UndatedUpdate => vec!["n1", "n2"],
+            };
+            put_items(&mut writer, &target, &expected_items).await;
+            if form == Form::UndatedUpdate {
+                let mut guard = s.w.dispatch.lock();
+                let stored = guard.shared.records.get_mut(&key).unwrap();
+                stored.proof = None;
+                stored.uploaded = Some(false);
+            }
+            known.receive(None).await.unwrap();
+            known.flush_cursor().await.unwrap();
+            s.w.clock.advance_ms(31 * DAY_MS);
+            s.w.dispatch.set_retention(Some(crate::testing::Retention {
+                checkpoint_behind: 1,
+                ..crate::testing::Retention::default()
+            }));
+            known.keep_peer(&[0xaa; 32]).await.unwrap();
+            known.receive(None).await.unwrap();
+            known.flush_cursor().await.unwrap();
+            assert!(s.w.dispatch.retained().1 > phone_seq, "{form:?}");
+            s.w.dispatch.set_retention(None);
+
+            // Append an inbox entry between the write and the gap listing so Dispatch `seq`
+            // advances above chain `head.seq`.
+            let head_seq = s.w.dispatch.lock().tip.seq;
+            let (inbox_seq, _) = s.w.note(known.app_id(), "bump-seq");
+            assert!(inbox_seq > head_seq, "{form:?}");
+            assert_eq!(s.w.dispatch.lock().tip.seq, head_seq, "{form:?}");
+
+            // Homeserver down: gap listing observes `target` at `page.seq == inbox_seq > head_seq`.
+            s.w.homeserver.set_down(true);
+            for _ in 0..4 {
+                phone.receive(None).await.unwrap();
+            }
+            let held = phone.records().held_for(&key, None).await.unwrap().unwrap();
+            assert_eq!(
+                held.observed().seq,
+                inbox_seq,
+                "{form:?} refresh_then_expire={refresh_then_expire}"
+            );
+            let view = phone.shared_record(&key).await.unwrap().unwrap();
+            assert!(!view.flagged && view.not_taken, "{form:?}");
+            match form {
+                Form::QualifiedMark | Form::DatedObserved => {
+                    assert_eq!(
+                        view.content,
+                        RecordContent::Unreadable(Unopened::Unconfirmed),
+                        "{form:?}"
+                    );
+                }
+                Form::UndatedUpdate => {
+                    assert_eq!(ids(view.content.value()), vec!["n1"], "{form:?}");
+                }
+            }
+            if form == Form::DatedObserved {
+                assert!(
+                    phone
+                        .protocol_get("sample", b"accepted-items")
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "{form:?}"
+                );
+            }
+
+            // Homeserver returns: re-read at `KeyAtKnownTip(head_seq)` counts as observed at
+            // `held.observed` (`inbox_seq`), taking the write, observing it, and clearing `unconf/`,
+            // both when `receive()` refreshes itself and when an earlier `refresh_identity()` has
+            // already moved `own_doc` ahead and `DOC_CACHE_MS` has since expired.
+            s.w.homeserver.set_down(false);
+            s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+            if refresh_then_expire {
+                phone.refresh_identity().await.unwrap();
+                s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+            }
+            let before = s.log().len();
+            let report = phone.receive(None).await.unwrap();
+            assert_eq!(record_reads(&s.log()[before..]).len(), 1, "{form:?}");
+            let view = phone.shared_record(&key).await.unwrap().unwrap();
+            assert_eq!(ids(view.content.value()), expected_items, "{form:?}");
+            assert!(!view.flagged && !view.not_taken, "{form:?}");
+            assert!(phone.flagged_writes().await.unwrap().is_empty(), "{form:?}");
+            if form != Form::UndatedUpdate {
+                assert!(
+                    phone
+                        .records_needing_care(&items().name)
+                        .await
+                        .unwrap()
+                        .is_empty(),
+                    "{form:?}"
+                );
+            }
+            if form == Form::DatedObserved {
+                assert_eq!(
+                    ids(phone
+                        .protocol_get("sample", b"accepted-items")
+                        .await
+                        .unwrap()
+                        .as_deref()),
+                    vec!["n1"],
+                    "{form:?}"
+                );
+                let current = phone
+                    .current_collection(&items(), &report)
+                    .await
+                    .unwrap()
+                    .expect("collection current after reread");
+                assert!(current.uncertain_keys.is_empty(), "{form:?}");
+                assert_eq!(current.live.len(), 1, "{form:?}");
+            }
+
+            // The mark is gone, so a subsequent `receive` sends no GET for the key.
+            assert_eq!(marked_write(&phone, &key).await, None, "{form:?}");
+            let before = s.log().len();
+            phone.receive(None).await.unwrap();
+            assert_eq!(
+                record_reads(&s.log()[before..]).len(),
+                0,
+                "{form:?} refresh_then_expire={refresh_then_expire}"
+            );
+        }
+    }
+}
+
+/// A write whose value doesn't open waits for its writer's standing like any other, and is
+/// refused for its value once `identity.json` was read (Dispatch wire 6.2 steps 4 and 7).
+#[tokio::test]
+async fn test_unconfirmed_writer_unopenable_write_is_flagged_once_confirmed() {
+    let s = Setup::new();
+    let mut phone = s.join("phone").await;
+    phone.receive(None).await.unwrap();
+    let mut wallet = s.join("wallet").await;
+    let target = s.target("unopenable");
+    let key = phone.record_key(&target).unwrap();
+    super::record_reads::put_unopenable_record(&s, &mut wallet, &target).await;
+
+    s.w.homeserver.set_down(true);
+    phone.read_record_fresh(&target).await.unwrap();
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert_eq!(
+        held.content,
+        RecordContent::Unreadable(Unopened::Unconfirmed)
+    );
+    assert!(!held.flagged && held.not_taken);
+    assert!(marked_write(&phone, &key).await.is_some());
+
+    s.w.homeserver.set_down(false);
+    s.w.clock.advance_ms(crate::app::DOC_CACHE_MS);
+    for _ in 0..4 {
+        phone.receive(None).await.unwrap();
+    }
+    let held = phone.shared_record(&key).await.unwrap().unwrap();
+    assert!(held.flagged && !held.not_taken, "{:?}", held.content);
+    assert_eq!(
+        held.content,
+        RecordContent::Unreadable(Unopened::DoesNotOpen)
+    );
+    let flagged = phone.flagged_writes().await.unwrap();
+    assert_eq!(flagged.len(), 1);
+    assert!(flagged[0].reason.starts_with("Dispatch wire 6.2 step 7"));
+    assert_eq!(marked_write(&phone, &key).await, None);
+    let before = s.log().len();
+    phone.receive(None).await.unwrap();
+    assert!(record_reads(&s.log()[before..]).is_empty());
+}

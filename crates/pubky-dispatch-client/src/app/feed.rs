@@ -1483,6 +1483,7 @@ impl App {
             // What a fetch between pages owes, such as at a `missed` item's listing, before
             // the entries a key brought are tried again.
             self.reopen_if_due().await?;
+            let mut unconf_stopped = false;
             match end.upkeep(&report, preflight.published) {
                 AfterFeed::Done => {}
                 AfterFeed::PublishWithoutFeed => {
@@ -1510,44 +1511,70 @@ impl App {
                     let claims_left = self.reread_claims(Some(budget)).await?;
                     let records_left = self.reread_records(Some(budget)).await?;
                     report.more |= claims_left || records_left;
+                    if matches!(end, FeedEnd::Reached { .. })
+                        && !report.more
+                        && !report.stopped
+                        && !report.page_kept
+                        && self.state.commit.alarm.is_none()
+                        && self.state.pause.is_none()
+                        && self.state.leave.is_none()
+                        && self.not_current_here().is_none()
                     {
-                        let mut tx = self.tx()?;
-                        let owed = super::writer_certs::collect_owed_entry_writers(
-                            &self.records(),
-                            self.kept_renewal(),
-                            &mut tx,
-                        )
-                        .await?;
-                        if !owed.is_empty() {
-                            let result = self.client.directory(None).await;
-                            match self.take(result).await {
-                                Ok(directory) => super::writer_certs::apply_fetched_entry_writers(
-                                    self.state.meta.identity,
-                                    &self.state.own_doc,
-                                    owed,
-                                    &directory,
-                                    &mut tx,
-                                )?,
-                                Err(error) if error.refused_or_failed() => {}
-                                Err(error) => return Err(error),
+                        let (unconf_more, stopped) =
+                            Box::pin(self.reread_unconfirmed(budget)).await?;
+                        report.more |= unconf_more;
+                        if stopped {
+                            if let Some(stop) = self.not_current_here() {
+                                self.events.push_once(stop);
                             }
-                        }
-                        if self.has_commit_work(&tx) {
-                            self.commit(tx).await?;
+                            report.stopped = true;
+                            unconf_stopped = true;
                         }
                     }
-                    if publish {
-                        self.publish_owed(false, true).await?;
+                    if !unconf_stopped {
+                        {
+                            let mut tx = self.tx()?;
+                            let owed = super::writer_certs::collect_owed_entry_writers(
+                                &self.records(),
+                                self.kept_renewal(),
+                                &mut tx,
+                            )
+                            .await?;
+                            if !owed.is_empty() {
+                                let result = self.client.directory(None).await;
+                                match self.take(result).await {
+                                    Ok(directory) => {
+                                        super::writer_certs::apply_fetched_entry_writers(
+                                            self.state.meta.identity,
+                                            &self.state.own_doc,
+                                            owed,
+                                            &directory,
+                                            &mut tx,
+                                        )?
+                                    }
+                                    Err(error) if error.refused_or_failed() => {}
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                            if self.has_commit_work(&tx) {
+                                self.commit(tx).await?;
+                            }
+                        }
+                        if publish {
+                            self.publish_owed(false, true).await?;
+                        }
                     }
                 }
             }
-            self.delete_retired_keys().await?;
-            self.forget_chain_behind_cursor().await?;
-            self.maybe_rotate(end.feed_left()).await?;
-            if let Some(since) = self.state.cursor.deferred_since_ms
-                && self.now() >= since.saturating_add(self.config.defer_ms())
-            {
-                self.send_cursor().await?;
+            if !unconf_stopped && self.state.commit.alarm.is_none() {
+                self.delete_retired_keys().await?;
+                self.forget_chain_behind_cursor().await?;
+                self.maybe_rotate(end.feed_left()).await?;
+                if let Some(since) = self.state.cursor.deferred_since_ms
+                    && self.now() >= since.saturating_add(self.config.defer_ms())
+                {
+                    self.send_cursor().await?;
+                }
             }
         }
         Ok(ControlFlow::Continue(report))

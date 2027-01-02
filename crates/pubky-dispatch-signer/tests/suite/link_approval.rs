@@ -816,7 +816,11 @@ async fn test_link_approval_says_how_the_grant_went_whatever_fails() {
         let unknown = grant == GrantOutcome::Unknown;
         let reported = Vec::from_iter(unknown.then_some(ApprovalOutcome::Unconfirmed));
         let resumed = signer.resume_approvals(&rig.host).await.unwrap();
-        assert!(resumed.due.is_err());
+        assert!(
+            matches!(resumed.due, Err(SignerError::Homeserver(_))),
+            "{:?}",
+            resumed.due
+        );
         let outcomes: Vec<_> = resumed.approvals.iter().map(|a| a.outcome).collect();
         assert_eq!(outcomes, reported);
         assert_eq!(rig.approve(&mut signer).await.unwrap().unwrap(), outcome);

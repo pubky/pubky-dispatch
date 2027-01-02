@@ -714,7 +714,7 @@ async fn test_restore_own_refused_keeps_a_key_recovery_whose_enrollment_isnt_set
         let pending = snapshot(world, &store);
         assert_ne!(pending, start, "{on:?}");
         let mut env = world.env(store.clone());
-        env.transport = other_enrollment_key(world, true);
+        env.transport = other_key_at(world, &["/v1/enroll"], true);
         let refused = own.with(world, env).await.unwrap_err();
         assert_eq!(refused, not_named(other_id), "{on:?}");
         assert_eq!(snapshot(world, &store), pending, "{on:?}");
@@ -1138,7 +1138,7 @@ async fn test_role_pending_recovery_goes_on_at_a_service_that_changed_its_key() 
             remove(&case.world, IDENTITY_PATH);
         }
         let mut env = case.world.env(store);
-        env.transport = other_enrollment_key(&case.world, true);
+        env.transport = other_key_at(&case.world, &["/v1/enroll"], true);
         let restored = call.with(&case.world, env).await.expect(&label);
         assert_eq!(restored.cut_off, Vec::<[u8; 16]>::new(), "{label}");
         assert_eq!(restored.signer.status(), SignerStatus::Signing);
@@ -1498,7 +1498,7 @@ async fn test_role_backup_ahead_of_the_dispatch_back_during_the_call_is_restored
             Some((SIGNER_BACKUP_PATH.into(), 1, Box::new(back)));
         let mut env = world.env(store);
         let transport = if rotated {
-            other_enrollment_key(world, true)
+            other_key_at(world, &["/v1/enroll"], true)
         } else {
             world.transport.clone()
         };
@@ -1554,7 +1554,7 @@ async fn test_restore_own_leaves_the_role_with_the_install_a_backup_read_late_na
         let mut env = world.env(store);
         if pending {
             world.homeserver.set(SIGNER_BACKUP_PATH, theirs);
-            env.transport = other_enrollment_key(world, true);
+            env.transport = other_key_at(world, &["/v1/enroll"], true);
         } else {
             case.lose_backup("missing");
             let back = move || homeserver.set(SIGNER_BACKUP_PATH, theirs);
@@ -1612,7 +1612,7 @@ async fn test_restore_own_never_builds_on_another_installs_copy() {
                 Some((SIGNER_BACKUP_PATH.into(), 1, Box::new(back)));
         }
         let mut env = world.env(store);
-        env.transport = other_enrollment_key(world, true);
+        env.transport = other_key_at(world, &["/v1/enroll"], true);
         let restored = own.with(world, env).await;
         let held = world.dispatch.identity_doc().unwrap();
         if pending {

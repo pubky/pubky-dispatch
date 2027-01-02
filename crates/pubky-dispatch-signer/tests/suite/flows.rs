@@ -1153,16 +1153,6 @@ async fn test_first_enrollment_signs_nothing_over_an_identity_set_up_elsewhere()
 }
 
 #[tokio::test]
-async fn test_signer_create_refuses_an_identity_already_set_up() {
-    let world = World::new();
-    let (_, store) = world.enrolled().await;
-    let error = Signer::create(world.env(store), world.keyring(), DISPATCH_ORIGIN)
-        .await
-        .unwrap_err();
-    assert_eq!(error, SignerError::Refused(Refusal::AlreadySetUp));
-}
-
-#[tokio::test]
 async fn test_signer_open_refuses_an_empty_store() {
     let world = World::new();
     let error = Signer::open(world.env(Arc::new(MemoryStore::new())), world.keyring())

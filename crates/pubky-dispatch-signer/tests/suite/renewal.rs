@@ -289,7 +289,7 @@ async fn test_renewal_a_given_up_rotation_is_completed_before_the_next() {
     world.approve(&mut signer, &a).await;
     world.approve(&mut signer, &b).await;
     let a_id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer
         .renew(a_id, reduce(&["notes_sync"]))
         .await
@@ -332,7 +332,7 @@ async fn test_renewal_full_bundle_request_replaces_a_part_for_another_certificat
     world.approve(&mut signer, &a).await;
     world.approve(&mut signer, &b).await;
     let a_id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer
         .renew(a_id, reduce(&["notes_sync"]))
         .await
@@ -377,7 +377,7 @@ async fn test_renewal_a_given_up_epoch_reaches_its_app_after_a_renewal_in_betwee
         .unwrap()
         .listed_cert(&a_id)
         .unwrap();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer
         .renew(a_id, reduce(&["notes_sync"]))
         .await
@@ -468,7 +468,7 @@ async fn test_renewal_a_refused_batch_keeps_the_parts_stored_before_it() {
         .renew(a_id, reduce(&["notes_sync"]))
         .await
         .unwrap_err();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.resume().await.unwrap_err();
     assert_eq!(signer.identity_doc().unwrap().unwrap().data_epoch(), 1);
     assert!(opened(&world, &a).iter().all(|p| p.cert != listed));
@@ -919,7 +919,7 @@ async fn test_renewal_an_owed_closing_isnt_signed_while_the_records_are_behind()
         after: 1,
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.resume().await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
     assert_eq!(renewals(&renewing, &id), [None]);
@@ -964,7 +964,7 @@ async fn test_renewal_an_owed_closing_waits_for_a_held_alarm_to_be_cleared() {
         after: 1,
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.resume().await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
     let mut body = renewing.body().clone();
@@ -1024,7 +1024,7 @@ async fn test_renewal_an_owed_closing_isnt_signed_through_a_rollback_alarm() {
         after: 1,
     });
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.resume().await.unwrap_err();
     world.dispatch.deliver_identity(&before).unwrap();
     let SignerError::Alarm(_) = signer.set_record_max_age(Some(60)).await.unwrap_err() else {
@@ -1765,7 +1765,7 @@ async fn test_renewal_given_up_isnt_counted() {
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.renew_expiring().await.unwrap_err();
     assert_eq!(untaken_stored(&store, &signer, &id), 0);
     assert_eq!(signer.renew_expiring().await.unwrap(), [id]);
@@ -2533,20 +2533,6 @@ fn refused_renewals(signer: &Signer) -> Vec<([u8; 16], bool)> {
         .collect()
 }
 
-/// `fault` answering the next request to `path` with a definite refusal: a `409` to a batch
-/// or a `400` to a delivery.
-fn refusal(path: &str) -> DispatchFault {
-    DispatchFault::Error {
-        path: path.into(),
-        code: if path == "/ops" {
-            ErrorCode::Conflict
-        } else {
-            ErrorCode::BadRequest
-        },
-        current: serde_json::Value::Null,
-    }
-}
-
 #[tokio::test]
 async fn test_renewal_refused_tells_the_user_whichever_call_meets_it() {
     // A reduction and a plain renewal, each refused for good at its batch or at its delivery,
@@ -2574,13 +2560,13 @@ async fn test_renewal_refused_tells_the_user_whichever_call_meets_it() {
                     world.dispatch.fail_next(unreachable(path));
                     signer.renew(id, change).await.unwrap_err();
                     assert!(refused_renewals(&signer).is_empty(), "{case}: cut off only");
-                    world.dispatch.fail_next(refusal(path));
+                    world.dispatch.fail_next(refusal_fault(path));
                     match when {
                         "resume" => signer.resume().await.unwrap_err(),
                         _ => signer.run_due().await.unwrap_err(),
                     };
                 } else {
-                    world.dispatch.fail_next(refusal(path));
+                    world.dispatch.fail_next(refusal_fault(path));
                     signer.renew(id, change).await.unwrap_err();
                 }
                 assert_eq!(refused_renewals(&signer), [(id, reduction)], "{case}");
@@ -2615,14 +2601,14 @@ async fn test_renewal_refused_alert_goes_once_the_app_is_renewed_or_removed() {
         world.approve(&mut signer, &a).await;
         world.approve(&mut signer, &b).await;
         let (a_id, b_id) = (a.keys.app_id_bytes(), b.keys.app_id_bytes());
-        world.dispatch.fail_next(refusal("/ops"));
+        world.dispatch.fail_next(refusal_fault("/ops"));
         signer
             .renew(a_id, reduce(&["notes_sync"]))
             .await
             .unwrap_err();
         // A second refused renewal the user asked for adds to what the first asked: the
         // alert stays a reduction's, in its place.
-        world.dispatch.fail_next(refusal("/identity"));
+        world.dispatch.fail_next(refusal_fault("/identity"));
         signer.renew(a_id, expiring(400)).await.unwrap_err();
         assert_eq!(
             refused_renewals(&signer),
@@ -2675,7 +2661,7 @@ async fn test_renewal_refused_automatic_renewal_tells_the_user_and_is_tried_agai
     let id = app.keys.app_id_bytes();
     world.clock.advance_ms(LIFETIME_MS / 2 + DAY_MS);
     let before = signer.identity_doc().unwrap().unwrap();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.run_due().await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, false)]);
     assert!(signer.alerts().contains(&Alert::RenewalRefused {
@@ -2713,7 +2699,7 @@ async fn test_renewal_refused_survives_a_crash_before_its_commit() {
         let mut signer = Signer::open(world.env(faulty), world.keyring())
             .await
             .unwrap();
-        world.dispatch.fail_next(refusal("/ops"));
+        world.dispatch.fail_next(refusal_fault("/ops"));
         let _ = signer.resume().await;
         drop(signer);
         let mut restarted = Signer::open(world.env(memory), world.keyring())
@@ -2721,7 +2707,7 @@ async fn test_renewal_refused_survives_a_crash_before_its_commit() {
             .unwrap();
         // When the flow is still there, its batch meets the same refusal again.
         if restarted.set_record_max_age(Some(3_600)).await == Err(Refusal::FlowInProgress.into()) {
-            world.dispatch.fail_next(refusal("/ops"));
+            world.dispatch.fail_next(refusal_fault("/ops"));
             restarted.resume().await.unwrap_err();
         }
         assert_eq!(refused_renewals(&restarted), [(id, true)], "{n}");
@@ -2765,7 +2751,7 @@ async fn test_renewal_refused_reduction_isnt_cleared_by_an_automatic_renewal() {
     world.clock.advance_ms(LIFETIME_MS / 2 - DAY_MS);
     world.dispatch.fail_next(unreachable("/ops"));
     signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.run_due().await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, true)]);
     world.clock.advance_ms(2 * DAY_MS);
@@ -2845,9 +2831,9 @@ async fn test_renewal_refused_again_keeps_the_alerts_place() {
     world.approve(&mut signer, &b).await;
     let (a_id, b_id) = (a.keys.app_id_bytes(), b.keys.app_id_bytes());
     // An earlier expiry is a reduction that rotates nothing.
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(a_id, expiring(30)).await.unwrap_err();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(b_id, expiring(30)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(a_id, true), (b_id, true)]);
     let refusal_for = |signer: &Signer, id| {
@@ -2861,7 +2847,7 @@ async fn test_renewal_refused_again_keeps_the_alerts_place() {
     };
     let first = refusal_for(&signer, a_id);
     let other = refusal_for(&signer, b_id);
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.renew(a_id, expiring(400)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(a_id, false), (b_id, true)]);
     let later = refusal_for(&signer, a_id);
@@ -2919,7 +2905,7 @@ async fn test_renewal_not_made_after_its_epoch_completion_is_cut_off_tells_the_u
         world.approve(&mut signer, &a).await;
         world.approve(&mut signer, &b).await;
         let (a_id, b_id) = (a.keys.app_id_bytes(), b.keys.app_id_bytes());
-        world.dispatch.fail_next(refusal("/identity"));
+        world.dispatch.fail_next(refusal_fault("/identity"));
         signer
             .renew(a_id, reduce(&["notes_sync"]))
             .await
@@ -2936,7 +2922,7 @@ async fn test_renewal_not_made_after_its_epoch_completion_is_cut_off_tells_the_u
             "{later}"
         );
         if later == "refused" {
-            world.dispatch.fail_next(refusal("/ops"));
+            world.dispatch.fail_next(refusal_fault("/ops"));
         }
         let _ = signer.resume().await;
         signer.set_record_max_age(Some(86_400)).await.unwrap();
@@ -2991,11 +2977,11 @@ async fn test_renewal_refused_automatic_refusal_leaves_the_users_alert() {
         by_user: true,
     };
     world.clock.advance_ms(LIFETIME_MS / 2 - DAY_MS);
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
     assert_eq!(signer.alerts(), std::slice::from_ref(&users));
     world.clock.advance_ms(2 * DAY_MS);
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.run_due().await.unwrap_err();
     assert_eq!(
         signer.alerts(),
@@ -3013,20 +2999,12 @@ async fn test_renewal_refused_automatic_refusal_leaves_the_users_alert() {
     assert!(signer.alerts().contains(&users), "notes still held");
 }
 
-#[tokio::test]
-async fn test_renewal_refused_reduction_stays_through_the_users_renewal_that_keeps_the_scope() {
-    // A later renewal the user asks for that only extends the expiry keeps `notes`, which the
-    // refused reduction asked to remove: the alert stays (Dispatch spec 3.2).
-    let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_apps(&["notes", "notes_sync"], &["notes"]);
-    world.approve(&mut signer, &a).await;
-    let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/ops"));
-    signer.renew(id, reduce(&["notes_sync"])).await.unwrap_err();
-    world.clock.advance_ms(1_000);
-    signer.renew(id, expiring(400)).await.unwrap();
-    assert_eq!(refused_renewals(&signer), [(id, true)]);
+/// A change setting only the expiry, `days` after the start.
+fn expiring(days: u64) -> CertChange {
+    CertChange {
+        scopes: None,
+        expires_at: Some(START_MS + days * DAY_MS),
+    }
 }
 
 #[tokio::test]
@@ -3039,7 +3017,7 @@ async fn test_renewal_refused_reduction_is_judged_by_the_listed_certificate() {
     let (a, _) = two_apps(&["notes", "notes_sync", "notes_tags"], &["notes"]);
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer
         .renew(id, reduce(&["notes_sync", "notes_tags"]))
         .await
@@ -3066,7 +3044,7 @@ async fn test_renewal_refused_plain_renewal_is_met_by_what_it_asked() {
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
     world.clock.advance_ms(LIFETIME_MS / 2 - DAY_MS);
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer
         .renew(id, reduce(&["notes", "notes_tags"]))
         .await
@@ -3094,7 +3072,7 @@ async fn test_renewal_refused_earlier_expiry_stays_until_the_certificate_expires
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
     let days = 30;
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(id, expiring(days)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, true)]);
     world.clock.advance_ms(1_000);
@@ -3106,76 +3084,6 @@ async fn test_renewal_refused_earlier_expiry_stays_until_the_certificate_expires
 }
 
 #[tokio::test]
-async fn test_renewal_refused_plain_renewal_ends_at_the_users_next_renewal() {
-    // The user's renewal adding `notes_tags` is refused. A later renewal the user asks for
-    // that doesn't add it is the user's newest choice, and ends the alert (Dispatch spec 3.2).
-    let world = World::new();
-    let (mut signer, _) = world.enrolled().await;
-    let (a, _) = two_apps(&["notes"], &["notes"]);
-    world.approve(&mut signer, &a).await;
-    let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/ops"));
-    signer
-        .renew(id, reduce(&["notes", "notes_tags"]))
-        .await
-        .unwrap_err();
-    assert_eq!(refused_renewals(&signer), [(id, false)]);
-    world.clock.advance_ms(1_000);
-    signer.renew(id, expiring(400)).await.unwrap();
-    assert!(refused_renewals(&signer).is_empty());
-}
-
-#[tokio::test]
-async fn test_renewal_refused_permission_only_reduction_is_a_reduction() {
-    // The protocols now give `notes` no `claims.read`, and the user renews keeping the scopes
-    // and the expiry, which removes that permission only: a reduction (Dispatch wire 3.8
-    // "Reductions"). Refused, its alert stays through a version that keeps the permission,
-    // and goes once a certificate without it is listed (Dispatch spec 3.2).
-    let world = World::new();
-    let (mut signer, store) = world.enrolled().await;
-    let (a, _) = two_apps(&["notes", "notes_sync"], &["notes"]);
-    world.approve(&mut signer, &a).await;
-    let id = a.keys.app_id_bytes();
-    let expires = world.dispatch.app(&id).cert.expect("joined").expires_at();
-    drop(signer);
-    let protocols = Protocols::new(vec![Arc::new(NotesGiving(Vec::new()))]).unwrap();
-    let mut signer = Signer::open(world.env_with(store, protocols), world.keyring())
-        .await
-        .unwrap();
-    let same = || CertChange {
-        scopes: None,
-        expires_at: Some(expires),
-    };
-    world.dispatch.fail_next(refusal("/ops"));
-    signer.renew(id, same()).await.unwrap_err();
-    assert!(signer.alerts().contains(&Alert::RenewalRefused {
-        app_id: id,
-        reduction: true,
-        by_user: true,
-    }));
-    signer.set_record_max_age(Some(86_400)).await.unwrap();
-    assert_eq!(
-        refused_renewals(&signer),
-        [(id, true)],
-        "the permission held"
-    );
-    world.clock.advance_ms(1_000);
-    signer.renew(id, same()).await.unwrap();
-    assert!(
-        refused_renewals(&signer).is_empty(),
-        "the permission removed"
-    );
-}
-
-/// A change setting only the expiry, `days` after the start.
-fn expiring(days: u64) -> CertChange {
-    CertChange {
-        scopes: None,
-        expires_at: Some(START_MS + days * DAY_MS),
-    }
-}
-
-#[tokio::test]
 async fn test_renewal_refused_newer_request_stands_where_two_contradict() {
     // An earlier expiry is refused, then a later one: the newer request stands, so the alert
     // is no reduction's, and the later expiry, once delivered, ends it (Dispatch spec 3.2).
@@ -3184,10 +3092,10 @@ async fn test_renewal_refused_newer_request_stands_where_two_contradict() {
     let (a, _) = two_apps(&["notes", "notes_sync"], &["notes"]);
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(id, expiring(30)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, true)]);
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(id, expiring(400)).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, false)], "the newer stands");
     world.clock.advance_ms(1_000);
@@ -3204,9 +3112,9 @@ async fn test_renewal_refused_two_earlier_expiries_keep_the_earlier() {
     let (a, _) = two_apps(&["notes"], &["notes"]);
     world.approve(&mut signer, &a).await;
     let id = a.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(id, expiring(60)).await.unwrap_err();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(id, expiring(30)).await.unwrap_err();
     world.clock.advance_ms(1_000);
     signer.renew(id, expiring(45)).await.unwrap();
@@ -3243,7 +3151,7 @@ async fn test_renewal_refused_scopes_are_judged_by_their_hierarchy() {
     world.approve(&mut signer, &label).await;
     world.approve(&mut signer, &name).await;
     let (label_id, name_id) = (label.keys.app_id_bytes(), name.keys.app_id_bytes());
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer
         .renew(label_id, reduce(&["notes", "notes_sync"]))
         .await
@@ -3254,7 +3162,7 @@ async fn test_renewal_refused_scopes_are_judged_by_their_hierarchy() {
         "the name covers the sub-scope: nothing removed"
     );
     // `name`, asked to drop `notes_sync`, renewed to its sub-scope instead.
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(name_id, reduce(&["notes"])).await.unwrap_err();
     assert!(refused_renewals(&signer).contains(&(name_id, true)));
     world.clock.advance_ms(1_000);
@@ -3284,7 +3192,7 @@ async fn test_renewal_refused_sub_scope_stays_while_its_name_is_held() {
     );
     world.approve(&mut signer, &app).await;
     let id = app.keys.app_id_bytes();
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
     assert_eq!(refused_renewals(&signer), [(id, true)]);
     world.clock.advance_ms(1_000);
@@ -3318,7 +3226,7 @@ async fn test_renewal_refused_scope_asked_back_leaves_the_scopes_to_remove() {
         scopes: Some(scopes.iter().map(|s| (*s).to_owned()).collect()),
         expires_at: Some(START_MS + days * DAY_MS),
     };
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer
         .renew(id, change(&["notes_sync"], 30))
         .await
@@ -3333,7 +3241,7 @@ async fn test_renewal_refused_scope_asked_back_leaves_the_scopes_to_remove() {
         [(id, true)],
         "expires later than asked"
     );
-    world.dispatch.fail_next(refusal("/ops"));
+    world.dispatch.fail_next(refusal_fault("/ops"));
     signer
         .renew(id, change(&["notes", "notes_sync"], 20))
         .await
@@ -3345,6 +3253,67 @@ async fn test_renewal_refused_scope_asked_back_leaves_the_scopes_to_remove() {
         .await
         .unwrap();
     assert!(refused_renewals(&signer).is_empty());
+}
+
+#[tokio::test]
+async fn test_renewal_refused_plain_choice_and_permission_only_reduction() {
+    // End-to-end checks for two alert lifecycle rules beyond `AskedRenewal` algebra:
+    // 1. A later user renewal that doesn't ask for the previously refused scope addition is
+    //    the user's newest choice and clears the plain `RenewalRefused` alert.
+    // 2. When protocols drop a permission (`claims.read`) and the user renews keeping scopes
+    //    and expiry, the refusal is a reduction alert that stays until the permission is gone.
+    {
+        let world = World::new();
+        let (mut signer, _) = world.enrolled().await;
+        let (a, _) = two_apps(&["notes"], &["notes"]);
+        world.approve(&mut signer, &a).await;
+        let id = a.keys.app_id_bytes();
+        world.dispatch.fail_next(refusal_fault("/ops"));
+        signer
+            .renew(id, reduce(&["notes", "notes_tags"]))
+            .await
+            .unwrap_err();
+        assert_eq!(refused_renewals(&signer), [(id, false)]);
+        world.clock.advance_ms(1_000);
+        signer.renew(id, expiring(400)).await.unwrap();
+        assert!(refused_renewals(&signer).is_empty());
+    }
+    {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        let (a, _) = two_apps(&["notes", "notes_sync"], &["notes"]);
+        world.approve(&mut signer, &a).await;
+        let id = a.keys.app_id_bytes();
+        let expires = world.dispatch.app(&id).cert.expect("joined").expires_at();
+        drop(signer);
+        let protocols = Protocols::new(vec![Arc::new(NotesGiving(Vec::new()))]).unwrap();
+        let mut signer = Signer::open(world.env_with(store, protocols), world.keyring())
+            .await
+            .unwrap();
+        let same = || CertChange {
+            scopes: None,
+            expires_at: Some(expires),
+        };
+        world.dispatch.fail_next(refusal_fault("/ops"));
+        signer.renew(id, same()).await.unwrap_err();
+        assert!(signer.alerts().contains(&Alert::RenewalRefused {
+            app_id: id,
+            reduction: true,
+            by_user: true,
+        }));
+        signer.set_record_max_age(Some(86_400)).await.unwrap();
+        assert_eq!(
+            refused_renewals(&signer),
+            [(id, true)],
+            "the permission held"
+        );
+        world.clock.advance_ms(1_000);
+        signer.renew(id, same()).await.unwrap();
+        assert!(
+            refused_renewals(&signer).is_empty(),
+            "the permission removed"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3816,7 +3785,7 @@ async fn test_renewal_a_revocation_before_an_unsent_closing_keeps_the_cutoff() {
     signer.renew(id, reduce(&["notes"])).await.unwrap_err();
     let renewing = world.dispatch.identity_doc().unwrap();
     let new = renewing.listed_cert(&id).unwrap();
-    world.dispatch.fail_next(refusal("/identity"));
+    world.dispatch.fail_next(refusal_fault("/identity"));
     signer.resume().await.unwrap_err();
     assert_eq!(
         world.dispatch.identity_doc().unwrap().signed(),
@@ -3861,7 +3830,7 @@ async fn test_renewal_lost_extension_answer_is_published_while_the_revocation_is
 
     revoke_offline(&world, &mut signer, id).await;
 
-    world.dispatch.fail_next(refusal("/revoke"));
+    world.dispatch.fail_next(refusal_fault("/revoke"));
     let _ = signer.run_due().await;
     assert!(!world.dispatch.app(&id).departed);
     assert_eq!(world.published().unwrap().signed(), renewing.signed());

@@ -1,49 +1,36 @@
 //! Relative app-record expiry with an independently regressed publisher clock.
 use std::sync::Arc;
 
+use crate::common::{ORIGIN, approve_and_join, enroll};
 use pubky_dispatch_client::app::{App, AppConfig};
 use pubky_dispatch_client::clock::TestClock;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_core::records::{AppRecord, DAY_MS, app_record_path};
 use pubky_dispatch_core::sig::SignedDoc;
-use pubky_dispatch_harness::parties::{Asking, notes_protocol};
+use pubky_dispatch_harness::parties::notes_protocol;
 use pubky_dispatch_harness::{Backend, World};
-use pubky_dispatch_signer::Signer;
 use serde_json::json;
 
 async fn rollback(world: &World) {
     let alice = world.identity("alice").unwrap();
-    let origin = "https://dispatch.example";
-    world.add_dispatch(origin, &[&alice]).await.unwrap();
-    let mut signer = Box::pin(Signer::create(
-        world
-            .signer_env(&alice, Arc::new(MemoryStore::new()))
-            .unwrap(),
-        world.keyring(&alice).unwrap(),
-        origin,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
-    let asking = Asking::new(world.app_keys(&alice, "wallet").unwrap()).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
+    world.add_dispatch(ORIGIN, &[&alice]).await.unwrap();
+    let mut signer = Box::pin(enroll(world, &alice)).await;
     let store = Arc::new(MemoryStore::new());
     let config = AppConfig {
         publishes_record: true,
         ..AppConfig::default()
     };
-    let mut app = Box::pin(App::join(
-        world.app_env(store.clone()),
+    let (mut app, _) = Box::pin(approve_and_join(
+        world,
+        &mut signer,
+        &alice,
+        "wallet",
+        None,
         notes_protocol(),
         config.clone(),
-        asking.join_request(alice.public(), &approved).unwrap(),
+        store.clone(),
     ))
-    .await
-    .unwrap();
+    .await;
     world.advance_ms(1);
     app.set_protocol_member_with_lifetime(
         "notes",

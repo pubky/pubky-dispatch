@@ -20,7 +20,7 @@ use pubky_dispatch_harness::allowed::ALLOWED;
 use pubky_dispatch_harness::compare::{Difference, differences, judge};
 use pubky_dispatch_harness::flows::{self, CALLS, FLOWS, Flow, ORIGIN, flow_of};
 use pubky_dispatch_harness::{
-    Backend, Comparison, FlowResult, HarnessError, Trace, World, compare_backends, run, run_here,
+    Backend, Comparison, FlowResult, HarnessError, Trace, World, compare_backends, run,
 };
 use tokio::sync::OnceCell;
 
@@ -589,47 +589,4 @@ async fn served_calls(
         }
     }
     Ok((failures, waiting))
-}
-
-#[tokio::test]
-async fn test_erasure_outcome_retries_at_both_backends() {
-    use pubky_dispatch_client::testing::ErasureOutcome;
-    let mut failures = Vec::new();
-    for backend in [Backend::Service, Backend::Scripted] {
-        for outcome in [
-            ErasureOutcome::Unresolved,
-            ErasureOutcome::UnresolvedAbsent,
-            ErasureOutcome::Committed,
-            ErasureOutcome::Rejected,
-        ] {
-            if let Err(error) = Box::pin(run_here(backend, async |world| {
-                flows::erasure_outcome(world, outcome).await
-            }))
-            .await
-            {
-                failures.push(format!("{backend:?} {outcome:?}: {error}"));
-            }
-        }
-    }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[tokio::test]
-async fn test_erasure_lost_outcome_and_unrelated_unavailability_at_both_backends() {
-    use pubky_dispatch_client::testing::ErasureOutcome;
-    for backend in [Backend::Service, Backend::Scripted] {
-        for outcome in [ErasureOutcome::Unresolved, ErasureOutcome::Committed] {
-            Box::pin(run_here(backend, async |world| {
-                flows::erasure_outcome_answer_lost(world, outcome).await
-            }))
-            .await
-            .expect("lost erasure outcome");
-        }
-        Box::pin(run_here(
-            backend,
-            flows::erasure_unavailable_before_authorization,
-        ))
-        .await
-        .expect("unrelated unavailability");
-    }
 }

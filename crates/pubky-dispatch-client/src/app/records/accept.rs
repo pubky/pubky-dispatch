@@ -23,8 +23,9 @@ use super::holds::DeletionHolds;
 use super::store::RecordStore;
 use super::{
     Accepted, Collection, DeleteBase, Evidence, ExpectedRecord, FailedCheck, HeldRecord, KeptOp,
-    ObservationSource, RecordContent, Refused, RefusedVersion, SeenMark, Unopened, WriteDate,
-    WriteGrant, WriterCerts, WriterCheck, absence_is_rollback, applied_at, store_corrupt,
+    ObservationSource, RecordContent, Refused, RefusedVersion, SeenMark, UnconfirmedWrite,
+    Unopened, WriteDate, WriteGrant, WriterCerts, WriterCheck, absence_is_rollback, applied_at,
+    store_corrupt, unconfirmed_key,
 };
 use crate::app::AppError;
 use crate::app::MAX_SEEN_MARK_BYTES;
@@ -136,8 +137,9 @@ pub(super) fn date_write_evidence<'a>(
     Ok(date)
 }
 
-/// Resolved writer certificate, standing in `own_doc`, and grant classification.
-pub(super) type ResolvedWriter = (AppCert, Standing, WriteGrant);
+/// Resolved writer certificate, standing in `own_doc`, grant classification, and whether the
+/// own `identity.json` standing check was confirmed from the Homeserver.
+pub(super) type ResolvedWriter = (AppCert, Standing, WriteGrant, bool);
 
 /// Unverified write envelope fields peeked before writer certificate lookup.
 pub(super) struct WriteTarget<'a> {
@@ -165,6 +167,11 @@ pub(super) struct PreparedAcceptance {
 }
 
 impl PreparedAcceptance {
+    /// Hash of the verified write operation.
+    pub(super) fn item_hash(&self) -> [u8; 32] {
+        self.item_hash
+    }
+
     /// Build the [`WriterCheck`] passed to directory/standing resolution.
     pub(super) fn writer_check(&self) -> WriterCheck<'_> {
         WriterCheck {
@@ -231,7 +238,8 @@ pub(super) fn missing_writer_certs(
 
 /// Dispatch wire 6.2 ("Accepting a write") steps 2-3: own check, revision binding, dating, held
 /// lookup, placement, address/policy validation, permanent rules, and `has_history` (strictly
-/// before writer standing resolution).
+/// before writer standing resolution). Also reports whether the held record before this write
+/// may carry an `unconf/<key>` mark.
 pub(super) async fn prepare_write_acceptance(
     records: &RecordStore<'_>,
     signing_public: &[u8; 32],
@@ -240,7 +248,7 @@ pub(super) async fn prepare_write_acceptance(
     certs: &WriterCerts,
     evidence: &Evidence<'_>,
     tx: &Tx,
-) -> Result<Result<PreparedAcceptance, Refused>, AppError> {
+) -> Result<(Result<PreparedAcceptance, Refused>, bool), AppError> {
     let item_hash = certs.op.item_hash()?;
     if evidence
         .view_revision
@@ -268,9 +276,10 @@ pub(super) async fn prepare_write_acceptance(
         chain,
     ) {
         Ok(dated) => dated,
-        Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
+        Err(reason) => return Ok((Err(Refused::Misbehaviour(reason)), false)),
     };
     let held = records.held_in(&target.put.key, tx).await?;
+    let may_have_unconfirmed = held.as_ref().is_some_and(HeldRecord::may_have_unconfirmed);
     let mut time = date.time;
     let proven = date.proven;
     let checked = if let Some(mut write) =
@@ -282,7 +291,7 @@ pub(super) async fn prepare_write_acceptance(
         }
         let placement = match place_write(records, &write, target.writer, evidence, held.as_ref()) {
             Ok(placement) => placement,
-            Err(reason) => return Ok(Err(Refused::Misbehaviour(reason))),
+            Err(reason) => return Ok((Err(Refused::Misbehaviour(reason)), false)),
         };
         Some((write, placement))
     } else {
@@ -302,24 +311,30 @@ pub(super) async fn prepare_write_acceptance(
             "Dispatch wire 6.2 step 3: the protocol does not register this collection and policy",
         )
     }) {
-        return Ok(Err(if own {
-            Refused::Ignored
-        } else {
-            Refused::invalid(
-                target.writer,
-                item_hash,
-                reason,
-                FailedCheck::Shape,
-                checked.map(|checked| RefusedVersion::follow(checked, true)),
-            )
-        }));
+        return Ok((
+            Err(if own {
+                Refused::Ignored
+            } else {
+                Refused::invalid(
+                    target.writer,
+                    item_hash,
+                    reason,
+                    FailedCheck::Shape,
+                    checked.map(|checked| RefusedVersion::follow(checked, true)),
+                )
+            }),
+            may_have_unconfirmed,
+        ));
     }
     if let Err(refused) = check_permanent(&target.put, target.generation) {
-        return Ok(Err(if proven.is_some() {
-            Refused::Misbehaviour(refused.reason)
-        } else {
-            Refused::Ignored
-        }));
+        return Ok((
+            Err(if proven.is_some() {
+                Refused::Misbehaviour(refused.reason)
+            } else {
+                Refused::Ignored
+            }),
+            may_have_unconfirmed,
+        ));
     }
     let authenticated_current_newer = checked.as_ref().is_some_and(|(write, placement)| {
         write.version.authenticated
@@ -339,27 +354,33 @@ pub(super) async fn prepare_write_acceptance(
             records.own_doc.body().recovery_from,
         )
     {
-        return Ok(Err(Refused::Misbehaviour(
-            "Dispatch spec 10.3.1: a create over a permanent record seen live".into(),
-        )));
+        return Ok((
+            Err(Refused::Misbehaviour(
+                "Dispatch spec 10.3.1: a create over a permanent record seen live".into(),
+            )),
+            may_have_unconfirmed,
+        ));
     }
     let is_delete = target.put.value_sealed.looks_like_delete();
     let has_history = records
         .protocols
         .has_history(&collection.name, &target.put.policy);
-    Ok(Ok(PreparedAcceptance {
-        writer: target.writer,
-        put: target.put,
-        collection,
-        item_hash,
-        own,
-        time,
-        proven,
-        held,
-        checked,
-        is_delete,
-        has_history,
-    }))
+    Ok((
+        Ok(PreparedAcceptance {
+            writer: target.writer,
+            put: target.put,
+            collection,
+            item_hash,
+            own,
+            time,
+            proven,
+            held,
+            checked,
+            is_delete,
+            has_history,
+        }),
+        may_have_unconfirmed,
+    ))
 }
 
 /// Dispatch wire 6.2 ("Accepting a write") steps 4-7 after writer standing resolution: exits early
@@ -377,8 +398,12 @@ pub(super) async fn finalize_write_acceptance(
     tx: &Tx,
 ) -> Result<Result<Accepted, Refused>, AppError> {
     let uniform_own = prep.writer_check().uniform_own();
-    let (cert, standing, grant) = resolved;
+    let (cert, standing, grant, confirmed) = resolved;
     let (held, checked) = (prep.held, prep.checked);
+    let held_unconfirmed = held
+        .as_ref()
+        .is_some_and(|h| h.content == RecordContent::Unreadable(Unopened::Unconfirmed));
+    let may_have_unconfirmed = held.as_ref().is_some_and(HeldRecord::may_have_unconfirmed);
 
     // Unheld early exit strictly BEFORE opening and lazy `delete_forbidden`.
     if grant == WriteGrant::Unheld && evidence.cert.is_none() && prep.time.is_some() {
@@ -446,41 +471,49 @@ pub(super) async fn finalize_write_acceptance(
         other => other,
     };
 
-    let make_first_or_follow =
-        |(mut write, placement): (FollowedWrite, Placement), why: Unopened, doubtful| {
-            let Some(observed) = placement
-                .at
-                .filter(|_| placement.historical.is_none() && held.is_none())
-            else {
-                return RefusedVersion::follow(
-                    (write, placement),
-                    !prep.own || why == Unopened::DoesNotOpen,
-                );
-            };
-            write.named = true;
-            RefusedVersion::First(Box::new(HeldRecord {
-                blinded_key: prep.put.id_inputs.blinded_key,
-                collection: prep.collection.name.clone(),
-                policy: prep.put.policy.clone(),
-                op: evidence.op.clone(),
-                cert: cert.signed().clone(),
-                proof: write.proof.clone(),
-                version: write.version.version,
-                authenticated: write.version.authenticated,
-                expected: write.version.expected_version,
-                written_at_ms: prep.time,
-                writer: prep.writer,
-                item_hash: prep.item_hash,
-                content: RecordContent::Unreadable(why),
-                doubtful,
-                applied: write.applied,
-                follow: Some(write),
-                upload_version: placement.upload_version,
-                observed,
-                gone: false,
-                live_in: None,
-            }))
+    let make_first_or_follow = |(mut write, placement): (FollowedWrite, Placement),
+                                why: Unopened,
+                                doubtful,
+                                named: bool| {
+        let replaces_unconfirmed = held_unconfirmed
+            && (held.as_ref().is_some_and(|h| {
+                h.follow
+                    .as_ref()
+                    .is_none_or(|f| f.applied.item_hash == prep.item_hash)
+            }) || (placement.selects_base && placement.base == Order::Newer));
+        let Some(observed) = placement
+            .at
+            .filter(|_| placement.historical.is_none() && (held.is_none() || replaces_unconfirmed))
+        else {
+            return RefusedVersion::follow(
+                (write, placement),
+                named && (!prep.own || why == Unopened::DoesNotOpen),
+            );
         };
+        write.named = named;
+        RefusedVersion::First(Box::new(HeldRecord {
+            blinded_key: prep.put.id_inputs.blinded_key,
+            collection: prep.collection.name.clone(),
+            policy: prep.put.policy.clone(),
+            op: evidence.op.clone(),
+            cert: cert.signed().clone(),
+            proof: write.proof.clone(),
+            version: write.version.version,
+            authenticated: write.version.authenticated,
+            expected: write.version.expected_version,
+            written_at_ms: prep.time,
+            writer: prep.writer,
+            item_hash: prep.item_hash,
+            content: RecordContent::Unreadable(why),
+            doubtful,
+            applied: write.applied,
+            follow: Some(write),
+            upload_version: placement.upload_version,
+            observed,
+            gone: false,
+            live_in: None,
+        }))
+    };
     let followed = |mut checked: (FollowedWrite, Placement), delete: Option<DeleteState>| {
         checked.0.delete = delete.map(|state| SignedDelete {
             op: evidence.op.clone(),
@@ -489,6 +522,55 @@ pub(super) async fn finalize_write_acceptance(
         });
         RefusedVersion::follow(checked, false)
     };
+
+    // Only the writer's standing speaks against this write, and the `identity.json` held isn't
+    // confirmed: a later read looks again and judges it then (Dispatch spec 10.3).
+    if !confirmed
+        && grant != WriteGrant::Unheld
+        && !delete_forbidden
+        && !prep.own
+        && standing == Standing::None
+        && records.cert.holds_scope(&prep.put.policy.read_scope)
+    {
+        // The delete of a record held from a history stays beside the copy (Dispatch spec 8.2).
+        let delete = grants::unnamed_delete(read, prep.has_history, has_role).filter(|_| has_copy);
+        let already_marked = may_have_unconfirmed
+            && records
+                .reader
+                .get_in_tx::<UnconfirmedWrite>(&unconfirmed_key(&prep.put.key), tx)
+                .await?
+                .is_some_and(|u| u.item_hash == prep.item_hash);
+        let waits = already_marked
+            || checked.as_ref().is_some_and(|(w, p)| {
+                p.at.is_some()
+                    && p.historical.is_none()
+                    && (held.is_none()
+                        || held.as_ref().is_some_and(|h| {
+                            h.follow
+                                .as_ref()
+                                .is_some_and(|f| f.applied.item_hash == w.applied.item_hash)
+                        })
+                        || (p.selects_base && p.base != Order::Equal))
+            });
+        let first = !already_marked && (held.is_none() || held_unconfirmed);
+        let refused = if waits {
+            Refused::Unconfirmed {
+                item_hash: prep.item_hash,
+                checked: checked.map(|write| {
+                    if first {
+                        make_first_or_follow(write, Unopened::Unconfirmed, false, false)
+                    } else {
+                        followed(write, delete)
+                    }
+                }),
+            }
+        } else {
+            checked.map_or(Refused::Ignored, |write| {
+                Refused::Unnamed(followed(write, delete))
+            })
+        };
+        return Ok(Err(refused));
+    }
 
     let doubtful = match decision {
         StandingDecision::Accept => false,
@@ -503,7 +585,7 @@ pub(super) async fn finalize_write_acceptance(
                 prep.item_hash,
                 reason,
                 FailedCheck::Grant,
-                checked.map(|w| make_first_or_follow(w, Unopened::Refused, false)),
+                checked.map(|w| make_first_or_follow(w, Unopened::Refused, false, true)),
             )));
         }
         StandingDecision::Unnamed | StandingDecision::Invalid(_) => {
@@ -529,6 +611,7 @@ pub(super) async fn finalize_write_acceptance(
                 (write, placement),
                 Unopened::DoesNotOpen,
                 doubtful,
+                true,
             )),
         )));
     };
@@ -1316,6 +1399,7 @@ mod tests {
                 key: &key,
                 collection: &collection,
                 natural_key: Some(b"k"),
+                unconfirmed_identity: None,
             }),
         )
         .unwrap();

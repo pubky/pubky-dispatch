@@ -344,9 +344,17 @@ async fn test_scripted_dispatches_at_two_origins_each_take_their_own_enrollment(
             .clone(),
     );
     // The same identity's genuine enrollment for another origin is refused.
-    assert!(client_a.enroll(&other_enrollment).await.is_err());
-    assert!(client_a.enroll(&enrollment_a).await.is_ok());
-    assert!(client_b.enroll(&enrollment_b).await.is_ok());
+    assert!(matches!(
+        client_a.enroll(&other_enrollment).await,
+        Err(pubky_dispatch_client::ClientError::Usage(_))
+    ));
+    let answer_a = client_a.enroll(&enrollment_a).await.unwrap();
+    assert_eq!(answer_a.identity, a.public());
+    assert_eq!(answer_a.service_key, at_a.service_key());
+    let answer_b = client_b.enroll(&enrollment_b).await.unwrap();
+    assert_eq!(answer_b.identity, b.public());
+    assert_eq!(answer_b.service_key, at_b.service_key());
+    assert_ne!(answer_a.service_key, answer_b.service_key);
 }
 
 impl Setup {

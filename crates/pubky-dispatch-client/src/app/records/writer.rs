@@ -18,8 +18,8 @@ use super::store::{DutyCursor, RecordStore, keep_cert, owners_of_collection, set
 use super::{
     Accepted, Collection, CurrentAt, FLAGGED_WRITES_PER_RECORD, FlaggedWrite, HeldRecord,
     MissingFrom, ObservationSource, RecordContent, RefusedVersion, SeenMark, SharedRecord, Shown,
-    Taken, Unopened, absence_is_rollback, collection_prefix, cut_reason, flag_key, flag_prefix,
-    record_key_of, seen_key, store_corrupt,
+    Taken, UnconfirmedWrite, Unopened, absence_is_rollback, collection_prefix, cut_reason,
+    flag_key, flag_prefix, record_key_of, seen_key, store_corrupt, unconfirmed_key,
 };
 use crate::app::MAX_SEEN_MARK_BYTES;
 use crate::app::context::{ContextState, ReceiveContext};
@@ -327,7 +327,8 @@ async fn observe_readable_record(
 }
 
 /// Withdraw only the matching content when its authenticated date disqualifies the writer's
-/// grant (Dispatch spec 10.3), keeping the application's next-write base.
+/// grant, or when an unconfirmed first write is now refused (Dispatch spec 10.3), keeping the
+/// application's next-write base.
 pub(super) async fn retire_refused_grant(
     records: &RecordStore<'_>,
     key: &[u8; 32],
@@ -335,12 +336,15 @@ pub(super) async fn retire_refused_grant(
     tx: &mut Tx,
 ) -> Result<(), AppError> {
     if let Some(RefusedVersion::Follow(followed)) = checked
-        && let Some(time) = followed.0.written_at_ms
         && let Some(mut held) = records.held_in(key, tx).await?
         && held.item_hash == followed.0.applied.item_hash
+        && (followed.0.written_at_ms.is_some()
+            || held.content == RecordContent::Unreadable(Unopened::Unconfirmed))
     {
         held.content = RecordContent::Unreadable(Unopened::Refused);
-        held.written_at_ms = Some(time);
+        if let Some(time) = followed.0.written_at_ms {
+            held.written_at_ms = Some(time);
+        }
         if held.follow.is_none() {
             let mut write = followed.0.clone();
             write.applied = held.applied;
@@ -582,11 +586,12 @@ pub(super) async fn prepare_take_write(
     let reopened = proved_followed.is_some()
         || held.as_ref().is_some_and(|h| {
             h.item_hash == accepted.write.applied.item_hash
-                && (h.content.waits_for_key()
-                    || (h.content == RecordContent::Unreadable(Unopened::Refused)
-                        && (qualified_outcome.is_some()
-                            || h.follow.as_ref().is_some_and(|f| !f.named))))
-                && !matches!(accepted.content, RecordContent::Unreadable(_))
+                && (h.content == RecordContent::Unreadable(Unopened::Unconfirmed)
+                    || ((h.content.waits_for_key()
+                        || (h.content == RecordContent::Unreadable(Unopened::Refused)
+                            && (qualified_outcome.is_some()
+                                || h.follow.as_ref().is_some_and(|f| !f.named))))
+                        && !matches!(accepted.content, RecordContent::Unreadable(_))))
         });
     let current = placement.at.filter(|_| placement.historical.is_none());
     let observed = current
@@ -716,7 +721,9 @@ async fn apply_existing_write(
         return Ok(
             if matches!(
                 upgraded.content,
-                RecordContent::Unreadable(Unopened::Refused | Unopened::DoesNotOpen)
+                RecordContent::Unreadable(
+                    Unopened::Refused | Unopened::Unconfirmed | Unopened::DoesNotOpen
+                )
             ) {
                 Taken::Flagged
             } else {
@@ -826,7 +833,14 @@ fn build_installed_record(
             if reopened {
                 record.applied = previous.applied;
             }
-            record.follow = previous.follow.clone();
+            if previous.content != RecordContent::Unreadable(Unopened::Unconfirmed)
+                || previous
+                    .follow
+                    .as_ref()
+                    .is_some_and(|f| f.applied.item_hash != record.item_hash)
+            {
+                record.follow = previous.follow.clone();
+            }
         }
     }
     record
@@ -907,7 +921,15 @@ pub(super) async fn apply_accepted_write(
         };
         accepted.write.named = verdict.name_writer;
         let writer = accepted.writer;
-        if prep.held.is_none() {
+        let replaces_unconfirmed = prep.held.as_ref().is_some_and(|h| {
+            h.content == RecordContent::Unreadable(Unopened::Unconfirmed)
+                && (h
+                    .follow
+                    .as_ref()
+                    .is_none_or(|f| f.applied.item_hash == accepted.write.applied.item_hash)
+                    || (prep.selects_base && placement.base == Order::Newer))
+        });
+        if prep.held.is_none() || replaces_unconfirmed {
             let refused = accepted.into_first_refusal(prep.observed);
             records.put_held(tx, &key, &refused).await?;
         } else {
@@ -1032,6 +1054,7 @@ pub(super) async fn note_absent(
         && held
             .as_ref()
             .is_none_or(|h| records.covers_record_base(h, at));
+    let may_have_unconfirmed = held.as_ref().is_some_and(HeldRecord::may_have_unconfirmed);
     if let Some(mut held) = held.filter(|_| is_current) {
         let perm_rollback = held.content != RecordContent::Deleted
             && records.cert.holds_scope(&held.policy.read_scope)
@@ -1064,6 +1087,17 @@ pub(super) async fn note_absent(
         }
     }
     if from == MissingFrom::Key {
+        if is_current && may_have_unconfirmed {
+            let unconf = unconfirmed_key(key);
+            if records
+                .reader
+                .get_in_tx::<UnconfirmedWrite>(&unconf, tx)
+                .await?
+                .is_some()
+            {
+                tx.delete(&unconf)?;
+            }
+        }
         holds.retire_receipts_at(*key, tx, |r| {
             records.cert.holds_scope(&r.read_scope)
                 && records.covers(
@@ -1699,6 +1733,7 @@ mod tests {
                 tx,
             )
             .await?
+            .0
             {
                 Ok(prep) => prep,
                 Err(refused) => return Ok(Err(refused)),
@@ -1720,7 +1755,7 @@ mod tests {
                 &self.holds,
                 prep,
                 &certs,
-                (cert, standing, grant),
+                (cert, standing, grant, true),
                 evidence,
                 tx,
             )

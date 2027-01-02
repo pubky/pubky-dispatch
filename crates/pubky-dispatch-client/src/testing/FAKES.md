@@ -12,20 +12,29 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
 
 ## Batches
 
-- **Request authentication** (Dispatch wire 7.1, 7.2): no request signature or
-  `Dispatch-Identity` check; the caller is the `Dispatch-App` header as sent, and an app of
-  another identity is the `Dispatch-Identity` header as sent. A `Dispatch-Timestamp` more than 5
-  minutes from the Dispatch's clock is `401 stale_timestamp`, with `current.server_time` and
-  the last stamped time in `Dispatch-Server-Time`, since it commits nothing, as at the
-  service; a missing or unparsable
-  one isn't refused. An enrollment's timestamp is checked the same way, before the
-  enrollment is looked at, and its `401` carries the clock's time in both places. Every other request stamps the clock's time. Answers to own apps and
-  the signer carry `Dispatch-Head`, refusals included, but a `401`, the enrollment and the
-  erasure. An injected `401` fault is answered as before the lock, with the last stamped
-  time and no head; other injected faults with the clock's time and the head. A request an
-  `Unreachable` fault stops keeps its body, which the test call `unreached_bodies` returns,
-  in order. Each operation's signature is
-  verified, and an own app must be current with an unexpired certificate.
+- **Request authentication** (Dispatch wire 7.1, 7.2, account binding 1-3): signer requests
+  (`GET /v1/{id}/account`, `POST /v1/enroll`, `POST /v1/{id}/erase`, and existing-account
+  signer calls carrying `Dispatch-Created`) DO verify `Dispatch-Identity`, a 20-character UTC
+  `Dispatch-Timestamp` within 5 minutes of the Dispatch's clock, `Dispatch-Created` (on
+  existing-account signer calls), and the Ed25519 `Dispatch-Signature` (`dispatch/account.rs`).
+  App requests skip request-signature and `Dispatch-Identity` verification: the caller is the
+  `Dispatch-App` header as sent, and an app of another identity is the `Dispatch-Identity`
+  header as sent; for app requests, a `Dispatch-Timestamp` more than 5 minutes from the
+  Dispatch's clock is `401 stale_timestamp` with `current.server_time` and the last stamped
+  time in `Dispatch-Server-Time` (since it commits nothing, as at the service), while a
+  missing or unparsable one isn't refused. Every request past authentication stamps the
+  clock's time. Answers to own apps and the signer carry `Dispatch-Head`, refusals included,
+  except for headless responses: `401`, enrollment (`POST /v1/enroll`), erasure (`POST /erase`),
+  account discovery (`GET /v1/{id}/account`), public reads (`GET /v1/{id}/identity`),
+  refusals as received (`413 too_large` and duplicate/malformed-header `400`), ordinary
+  signer creation-binding refusals (`dispatch/account.rs`), pending unresolved erasure `503`
+  answers (`dispatch/erasure.rs`), Step 2 notices (`503 recovery_required`, `404 not_found`
+  not-hosted, unreadable mark store `503`), an own app's first-call `403 not_current`, and
+  `Fault::BeforeTheBody` / `Fault::ErrorSignedWith`. An injected `401` fault is answered as
+  before the lock, with the last stamped time and no head; other injected faults with the
+  clock's time and the head. A request an `Unreachable` fault stops keeps its body, which the
+  test call `unreached_bodies` returns, in order. Each operation's signature is verified, and
+  an own app must be current with an unexpired certificate.
 - **Injected faults** (`fail_next`) script a network or a service that fails: an error
   answer, one with a code the wire format doesn't list (`UnknownCode`), a lost answer (the request applied, the caller sees a timeout), a request never
   answered (nothing applied, the caller sees a timeout), a connection that fails (nothing
@@ -111,8 +120,11 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
     shown;
   - a failed mark move (above), the instance lock's freshness, and the leftover sweep at
     start: a leftover mark goes at the next request for the identity;
-  - the creation time of an account enrolled right after an erasure is a millisecond past
-    the erasure's record where the clock hasn't moved, so the record never covers it;
+  - if an enrollment attempts to create an account when the clock has not moved past the
+    prior account's creation time or an erasure record's timestamp (`>= now`), or (on
+    replacement) when the account's last stamped time is greater than the current clock
+    (`> now`, equality permitted), it returns `503 unavailable` (`dispatch/signer.rs`), matching
+    account-binding's strict creation-time rule rather than bumping the timestamp;
   - Table 1 is judged by this Dispatch's own copy of the rule, the generation a retirement is
     of included, not by the service's account model.
   - the time floor (wire 7.3, "Time base"): the Dispatch has no restarts, so its controls
@@ -335,28 +347,33 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   app that delivered its record keeps it, so it goes on to the route's checks, as at the
   service, until it is purged (Purge of removed apps, above): then it meets the first
   call's refusal, without the head, as at the service.
-- **App currency outside batches**: a feed read is checked as a batch is, for an app that
-  delivered its record: current, with an unexpired certificate, the stored renewed one once
-  the newest `identity.json` lists it (Dispatch wire 7.2, 3.8). Other routes check only that
-  the app hasn't departed. The key bundle routes (`GET` and `POST /apps/{app_id}/keys`)
-  answer `403 not_current` to an app that isn't current by its record, as the service does,
-  and keep nothing for it; they don't check the certificate's expiry (the service answers
-  `403 cert_expired`), take any body, and answer `404` ("no route") for another app's path or
-  the signer, where the service answers `403 permission_missing` (Dispatch wire 7.4.11).
-- **`POST /v1/enroll`** (Dispatch wire 3.7, 7.4.1), in `dispatch/signer.rs`: at the Dispatch's
+- **App currency outside batches**: `GET /feed` (unless `feed_to_removed` is set in a test), `GET /directory` (unless
+  `directory_to_removed` is set in a test), `POST /apps/{app_id}/leave`, and non-staged
+  recovery uploads (`POST /recovery/upload`) check currency and
+  certificate expiry as a batch does (`own_call`), for an app that delivered its record:
+  current, with an unexpired certificate, the stored renewed one once the newest
+  `identity.json` lists it (Dispatch wire 7.2, 3.8). `PUT /push` and the key bundle routes
+  (`GET` and `POST /apps/{app_id}/keys`) check that the app is current by its record
+  (`app_current_by(..., false)`), answering `403 not_current` otherwise without checking
+  certificate expiry (the service answers `403 cert_expired`). Other own-app routes check
+  only that the app hasn't departed. The key bundle routes take any body and answer `404`
+  ("no route") for another app's path or the signer, where the service answers `403
+  permission_missing` (Dispatch wire 7.4.11).
+- **`POST /v1/enroll` and `GET /v1/{id}/account`** (Dispatch wire 3.7, 7.4.1, 7.4.18;
+  account binding 1-3), in `dispatch/signer.rs` and `dispatch/account.rs`: at the Dispatch's
   origin, [`DISPATCH_ORIGIN`] unless it was made with `unenrolled_at`, with the default limits
-  unless a test sets others (`set_enroll_limits`), and without checking the request
-  signature. A Dispatch made with `unenrolled` or `unenrolled_at` answers every other call
-  with the `404` of an identity it doesn't host until then. As at the service, the
-  enrollment that makes the account writes its mark first (above) and sets its kept App
-  IDs, every enrollment's answer names the one key, and every later one changes nothing.
-  As at the service, the same enrollment again gets its kept answer first, with no other
-  effect. At a serving account, as at the service, the App IDs a new enrollment names are
-  held for the next generation, whose start keeps them, also one its document lists. Unlike
-  the service, an enrollment's `identity_doc` isn't held, so the account starts with no
-  document and at the Dispatch's own generation, whatever the enrollment names. Unlike at the
-  service, an App ID that one start kept so is refused in the document of a later start. Its
-  errors, injected ones included, are signed with the one key, as at the service.
+  unless a test sets others (`set_enroll_limits`). Both authenticate the signer's request
+  signature, identity and timestamp (`dispatch/account.rs`). A Dispatch made with `unenrolled`
+  or `unenrolled_at` answers every other call with the `404` of an identity it doesn't host
+  until then. Enrollment validates `account-binding.md` intents (`Create`, `Takeover`,
+  `Existing`) against the confirmed store identity and current account binding: a repeated
+  enrollment returns its kept receipt (checking creation-anchor coverage for `Create`), a
+  fresh creation writes the mark first, holds `enrollment.identity_doc()` and sets its
+  generation and staging (staged unless the carried `identity_doc` names this origin and key),
+  a replacement carries the baseline document and exclusions into recovery activation, and an
+  existing-account enrollment holds `revoked_apps` for the next generation (and keeps them
+  refused on later starts). Its errors, injected ones included, are signed with the one key,
+  as at the service.
 - **`PUT /identity`** (Dispatch wire 3.3, 7.4.2), in `dispatch/signer.rs`: judged by the core's
   `check_delivery`, like the service, with the kept proofs taken from what it holds: each held
   record's current write proof and each live claim's entry proofs, by the generation each
@@ -457,15 +474,16 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   scripts a faulty service that shows no time for a removal. Freeze and
   unfreeze are test calls, not routes.
 - **`lose_identity`** scripts a faulty service that lost the account's `identity.json`.
-- **The signer hand-over** (Dispatch wire 7.4.17), without the 12 MiB body cap of `PUT /handover`: `PUT /handover` runs the core's checks of a
-  stored hand-over (`SignerHandover::check_stored`) for a current target with a checked
-  certificate, and keeps one, replacing any it held; `GET /handover` serves it to the signer
-  and to its target, also when that target isn't current, where the service answers `403
-  not_current` (Dispatch wire 7.2): so a test can script a faulty Dispatch that serves a
-  hand-over while holding no copy of the version handed over; the next `identity.json`
-  version, whoever delivered it, drops it. Unlike the service, it serves the body it parsed
-  again as JSON, not the bytes the signer sent; it answers an own app's `PUT` `404` ("no
-  route") where the service answers `403 permission_missing` with the head.
+- **The signer hand-over** (Dispatch wire 7.4.17): `PUT /handover` enforces the 12 MiB body
+  cap before routing (`refused_as_received` in `dispatch.rs`, via `core::http::body_cap`),
+  runs the core's checks of a stored hand-over (`SignerHandover::check_stored`) for a current
+  target with a checked certificate, and keeps one, replacing any it held; `GET /handover`
+  serves it to the signer and to its target, also when that target isn't current, where the
+  service answers `403 not_current` (Dispatch wire 7.2): so a test can script a faulty
+  Dispatch that serves a hand-over while holding no copy of the version handed over; the next
+  `identity.json` version, whoever delivered it, drops it. Unlike the service, it serves the
+  body it parsed again as JSON, not the bytes the signer sent; it answers an own app's `PUT`
+  `404` ("no route") where the service answers `403 permission_missing` with the head.
   `stored_handover` names the target held; `stored_handover_body` and
   `store_handover_again` script a hand-over stored or served again after it was dropped.
 - **`Fault::LeaveOut`** scripts a faulty service whose answer to an own app or the signer
@@ -475,9 +493,10 @@ file lists what the scripted Dispatch fakes or leaves out beyond those flows.
   its answer with another key, such as a third key; **`Fault::ErrorSignedWith`** an
   error answer under another key, applying nothing; **`Fault::Head`** one that applies the
   request and signs its answer with an earlier head, a forked one, or none.
-- **Erasure** (Dispatch wire 7.4.16), in `dispatch/signer.rs`: `POST /erase` is `401
-  stale_timestamp` for a timestamp more than five minutes from the Dispatch's time base;
-  then it checks the body's `created` names the account's creation time and
+- **Erasure** (Dispatch wire 7.4.16), in `dispatch/signer.rs`, `dispatch/account.rs` and
+  `dispatch/erasure.rs`: `POST /erase` verifies the signer's request signature, timestamp and
+  `Dispatch-Created` header (`dispatch/account.rs`), then checks the body's `created` matches
+  the account's creation time and
   `identity_hash` names the newest `identity.json` this Dispatch holds, left out only where
   it holds none (`409 conflict` otherwise, carrying `current.created` and, at an account
   that answers the notice, `current.identity`, the copy held).

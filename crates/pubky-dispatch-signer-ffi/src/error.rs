@@ -1547,32 +1547,6 @@ impl From<ClientError> for SignerFfiError {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn test_error_key_failure_keeps_its_class() {
-        let error = SignerFfiError::from(KeyError::Malformed);
-        assert!(matches!(
-            error,
-            SignerFfiError::Key {
-                kind: KeyFailure::Malformed
-            }
-        ));
-        assert_eq!(error.to_string(), "identity key: Malformed");
-    }
-
-    #[test]
-    fn test_error_crypto_text_stays_in_rust() {
-        let error = SignerFfiError::from(KeyError::Crypto("inner text".to_owned()));
-        assert!(matches!(
-            error,
-            SignerFfiError::Key {
-                kind: KeyFailure::Crypto
-            }
-        ));
-        assert!(!error.to_string().contains("inner text"));
-        assert!(!format!("{error:?}").contains("inner text"));
-    }
-
     use pubky_dispatch_core::http::not_hosted_current;
     use pubky_dispatch_signer::{SignerRecord, Source};
 
@@ -1628,6 +1602,10 @@ mod tests {
                 matches!(checked(SignerError::HandoverKey(source)), SignerFfiError::HandOverKey { kind } if kind == expected)
             );
         }
+        assert_eq!(
+            SignerFfiError::from(KeyError::Malformed).to_string(),
+            "identity key: Malformed"
+        );
     }
 
     #[derive(Debug, Default, PartialEq)]

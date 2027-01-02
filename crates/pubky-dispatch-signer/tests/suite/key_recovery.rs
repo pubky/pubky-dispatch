@@ -21,12 +21,8 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     Alert, AppFate, BackupFound, KeyRecoveryConfirmed, KeyRecoveryStop, KeyRecoverySurvey,
-    RecordsDiscarded, Refusal, Signer, SignerError, SignerStatus, Source, UserConfirmed,
+    RecordsDiscarded, RecordsFault, Refusal, Signer, SignerError, SignerStatus, Source,
 };
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 fn refused(stop: KeyRecoveryStop) -> SignerError {
     SignerError::Refused(Refusal::KeyRecovery(stop))
@@ -2628,12 +2624,21 @@ async fn test_key_recovery_flow_holds_only_an_existing_enrollment() {
             .put(&ns, b"flow".to_vec(), serde_json::to_vec(&flow).unwrap())
             .unwrap();
         store.commit(batch).unwrap();
-        assert!(
-            Signer::open(world.env(store), world.keyring())
-                .await
-                .is_err(),
-            "{case}"
-        );
+        let error = Signer::open(world.env(store), world.keyring())
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{case}: expected error"));
+        if matches!(case, "observation signature" | "enrollment signature") {
+            assert!(
+                matches!(error, SignerError::StoredData(_)),
+                "{case}: {error:?}"
+            );
+        } else {
+            assert!(
+                matches!(error, SignerError::Records(RecordsFault::Invariant(_))),
+                "{case}: {error:?}"
+            );
+        }
     }
 }
 
@@ -3804,39 +3809,43 @@ fn records(world: &World, store: &MemoryStore) -> Vec<pubky_dispatch_client::sto
 }
 
 #[tokio::test]
-async fn test_key_recovery_pending_on_a_new_store_gives_way_to_a_matching_backup() {
-    let world = World::new();
-    let (store, _, x, before) = pending_with_x(&world, Pending::NewStore, false).await;
-    let confirmation = dropping_x(&world, &store, None, x, true).await;
-    let mut signer = Signer::restore_new(world.env(store), world.keyring(), confirmation)
-        .await
-        .unwrap();
-    restored_from_the_backup(&world, &mut signer, x, &before).await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_over_unusable_records_gives_way_to_a_matching_backup() {
-    let world = World::new();
-    let (store, _, x, before) = pending_with_x(&world, Pending::NewStore, false).await;
-    let confirmation = dropping_x(&world, &store, None, x, true).await;
-    let mut signer = Signer::restore_over_unusable(
-        world.env(store),
-        world.keyring(),
-        RecordsDiscarded::shown_and_confirmed().and_key_recovery(confirmation),
-    )
-    .await
-    .unwrap();
-    restored_from_the_backup(&world, &mut signer, x, &before).await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_in_place_gives_way_to_a_matching_backup() {
-    let world = World::new();
-    let (store, signer, x, before) = pending_with_x(&world, Pending::InPlace, false).await;
-    let mut signer = signer.unwrap();
-    let confirmation = dropping_x(&world, &store, Some(&mut signer), x, true).await;
-    signer.restore(confirmation).await.unwrap();
-    restored_from_the_backup(&world, &mut signer, x, &before).await;
+async fn test_key_recovery_pending_gives_way_to_a_matching_backup() {
+    // On a new store, over unusable records, or in place, a pending key recovery gives way
+    // to a matching backup once the backup returns (Dispatch spec 12.8).
+    for mode in ["new", "over_unusable", "in_place"] {
+        let world = World::new();
+        let at = if mode == "in_place" {
+            Pending::InPlace
+        } else {
+            Pending::NewStore
+        };
+        let (store, signer, x, before) = pending_with_x(&world, at, false).await;
+        let mut active = match mode {
+            "in_place" => {
+                let mut signer = signer.unwrap();
+                let confirmation = dropping_x(&world, &store, Some(&mut signer), x, true).await;
+                signer.restore(confirmation).await.unwrap();
+                signer
+            }
+            "over_unusable" => {
+                let confirmation = dropping_x(&world, &store, None, x, true).await;
+                Signer::restore_over_unusable(
+                    world.env(store),
+                    world.keyring(),
+                    RecordsDiscarded::shown_and_confirmed().and_key_recovery(confirmation),
+                )
+                .await
+                .unwrap()
+            }
+            _ => {
+                let confirmation = dropping_x(&world, &store, None, x, true).await;
+                Signer::restore_new(world.env(store), world.keyring(), confirmation)
+                    .await
+                    .unwrap()
+            }
+        };
+        restored_from_the_backup(&world, &mut active, x, &before).await;
+    }
 }
 
 #[tokio::test]
@@ -4024,70 +4033,42 @@ fn dispatch_error(error: &SignerError, failure: impl Fn(&ClientError) -> bool) -
 }
 
 #[tokio::test]
-async fn test_key_recovery_pending_answers_its_own_service_failing_for_now() {
-    // The backup names the service the recovery enrolls at, whose `GET /apps` doesn't
-    // arrive: whether the backup matches is unknown, and the recovery needs that service
-    // too, so the error is the answer, and the backup is taken once it arrives.
-    let world = World::new();
-    answered_then_taken(
-        &world,
-        || {
-            world.dispatch.fail_next(DispatchFault::Unreachable {
-                path: "/apps".into(),
-                after: 0,
-            });
-        },
-        |error| dispatch_error(error, |error| matches!(error, ClientError::Transport(_))),
-        || {},
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_waits_for_its_own_service_unavailable() {
-    // The service answers `GET /apps` with `503 unavailable`, as without trusted time: the
-    // recovery is kept, as when that service isn't reached, and the backup is taken once it
-    // answers (Dispatch wire 7.3).
-    let world = World::new();
-    answered_then_taken(
-        &world,
-        || {
-            world.dispatch.fail_next(DispatchFault::Error {
-                path: "/apps".into(),
-                code: ErrorCode::Unavailable,
-                current: serde_json::Value::Null,
-            });
-        },
-        unavailable_for_now,
-        || {},
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_ends_on_its_own_service_limiting_its_rate() {
-    let world = World::new();
-    ended_then_taken(
-        &world,
-        || {
-            world.dispatch.fail_next(DispatchFault::Error {
-                path: "/apps".into(),
-                code: ErrorCode::RateLimited,
-                current: serde_json::Value::Null,
-            });
-        },
-        KeyRecoveryStop::NotServing,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_waits_for_an_answer_its_own_service_signed() {
-    // `GET /apps` is answered under a key the recovery doesn't know: an intermediary's
-    // answer, or the service's own `503 unavailable`, which it signs with the key it is
-    // changing to. It proves nothing about the account, whatever its status, so the recovery
-    // is kept and the backup is taken once the service's answer verifies (Dispatch spec
-    // 10.1, 12.8).
+async fn test_key_recovery_pending_waits_for_its_own_service_transient_errors() {
+    // When the recovery's own service fails `GET /apps` with an unreachable transport, a
+    // `503 unavailable`, or an answer signed under an unknown key (for any status), the
+    // recovery is kept and the backup is taken once the service answers (Dispatch spec 10.1,
+    // 12.8; wire 7.3).
+    {
+        let world = World::new();
+        answered_then_taken(
+            &world,
+            || {
+                world.dispatch.fail_next(DispatchFault::Unreachable {
+                    path: "/apps".into(),
+                    after: 0,
+                });
+            },
+            |error| dispatch_error(error, |error| matches!(error, ClientError::Transport(_))),
+            || {},
+        )
+        .await;
+    }
+    {
+        let world = World::new();
+        answered_then_taken(
+            &world,
+            || {
+                world.dispatch.fail_next(DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::Unavailable,
+                    current: serde_json::Value::Null,
+                });
+            },
+            unavailable_for_now,
+            || {},
+        )
+        .await;
+    }
     for (code, status) in [
         (ErrorCode::Unavailable, 503),
         (ErrorCode::RateLimited, 429),
@@ -4152,69 +4133,73 @@ async fn test_key_recovery_pending_reads_the_account_its_own_service_signed() {
 }
 
 #[tokio::test]
-async fn test_key_recovery_pending_ends_on_its_own_service_staged() {
-    let world = World::new();
-    ended_then_taken(
-        &world,
-        || {
-            world.dispatch.fail_next(DispatchFault::Error {
-                path: "/apps".into(),
-                code: ErrorCode::Staged,
-                current: serde_json::Value::Null,
-            });
-        },
-        KeyRecoveryStop::NotServing,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_ends_on_its_own_service_requiring_recovery() {
-    let world = World::new();
+async fn test_key_recovery_pending_ends_on_refused_answers_of_its_own_service() {
+    // Definite refusals or invalid/pre-body answers to the recovery's own `GET /apps` end the
+    // pending recovery with the corresponding `KeyRecoveryStop`, deleting its records so the
+    // same confirmation then takes the backup (Dispatch spec 12.8; wire 7.1).
+    let invalid = |member: &str, value: serde_json::Value| DispatchFault::Replace {
+        path: "/apps".into(),
+        member: member.into(),
+        value,
+    };
     let notice = pubky_dispatch_core::http::RecoveryNotice {
         generation: 1,
         reason: pubky_dispatch_core::http::NoticeReason::Behind,
         permanent: false,
     };
-    ended_then_taken(
-        &world,
-        || {
-            world.dispatch.fail_next(DispatchFault::Error {
-                path: "/apps".into(),
-                code: ErrorCode::RecoveryRequired,
-                current: notice.to_current(),
+    for (case, stop) in [
+        ("rate limited", KeyRecoveryStop::NotServing),
+        ("staged", KeyRecoveryStop::NotServing),
+        ("recovery required", KeyRecoveryStop::NotServing),
+        ("not found before body", KeyRecoveryStop::DispatchCopy),
+        ("too large before body", KeyRecoveryStop::DispatchCopy),
+        ("not hosted", KeyRecoveryStop::NotServing),
+        ("no copy", KeyRecoveryStop::DispatchCopy),
+        ("invalid", KeyRecoveryStop::DispatchCopy),
+        ("stale timestamp", KeyRecoveryStop::NotServing),
+    ] {
+        let world = World::new();
+        let fault = || {
+            world.dispatch.fail_next(match case {
+                "rate limited" => DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::RateLimited,
+                    current: serde_json::Value::Null,
+                },
+                "staged" => DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::Staged,
+                    current: serde_json::Value::Null,
+                },
+                "recovery required" => DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::RecoveryRequired,
+                    current: notice.to_current(),
+                },
+                "not found before body" => DispatchFault::BeforeTheBody {
+                    path: "/apps".into(),
+                    code: ErrorCode::NotFound,
+                },
+                "too large before body" => DispatchFault::BeforeTheBody {
+                    path: "/apps".into(),
+                    code: ErrorCode::TooLarge,
+                },
+                "not hosted" => DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::NotFound,
+                    current: pubky_dispatch_core::http::not_hosted_current(),
+                },
+                "no copy" => invalid("identity", serde_json::Value::Null),
+                "invalid" => invalid("identity", "x".into()),
+                _ => DispatchFault::Error {
+                    path: "/apps".into(),
+                    code: ErrorCode::StaleTimestamp,
+                    current: serde_json::Value::Null,
+                },
             });
-        },
-        KeyRecoveryStop::NotServing,
-    )
-    .await;
-}
-
-/// The service the recovery enrolls at answers its `GET /apps` with `code` before it read the
-/// body, which is final for nothing (Dispatch wire 7.1): the survey refuses the copy.
-async fn ended_before_the_body(code: ErrorCode) {
-    let world = World::new();
-    ended_then_taken(
-        &world,
-        || {
-            world.dispatch.fail_next(DispatchFault::BeforeTheBody {
-                path: "/apps".into(),
-                code,
-            });
-        },
-        KeyRecoveryStop::DispatchCopy,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_ends_on_its_own_service_not_finding_it_before_the_body() {
-    ended_before_the_body(ErrorCode::NotFound).await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_ends_on_its_own_service_too_large_before_the_body() {
-    ended_before_the_body(ErrorCode::TooLarge).await;
+        };
+        ended_then_taken(&world, fault, stop).await;
+    }
 }
 
 #[tokio::test]
@@ -5320,43 +5305,6 @@ async fn test_key_recovery_pending_takes_the_backup_with_its_own_reads() {
     expected.extend(restored);
     assert_eq!(taken, expected);
     restored_from_the_backup(&world, &mut signer, x, &before).await;
-}
-
-#[tokio::test]
-async fn test_key_recovery_pending_ends_on_other_answers_of_its_own_service() {
-    // Other answers to the recovery's own `GET /apps`: its survey refuses each as it did, and
-    // the recovery goes on with that survey, which ends it with that refusal, its records
-    // deleted. The same confirmation then takes the backup.
-    let invalid = |member: &str, value: serde_json::Value| DispatchFault::Replace {
-        path: "/apps".into(),
-        member: member.into(),
-        value,
-    };
-    for (case, stop) in [
-        ("not hosted", KeyRecoveryStop::NotServing),
-        ("no copy", KeyRecoveryStop::DispatchCopy),
-        ("invalid", KeyRecoveryStop::DispatchCopy),
-        ("stale timestamp", KeyRecoveryStop::NotServing),
-    ] {
-        let world = World::new();
-        let fault = || {
-            world.dispatch.fail_next(match case {
-                "not hosted" => DispatchFault::Error {
-                    path: "/apps".into(),
-                    code: ErrorCode::NotFound,
-                    current: pubky_dispatch_core::http::not_hosted_current(),
-                },
-                "no copy" => invalid("identity", serde_json::Value::Null),
-                "invalid" => invalid("identity", "x".into()),
-                _ => DispatchFault::Error {
-                    path: "/apps".into(),
-                    code: ErrorCode::StaleTimestamp,
-                    current: serde_json::Value::Null,
-                },
-            });
-        };
-        ended_then_taken(&world, fault, stop).await;
-    }
 }
 
 #[tokio::test]
@@ -6674,7 +6622,17 @@ async fn test_key_recovery_pending_unsent_keeps_no_new_confirmation_it_refuses()
                     signer.restore(dropping).await.map(drop)
                 }
             };
-            assert!(attempt.is_err(), "{case}");
+            let error = attempt.expect_err(case);
+            match case {
+                "enrollment" | "survey" => {
+                    assert!(
+                        matches!(error, SignerError::Dispatch(_)),
+                        "{case}: {error:?}"
+                    );
+                }
+                "changed" => assert_eq!(error, refused(KeyRecoveryStop::SurveyChanged), "{case}"),
+                _ => assert_eq!(error, SignerError::Store(StoreError::Unavailable), "{case}"),
+            }
             if store.get(&ns, b"flow").unwrap().is_some() {
                 assert_eq!(saved_confirmation(&world, &store), before, "{case}");
             }
@@ -6892,55 +6850,50 @@ fn stored_tombstones(world: &World, store: &MemoryStore) -> Vec<[u8; 16]> {
 }
 
 #[tokio::test]
-async fn test_key_recovery_restore_in_place_keeps_an_app_id_held_apart() {
-    // A restore in place takes the App ID the records hold apart as revoked for good, as it
-    // takes the records' tombstones (Dispatch spec 12.2, 12.8; wire 3.13).
-    let world = World::new();
-    let (store, held_apart) = holding_apart(&world).await;
-    let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+async fn test_key_recovery_keeps_an_app_id_held_apart() {
+    // An App ID held apart in `withheld_removals` is kept as revoked for good across an
+    // in-place backup restore, an in-place key recovery, and a key recovery over unusable
+    // records (Dispatch spec 12.2, 12.8; wire 3.13).
+    {
+        let world = World::new();
+        let (store, held_apart) = holding_apart(&world).await;
+        let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        signer.restore(confirmed()).await.unwrap();
+        assert!(stored_tombstones(&world, &store).contains(&held_apart));
+    }
+    {
+        let world = World::new();
+        let (store, held_apart) = holding_apart(&world).await;
+        let mut signer = Signer::open(world.env(store.clone()), world.keyring())
+            .await
+            .unwrap();
+        let shown = signer.survey_key_recovery().await.unwrap();
+        assert!(shown.revoked.contains(&held_apart));
+        signer
+            .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
+            .await
+            .unwrap();
+        assert!(stored_tombstones(&world, &store).contains(&held_apart));
+    }
+    {
+        let world = World::new();
+        let (store, held_apart) = holding_apart(&world).await;
+        edit_state(&world, &store, |state| {
+            state["newest"]["account"] = serde_json::Value::Null;
+        });
+        drop(take_backup(&world));
+        let shown = survey(&world, &store).await.unwrap();
+        assert!(shown.revoked.contains(&held_apart));
+        Box::pin(Signer::restore_over_unusable(
+            world.env(store.clone()),
+            world.keyring(),
+            RecordsDiscarded::shown_and_confirmed()
+                .and_key_recovery(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[])),
+        ))
         .await
         .unwrap();
-    signer.restore(confirmed()).await.unwrap();
-    assert!(stored_tombstones(&world, &store).contains(&held_apart));
-}
-
-#[tokio::test]
-async fn test_key_recovery_in_place_keeps_an_app_id_held_apart() {
-    // A recovery with the key alone in place shows, and keeps, the App ID the records hold
-    // apart among those revoked (Dispatch spec 12.2, 12.8).
-    let world = World::new();
-    let (store, held_apart) = holding_apart(&world).await;
-    let mut signer = Signer::open(world.env(store.clone()), world.keyring())
-        .await
-        .unwrap();
-    let shown = signer.survey_key_recovery().await.unwrap();
-    assert!(shown.revoked.contains(&held_apart));
-    signer
-        .restore(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[]))
-        .await
-        .unwrap();
-    assert!(stored_tombstones(&world, &store).contains(&held_apart));
-}
-
-#[tokio::test]
-async fn test_key_recovery_over_unusable_records_keeps_an_app_id_held_apart() {
-    // Over records that no longer read and no backup, a recovery with the key alone still
-    // keeps the App ID they hold apart (Dispatch spec 12.2, 12.8).
-    let world = World::new();
-    let (store, held_apart) = holding_apart(&world).await;
-    edit_state(&world, &store, |state| {
-        state["newest"]["account"] = serde_json::Value::Null;
-    });
-    drop(take_backup(&world));
-    let shown = survey(&world, &store).await.unwrap();
-    assert!(shown.revoked.contains(&held_apart));
-    Box::pin(Signer::restore_over_unusable(
-        world.env(store.clone()),
-        world.keyring(),
-        RecordsDiscarded::shown_and_confirmed()
-            .and_key_recovery(KeyRecoveryConfirmed::shown_and_confirmed(&shown, &[])),
-    ))
-    .await
-    .unwrap();
-    assert!(stored_tombstones(&world, &store).contains(&held_apart));
+        assert!(stored_tombstones(&world, &store).contains(&held_apart));
+    }
 }

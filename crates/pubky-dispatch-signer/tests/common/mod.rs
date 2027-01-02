@@ -27,8 +27,8 @@ use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::state::signer_namespace;
 use pubky_dispatch_signer::{
     AddOutcome, Alert, AlertOccurrence, CertChange, GrantPath, HandoverKeyVault, Homeserver,
-    IdentityKeyring, IdentitySecret, Protocol, Protocols, ScopeDef, SecretVault, Signer, SignerEnv,
-    SignerError, SignerStatus, VaultError,
+    IdentityKeyring, IdentitySecret, Protocol, Protocols, Refusal, ScopeDef, SecretVault, Signer,
+    SignerEnv, SignerError, SignerStatus, UserConfirmed, VaultError,
 };
 use serde_json::Value;
 
@@ -932,44 +932,32 @@ pub async fn signs_on(world: &World, signer: &mut Signer) {
     assert_eq!(world.backup().identity_doc().signed(), later.signed());
 }
 
-/// A service whose successful enrollment answers are signed with a different key, named in
-/// them only for a rotation (Dispatch wire 7.4.1). The account remains served under the
-/// previous key meanwhile (Dispatch spec 12.5, Dispatch wire 3.7).
-pub fn other_enrollment_key(world: &World, name_key: bool) -> Arc<MockTransport> {
-    use pubky_dispatch_client::client::SentRequest;
-    use pubky_dispatch_core::http::{ResponseParts, header, sign_response};
-    use pubky_dispatch_core::records::EnrollmentAnswer;
+/// Confirmation shown to and accepted by the user.
+pub fn confirmed() -> UserConfirmed {
+    UserConfirmed::shown_and_confirmed()
+}
 
-    let dispatch = world.dispatch.clone();
-    let current = IdentityKey::from_secret([82; 32]);
-    Arc::new(MockTransport::with_handler(move |request| {
-        let mut response = dispatch.handle(request)?;
-        if request.path_and_query != "/v1/enroll" || response.status != 200 {
-            return Ok(response);
-        }
-        if name_key {
-            let mut answer = EnrollmentAnswer::from_json(&response.body).unwrap();
-            answer.service_key = current.public();
-            response.body = answer.to_json().unwrap();
-        }
-        let signature = sign_response(
-            &current,
-            &ResponseParts {
-                status: response.status,
-                request: SentRequest::of(request).received(true),
-                server_time: response.header(header::SERVER_TIME).unwrap(),
-                head: None,
-                body: &response.body,
-            },
-        );
-        let signed = response
-            .headers
-            .iter_mut()
-            .find(|h| h.name.eq_ignore_ascii_case(header::SERVICE_SIGNATURE))
-            .unwrap();
-        signed.value = b64(&signature);
-        Ok(response)
-    }))
+/// Extract the [`Refusal`] from `error`, panicking on any other [`SignerError`].
+#[track_caller]
+pub fn refusal(error: SignerError) -> Refusal {
+    match error {
+        SignerError::Refused(refusal) => refusal,
+        other => panic!("expected a refusal: {other:?}"),
+    }
+}
+
+/// A refusal for good of the next request whose path holds `path`.
+pub fn refusal_fault(path: &str) -> Fault {
+    use pubky_dispatch_core::http::ErrorCode;
+    Fault::Error {
+        path: path.into(),
+        code: if path == "/ops" {
+            ErrorCode::Conflict
+        } else {
+            ErrorCode::BadRequest
+        },
+        current: Value::Null,
+    }
 }
 
 /// The signer backup of the account created at `created`, holding `doc` and `revoked`.

@@ -1427,7 +1427,7 @@ pub(crate) mod tests {
             [secret, public, &[0]].concat(),
             app_keys(0),
         ] {
-            assert!(hand_over_key_from(other).is_err());
+            assert!(matches!(hand_over_key_from(other), Err(VaultError(_))));
         }
     }
 }

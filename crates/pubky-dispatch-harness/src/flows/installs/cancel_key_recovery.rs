@@ -198,7 +198,7 @@ async fn check_cancel(backend: Backend) {
         Box::pin(cancel_and_sign(world)).await
     }))
     .await;
-    assert!(matches!(result, Ok(Some(_))), "{result:?}");
+    crate::flows::assert_run_ok(backend, result, format!("{backend:?}"));
 }
 
 #[tokio::test]

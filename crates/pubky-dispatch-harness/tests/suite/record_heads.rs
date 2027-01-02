@@ -4,15 +4,15 @@
 
 use std::sync::Arc;
 
+use crate::common::{ORIGIN, app_client, approve_and_join, enroll};
 use pubky_dispatch_client::app::{App, AppConfig, RecordTarget};
-use pubky_dispatch_client::client::{Credentials, DispatchClient};
+use pubky_dispatch_client::client::DispatchClient;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::TestIdentity;
-use pubky_dispatch_harness::parties::{Asking, notes_collection, notes_protocol_with_records};
+use pubky_dispatch_harness::parties::{notes_collection, notes_protocol_with_records};
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{Signer, UserConfirmed};
 
-const ORIGIN: &str = "https://dispatch.example";
 const RECOVERY: &str = "https://recovery.example";
 
 /// alice's wallet, joined at [`ORIGIN`], with her signer.
@@ -26,54 +26,20 @@ async fn wallet(
 ) {
     let who = world.identity("alice").unwrap();
     world.add_dispatch(ORIGIN, &[&who]).await.unwrap();
-    let mut signer = Box::pin(Signer::create(
-        world
-            .signer_env(&who, Arc::new(MemoryStore::new()))
-            .unwrap(),
-        world.keyring(&who).unwrap(),
-        ORIGIN,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
-    let asking = Asking::new(world.app_keys(&who, "wallet").unwrap()).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let mut app = Box::pin(App::join(
-        world.app_env(Arc::new(MemoryStore::new())),
+    let mut signer = Box::pin(enroll(world, &who)).await;
+    let (mut app, keys) = Box::pin(approve_and_join(
+        world,
+        &mut signer,
+        &who,
+        "wallet",
+        None,
         notes_protocol_with_records(),
         AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
+        Arc::new(MemoryStore::new()),
     ))
-    .await
-    .unwrap();
+    .await;
     Box::pin(app.receive(None)).await.unwrap();
-    (who, signer, app, asking.keys)
-}
-
-fn client_at(
-    world: &World,
-    who: &TestIdentity,
-    keys: &pubky_dispatch_core::keys::AppKeys,
-    app: &App,
-    origin: &str,
-) -> DispatchClient {
-    DispatchClient::new(
-        origin,
-        who.public(),
-        Credentials::App {
-            identity: who.public(),
-            keys: keys.clone(),
-            cert: app.cert().clone(),
-        },
-        Some(app.own_identity().inbox().service_key),
-        world.transport(),
-        world.clock().clone(),
-    )
-    .unwrap()
+    (who, signer, app, keys)
 }
 
 /// A record read and a list page each carry the head, of the generation the account serves.
@@ -105,7 +71,7 @@ async fn heads_on_record_reads(world: &World) {
     app.put_record(&target, br#"{"n":1}"#, Vec::new())
         .await
         .unwrap();
-    let client = client_at(world, &who, &keys, &app, ORIGIN);
+    let client = app_client(world, &who, &keys, &app, ORIGIN);
     read_and_page_carry_the_head(&client, &who, &key, 1).await;
     // After a provider loss, before any write at the new service: the record the wallet
     // uploaded is read with the new generation's head.
@@ -117,7 +83,7 @@ async fn heads_on_record_reads(world: &World) {
     Box::pin(signer.end_staged_admission()).await.unwrap();
     Box::pin(app.refresh_identity()).await.unwrap();
     Box::pin(app.follow_provider()).await.unwrap();
-    let client = client_at(world, &who, &keys, &app, RECOVERY);
+    let client = app_client(world, &who, &keys, &app, RECOVERY);
     read_and_page_carry_the_head(&client, &who, &key, 2).await;
 }
 

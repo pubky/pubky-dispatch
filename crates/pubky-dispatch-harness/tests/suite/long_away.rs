@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use crate::common::{ORIGIN, enroll, join_and_sync};
 use pubky_dispatch_client::app::{
     App, AppConfig, ClaimLookup, ClaimOp, ObligationDeadline, OpBatch,
 };
@@ -12,11 +13,10 @@ use pubky_dispatch_client::testing::TestIdentity;
 use pubky_dispatch_core::claims::{Basis, ClaimStatus};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::DAY_MS;
-use pubky_dispatch_harness::parties::{Asking, notes_protocol};
+use pubky_dispatch_harness::parties::notes_protocol;
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::Signer;
 
-const ORIGIN: &str = "https://dispatch.example";
 const CLAIM: [u8; 32] = [0x5a; 32];
 const FIRST: [u8; 16] = [1; 16];
 const SECOND: [u8; 16] = [2; 16];
@@ -30,22 +30,17 @@ async fn join(
     who: &TestIdentity,
     name: &str,
 ) -> (App, Arc<MemoryStore>) {
-    let asking = Asking::new(world.app_keys(who, name).unwrap()).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
     let store = Arc::new(MemoryStore::new());
-    let mut app = Box::pin(App::join(
-        world.app_env(store.clone()),
+    let app = Box::pin(join_and_sync(
+        world,
+        signer,
+        who,
+        name,
+        None,
         notes_protocol(),
-        AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
+        store.clone(),
     ))
-    .await
-    .unwrap();
-    Box::pin(app.receive_and_look_up(None)).await.unwrap();
+    .await;
     (app, store)
 }
 
@@ -70,16 +65,7 @@ struct Away {
 async fn opened_again(world: &World, away: Away) -> ClaimLookup {
     let alice = world.identity("alice").unwrap();
     world.add_dispatch(ORIGIN, &[&alice]).await.unwrap();
-    let mut signer = Box::pin(Signer::create(
-        world
-            .signer_env(&alice, Arc::new(MemoryStore::new()))
-            .unwrap(),
-        world.keyring(&alice).unwrap(),
-        ORIGIN,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
+    let mut signer = Box::pin(enroll(world, &alice)).await;
     let (mut wallet, store) = Box::pin(join(world, &mut signer, &alice, "wallet")).await;
     let (mut phone, _) = Box::pin(join(world, &mut signer, &alice, "phone")).await;
 
