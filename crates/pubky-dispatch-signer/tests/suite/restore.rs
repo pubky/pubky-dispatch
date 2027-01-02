@@ -3149,6 +3149,56 @@ async fn test_restore_stopped_and_managed_reads_nothing_under_an_alarm() {
     );
 }
 
+#[tokio::test]
+async fn test_restore_stopped_with_the_dispatch_unconfirmed_resumes_on_its_own() {
+    // The install restores its own backup in place and stops after its first commit.
+    // Completing the removals reads an answer leaving the Dispatch's copy out, an alarm; the
+    // user clears it while the Dispatch read after it fails, so the Dispatch's copy stays
+    // unconfirmed with no alarm left. `resume` alone reads the Dispatch at the mark again and
+    // signs the version naming this install (Dispatch spec 4.3, wire 3.13).
+    let world = World::new();
+    let (memory, held, _, _) = own_restore_stopped(&world, false).await;
+    let mut signer = reopen(&world, memory).await.unwrap();
+    world.dispatch.fail_next(DispatchFault::Replace {
+        path: "/apps".into(),
+        member: "identity".into(),
+        value: serde_json::Value::Null,
+    });
+    let _ = signer.complete_removals().await;
+    let rollback = signer
+        .alerts()
+        .iter()
+        .find(|alert| matches!(alert, Alert::Rollback { .. }))
+        .cloned()
+        .expect("the copy left out raises an alarm");
+    world.dispatch.fail_next(unreachable("/apps"));
+    signer
+        .clear_alert(&occurrence(&signer, &rollback))
+        .await
+        .unwrap_err();
+    assert!(
+        !signer
+            .alerts()
+            .iter()
+            .any(|a| matches!(a, Alert::Rollback { .. }))
+    );
+    assert_eq!(
+        signer
+            .set_record_max_age(Some(60))
+            .await
+            .map(|doc| doc.hash()),
+        Err(Refusal::FlowInProgress.into())
+    );
+    for _ in 0..3 {
+        let _ = signer.resume().await;
+    }
+    assert_eq!(signer.status(), SignerStatus::Signing);
+    let own = signer.identity_doc().unwrap().unwrap();
+    assert_eq!(own.body().signer, signer.install_id());
+    assert!(own.version() > held.version());
+    assert_eq!(world.dispatch.identity_doc().unwrap().hash(), own.hash());
+}
+
 /// The answers that refuse a delivery for good: `400`, `413`, and `409 stale_identity` while
 /// the Dispatch holds the version the delivery builds on.
 const REFUSED_FOR_GOOD: [ErrorCode; 3] = [
@@ -3617,6 +3667,47 @@ async fn test_restore_of_another_installs_version_that_cant_be_signed_erases_and
     assert_eq!(world.published().unwrap().hash(), full.hash());
     assert_eq!(world.backup().identity_doc().hash(), full.hash());
     assert_eq!(signer.status(), SignerStatus::Signing);
+}
+
+#[tokio::test]
+async fn test_restore_of_its_own_version_that_cant_be_signed_owes_nothing_more() {
+    // The install's own version `V` at the size edge, restored in place: nothing more is
+    // owed, as for a refusal for good while it stands (Dispatch wire 3.13), from the
+    // restore's first commit on. A purge, the removals, a declaration and closing the account
+    // each pass the gate, as before the restore.
+    for call in ["purge", "removals", "declare", "close"] {
+        let world = World::new();
+        let (memory, _, b_id) = at_the_size_edge(&world, false).await;
+        // The restore stops after its first commit, as when the app is closed.
+        use pubky_dispatch_client::store::{Fault, FaultStore, StateStore};
+        let stopping: Arc<dyn StateStore> =
+            Arc::new(FaultStore::new(memory.clone(), Fault::StopAfter(1)));
+        let mut signer = Signer::open(world.env(stopping), world.keyring())
+            .await
+            .unwrap();
+        signer.restore(confirmed()).await.unwrap_err();
+        drop(signer);
+        let mut signer = reopen(&world, memory).await.unwrap();
+        let answer = match call {
+            "purge" => signer.purge_removed(b_id).await.map(drop),
+            "removals" => signer.complete_removals().await.map(drop),
+            "declare" => signer
+                .declare_provider_loss("https://other.example", confirmed())
+                .await
+                .map(drop),
+            // The service is unreachable, so the closing stops at its first read: past the
+            // gate, which answers before any read.
+            _ => {
+                world.dispatch.fail_next(unreachable("/apps"));
+                signer.close_account(confirmed()).await.map(drop)
+            }
+        };
+        assert_ne!(
+            answer,
+            Err(SignerError::Refused(Refusal::FlowInProgress)),
+            "{call}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -651,7 +651,7 @@ async fn test_push_erasure_answered_while_a_push_key_stays_owed() {
     assert!(exists(&keys, &id).await);
     assert_eq!(owed(&replay).await, vec![id.as_str().to_string()]);
     keys.fail_delete.store(false, Ordering::SeqCst);
-    replay.service.sweep_erased_keys().await;
+    assert_eq!(replay.service.sweep_erased_keys().await, Some(Vec::new()));
     assert!(!exists(&keys, &id).await);
     assert!(owed(&replay).await.is_empty());
     assert_eq!(code(&erase(&replay).await), (404, json!("not_found")));

@@ -2251,6 +2251,7 @@ async fn test_restore_matrix_unverified_keeps_signed_bytes_and_refuses_mutations
             (Cond::None, Call::CloseAccount, "+0/+0"),
             (Cond::Revocation, Call::RunDue, "+1/+0"),
             (Cond::Revocation, Call::CompleteRemovals, "+0/+0"),
+            (Cond::Revocation, Call::CloseAccount, "+0/+0"),
             (
                 Cond::None,
                 Call::DeclareProviderLoss,
