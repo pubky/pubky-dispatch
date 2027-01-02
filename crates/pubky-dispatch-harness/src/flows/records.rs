@@ -404,7 +404,7 @@ mod tests {
         Err("record writer lacks its signed operation".into())
     }
 
-    #[derive(Clone, Copy, PartialEq)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
     enum ListRepair {
         Complete,
         VersionOnlyDelete,
@@ -592,15 +592,11 @@ mod tests {
                 ListRepair::OtherList,
                 ListRepair::AwaitingApproval,
             ] {
-                assert!(
-                    Box::pin(run_here(backend, async |world| Box::pin(
-                        read_repaired_list(world, how)
-                    )
-                    .await))
-                    .await
-                    .unwrap()
-                    .is_some()
-                );
+                let result = Box::pin(run_here(backend, async |world| {
+                    Box::pin(read_repaired_list(world, how)).await
+                }))
+                .await;
+                crate::flows::assert_run_ok(backend, result, format!("{backend:?} {how:?}"));
             }
         }
     }

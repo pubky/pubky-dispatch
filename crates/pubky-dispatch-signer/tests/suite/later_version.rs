@@ -23,15 +23,11 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_signer::state::SCHEMA_VERSION;
 use pubky_dispatch_signer::{
     Alert, CertChange, KeyRecoveryConfirmed, ReceivingApp, RecordsDiscarded, RecordsFault, Refusal,
-    RenewalSkip, Signer, SignerError, SignerStatus, UserAction, UserConfirmed,
+    RenewalSkip, Signer, SignerError, SignerStatus, UserAction,
 };
 use serde_json::{Value, json};
 
 const REFUSED: SignerError = SignerError::Refused(Refusal::WrittenByLaterVersion);
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 fn empty() -> Arc<MemoryStore> {
     Arc::new(MemoryStore::new())

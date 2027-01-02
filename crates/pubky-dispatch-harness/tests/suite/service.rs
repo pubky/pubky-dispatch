@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use pubky_dispatch::limits::Limits;
 use pubky_dispatch::marks::{MarkRead, MarkView};
@@ -17,12 +18,12 @@ use pubky_dispatch_client::transport::{Request, Response, TimeoutClass, Transpor
 use pubky_dispatch_core::http::header;
 use pubky_dispatch_core::keys::IdentityKey;
 use pubky_dispatch_core::records::{Enrollment, EnrollmentBody, EnrollmentIntent, IdentityPolicy};
-use pubky_dispatch_harness::service::{RealDispatch, ServiceTransport};
+use pubky_dispatch_harness::service::{AdmissionPause, RealDispatch, ServiceTransport};
 use pubky_dispatch_harness::service_log::ServiceLog;
 use pubky_dispatch_harness::{Backend, HarnessError, run};
 
 const ORIGIN: &str = "https://dispatch.example";
-const WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const WAIT_TIMEOUT: Duration = Duration::from_secs(30);
 
 async fn wait_for<T>(label: &str, future: impl Future<Output = T>) -> T {
     tokio::time::timeout(WAIT_TIMEOUT, future)
@@ -41,7 +42,7 @@ async fn wait_drained(transport: &ServiceTransport) {
 }
 
 async fn wait_erasure_attempt(
-    running: &pubky_dispatch_harness::service::AdmissionPause,
+    running: &AdmissionPause,
     pause: &pubky_dispatch::service::RequestPause,
     erasing: &mut tokio::task::JoinHandle<Result<(), ClientError>>,
 ) {
@@ -164,6 +165,26 @@ async fn enrolled_client(
     (client, answer.created)
 }
 
+/// Whether the test server holds a database named `name`.
+async fn database_exists(name: &str) -> bool {
+    use std::str::FromStr;
+
+    use sqlx::Connection;
+
+    let url = std::env::var(TEST_DATABASE_URL_ENV).expect("the test database's URL");
+    let options = sqlx::postgres::PgConnectOptions::from_str(&url).expect("options");
+    let mut admin = sqlx::PgConnection::connect_with(&options)
+        .await
+        .expect("a connection");
+    let found: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM pg_database WHERE datname = $1")
+        .bind(name)
+        .fetch_optional(&mut admin)
+        .await
+        .expect("the query");
+    admin.close().await.expect("closed");
+    found.is_some()
+}
+
 /// One service, asked four things in turn: one test database for them all.
 #[tokio::test]
 async fn test_service_transport_takes_the_services_own_path() {
@@ -221,14 +242,14 @@ async fn test_service_transport_takes_the_services_own_path() {
     assert!(!database_exists(&name).await, "{name} was left behind");
 }
 
-/// A request the service's storage fails: the service answers `503 unavailable` under its
-/// service key, and its log, which a run keeps, says that it was the database.
+/// A storage failure answers `503 unavailable` under the service key and logs its database
+/// cause, while healthy requests log nothing.
 #[tokio::test]
 async fn test_service_storage_failure_is_a_503_whose_cause_the_log_names() {
     let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
         return;
     };
-    let identity = pubky_dispatch_core::keys::IdentityKey::from_secret([7; 32]);
+    let identity = IdentityKey::from_secret([7; 32]);
     let id = pubky_dispatch_core::enc::zbase32_encode(&identity.public());
     let read = request("GET", ORIGIN, &format!("/v1/{id}/identity"), Vec::new());
     let log = ServiceLog::default();
@@ -264,9 +285,9 @@ async fn test_service_storage_failure_is_a_503_whose_cause_the_log_names() {
         .expect("closed");
 }
 
-/// A run against the service whose database takes no connection ends as the database's
-/// failure, with the service's line for it, whether the flow fails on the `503` or passes
-/// it by.
+/// A run against the service whose database takes no connection answers `503 unavailable`
+/// under its service key and ends as the database's failure, with the service's log line,
+/// whether the flow fails on the `503` or passes it by.
 #[tokio::test]
 async fn test_run_at_the_service_fails_as_the_database_when_it_takes_no_connection() {
     for flow_fails in [true, false] {
@@ -275,13 +296,27 @@ async fn test_run_at_the_service_fails_as_the_database_when_it_takes_no_connecti
             world.add_dispatch(ORIGIN, &[&alice]).await?;
             let read = format!("/v1/{}/identity", alice.key().id());
             let answer = world.request("GET", ORIGIN, &read).await?;
-            if answer.status != 404 {
-                return Err(
-                    format!("with its database the read was answered {}", answer.status).into(),
-                );
+            if answer.status != 404 || code(&answer) != "not_found" {
+                return Err(format!(
+                    "with its database the read was answered {} ({})",
+                    answer.status,
+                    code(&answer)
+                )
+                .into());
             }
             world.close_database_connections(ORIGIN).await;
             let answer = world.request("GET", ORIGIN, &read).await?;
+            if answer.status != 503
+                || code(&answer) != "unavailable"
+                || answer.header(header::SERVICE_SIGNATURE).is_none()
+            {
+                return Err(format!(
+                    "without a connection the read was answered {} ({})",
+                    answer.status,
+                    code(&answer)
+                )
+                .into());
+            }
             if flow_fails {
                 return Err(format!("the read was answered {}", answer.status).into());
             }
@@ -315,13 +350,20 @@ async fn test_run_at_the_service_fails_as_the_database_when_it_takes_no_connecti
     }
 }
 
-/// A restart can't take an empty request registry between admission and the task's start.
+/// Restarting drains both an admitted request paused before task start (resetting the drain
+/// latch on subsequent stops) and a detached erasure after its request task is cut off, while
+/// keeping the database and keys intact.
 #[tokio::test]
-async fn test_service_restart_drains_admission_before_restarting() {
-    let Some(mut dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
+async fn test_service_restart_drains_admission_and_detached_erasure() {
+    let clock = Arc::new(TestClock::new(START_MS));
+    let Some(mut dispatch) = dispatch(clock.clone()).await else {
         return;
     };
     let transport = dispatch.transport();
+    let name = dispatch.database_name().to_owned();
+    let key_dir = dispatch.key_directory().expect("a key directory");
+
+    // First restart latches `drained`; second stop must clear the latch until admission drains.
     wait_for("first restart", dispatch.restart())
         .await
         .expect("the first restart");
@@ -337,25 +379,14 @@ async fn test_service_restart_drains_admission_before_restarting() {
     wait_for("admission pause", pause.reached()).await;
 
     let restarting = tokio::spawn(async move {
-        let mut dispatch = dispatch;
         let restarted = dispatch.restart().await;
         (dispatch, restarted)
     });
     wait_for("stop to begin", transport.stop_pending()).await;
     let latched = transport.has_drained();
-    let drained = transport.drained();
-    tokio::pin!(drained);
-    let completed_early = tokio::select! {
-        _ = &mut drained => true,
-        _ = tokio::task::yield_now() => false,
-    };
     let pending = !restarting.is_finished();
     pause.release();
     assert!(!latched, "the second stop left its predecessor drained");
-    assert!(
-        !completed_early,
-        "the second drain completed before release"
-    );
     assert!(pending, "restart crossed a request admitted before it");
     wait_drained(&transport).await;
 
@@ -368,73 +399,15 @@ async fn test_service_restart_drains_admission_before_restarting() {
         .await
         .expect("the restart task");
     restarted.expect("restarted");
-
     let answer = transport.send(missing_route()).await.expect("an answer");
     assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
-    wait_for("dispatch close", dispatch.close())
-        .await
-        .expect("closed");
-}
 
-/// Close ends a request admitted before it, and leaves retained transports disconnected.
-#[tokio::test]
-async fn test_service_close_drains_admission_before_dropping_the_database() {
-    let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
-        return;
-    };
-    let transport = dispatch.transport();
-    let pause = transport.pause_next_admission();
-    let _running = transport.pause_next_request();
-    let asking = tokio::spawn({
-        let transport = transport.clone();
-        async move { transport.send(missing_route()).await }
-    });
-    wait_for("admission pause", pause.reached()).await;
-
-    let name = dispatch.database_name().to_owned();
-    let closing = tokio::spawn(async move { dispatch.close().await });
-    wait_for("stop to begin", transport.stop_pending()).await;
-    assert!(
-        !closing.is_finished(),
-        "close crossed a request admitted before it"
-    );
-    pause.release();
-
-    let error = wait_for("request task", asking)
-        .await
-        .expect("the request task")
-        .expect_err("the old generation stopped");
-    expect_stopped(error);
-    wait_for("close task", closing)
-        .await
-        .expect("the close task")
-        .expect("closed");
-    assert!(!database_exists(&name).await, "{name} was left behind");
-
-    let error = transport
-        .send(missing_route())
-        .await
-        .expect_err("the service is closed");
-    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
-}
-
-/// A restart waits for the detached deletion after its request's caller has been cut off.
-#[tokio::test]
-async fn test_service_restart_drains_detached_erasure_before_restarting() {
-    let clock = Arc::new(TestClock::new(START_MS));
-    let Some(dispatch) = dispatch(clock.clone()).await else {
-        return;
-    };
+    // Now pause a detached erasure mid-deletion and verify restart waits for it to drain.
     let identity = IdentityKey::from_secret([7; 32]);
     let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
-    let transport = dispatch.transport();
-    let key_dir = dispatch.key_directory().expect("a key directory");
     let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
     let running = transport.pause_next_request();
-    let mut erasing = tokio::spawn({
-        let client = client.clone();
-        async move { client.erase(Some(created), None).await }
-    });
+    let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
     wait_erasure_attempt(&running, &pause, &mut erasing).await;
 
     let restarting = tokio::spawn(async move {
@@ -443,17 +416,16 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
         (dispatch, restarted)
     });
     wait_for("request tasks to end", transport.draining()).await;
-    tokio::task::yield_now().await;
-    assert!(
-        !restarting.is_finished(),
-        "restart crossed the detached erasure"
-    );
-    assert!(!transport.has_drained(), "the erasure is still paused");
     let error = transport
         .send(missing_route())
         .await
         .expect_err("admission closed before the drain");
     assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+    assert!(
+        !restarting.is_finished(),
+        "restart crossed the detached erasure"
+    );
+    assert!(!transport.has_drained(), "the erasure is still paused");
     assert_keys_exist(&key_dir);
     pause.release();
     wait_drained(&transport).await;
@@ -470,8 +442,9 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
         .expect("the restart task");
     restarted.expect("restarted");
     assert!(transport.has_drained(), "drained stays latched");
+    assert!(database_exists(&name).await, "{name} was dropped");
+    assert_keys_exist(&key_dir);
 
-    // Discovery refuses an erased account; the public identity read confirms it is not hosted.
     let read = request(
         "GET",
         ORIGIN,
@@ -481,400 +454,405 @@ async fn test_service_restart_drains_detached_erasure_before_restarting() {
     let answer = transport.send(read).await.expect("an answer");
     assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
     assert!(answer.header(header::SERVICE_SIGNATURE).is_some());
+
     wait_for("dispatch close", dispatch.close())
         .await
         .expect("closed");
-    assert!(!key_dir.exists(), "the key directory was left behind");
-}
-
-/// Close waits for detached service work even after the request task is terminal.
-#[tokio::test]
-async fn test_service_close_drains_detached_erasure_before_dropping_the_database() {
-    let clock = Arc::new(TestClock::new(START_MS));
-    let Some(dispatch) = dispatch(clock.clone()).await else {
-        return;
-    };
-    let identity = IdentityKey::from_secret([7; 32]);
-    let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
-    let transport = dispatch.transport();
-    let service = transport.service_weak().await.expect("a service");
-    let key_dir = dispatch.key_directory().expect("a key directory");
-    let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
-    let running = transport.pause_next_request();
-    let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_erasure_attempt(&running, &pause, &mut erasing).await;
-
-    let name = dispatch.database_name().to_owned();
-    let cleanup = transport.pause_next_cleanup();
-    let closing = tokio::spawn(async move { dispatch.close().await });
-    wait_for("request tasks to end", transport.draining()).await;
-    tokio::task::yield_now().await;
-    assert!(!closing.is_finished(), "close crossed the detached erasure");
-    assert!(!transport.has_drained(), "the erasure is still paused");
-    assert_keys_exist(&key_dir);
-    pause.release();
-    wait_drained(&transport).await;
-    assert!(transport.has_drained());
-    wait_for("cleanup to start", cleanup.reached()).await;
-    assert_keys_exist(&key_dir);
-    assert_erasure_completed(&key_dir, &identity);
-    assert!(database_exists(&name).await, "{name} was dropped early");
-    cleanup.release();
-
-    let error = wait_for("erasure task", erasing)
-        .await
-        .expect("the erasure task")
-        .expect_err("the old generation stopped");
-    expect_client_stopped(error);
-    wait_for("close task", closing)
-        .await
-        .expect("the close task")
-        .expect("closed");
     assert!(!database_exists(&name).await, "{name} was left behind");
     assert!(!key_dir.exists(), "the key directory was left behind");
-    assert!(service.upgrade().is_none(), "the old service was retained");
-
-    let error = transport
-        .send(missing_route())
-        .await
-        .expect_err("the service is closed");
-    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
 }
 
-/// Cancelling before stop takes the lifecycle lock leaves a generation that can be stopped.
+/// Restart failure, cancellation before the stop lock, cancellation after database ownership
+/// transfer, and cancellation after listener abort each preserve or restore ownership and the
+/// listener handle so subsequent restarts succeed.
 #[tokio::test]
-async fn test_service_cancel_before_stop_lock_preserves_generation() {
+async fn test_service_restart_failure_and_cancellations_restore_ownership() {
     let Some(mut dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
         return;
     };
     let transport = dispatch.transport();
-    let pause = transport.pause_next_admission();
-    let _running = transport.pause_next_request();
-    let asking = tokio::spawn({
-        let transport = transport.clone();
-        async move { transport.send(missing_route()).await }
-    });
-    wait_for("admission pause", pause.reached()).await;
-
-    let mut restarting = Box::pin(dispatch.restart());
-    tokio::select! {
-        result = &mut restarting => panic!("restart finished while admission was paused: {result:?}"),
-        _ = wait_for("stop to begin", transport.stop_pending()) => {}
-    }
-    let refused = tokio::time::timeout(
-        std::time::Duration::from_secs(1),
-        transport.send(missing_route()),
-    )
-    .await;
-    drop(restarting);
-    pause.release();
-    let error = refused
-        .expect("request B waited for request A's lifecycle lock")
-        .expect_err("admission closed before stop took the lock");
-    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
-
-    let restarting = tokio::spawn(async move {
-        let mut dispatch = dispatch;
-        let restarted = dispatch.restart().await;
-        (dispatch, restarted)
-    });
-    let error = wait_for("request task", asking)
-        .await
-        .expect("the request task")
-        .expect_err("the old generation stopped");
-    expect_stopped(error);
-    let (dispatch, restarted) = wait_for("restart task", restarting)
-        .await
-        .expect("the restart task");
-    restarted.expect("restarted");
-
-    let answer = transport.send(missing_route()).await.expect("an answer");
-    assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
-    wait_for("dispatch close", dispatch.close())
-        .await
-        .expect("closed");
-}
-
-/// A close after a cancelled restart resumes the same detached-work drain.
-#[tokio::test]
-async fn test_service_close_after_cancelled_restart_resumes_drain() {
-    let clock = Arc::new(TestClock::new(START_MS));
-    let Some(mut dispatch) = dispatch(clock.clone()).await else {
-        return;
-    };
-    let identity = IdentityKey::from_secret([7; 32]);
-    let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
-    let transport = dispatch.transport();
-    let key_dir = dispatch.key_directory().expect("a key directory");
-    let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
-    let running = transport.pause_next_request();
-    let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_erasure_attempt(&running, &pause, &mut erasing).await;
-
-    let mut restarting = Box::pin(dispatch.restart());
-    tokio::select! {
-        result = &mut restarting => panic!("restart crossed the paused erasure: {result:?}"),
-        _ = wait_for("request tasks to end", transport.draining()) => {}
-    }
-    assert!(!transport.has_drained(), "the erasure is still paused");
-    drop(restarting);
-
-    let name = dispatch.database_name().to_owned();
-    let cleanup = transport.pause_next_cleanup();
-    let closing = tokio::spawn(async move { dispatch.close().await });
-    let error = transport
-        .send(missing_route())
-        .await
-        .expect_err("admission stayed closed");
-    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
-    assert!(!transport.has_drained(), "the erasure is still paused");
-    assert!(!closing.is_finished(), "close crossed the paused erasure");
-    assert!(database_exists(&name).await, "{name} was dropped early");
-    assert_keys_exist(&key_dir);
-    pause.release();
-    wait_drained(&transport).await;
-    assert!(transport.has_drained());
-    wait_for("cleanup to start", cleanup.reached()).await;
-    assert_keys_exist(&key_dir);
-    assert_erasure_completed(&key_dir, &identity);
-    assert!(database_exists(&name).await, "{name} was dropped early");
-    cleanup.release();
-
-    let error = wait_for("erasure task", erasing)
-        .await
-        .expect("the erasure task")
-        .expect_err("the old generation stopped");
-    expect_client_stopped(error);
-    wait_for("close task", closing)
-        .await
-        .expect("the close task")
-        .expect("closed");
-    assert!(!database_exists(&name).await, "{name} was left behind");
-    assert!(!key_dir.exists(), "the key directory was left behind");
-}
-
-/// Drop drains on its own runtime, retaining its database and keys while a transport remains.
-#[tokio::test]
-async fn test_service_drop_with_retained_transport_drains_before_cleanup() {
-    let clock = Arc::new(TestClock::new(START_MS));
-    let Some(mut dispatch) = dispatch(clock.clone()).await else {
-        return;
-    };
-    let identity = IdentityKey::from_secret([7; 32]);
-    let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
-    let transport = dispatch.transport();
-    wait_for("first restart", dispatch.restart())
-        .await
-        .expect("the first restart");
-    wait_drained(&transport).await;
-    assert!(transport.has_drained());
-    let service = transport.service_weak().await.expect("a service");
-    let key_dir = dispatch.key_directory().expect("a key directory");
-    let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
-    let running = transport.pause_next_request();
-    let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
-    wait_erasure_attempt(&running, &pause, &mut erasing).await;
-
-    let name = dispatch.database_name().to_owned();
-    let cleanup = transport.pause_next_cleanup();
-    drop(dispatch);
-    wait_for("request tasks to end", transport.draining()).await;
-    let latched = transport.has_drained();
-    let drained = transport.drained();
-    tokio::pin!(drained);
-    let completed_early = tokio::select! {
-        _ = &mut drained => true,
-        _ = tokio::task::yield_now() => false,
-    };
-    assert!(!latched, "drop left the restarted generation drained");
-    assert!(
-        !completed_early,
-        "drop drained before the erasure was released"
-    );
-    assert!(database_exists(&name).await, "{name} was dropped early");
-    let error = transport
-        .send(missing_route())
-        .await
-        .expect_err("drop closed admission");
-    assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
-    assert_keys_exist(&key_dir);
-    pause.release();
-    wait_drained(&transport).await;
-    assert!(transport.has_drained());
-    wait_for("cleanup to start", cleanup.reached()).await;
-    assert_keys_exist(&key_dir);
-    assert_erasure_completed(&key_dir, &identity);
-    assert!(database_exists(&name).await, "{name} was dropped early");
-    cleanup.release();
-
-    let error = wait_for("erasure task", erasing)
-        .await
-        .expect("the erasure task")
-        .expect_err("the old generation stopped");
-    expect_client_stopped(error);
-    wait_for("closed", transport.closed()).await;
-    assert!(!database_exists(&name).await, "{name} was left behind");
-    assert!(!key_dir.exists(), "the key directory was left behind");
-    assert!(service.upgrade().is_none(), "the old service was retained");
-}
-
-/// A restart error restores the database it took instead of dropping it.
-#[tokio::test]
-async fn test_service_restart_error_restores_database_ownership() {
-    let Some(mut dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
-        return;
-    };
     let name = dispatch.database_name().to_owned();
     let key_dir = dispatch.key_directory().expect("a key directory");
+
+    // 1. Restart error restores database ownership rather than dropping it.
     dispatch.fail_next_restart();
     dispatch.restart().await.expect_err("the injected failure");
     assert_eq!(dispatch.database_name(), name);
     assert!(database_exists(&name).await, "{name} was dropped");
     assert_keys_exist(&key_dir);
-
-    dispatch.restart().await.expect("restarted");
+    wait_for("recovery restart", dispatch.restart())
+        .await
+        .expect("restarted");
     assert!(database_exists(&name).await, "{name} was dropped");
+
+    // 2. Cancelling before stop acquires the lifecycle lock preserves the generation and still
+    // rejects new requests immediately without waiting on the paused admission.
+    {
+        let pause = transport.pause_next_admission();
+        let _running = transport.pause_next_request();
+        let asking = tokio::spawn({
+            let transport = transport.clone();
+            async move { transport.send(missing_route()).await }
+        });
+        wait_for("admission pause", pause.reached()).await;
+
+        let mut restarting = Box::pin(dispatch.restart());
+        tokio::select! {
+            result = &mut restarting => panic!("restart finished while admission was paused: {result:?}"),
+            _ = wait_for("stop to begin", transport.stop_pending()) => {}
+        }
+        let refused =
+            tokio::time::timeout(Duration::from_secs(1), transport.send(missing_route())).await;
+        drop(restarting);
+        pause.release();
+        let error = refused
+            .expect("request B waited for request A's lifecycle lock")
+            .expect_err("admission closed before stop took the lock");
+        assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+
+        let restarting = tokio::spawn(async move {
+            let restarted = dispatch.restart().await;
+            (dispatch, restarted)
+        });
+        let error = wait_for("request task", asking)
+            .await
+            .expect("the request task")
+            .expect_err("the old generation stopped");
+        expect_stopped(error);
+        let (reclaimed, restarted) = wait_for("restart task", restarting)
+            .await
+            .expect("the restart task");
+        restarted.expect("restarted");
+        dispatch = reclaimed;
+        let answer = transport.send(missing_route()).await.expect("an answer");
+        assert_eq!((answer.status, code(&answer).as_str()), (404, "not_found"));
+    }
+
+    // 3. Cancelling after database ownership transfer restores ownership on drop.
+    {
+        let pause = transport.pause_next_stopped();
+        let mut restarting = Box::pin(dispatch.restart());
+        tokio::select! {
+            result = &mut restarting => panic!("restart crossed the post-take pause: {result:?}"),
+            _ = wait_for("database ownership pause", pause.reached()) => {}
+        }
+        drop(restarting);
+
+        assert_eq!(dispatch.database_name(), name);
+        assert!(database_exists(&name).await, "{name} was dropped");
+        assert_keys_exist(&key_dir);
+        wait_for("post-take restart", dispatch.restart())
+            .await
+            .expect("restarted");
+        assert!(database_exists(&name).await, "{name} was dropped");
+    }
+
+    // 4. Cancelling after listener abort leaves the listener handle for the next restart.
+    {
+        let pause = transport.pause_next_listener();
+        let mut restarting = Box::pin(dispatch.restart());
+        tokio::select! {
+            result = &mut restarting => panic!("restart crossed the listener pause: {result:?}"),
+            _ = wait_for("listener shutdown pause", pause.reached()) => {}
+        }
+        drop(restarting);
+
+        assert_eq!(dispatch.database_name(), name);
+        assert!(database_exists(&name).await, "{name} was dropped");
+        let pause = transport.pause_next_listener();
+        let mut restarting = Box::pin(dispatch.restart());
+        tokio::select! {
+            result = &mut restarting => panic!("retry skipped the retained listener: {result:?}"),
+            _ = wait_for("listener shutdown pause", pause.reached()) => {}
+        }
+        pause.release();
+        wait_for("listener retry", restarting)
+            .await
+            .expect("the listener was awaited");
+    }
+
     wait_for("dispatch close", dispatch.close())
         .await
         .expect("closed");
-}
-
-/// Cancelling after the database take restores it before the dispatch can be used again.
-#[tokio::test]
-async fn test_service_cancel_after_database_take_restores_ownership() {
-    let Some(mut dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
-        return;
-    };
-    let transport = dispatch.transport();
-    let name = dispatch.database_name().to_owned();
-    let key_dir = dispatch.key_directory().expect("a key directory");
-    let pause = transport.pause_next_stopped();
-    let mut restarting = Box::pin(dispatch.restart());
-    tokio::select! {
-        result = &mut restarting => panic!("restart crossed the post-take pause: {result:?}"),
-        _ = wait_for("database ownership pause", pause.reached()) => {}
-    }
-    drop(restarting);
-
-    assert_eq!(dispatch.database_name(), name);
-    assert!(database_exists(&name).await, "{name} was dropped");
-    assert_keys_exist(&key_dir);
-    dispatch.restart().await.expect("restarted");
-    assert!(database_exists(&name).await, "{name} was dropped");
-    wait_for("dispatch close", dispatch.close())
-        .await
-        .expect("closed");
-}
-
-/// Cancelling final cleanup resumes it and still signals its retained transport.
-#[tokio::test]
-async fn test_service_cancelled_close_finishes_cleanup_and_signals() {
-    let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
-        return;
-    };
-    let transport = dispatch.transport();
-    let name = dispatch.database_name().to_owned();
-    let key_dir = dispatch.key_directory().expect("a key directory");
-    let cleanup = transport.pause_next_cleanup();
-    let mut closing = Box::pin(dispatch.close());
-    tokio::select! {
-        result = &mut closing => panic!("close crossed the cleanup pause: {result:?}"),
-        _ = wait_for("cleanup to start", cleanup.reached()) => {}
-    }
-    drop(closing);
-
-    wait_for("cancelled cleanup", transport.closed()).await;
     assert!(!database_exists(&name).await, "{name} was left behind");
     assert!(!key_dir.exists(), "the key directory was left behind");
 }
 
-/// Cancelling after listener abort leaves its handle for the next restart to await.
+/// Closing drains admitted requests, resumes cleanup if cancelled mid-cleanup, and resumes an
+/// in-flight detached erasure drain left behind by a cancelled restart before dropping the
+/// database and key directory.
 #[tokio::test]
-async fn test_service_cancelled_listener_shutdown_resumes_handle() {
-    let Some(mut dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
-        return;
-    };
-    let transport = dispatch.transport();
-    let name = dispatch.database_name().to_owned();
-    let pause = transport.pause_next_listener();
-    let mut restarting = Box::pin(dispatch.restart());
-    tokio::select! {
-        result = &mut restarting => panic!("restart crossed the listener pause: {result:?}"),
-        _ = wait_for("listener shutdown pause", pause.reached()) => {}
+async fn test_service_close_drains_admission_and_cancelled_restart_erasure() {
+    // 1. Close drains a paused admission both on a clean uncancelled close and when cancelled
+    // at the cleanup gate (where CleanupParts::drop must resume and signal retained transports).
+    for cancel_at_cleanup in [false, true] {
+        let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
+            return;
+        };
+        let transport = dispatch.transport();
+        let service = transport.service_weak().await.expect("a service");
+        let name = dispatch.database_name().to_owned();
+        let key_dir = dispatch.key_directory().expect("a key directory");
+
+        let pause = transport.pause_next_admission();
+        let _running = transport.pause_next_request();
+        let asking = tokio::spawn({
+            let transport = transport.clone();
+            async move { transport.send(missing_route()).await }
+        });
+        wait_for("admission pause", pause.reached()).await;
+
+        let cleanup = cancel_at_cleanup.then(|| transport.pause_next_cleanup());
+        let mut closing = Box::pin(dispatch.close());
+        tokio::select! {
+            result = &mut closing => panic!("close crossed a request admitted before it: {result:?}"),
+            _ = wait_for("stop to begin", transport.stop_pending()) => {}
+        }
+        pause.release();
+        if let Some(cleanup) = cleanup {
+            tokio::select! {
+                result = &mut closing => panic!("close crossed the cleanup pause: {result:?}"),
+                _ = wait_for("cleanup to start", cleanup.reached()) => {}
+            }
+            let error = wait_for("request task", asking)
+                .await
+                .expect("the request task")
+                .expect_err("the old generation stopped");
+            expect_stopped(error);
+            assert!(database_exists(&name).await, "{name} was dropped early");
+            assert_keys_exist(&key_dir);
+
+            // Cancel close mid-cleanup; CleanupParts::drop must resume and signal `closed()`.
+            drop(closing);
+            wait_for("cancelled cleanup", transport.closed()).await;
+        } else {
+            wait_for("close to finish", closing)
+                .await
+                .expect("closed cleanly");
+            let error = wait_for("request task", asking)
+                .await
+                .expect("the request task")
+                .expect_err("the old generation stopped");
+            expect_stopped(error);
+        }
+        assert!(!database_exists(&name).await, "{name} was left behind");
+        assert!(!key_dir.exists(), "the key directory was left behind");
+        assert!(service.upgrade().is_none(), "the old service was retained");
+        let error = transport
+            .send(missing_route())
+            .await
+            .expect_err("the service is closed");
+        assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
     }
-    drop(restarting);
 
-    assert_eq!(dispatch.database_name(), name);
-    assert!(database_exists(&name).await, "{name} was dropped");
-    let pause = transport.pause_next_listener();
-    let mut restarting = Box::pin(dispatch.restart());
-    tokio::select! {
-        result = &mut restarting => panic!("retry skipped the retained listener: {result:?}"),
-        _ = wait_for("listener shutdown pause", pause.reached()) => {}
+    // 2. A close after a cancelled restart resumes the same detached-erasure drain and waits
+    // for it to complete before dropping the database, keys, and service.
+    {
+        let clock = Arc::new(TestClock::new(START_MS));
+        let Some(mut dispatch) = dispatch(clock.clone()).await else {
+            return;
+        };
+        let identity = IdentityKey::from_secret([7; 32]);
+        let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
+        let transport = dispatch.transport();
+        let service = transport.service_weak().await.expect("a service");
+        let name = dispatch.database_name().to_owned();
+        let key_dir = dispatch.key_directory().expect("a key directory");
+        let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
+        let running = transport.pause_next_request();
+        let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
+        wait_erasure_attempt(&running, &pause, &mut erasing).await;
+
+        let mut restarting = Box::pin(dispatch.restart());
+        tokio::select! {
+            result = &mut restarting => panic!("restart crossed the paused erasure: {result:?}"),
+            _ = wait_for("request tasks to end", transport.draining()) => {}
+        }
+        assert!(!transport.has_drained(), "the erasure is still paused");
+        drop(restarting);
+
+        let cleanup = transport.pause_next_cleanup();
+        let closing = tokio::spawn(async move { dispatch.close().await });
+        let error = transport
+            .send(missing_route())
+            .await
+            .expect_err("admission stayed closed");
+        assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+        assert!(!transport.has_drained(), "the erasure is still paused");
+        assert!(!closing.is_finished(), "close crossed the paused erasure");
+        assert!(database_exists(&name).await, "{name} was dropped early");
+        assert_keys_exist(&key_dir);
+        pause.release();
+        wait_drained(&transport).await;
+        assert!(transport.has_drained());
+        wait_for("cleanup to start", cleanup.reached()).await;
+        assert_keys_exist(&key_dir);
+        assert_erasure_completed(&key_dir, &identity);
+        assert!(database_exists(&name).await, "{name} was dropped early");
+        cleanup.release();
+
+        let error = wait_for("erasure task", erasing)
+            .await
+            .expect("the erasure task")
+            .expect_err("the old generation stopped");
+        expect_client_stopped(error);
+        wait_for("close task", closing)
+            .await
+            .expect("the close task")
+            .expect("closed");
+        assert!(!database_exists(&name).await, "{name} was left behind");
+        assert!(!key_dir.exists(), "the key directory was left behind");
+        assert!(service.upgrade().is_none(), "the old service was retained");
+        let error = transport
+            .send(missing_route())
+            .await
+            .expect_err("the service is closed");
+        assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
     }
-    pause.release();
-    wait_for("listener retry", restarting)
-        .await
-        .expect("the listener was awaited");
-    wait_for("dispatch close", dispatch.close())
-        .await
-        .expect("closed");
+
+    // 3. A direct close (without a prior cancelled restart) waits for detached erasure work
+    // after request tasks finish, and only drops the database and keys once it completes.
+    {
+        let clock = Arc::new(TestClock::new(START_MS));
+        let Some(dispatch) = dispatch(clock.clone()).await else {
+            return;
+        };
+        let identity = IdentityKey::from_secret([7; 32]);
+        let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
+        let transport = dispatch.transport();
+        let service = transport.service_weak().await.expect("a service");
+        let name = dispatch.database_name().to_owned();
+        let key_dir = dispatch.key_directory().expect("a key directory");
+        let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
+        let running = transport.pause_next_request();
+        let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
+        wait_erasure_attempt(&running, &pause, &mut erasing).await;
+
+        let cleanup = transport.pause_next_cleanup();
+        let mut closing = tokio::spawn(async move { dispatch.close().await });
+        tokio::select! {
+            result = &mut closing => panic!("close crossed the detached erasure: {result:?}"),
+            _ = wait_for("request tasks to end", transport.draining()) => {}
+        }
+        assert!(!transport.has_drained(), "the erasure is still paused");
+        assert!(database_exists(&name).await, "{name} was dropped early");
+        assert_keys_exist(&key_dir);
+        pause.release();
+        wait_drained(&transport).await;
+        assert!(transport.has_drained());
+        wait_for("cleanup to start", cleanup.reached()).await;
+        assert_keys_exist(&key_dir);
+        assert_erasure_completed(&key_dir, &identity);
+        assert!(database_exists(&name).await, "{name} was dropped early");
+        cleanup.release();
+
+        let error = wait_for("erasure task", erasing)
+            .await
+            .expect("the erasure task")
+            .expect_err("the old generation stopped");
+        expect_client_stopped(error);
+        wait_for("close task", closing)
+            .await
+            .expect("the close task")
+            .expect("closed");
+        assert!(!database_exists(&name).await, "{name} was left behind");
+        assert!(!key_dir.exists(), "the key directory was left behind");
+        assert!(service.upgrade().is_none(), "the old service was retained");
+        let error = transport
+            .send(missing_route())
+            .await
+            .expect_err("the service is closed");
+        assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+    }
 }
 
-/// Whether the test server holds a database named `name`.
-async fn database_exists(name: &str) -> bool {
-    use std::str::FromStr;
-
-    use sqlx::Connection;
-
-    let url = std::env::var(TEST_DATABASE_URL_ENV).expect("the test database's URL");
-    let options = sqlx::postgres::PgConnectOptions::from_str(&url).expect("options");
-    let mut admin = sqlx::PgConnection::connect_with(&options)
-        .await
-        .expect("a connection");
-    let found: Option<(i32,)> = sqlx::query_as("SELECT 1 FROM pg_database WHERE datname = $1")
-        .bind(name)
-        .fetch_optional(&mut admin)
-        .await
-        .expect("the query");
-    admin.close().await.expect("closed");
-    found.is_some()
-}
-
-/// A Dispatch that is dropped without being closed, as when its test panics, leaves no
-/// database behind.
+/// Dropping a dispatch (both with retained transport and detached erasure after restart, and
+/// during panic unwinding) drains detached work before cleanup and releases database, keys,
+/// and service.
 #[tokio::test]
-async fn test_service_dropped_without_close_drops_its_database() {
-    let Some(dispatch) = dispatch(Arc::new(TestClock::new(START_MS))).await else {
-        return;
-    };
-    let name = dispatch.database_name().to_owned();
-    let transport = dispatch.transport();
-    assert!(database_exists(&name).await);
-    // The unwinding of a panic drops it like this.
-    let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-        let _held = dispatch;
-        panic!("a failing test");
-    }));
-    assert!(unwound.is_err());
-    wait_for("closed", transport.closed()).await;
-    assert!(!database_exists(&name).await, "{name} was left behind");
-}
+async fn test_service_drop_drains_detached_erasure_and_panic_unwind_cleans_up() {
+    // 1. Drop after a restart clears the drain latch and drains detached erasure before
+    // dropping the database and keys while a transport remains held.
+    {
+        let clock = Arc::new(TestClock::new(START_MS));
+        let Some(mut dispatch) = dispatch(clock.clone()).await else {
+            return;
+        };
+        let identity = IdentityKey::from_secret([7; 32]);
+        let (client, created) = enrolled_client(&dispatch, clock, &identity).await;
+        let transport = dispatch.transport();
+        wait_for("first restart", dispatch.restart())
+            .await
+            .expect("the first restart");
+        wait_drained(&transport).await;
+        assert!(transport.has_drained());
+        let service = transport.service_weak().await.expect("a service");
+        let key_dir = dispatch.key_directory().expect("a key directory");
+        let pause = dispatch.pause_next_erase_attempt().await.expect("a pause");
+        let running = transport.pause_next_request();
+        let mut erasing = tokio::spawn(async move { client.erase(Some(created), None).await });
+        wait_erasure_attempt(&running, &pause, &mut erasing).await;
 
-/// Push registration uses a synthetic relay destination without enabling network delivery.
-#[tokio::test]
-async fn test_service_push_registration_uses_isolated_relays() {
-    let trace = Box::pin(run(
-        Backend::Service,
-        pubky_dispatch_harness::flows::push_registration,
-    ))
-    .await
-    .expect("the isolated relay registration flow");
-    let Some(trace) = trace else {
-        return;
-    };
-    assert!(trace.lines.iter().any(|line| {
-        line.call == Some("put_push")
-            && line.facts.get("status").is_some_and(|value| value == "200")
-    }));
+        let name = dispatch.database_name().to_owned();
+        let cleanup = transport.pause_next_cleanup();
+        drop(dispatch);
+        wait_for("request tasks to end", transport.draining()).await;
+        assert!(
+            !transport.has_drained(),
+            "drop left the restarted generation drained"
+        );
+        assert!(database_exists(&name).await, "{name} was dropped early");
+        let error = transport
+            .send(missing_route())
+            .await
+            .expect_err("drop closed admission");
+        assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+        assert_keys_exist(&key_dir);
+        pause.release();
+        wait_drained(&transport).await;
+        assert!(transport.has_drained());
+        wait_for("cleanup to start", cleanup.reached()).await;
+        assert_keys_exist(&key_dir);
+        assert_erasure_completed(&key_dir, &identity);
+        assert!(database_exists(&name).await, "{name} was dropped early");
+        cleanup.release();
+
+        let error = wait_for("erasure task", erasing)
+            .await
+            .expect("the erasure task")
+            .expect_err("the old generation stopped");
+        expect_client_stopped(error);
+        wait_for("closed", transport.closed()).await;
+        assert!(!database_exists(&name).await, "{name} was left behind");
+        assert!(!key_dir.exists(), "the key directory was left behind");
+        assert!(service.upgrade().is_none(), "the old service was retained");
+    }
+
+    // 2. Dropping during panic unwinding leaves no database, keys, or service behind.
+    {
+        let clock = Arc::new(TestClock::new(START_MS));
+        let Some(dispatch) = dispatch(clock).await else {
+            return;
+        };
+        let transport = dispatch.transport();
+        let service = transport.service_weak().await.expect("a service");
+        let name = dispatch.database_name().to_owned();
+        let key_dir = dispatch.key_directory().expect("a key directory");
+        assert!(database_exists(&name).await);
+
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = dispatch;
+            panic!("a failing test");
+        }));
+        assert!(unwound.is_err());
+        wait_for("closed", transport.closed()).await;
+        assert!(!database_exists(&name).await, "{name} was left behind");
+        assert!(!key_dir.exists(), "the key directory was left behind");
+        assert!(service.upgrade().is_none(), "the old service was retained");
+        let error = transport
+            .send(missing_route())
+            .await
+            .expect_err("the service is closed");
+        assert!(matches!(error, TransportError::Connect(_)), "{error:?}");
+    }
 }

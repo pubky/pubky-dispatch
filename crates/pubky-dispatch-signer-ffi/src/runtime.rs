@@ -711,7 +711,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_runtime_calls_past_the_limit_wait_and_are_given_up() {
+    async fn test_runtime_calls_past_the_limit_wait_and_drop_off_workers() {
         let _alone = CALLS_FILLED.lock().await;
         // Every place is taken by a call that is held.
         let (release, held) = tokio::sync::watch::channel(false);
@@ -729,46 +729,8 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // One more waits, and is given up without having started.
-        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let begun = ran.clone();
-        let over = run_call_within(Duration::from_millis(200), async move {
-            begun.store(true, Ordering::SeqCst);
-        });
-        assert!(matches!(
-            over.await,
-            Err(SignerFfiError::RuntimeUnavailable)
-        ));
-        assert!(!ran.load(Ordering::SeqCst));
-        // A place freed, the next call runs.
-        release.send(true).unwrap();
-        for call in running {
-            call.await.unwrap().unwrap();
-        }
-        run_call(async {}).await.unwrap();
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn test_runtime_call_given_up_for_its_place_lets_its_work_go_off_the_workers() {
-        let _alone = CALLS_FILLED.lock().await;
-        // Every place is taken by a call that is held.
-        let (release, held) = tokio::sync::watch::channel(false);
-        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
-        let mut running = Vec::new();
-        for _ in 0..SIGNER_CALLS {
-            let (mut held, started) = (held.clone(), started.clone());
-            running.push(tokio::spawn(run_call(async move {
-                started.send(()).unwrap();
-                let _ = held.wait_for(|released| *released).await;
-            })));
-        }
-        for _ in 0..SIGNER_CALLS {
-            tokio::time::timeout(Duration::from_secs(60), starts.recv())
-                .await
-                .unwrap();
-        }
-        // One more, which owns what an open owns (the host's vault and store), is given up
-        // waiting for a place: what it holds goes, at once, and not on a worker.
+        // One more waits, is given up without starting, and drops its captured values off the
+        // runtime workers.
         struct Capture(std::sync::mpsc::Sender<bool>);
         impl Drop for Capture {
             fn drop(&mut self) {
@@ -776,21 +738,27 @@ mod tests {
                 let _ = self.0.send(off_the_workers);
             }
         }
+        let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let begun = ran.clone();
         let (told, dropped) = std::sync::mpsc::channel();
         let capture = Capture(told);
         let over = tokio::spawn(run_call_within(Duration::from_millis(200), async move {
+            begun.store(true, Ordering::SeqCst);
             drop(capture);
         }));
         assert!(matches!(
             over.await.unwrap(),
             Err(SignerFfiError::RuntimeUnavailable)
         ));
+        assert!(!ran.load(Ordering::SeqCst));
         let where_dropped = dropped.recv_timeout(Duration::from_secs(10));
         assert_eq!(where_dropped, Ok(true), "let go late, or on a worker");
+        // A place freed, the next call runs.
         release.send(true).unwrap();
         for call in running {
             call.await.unwrap().unwrap();
         }
+        run_call(async {}).await.unwrap();
     }
 
     #[test]

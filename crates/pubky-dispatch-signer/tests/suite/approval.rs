@@ -15,13 +15,6 @@ use pubky_dispatch_core::records::{
 use pubky_dispatch_core::scopes::Permission;
 use pubky_dispatch_signer::{Protocols, Refusal, Signer, SignerError, UserConfirmed};
 
-fn refusal(error: SignerError) -> Refusal {
-    match error {
-        SignerError::Refused(refusal) => refusal,
-        other => panic!("not a refusal: {other:?}"),
-    }
-}
-
 #[derive(Default)]
 struct HostApprovals {
     record: std::cell::RefCell<Option<([u8; 32], host_example::SavedApproval)>>,
@@ -1377,90 +1370,84 @@ async fn holds_no_claim(
 }
 
 #[tokio::test]
-async fn test_approval_claim_is_dropped_once_another_install_signs() {
-    // Another install's newer version, still listing the app: this install never signs or
-    // releases again in these records, so it holds no claim either (Dispatch spec 4.3;
-    // Dispatch wire 3.10.1).
-    let world = World::new();
-    let (mut signer, store) = world.enrolled().await;
-    let app = App::new(&["notes"], None, [9; 32]);
-    let review = signer.review(&app.request, &app.auth).unwrap();
-    let approved = signer.approve(review).await.unwrap();
-    let newest = signer.identity_doc().unwrap().unwrap();
-    let theirs = world.other_install_version(&newest, [7; 16]);
-    assert!(theirs.listed_cert(&approved.app_id).is_some());
-    world.dispatch.deliver_identity(&theirs).unwrap();
-    assert_eq!(
-        signer.set_record_max_age(Some(86_400)).await.unwrap_err(),
-        SignerError::NotNamed { install: [7; 16] }
-    );
-    holds_no_claim(&world, signer, store, &approved.request).await;
-}
-
-#[tokio::test]
-async fn test_approval_claim_is_dropped_once_another_installs_backup_takes_over() {
-    // Another install's backup at the next version, not delivered: this install stops with
-    // its own newest version kept, which still lists the app, and holds no claim (Dispatch
-    // spec 4.3; Dispatch wire 3.10.1, 3.13).
+async fn test_approval_claim_is_dropped_when_another_install_or_newer_copy_stops_signing() {
+    // Once this install can no longer sign or release in these records -- because another
+    // install delivered a newer version, wrote a newer backup, or another copy of this
+    // install delivered ahead of these records -- it holds no claim either (Dispatch spec
+    // 4.3, 12.8; Dispatch wire 3.10.1, 3.13).
     use pubky_dispatch_core::keys::IdentityKey;
     use pubky_dispatch_core::records::{SIGNER_BACKUP_PATH, SignerBackup, SignerRecords};
-    let world = World::new();
-    let (mut signer, store) = world.enrolled().await;
-    let app = App::new(&["notes"], None, [9; 32]);
-    let review = signer.review(&app.request, &app.auth).unwrap();
-    let approved = signer.approve(review).await.unwrap();
-    let newest = signer.identity_doc().unwrap().unwrap();
-    let theirs = world.other_install_version(&newest, [7; 16]);
-    let held = world.backup();
-    let records = SignerRecords::new(
-        IdentityKey::from_secret(world.key.secret_bytes()),
-        theirs,
-        held.account_created(),
-        held.revoked_apps(),
-        held.certs(),
-        *held.limits(),
-        held.bundle_parts(),
-        Some(newest.hash()),
-    )
-    .unwrap();
-    let backup = SignerBackup::seal(&world.key, &records).unwrap();
-    world
-        .homeserver
-        .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
-    assert_eq!(
-        signer.set_record_max_age(Some(86_400)).await.unwrap_err(),
-        SignerError::NotNamed { install: [7; 16] }
-    );
-    assert_eq!(
-        signer.identity_doc().unwrap().unwrap().signed(),
-        newest.signed()
-    );
-    holds_no_claim(&world, signer, store, &approved.request).await;
-}
 
-#[tokio::test]
-async fn test_approval_claim_is_dropped_once_the_records_are_behind() {
-    // A newer version of this install's own: nothing is signed or released in these records
-    // until a restore replaces them, without their claims, so none is held (Dispatch spec
-    // 4.3, 12.8; Dispatch wire 3.10.1).
-    let world = World::new();
-    let (mut signer, store) = world.enrolled().await;
-    let app = App::new(&["notes"], None, [9; 32]);
-    let review = signer.review(&app.request, &app.auth).unwrap();
-    let approved = signer.approve(review).await.unwrap();
-    assert!(signer.approved(&approved.request).unwrap().is_some());
-    // The Dispatch then shows a newer version of this install's own.
-    let newest = signer.identity_doc().unwrap().unwrap();
-    world
-        .dispatch
-        .deliver_identity(&world.other_install_version(&newest, signer.install_id()))
-        .unwrap();
-    let error = signer.set_record_max_age(Some(86_400)).await.unwrap_err();
-    assert!(
-        matches!(error, SignerError::Refused(Refusal::RecordsBehind { .. })),
-        "{error:?}"
-    );
-    holds_no_claim(&world, signer, store, &approved.request).await;
+    #[derive(Clone, Copy, Debug)]
+    enum StopReason {
+        OtherInstallDelivered,
+        OtherInstallBackup,
+        RecordsBehind,
+    }
+
+    for reason in [
+        StopReason::OtherInstallDelivered,
+        StopReason::OtherInstallBackup,
+        StopReason::RecordsBehind,
+    ] {
+        let world = World::new();
+        let (mut signer, store) = world.enrolled().await;
+        let app = App::new(&["notes"], None, [9; 32]);
+        let review = signer.review(&app.request, &app.auth).unwrap();
+        let approved = signer.approve(review).await.unwrap();
+        let newest = signer.identity_doc().unwrap().unwrap();
+        match reason {
+            StopReason::OtherInstallDelivered => {
+                let theirs = world.other_install_version(&newest, [7; 16]);
+                assert!(theirs.listed_cert(&approved.app_id).is_some());
+                world.dispatch.deliver_identity(&theirs).unwrap();
+                assert_eq!(
+                    signer.set_record_max_age(Some(86_400)).await.unwrap_err(),
+                    SignerError::NotNamed { install: [7; 16] }
+                );
+            }
+            StopReason::OtherInstallBackup => {
+                let theirs = world.other_install_version(&newest, [7; 16]);
+                let held = world.backup();
+                let records = SignerRecords::new(
+                    IdentityKey::from_secret(world.key.secret_bytes()),
+                    theirs,
+                    held.account_created(),
+                    held.revoked_apps(),
+                    held.certs(),
+                    *held.limits(),
+                    held.bundle_parts(),
+                    Some(newest.hash()),
+                )
+                .unwrap();
+                let backup = SignerBackup::seal(&world.key, &records).unwrap();
+                world
+                    .homeserver
+                    .set(SIGNER_BACKUP_PATH, serde_json::to_vec(&backup).unwrap());
+                assert_eq!(
+                    signer.set_record_max_age(Some(86_400)).await.unwrap_err(),
+                    SignerError::NotNamed { install: [7; 16] }
+                );
+                assert_eq!(
+                    signer.identity_doc().unwrap().unwrap().signed(),
+                    newest.signed()
+                );
+            }
+            StopReason::RecordsBehind => {
+                assert!(signer.approved(&approved.request).unwrap().is_some());
+                world
+                    .dispatch
+                    .deliver_identity(&world.other_install_version(&newest, signer.install_id()))
+                    .unwrap();
+                let error = signer.set_record_max_age(Some(86_400)).await.unwrap_err();
+                assert!(
+                    matches!(error, SignerError::Refused(Refusal::RecordsBehind { .. })),
+                    "{error:?}"
+                );
+            }
+        }
+        holds_no_claim(&world, signer, store, &approved.request).await;
+    }
 }
 
 #[tokio::test]

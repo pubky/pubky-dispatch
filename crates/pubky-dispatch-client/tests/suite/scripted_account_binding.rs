@@ -449,13 +449,10 @@ async fn pending_erasure_header(header: Option<u64>) {
 }
 
 #[tokio::test]
-async fn test_account_binding_scripted_pending_erasure_requires_creation() {
-    pending_erasure_header(None).await;
-}
-
-#[tokio::test]
-async fn test_account_binding_scripted_pending_erasure_matches_body() {
-    pending_erasure_header(Some(NOW + 1)).await;
+async fn test_account_binding_scripted_pending_erasure_header_binding() {
+    for header in [None, Some(NOW + 1)] {
+        pending_erasure_header(header).await;
+    }
 }
 
 async fn scripted_mark_only_conflict(activate: bool) {
@@ -508,13 +505,10 @@ async fn scripted_mark_only_conflict(activate: bool) {
 }
 
 #[tokio::test]
-async fn test_account_binding_scripted_zero_mark_compares_creation() {
-    scripted_mark_only_conflict(false).await;
-}
-
-#[tokio::test]
-async fn test_account_binding_scripted_lost_mark_compares_creation() {
-    scripted_mark_only_conflict(true).await;
+async fn test_account_binding_scripted_mark_only_compares_creation() {
+    for activate in [false, true] {
+        scripted_mark_only_conflict(activate).await;
+    }
 }
 
 async fn failed_account_signature_precedence(unreadable: bool) {
@@ -571,13 +565,10 @@ async fn failed_account_signature_precedence(unreadable: bool) {
 }
 
 #[tokio::test]
-async fn test_account_binding_lost_notice_precedes_bad_signature() {
-    failed_account_signature_precedence(false).await;
-}
-
-#[tokio::test]
-async fn test_account_binding_unreadable_store_precedes_bad_signature() {
-    failed_account_signature_precedence(true).await;
+async fn test_account_binding_failed_account_precedes_bad_signature() {
+    for unreadable in [false, true] {
+        failed_account_signature_precedence(unreadable).await;
+    }
 }
 
 async fn observe_directional_account(sql_created: u64, expected: AccountAssociation) {
@@ -605,13 +596,13 @@ async fn observe_directional_account(sql_created: u64, expected: AccountAssociat
 }
 
 #[tokio::test]
-async fn test_account_discovery_scripted_older_sql_selects_mark_without_effects() {
-    observe_directional_account(NOW - 1000, AccountAssociation::Mark).await;
-}
-
-#[tokio::test]
-async fn test_account_discovery_scripted_newer_sql_selects_account_without_effects() {
-    observe_directional_account(NOW + 1000, AccountAssociation::Account).await;
+async fn test_account_discovery_scripted_selects_newer_of_sql_and_mark_without_effects() {
+    for (sql_created, expected) in [
+        (NOW - 1000, AccountAssociation::Mark),
+        (NOW + 1000, AccountAssociation::Account),
+    ] {
+        observe_directional_account(sql_created, expected).await;
+    }
 }
 
 #[tokio::test]

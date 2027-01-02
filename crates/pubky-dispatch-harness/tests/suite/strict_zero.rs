@@ -4,8 +4,9 @@
 
 use std::sync::Arc;
 
+use crate::common::{ORIGIN, app_client, approve_and_join, enroll};
 use pubky_dispatch_client::app::{App, AppConfig, RecordApplication, RecordContent, RecordTarget};
-use pubky_dispatch_client::client::{CheckedResponse, Credentials, DispatchClient};
+use pubky_dispatch_client::client::{CheckedResponse, DispatchClient};
 use pubky_dispatch_client::error::ClientError;
 use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::TestIdentity;
@@ -20,13 +21,12 @@ use pubky_dispatch_core::ops::{
 use pubky_dispatch_core::sealed::SealedValue;
 use pubky_dispatch_core::shared::ApplicationRef;
 use pubky_dispatch_harness::parties::{
-    Asking, NOTES, NOTES_LISTS, NOTES_READER, notes_collection, notes_protocol_with_records,
+    NOTES, NOTES_LISTS, NOTES_READER, notes_collection, notes_protocol_with_records,
 };
 use pubky_dispatch_harness::{Backend, World};
 use pubky_dispatch_signer::{Signer, UserConfirmed};
 use serde_json::{Value, json};
 
-const ORIGIN: &str = "https://dispatch.example";
 const RECOVERY: &str = "https://recovery.example";
 const COLLECTION: &str = "example.items";
 
@@ -44,16 +44,7 @@ struct Writer {
 async fn enrolled(world: &World) -> (TestIdentity, Signer) {
     let who = world.identity("alice").unwrap();
     world.add_dispatch(ORIGIN, &[&who]).await.unwrap();
-    let mut signer = Box::pin(Signer::create(
-        world
-            .signer_env(&who, Arc::new(MemoryStore::new()))
-            .unwrap(),
-        world.keyring(&who).unwrap(),
-        ORIGIN,
-    ))
-    .await
-    .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
+    let signer = Box::pin(enroll(world, &who)).await;
     (who, signer)
 }
 
@@ -76,52 +67,27 @@ async fn joined_with_scopes(
     origin: &str,
     scopes: &[&str],
 ) -> Writer {
-    let asking = Asking::for_scopes(world.app_keys(who, name).unwrap(), scopes).unwrap();
-    let checked = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(checked)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
-    let mut app = Box::pin(App::join(
-        world.app_env(Arc::new(MemoryStore::new())),
+    let (mut app, keys) = Box::pin(approve_and_join(
+        world,
+        signer,
+        who,
+        name,
+        Some(scopes),
         notes_protocol_with_records(),
         AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
+        Arc::new(MemoryStore::new()),
     ))
-    .await
-    .unwrap();
+    .await;
     Box::pin(app.receive(None)).await.unwrap();
-    let client = client_at(world, who, &asking.keys, &app, origin);
+    let client = app_client(world, who, &keys, &app, origin);
     Writer {
         who: world.identity("alice").unwrap(),
-        keys: asking.keys,
+        keys,
         client,
         epoch: app.data_epoch(),
         generation: app.own_identity().generation(),
         app,
     }
-}
-
-fn client_at(
-    world: &World,
-    who: &TestIdentity,
-    keys: &AppKeys,
-    app: &App,
-    origin: &str,
-) -> DispatchClient {
-    DispatchClient::new(
-        origin,
-        who.public(),
-        Credentials::App {
-            identity: who.public(),
-            keys: keys.clone(),
-            cert: app.cert().clone(),
-        },
-        Some(app.own_identity().inbox().service_key),
-        world.transport(),
-        world.clock().clone(),
-    )
-    .unwrap()
 }
 
 impl Writer {
@@ -367,7 +333,7 @@ async fn two_uploads_at_one_version(world: &World) {
     Box::pin(signer.end_staged_admission()).await.unwrap();
     Box::pin(phone.app.refresh_identity()).await.unwrap();
     Box::pin(phone.app.follow_provider()).await.unwrap();
-    phone.client = client_at(world, &who, &phone.keys, &phone.app, RECOVERY);
+    phone.client = app_client(world, &who, &phone.keys, &phone.app, RECOVERY);
     let path = format!("/v1/{}/recovery/upload", pubky_id(&who.public()));
     let upload = json!({
         "lost_identity": lost,
@@ -399,7 +365,7 @@ async fn two_uploads_at_one_version(world: &World) {
 
     Box::pin(wallet.app.refresh_identity()).await.unwrap();
     Box::pin(wallet.app.follow_provider()).await.unwrap();
-    wallet.client = client_at(world, &who, &wallet.keys, &wallet.app, RECOVERY);
+    wallet.client = app_client(world, &who, &wallet.keys, &wallet.app, RECOVERY);
     let at_n = wallet.get(&key).await;
     assert_eq!(version(&at_n), version(&before));
     assert_eq!(revision(&at_n).item_hash, a_op.item_hash().unwrap());
@@ -475,7 +441,7 @@ async fn recovered_record(world: &World) -> (Writer, RecordTarget, RecordApplica
             assert_eq!(first.application.generation, 2);
         }
     }
-    writer.client = client_at(world, &who, &writer.keys, &writer.app, third);
+    writer.client = app_client(world, &who, &writer.keys, &writer.app, third);
     writer.generation = writer.app.own_identity().generation();
     writer.epoch = writer.app.data_epoch();
     let current = writer
@@ -668,7 +634,7 @@ async fn record_create_scope(world: &World) {
         Box::pin(signer.end_staged_admission()).await.unwrap();
         Box::pin(editor.app.refresh_identity()).await.unwrap();
         Box::pin(editor.app.follow_provider()).await.unwrap();
-        editor.client = client_at(world, &who, &editor.keys, &editor.app, next_origin);
+        editor.client = app_client(world, &who, &editor.keys, &editor.app, next_origin);
         let upload = json!({"records": [{"op": kept["op"], "cert": kept["cert"]}]});
         let request = editor
             .client
@@ -733,19 +699,6 @@ async fn record_write_needs_the_read_scope(world: &World) {
         assert_eq!(written["deleted"], value.is_empty());
         base = version(&written);
     }
-}
-
-macro_rules! backend_test {
-    ($name:ident, $backend:expr, $flow:ident) => {
-        #[tokio::test]
-        async fn $name() {
-            let Some(world) = World::start($backend).unwrap() else {
-                return;
-            };
-            Box::pin($flow(&world)).await;
-            world.close().await.unwrap();
-        }
-    };
 }
 
 backend_test!(

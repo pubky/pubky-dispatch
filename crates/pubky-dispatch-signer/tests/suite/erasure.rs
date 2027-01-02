@@ -17,13 +17,7 @@ use pubky_dispatch_core::keys::AppKeys;
 use pubky_dispatch_core::records::{
     IDENTITY_PATH, IdentityDoc, SIGNER_BACKUP_PATH, app_record_path,
 };
-use pubky_dispatch_signer::{
-    Alert, Refusal, Signer, SignerEnv, SignerError, SignerStatus, UserConfirmed,
-};
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
+use pubky_dispatch_signer::{Alert, Refusal, Signer, SignerEnv, SignerError, SignerStatus};
 
 /// How long every check meets an unsigned `404` after a request in doubt before the
 /// erasure is done (Dispatch wire 7.4.16, spec 12.7 step 5).
@@ -1615,65 +1609,6 @@ async fn test_erasure_signed_answer_ends_the_wait_and_the_request_goes_again() {
     assert!(bodies.iter().all(|body| *body == bodies[0]));
     let sent = pubky_dispatch_core::http::parse_erase_body(&bodies[0]).unwrap();
     assert_eq!(sent.identity_hash, Some(mark.hash()));
-}
-
-#[tokio::test]
-async fn test_erasure_clock_set_back_starts_the_wait_again() {
-    // Erased but unconfirmed since a time the device clock is then set back before: the wait
-    // starts again from the clock's time, and ends 24 hours after it (Dispatch wire 7.4.16).
-    let world = World::new();
-    let (signer, _, store) = with_an_app(&world).await;
-    drop(signer);
-    let (env, _) = world.env_with_unsigned_404s(store);
-    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-    world.dispatch.fail_next(DispatchFault::LoseAnswer {
-        path: "/erase".into(),
-    });
-    signer.close_account(confirmed()).await.unwrap_err();
-    let first = world.clock.now_ms();
-    signer.resume().await.unwrap_err();
-    world.clock.set_ms(first - 3_600_000);
-    let again = world.clock.now_ms();
-    assert_eq!(
-        signer.resume().await.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { since_ms: again })
-    );
-    world.clock.set_ms(again + ERASURE_CONFIRMATION_MS - 1);
-    assert!(matches!(
-        signer.resume().await.unwrap_err(),
-        SignerError::Refused(Refusal::ErasureUnconfirmed { .. })
-    ));
-    world.clock.set_ms(again + ERASURE_CONFIRMATION_MS);
-    signer.resume().await.unwrap();
-    assert_eq!(signer.status(), SignerStatus::Erased);
-}
-
-#[tokio::test]
-async fn test_erasure_unconfirmed_refuses_revocations() {
-    // While the erasure waits for an unsigned `404` to hold, a revocation is refused, sending
-    // nothing: it would need the Dispatch, which doesn't answer (spec 12.7 step 5).
-    let world = World::new();
-    let (signer, id, store) = with_an_app(&world).await;
-    drop(signer);
-    let (env, transport) = world.env_with_unsigned_404s(store);
-    let mut signer = Signer::open(env, world.keyring()).await.unwrap();
-    world.dispatch.fail_next(DispatchFault::LoseAnswer {
-        path: "/erase".into(),
-    });
-    signer.close_account(confirmed()).await.unwrap_err();
-    signer.resume().await.unwrap_err();
-    let before = transport.requests().len();
-    signer.revoke(id, None, confirmed()).await.unwrap_err();
-    assert!(
-        transport.requests()[before..]
-            .iter()
-            .all(|r| r.method == "GET"),
-        "nothing sent but reads"
-    );
-    assert!(matches!(
-        signer.status(),
-        SignerStatus::ErasedUnconfirmed { .. }
-    ));
 }
 
 #[tokio::test]

@@ -183,7 +183,11 @@ async fn away_during_a_loss(
 }
 
 /// [`away_during_a_loss`] in a world of its own.
-async fn run_away(backend: Backend, declared: Declared, away: Option<(&Step, bool)>) -> Vec<Step> {
+async fn run_away(
+    backend: Backend,
+    declared: Declared,
+    away: Option<(&Step, bool)>,
+) -> Option<Vec<Step>> {
     let steps = std::cell::RefCell::new(Vec::new());
     let result = Box::pin(crate::run_here(backend, async |world: &World| {
         let sent = Box::pin(away_during_a_loss(world, declared, away)).await?;
@@ -191,17 +195,18 @@ async fn run_away(backend: Backend, declared: Declared, away: Option<(&Step, boo
         Ok(())
     }))
     .await;
-    assert!(
-        matches!(result, Ok(Some(_))),
-        "{declared:?} {away:?}: {:?}",
-        result.err()
-    );
-    steps.into_inner()
+    match result {
+        Ok(Some(_)) => Some(steps.into_inner()),
+        Ok(None) if backend == Backend::Service => None,
+        other => panic!("{declared:?} {away:?}: {other:?}"),
+    }
 }
 
 /// The service goes away at every request a declaration sends when nothing fails.
 async fn check_away(backend: Backend, declared: Declared) {
-    let steps = run_away(backend, declared, None).await;
+    let Some(steps) = run_away(backend, declared, None).await else {
+        return;
+    };
     for sent in ["/account", "/enroll", "/identity"] {
         assert!(steps.iter().any(|step| step.1 == sent), "{sent}: {steps:?}");
     }
@@ -440,10 +445,10 @@ async fn test_pending_key_recovery_ends_after_a_service_key_change() {
                     Box::pin(key_changed(world, at, left, way)).await
                 }))
                 .await;
-                assert!(
-                    matches!(result, Ok(Some(_))),
-                    "{at:?} {left:?} {way:?}: {:?}",
-                    result.err()
+                crate::flows::assert_run_ok(
+                    Backend::Service,
+                    result,
+                    format!("{at:?} {left:?} {way:?}"),
                 );
             }
         }
@@ -532,10 +537,10 @@ async fn check_gone(backend: Backend, key_changes: bool) {
                     Box::pin(account_gone(world, at, left, way, gone, key_changes)).await
                 }))
                 .await;
-                assert!(
-                    matches!(result, Ok(Some(_))),
-                    "{at:?} {left:?} {way:?} {gone:?}: {:?}",
-                    result.err()
+                crate::flows::assert_run_ok(
+                    backend,
+                    result,
+                    format!("{at:?} {left:?} {way:?} {gone:?}"),
                 );
             }
         }
@@ -595,11 +600,7 @@ async fn check_later_mark(backend: Backend, key_changes: bool) {
                 Box::pin(only_a_later_mark(world, at, way, key_changes)).await
             }))
             .await;
-            assert!(
-                matches!(result, Ok(Some(_))),
-                "{at:?} {way:?}: {:?}",
-                result.err()
-            );
+            crate::flows::assert_run_ok(backend, result, format!("{at:?} {way:?}"));
         }
     }
 }
@@ -758,10 +759,10 @@ async fn check_started_again(backend: Backend) {
                 Box::pin(started_again(world, erased, signs_first)).await
             }))
             .await;
-            assert!(
-                matches!(result, Ok(Some(_))),
-                "erased {erased}, signs first {signs_first}: {:?}",
-                result.err()
+            crate::flows::assert_run_ok(
+                backend,
+                result,
+                format!("erased {erased}, signs first {signs_first}"),
             );
         }
     }

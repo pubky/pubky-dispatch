@@ -5,13 +5,9 @@
 use crate::common::*;
 use pubky_dispatch_client::testing::Fault as DispatchFault;
 use pubky_dispatch_core::keys::AppKeys;
-use pubky_dispatch_signer::{Alert, AppStanding, Signer, UserConfirmed};
+use pubky_dispatch_signer::{Alert, AppStanding, Signer};
 
 const DAY_MS: u64 = 86_400_000;
-
-fn confirmed() -> UserConfirmed {
-    UserConfirmed::shown_and_confirmed()
-}
 
 async fn two_joined(world: &World, signer: &mut Signer) -> (App, App) {
     let a = App::with_keys(

@@ -259,40 +259,24 @@ async fn listing_and_gap(world: &World, restore: bool) -> FlowResult {
 
 #[tokio::test]
 async fn test_zero_position_listing_waits_and_resumes_at_scripted_dispatch() {
-    assert!(
-        Box::pin(run_here(Backend::Scripted, listing_after_loss))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let result = Box::pin(run_here(Backend::Scripted, listing_after_loss)).await;
+    crate::flows::assert_run_ok(Backend::Scripted, result, "scripted");
 }
 
 #[tokio::test]
 async fn test_zero_position_listing_waits_and_resumes_at_service() {
-    assert!(
-        Box::pin(run_here(Backend::Service, listing_after_loss))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let result = Box::pin(run_here(Backend::Service, listing_after_loss)).await;
+    crate::flows::assert_run_ok(Backend::Service, result, "service");
 }
 
 #[tokio::test]
 async fn test_zero_listing_gap_restore_waits_and_resumes_at_scripted_dispatch() {
-    assert!(
-        Box::pin(run_here(Backend::Scripted, gap_after_restore))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let result = Box::pin(run_here(Backend::Scripted, gap_after_restore)).await;
+    crate::flows::assert_run_ok(Backend::Scripted, result, "scripted");
 }
 
 #[tokio::test]
 async fn test_zero_listing_gap_restore_waits_and_resumes_at_service() {
-    assert!(
-        Box::pin(run_here(Backend::Service, gap_after_restore))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let result = Box::pin(run_here(Backend::Service, gap_after_restore)).await;
+    crate::flows::assert_run_ok(Backend::Service, result, "service");
 }

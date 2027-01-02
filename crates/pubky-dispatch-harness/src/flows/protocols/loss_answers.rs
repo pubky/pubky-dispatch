@@ -132,20 +132,12 @@ async fn restore_answers(world: &World) -> FlowResult {
 
 #[tokio::test]
 async fn test_restore_protocol_loss_answers_at_scripted_dispatch() {
-    assert!(
-        Box::pin(run_here(Backend::Scripted, restore_answers))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let result = Box::pin(run_here(Backend::Scripted, restore_answers)).await;
+    crate::flows::assert_run_ok(Backend::Scripted, result, "scripted");
 }
 
 #[tokio::test]
 async fn test_restore_protocol_loss_answers_at_service() {
-    assert!(
-        Box::pin(run_here(Backend::Service, restore_answers))
-            .await
-            .unwrap()
-            .is_some()
-    );
+    let result = Box::pin(run_here(Backend::Service, restore_answers)).await;
+    crate::flows::assert_run_ok(Backend::Service, result, "service");
 }

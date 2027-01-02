@@ -14,22 +14,9 @@ use pubky_dispatch_client::testing::{DISPATCH_ORIGIN, Fault as DispatchFault};
 use pubky_dispatch_client::transport::BoxFuture;
 use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::records::{IDENTITY_PATH, app_record_path};
-use pubky_dispatch_signer::{Alert, CertChange, Homeserver, Signer, SignerEnv};
+use pubky_dispatch_signer::{Alert, CertChange, Homeserver, Signer, SignerEnv, SignerError};
 
 const HOUR_MS: i64 = 60 * 60 * 1000;
-
-/// A refusal for good of the next request whose path holds `path`.
-fn refusal(path: &str) -> DispatchFault {
-    DispatchFault::Error {
-        path: path.into(),
-        code: if path == "/ops" {
-            ErrorCode::Conflict
-        } else {
-            ErrorCode::BadRequest
-        },
-        current: serde_json::Value::Null,
-    }
-}
 
 /// The Dispatch stores a renewed certificate for `app_id` issued `ahead_ms` from now, as an
 /// earlier renewal cut short leaves one: every renewal of `app_id` this signer issues before
@@ -131,7 +118,18 @@ async fn test_run_due_a_renewal_refused_at_every_run_holds_back_no_other_app() {
     let since = world.clock.now_ms();
     let mut refused = 0;
     for _ in 0..4 {
-        refused += usize::from(signer.run_due().await.is_err());
+        let error = signer.run_due().await.unwrap_err();
+        assert!(
+            matches!(
+                error,
+                SignerError::Dispatch(pubky_dispatch_client::ClientError::Dispatch {
+                    code: ErrorCode::Conflict,
+                    ..
+                })
+            ),
+            "{error:?}"
+        );
+        refused += 1;
     }
     assert_eq!(refused, 4, "a's renewal refused at every run");
     assert!(renewed_since(&signer, &[a], since).is_empty(), "a refused");
@@ -154,7 +152,7 @@ async fn test_run_due_refused_full_bundles_take_no_place_at_the_next_run() {
         world.clock.advance_ms(1_000);
     }
     for _ in 0..4 {
-        world.dispatch.fail_next(refusal("/ops"));
+        world.dispatch.fail_next(refusal_fault("/ops"));
     }
     let report = signer.run_due().await.unwrap();
     assert!(report.full_bundles_left);

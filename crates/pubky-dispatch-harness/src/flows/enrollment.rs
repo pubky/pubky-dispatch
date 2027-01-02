@@ -176,10 +176,7 @@ mod tests {
                 Box::pin(expired_first_enrollment(world, applied)).await
             }))
             .await;
-            assert!(
-                matches!(result, Ok(Some(_))),
-                "applied {applied}: {result:?}"
-            );
+            crate::flows::assert_run_ok(backend, result, format!("applied {applied}"));
         }
     }
 
@@ -270,19 +267,16 @@ mod tests {
                 Box::pin(existing_first_account(world, account)).await
             }))
             .await;
-            assert!(matches!(result, Ok(Some(_))), "{account:?}: {result:?}");
+            crate::flows::assert_run_ok(backend, result, format!("{account:?}"));
         }
         let result = Box::pin(crate::run_here(backend, signed_first_creation_changed)).await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "changed signed creation: {result:?}"
-        );
+        crate::flows::assert_run_ok(backend, result, "changed signed creation");
         let result = Box::pin(crate::run_here(
             backend,
             existing_account_behind_a_lost_answer,
         ))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "lost answer: {result:?}");
+        crate::flows::assert_run_ok(backend, result, "lost answer");
     }
 
     fn damage_first_state(store: &MemoryStore, identity: &TestIdentity) -> FlowResult {
@@ -533,7 +527,7 @@ mod tests {
             Box::pin(public_headers(world, seen_only)).await
         }))
         .await;
-        assert!(matches!(result, Ok(Some(_))), "{result:?}");
+        crate::flows::assert_run_ok(backend, result, format!("seen_only {seen_only}"));
     }
 
     async fn public_headers(world: &World, seen_only: bool) -> FlowResult {

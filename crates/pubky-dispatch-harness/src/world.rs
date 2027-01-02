@@ -1146,7 +1146,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
         }
         let mut enrolled = false;
-        for _ in 0..100 {
+        for _ in 0..500 {
             let mut identity =
                 tokio::time::timeout(std::time::Duration::from_secs(5), store.lock_identity(&id))
                     .await??;
@@ -1156,7 +1156,7 @@ mod tests {
             if enrolled || !park {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(
             enrolled, park,

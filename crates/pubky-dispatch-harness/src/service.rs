@@ -91,12 +91,12 @@ impl AdmissionPause {
         self.release.notified().await;
     }
 
-    /// Wait until the next request has taken its router.
+    /// Wait until the paused lifecycle point has been reached.
     pub async fn reached(&self) {
         self.reached.notified().await;
     }
 
-    /// Let the paused request start its task.
+    /// Let the paused lifecycle point proceed.
     pub fn release(&self) {
         self.release.notify_one();
     }
@@ -224,6 +224,10 @@ impl ServiceTransport {
     }
 
     /// Pause the next erasure after its attempt is recorded and before its deletion.
+    ///
+    /// # Errors
+    ///
+    /// When the service is stopped.
     pub async fn pause_next_erase_attempt(&self) -> Result<RequestPause, HarnessError> {
         let lifecycle = self.lifecycle.lock().await;
         let service = lifecycle

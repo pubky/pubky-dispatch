@@ -24,10 +24,7 @@ async fn check_pending_delivery(backend: Backend) {
             Box::pin(pending_delivery(world, applied)).await
         }))
         .await;
-        assert!(
-            matches!(result, Ok(Some(_))),
-            "applied {applied}: {result:?}"
-        );
+        crate::flows::assert_run_ok(backend, result, format!("applied {applied}"));
     }
 }
 

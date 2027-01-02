@@ -2,6 +2,7 @@
 //! (Dispatch spec 7, Dispatch wire 7.4.3 and 7.5).
 use std::sync::Arc;
 
+use crate::common::{ORIGIN, enroll_with_protocols, join_and_sync};
 use pubky_dispatch_client::app::{
     App, AppConfig, AppError, AppEvent, Delivery, EntryReceipt, OutgoingMessage, Refusal,
     UndeliverableReason,
@@ -10,12 +11,11 @@ use pubky_dispatch_client::store::MemoryStore;
 use pubky_dispatch_client::testing::{ProtocolSpec, TestIdentity, TestProtocol};
 use pubky_dispatch_core::admission::{PeerEntry, ReplyOrigin};
 use pubky_dispatch_core::scopes::Permission;
-use pubky_dispatch_harness::parties::{Asking, NOTE_KIND, NOTES};
+use pubky_dispatch_harness::parties::{NOTE_KIND, NOTES};
 use pubky_dispatch_harness::{Backend, FlowResult, World, run_here};
 use pubky_dispatch_signer::{Protocol, Protocols, ScopeDef, Signer, UserConfirmed};
 use serde_json::json;
 
-const ORIGIN: &str = "https://dispatch.example";
 const MANAGE: &str = "notes_manage";
 const PEERS: &str = "notes_peers";
 const PRUNE: &str = "notes_prune";
@@ -72,13 +72,12 @@ fn protocol() -> Arc<TestProtocol> {
 }
 
 async fn enroll(world: &World, who: &TestIdentity) -> Signer {
-    let mut env = world.signer_env(who, Arc::new(MemoryStore::new())).unwrap();
-    env.protocols = Protocols::new(vec![Arc::new(Invitations)]).unwrap();
-    let mut signer = Box::pin(Signer::create(env, world.keyring(who).unwrap(), ORIGIN))
-        .await
-        .unwrap();
-    Box::pin(signer.resume()).await.unwrap();
-    signer
+    Box::pin(enroll_with_protocols(
+        world,
+        who,
+        Protocols::new(vec![Arc::new(Invitations)]).unwrap(),
+    ))
+    .await
 }
 
 async fn join(
@@ -88,22 +87,17 @@ async fn join(
     name: &str,
     scopes: &[&str],
 ) -> (App, Arc<TestProtocol>) {
-    let asking = Asking::for_scopes(world.app_keys(who, name).unwrap(), scopes).unwrap();
-    let reviewed = signer
-        .review(asking.request.signed(), &asking.auth)
-        .unwrap();
-    let approved = Box::pin(signer.approve(reviewed)).await.unwrap();
-    signer.claim_delivered(&approved.request).await.unwrap();
     let protocol = protocol();
-    let mut app = Box::pin(App::join(
-        world.app_env(Arc::new(MemoryStore::new())),
+    let app = Box::pin(join_and_sync(
+        world,
+        signer,
+        who,
+        name,
+        Some(scopes),
         protocol.clone(),
-        AppConfig::default(),
-        asking.join_request(who.public(), &approved).unwrap(),
+        Arc::new(MemoryStore::new()),
     ))
-    .await
-    .unwrap();
-    Box::pin(app.receive_and_look_up(None)).await.unwrap();
+    .await;
     (app, protocol)
 }
 
