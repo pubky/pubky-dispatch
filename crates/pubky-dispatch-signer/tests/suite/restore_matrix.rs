@@ -3,6 +3,7 @@
 //! 3.13). Each cell builds its own world; the expected end states are kept below, and a cell
 //! that can't be built is listed with the reason.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::common::*;
@@ -14,8 +15,8 @@ use pubky_dispatch_core::http::ErrorCode;
 use pubky_dispatch_core::keys::{AppKeys, IdentityKey};
 use pubky_dispatch_core::ops::OpKind;
 use pubky_dispatch_core::records::{
-    AppCert, IDENTITY_PATH, IdentityBody, IdentityDoc, Limits, RemovedApp, SIGNER_BACKUP_PATH,
-    SignerBackup, SignerRecords,
+    AppCert, AppCertBody, IDENTITY_PATH, IdentityBody, IdentityDoc, Limits, RemovedApp,
+    RenewedCert, SIGNER_BACKUP_PATH, SignerBackup, SignerRecords, StoredPart,
 };
 use pubky_dispatch_core::sig::SignedDoc;
 use pubky_dispatch_signer::{Alert, KeyRecoveryConfirmed, Signer, SignerError, SignerStatus};
@@ -77,7 +78,7 @@ enum Cond {
     Revocation,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Call {
     Resume,
     RunDue,
@@ -883,55 +884,215 @@ impl Cell {
     }
 }
 
-/// Normalized durable store fingerprint (`state`, `flow`, `spent`) right after a restore
-/// commits, stripping only per-world random IDs/signatures while keeping every state-machine,
-/// recovery, alert, revocation, and flow field verbatim.
-fn durable_state_fingerprint(
-    cell: &Cell,
+/// Run-specific install IDs and verified `IdentityDoc` hashes whose random install IDs are
+/// canonicalized into role labels while keeping all durable contents, hash relationships,
+/// and unknown hashes verbatim.
+struct NormalizeCtx {
+    identity: [u8; 32],
+    me: [u8; 16],
+    source: [u8; 16],
     fold_other: bool,
-) -> (serde_json::Value, Option<Vec<u8>>, Option<Vec<u8>>) {
-    let ns = namespace(&cell.world);
-    let mut state: serde_json::Value =
-        serde_json::from_slice(&cell.store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    known_docs: BTreeMap<[u8; 32], serde_json::Value>,
+}
+
+impl NormalizeCtx {
+    fn for_cell(cell: &Cell, fold_other: bool) -> Self {
+        let mut ctx = Self {
+            identity: cell.world.key.public(),
+            me: cell.signer.install_id(),
+            source: cell.source,
+            fold_other,
+            known_docs: BTreeMap::new(),
+        };
+        for doc in cell.world.sent_docs() {
+            ctx.register_doc(&doc);
+        }
+        if let Some(doc) = cell.signer.identity_doc().unwrap() {
+            ctx.register_doc(&doc);
+        }
+        if cell.world.homeserver.file(SIGNER_BACKUP_PATH).is_some() {
+            ctx.register_doc(cell.world.backup().identity_doc());
+        }
+        ctx
+    }
+
+    fn role_value(&self, install: [u8; 16]) -> serde_json::Value {
+        if install == self.source {
+            "src".into()
+        } else if install == self.me {
+            "me".into()
+        } else if install == OTHER {
+            if self.fold_other {
+                "src".into()
+            } else {
+                "oth".into()
+            }
+        } else if install == TAKER {
+            "tkr".into()
+        } else {
+            serde_json::json!({ "raw_install": install })
+        }
+    }
+
+    fn identity_body_value(&self, doc: &IdentityDoc) -> serde_json::Value {
+        let mut body = serde_json::to_value(doc.body()).unwrap();
+        body["signer"] = self.role_value(doc.body().signer);
+        body
+    }
+
+    fn register_doc(&mut self, doc: &IdentityDoc) {
+        let value = self.identity_body_value(doc);
+        self.known_docs.insert(doc.hash(), value);
+    }
+
+    fn normalize_signed_identity(&self, value: &serde_json::Value) -> serde_json::Value {
+        let signed: SignedDoc = serde_json::from_value(value.clone()).unwrap();
+        let doc = IdentityDoc::verify(&signed, &self.identity).unwrap();
+        self.identity_body_value(&doc)
+    }
+
+    fn normalize_opt_install(&self, value: &serde_json::Value) -> serde_json::Value {
+        if value.is_null() {
+            return serde_json::Value::Null;
+        }
+        let install: [u8; 16] = serde_json::from_value(value.clone()).unwrap();
+        self.role_value(install)
+    }
+
+    fn normalize_opt_doc_hash(&self, value: &serde_json::Value) -> serde_json::Value {
+        if value.is_null() {
+            return serde_json::Value::Null;
+        }
+        let hash: [u8; 32] = serde_json::from_value(value.clone()).unwrap();
+        match self.known_docs.get(&hash) {
+            Some(doc) => serde_json::json!({ "known_doc": doc }),
+            None => serde_json::json!({ "raw_hash": hash }),
+        }
+    }
+}
+
+/// Full normalized durable store records (`state`, `flow`, `spent`) right after a restore
+/// commits, normalizing only per-run random install IDs and the `IdentityDoc` hashes derived
+/// from them while preserving every `SignerState` field, full verified `IdentityBody`, exact
+/// `newest.prev` and `signed_last` targets, every `StoredPart` entry and order, every full
+/// verified `AppCertBody` and hash, and full `Flow` and `spent` payloads.
+#[derive(Debug, PartialEq, Eq)]
+struct NormalizedDurableState {
+    state: serde_json::Value,
+    flow: serde_json::Value,
+    spent: Option<Vec<u8>>,
+}
+
+fn normalize_flow_value(flow_bytes: Option<&[u8]>, ctx: &NormalizeCtx) -> serde_json::Value {
+    let Some(bytes) = flow_bytes else {
+        return serde_json::Value::Null;
+    };
+    let mut flow: serde_json::Value = serde_json::from_slice(bytes).unwrap();
+    if let Some(deliver) = flow
+        .get_mut("Deliver")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(doc) = deliver.get("doc").cloned() {
+            deliver.insert("doc".into(), ctx.normalize_signed_identity(&doc));
+        }
+        if let Some(prev) = deliver.get("prev").cloned() {
+            deliver.insert("prev".into(), ctx.normalize_opt_doc_hash(&prev));
+        }
+    }
+    flow
+}
+
+fn normalize_durable_state(
+    state_bytes: &[u8],
+    flow_bytes: Option<&[u8]>,
+    spent_bytes: Option<&[u8]>,
+    ctx: &NormalizeCtx,
+) -> NormalizedDurableState {
+    let mut state: serde_json::Value = serde_json::from_slice(state_bytes).unwrap();
     let install: [u8; 16] = serde_json::from_value(state["install"].clone()).unwrap();
-    assert_eq!(install, cell.signer.install_id());
-    state["install"] = if install == cell.source {
-        "src".into()
-    } else {
-        "new".into()
-    };
-    let signed_doc: SignedDoc = serde_json::from_value(state["newest"]["doc"].clone()).unwrap();
-    let doc = IdentityDoc::verify(&signed_doc, &cell.world.key.public()).unwrap();
-    let signer_label = match cell.who(doc.body().signer) {
-        "oth" if fold_other => "src",
-        other => other,
-    };
-    state["newest"]["doc"] = serde_json::json!({
-        "version": doc.version(),
-        "generation": doc.generation(),
-        "data_epoch": doc.data_epoch(),
-        "signer": signer_label,
-        "apps": doc.body().apps.iter().map(|a| a.app_id).collect::<Vec<_>>(),
-        "removed": &doc.body().removed,
-        "policy": &doc.body().policy,
-        "inbox": &doc.body().inbox,
-    });
-    state["newest"]["prev"] = (!state["newest"]["prev"].is_null()).into();
-    state["signed_last"] = (!state["signed_last"].is_null()).into();
+    state["install"] = ctx.role_value(install);
+    state["managed_by"] = ctx.normalize_opt_install(&state["managed_by"]);
+    state["handed_over_to"] = ctx.normalize_opt_install(&state["handed_over_to"]);
+
+    if let Some(newest) = state
+        .get_mut("newest")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let doc = ctx.normalize_signed_identity(&newest["doc"]);
+        let prev = ctx.normalize_opt_doc_hash(&newest["prev"]);
+        newest.insert("doc".into(), doc);
+        newest.insert("prev".into(), prev);
+    }
+    state["signed_last"] = ctx.normalize_opt_doc_hash(&state["signed_last"]);
+    state["homeserver_other"] = ctx.normalize_opt_doc_hash(&state["homeserver_other"]);
+    state["republish_over"] = ctx.normalize_opt_doc_hash(&state["republish_over"]);
+    state["handover_conflict"] = ctx.normalize_opt_doc_hash(&state["handover_conflict"]);
+    if !state["recovery_base"].is_null() {
+        state["recovery_base"] = ctx.normalize_signed_identity(&state["recovery_base"]);
+    }
+    if let Some(handing_over) = state
+        .get_mut("handing_over")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        let doc = ctx.normalize_signed_identity(&handing_over["doc"]);
+        let abort = ctx.normalize_opt_doc_hash(&handing_over["abort"]);
+        handing_over.insert("doc".into(), doc);
+        handing_over.insert("abort".into(), abort);
+        if let Some(take_back) = handing_over
+            .get_mut("take_back")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            let tb_doc = ctx.normalize_signed_identity(&take_back["doc"]);
+            let tb_prev = ctx.normalize_opt_doc_hash(&take_back["prev"]);
+            let tb_from = ctx.normalize_opt_install(&take_back["from"]);
+            take_back.insert("doc".into(), tb_doc);
+            take_back.insert("prev".into(), tb_prev);
+            take_back.insert("from".into(), tb_from);
+        }
+    }
+
     let certs: Vec<SignedDoc> = serde_json::from_value(state["certs"].clone()).unwrap();
-    let mut norm_certs: Vec<_> = certs
+    let mut norm_certs: Vec<([u8; 16], [u8; 32], serde_json::Value)> = certs
         .iter()
         .map(|signed| {
-            let cert = AppCert::verify(signed, &cell.world.key.public()).unwrap();
-            (cert.app_id(), cert.scopes().to_vec(), cert.expires_at())
+            let cert = AppCert::verify(signed, &ctx.identity).unwrap();
+            let body = serde_json::to_value(cert.body()).unwrap();
+            (
+                cert.app_id(),
+                cert.hash(),
+                serde_json::json!({ "hash": cert.hash(), "body": body }),
+            )
         })
         .collect();
-    norm_certs.sort();
-    state["certs"] = serde_json::to_value(norm_certs).unwrap();
-    state["bundle_parts"] = state["bundle_parts"].as_array().unwrap().len().into();
-    let flow = cell.store.get(&ns, b"flow").unwrap();
-    let spent = cell.store.get(&ns, b"spent").unwrap();
-    (state, flow, spent)
+    norm_certs.sort_by_key(|(app_id, hash, _)| (*app_id, *hash));
+    state["certs"] =
+        serde_json::Value::Array(norm_certs.into_iter().map(|(_, _, entry)| entry).collect());
+
+    let parts: Vec<StoredPart> = serde_json::from_value(state["bundle_parts"].clone()).unwrap();
+    state["bundle_parts"] = serde_json::to_value(&parts).unwrap();
+
+    NormalizedDurableState {
+        state,
+        flow: normalize_flow_value(flow_bytes, ctx),
+        spent: spent_bytes.map(ToOwned::to_owned),
+    }
+}
+
+fn normalized_durable_state(cell: &Cell, fold_other: bool) -> NormalizedDurableState {
+    let ns = namespace(&cell.world);
+    let state_bytes = cell.store.get(&ns, b"state").unwrap().unwrap();
+    let flow_bytes = cell.store.get(&ns, b"flow").unwrap();
+    let spent_bytes = cell.store.get(&ns, b"spent").unwrap();
+    let raw_state: serde_json::Value = serde_json::from_slice(&state_bytes).unwrap();
+    let install: [u8; 16] = serde_json::from_value(raw_state["install"].clone()).unwrap();
+    assert_eq!(install, cell.signer.install_id());
+    let ctx = NormalizeCtx::for_cell(cell, fold_other);
+    normalize_durable_state(
+        &state_bytes,
+        flow_bytes.as_deref(),
+        spent_bytes.as_deref(),
+        &ctx,
+    )
 }
 
 /// The distinct versions sent to the Dispatch so far.
@@ -952,11 +1113,31 @@ async fn run(kind: Kind, stop: Stop, cond: Cond, call: Call) -> String {
     let before = signed(&cell.world);
     let end = run_call(&mut cell, call).await;
     if !matches!(stop, Stop::Refused | Stop::Unverified) {
+        if call == Call::Resume
+            && !matches!(
+                (kind, stop, cond),
+                (Kind::OwnAhead, Stop::Owed, Cond::Unconfirmed)
+            )
+        {
+            let second = cell.signer.resume().await;
+            let again = cell.state(&second);
+            assert_eq!(
+                again, end,
+                "{kind:?} {stop:?} {cond:?}: repeated resume did not converge"
+            );
+        }
         return end;
     }
     let after = signed(&cell.world);
     for _ in 0..3 {
-        let _ = cell.signer.resume().await;
+        let again = cell.signer.resume().await;
+        if call == Call::Resume {
+            assert_eq!(
+                cell.state(&again),
+                end,
+                "{kind:?} {stop:?} {cond:?}: repeated resume changed state"
+            );
+        }
     }
     format!(
         "{end} signed=+{}/+{}",
@@ -1634,8 +1815,8 @@ async fn assert_post_commit_equivalent(kind: Kind, base: Kind, fold_other: bool)
         let mut cell = build(kind, Stop::Owed, cond).await.unwrap();
         let mut expected = build(base, Stop::Owed, cond).await.unwrap();
         assert_eq!(
-            durable_state_fingerprint(&cell, fold_other),
-            durable_state_fingerprint(&expected, fold_other),
+            normalized_durable_state(&cell, fold_other),
+            normalized_durable_state(&expected, fold_other),
             "{kind:?} vs {base:?} under {cond:?}: durable state differs after commit"
         );
         let got_res = cell.signer.resume().await;
@@ -1650,6 +1831,32 @@ async fn assert_post_commit_equivalent(kind: Kind, base: Kind, fold_other: bool)
             got_state, exp_state,
             "{kind:?} vs {base:?} under {cond:?}: resume outcome differs"
         );
+    }
+
+    // Walk remaining Owed conditions and non-Owed stops for each alias kind against its
+    // base kind's expected outcomes, catching dispatch/homeserver or pre-commit divergence.
+    for (stop, cond) in [
+        (Stop::Owed, Cond::Alarm),
+        (Stop::Owed, Cond::Unconfirmed),
+        (Stop::Owed, Cond::Managed),
+        (Stop::Owed, Cond::ServiceDown),
+        (Stop::Owed, Cond::HomeserverDown),
+        (Stop::Pending, Cond::None),
+        (Stop::Lost, Cond::None),
+        (Stop::Refused, Cond::None),
+    ] {
+        let got = run(kind, stop, cond, Call::Resume).await;
+        let entry = format!("{base:?} {stop:?} {cond:?} Resume");
+        let want = expected_row(EXPECTED, &entry)
+            .map(|end| {
+                if fold_other {
+                    end.replace("oth", "src")
+                } else {
+                    end.to_owned()
+                }
+            })
+            .unwrap_or_else(|| panic!("missing expected row for {entry}"));
+        assert_eq!(got, want, "{kind:?} {stop:?} {cond:?} Resume");
     }
 }
 
@@ -1777,13 +1984,253 @@ async fn test_restore_matrix_recovery_fresh_matches_fresh_after_commit() {
 }
 
 #[tokio::test]
+async fn test_restore_matrix_normalized_state_catches_same_length_mutations() {
+    let cell = build(Kind::Own, Stop::Owed, Cond::Revocation)
+        .await
+        .unwrap();
+    let ns = namespace(&cell.world);
+    let sent = cell.world.sent_docs();
+    assert_eq!(sent.len(), 3, "expected v1, v2, and v3 in sent_docs");
+    let (v1, v2, v3) = (&sent[0], &sent[1], &sent[2]);
+
+    let mut base_state: serde_json::Value =
+        serde_json::from_slice(&cell.store.get(&ns, b"state").unwrap().unwrap()).unwrap();
+    let spent = cell.store.get(&ns, b"spent").unwrap();
+    let ctx = NormalizeCtx::for_cell(&cell, false);
+
+    let certs: Vec<SignedDoc> = serde_json::from_value(base_state["certs"].clone()).unwrap();
+    assert_eq!(certs.len(), 2);
+    let cert0 = AppCert::verify(&certs[0], &cell.world.key.public()).unwrap();
+    let cert1 = AppCert::verify(&certs[1], &cell.world.key.public()).unwrap();
+    let base_parts = vec![
+        StoredPart {
+            app_id: cert0.app_id(),
+            first_epoch: 1,
+            last_epoch: 1,
+            cert: cert0.hash(),
+        },
+        StoredPart {
+            app_id: cert1.app_id(),
+            first_epoch: 1,
+            last_epoch: 1,
+            cert: cert1.hash(),
+        },
+    ];
+    base_state["signed_last"] = serde_json::to_value(v3.hash()).unwrap();
+    base_state["bundle_parts"] = serde_json::to_value(&base_parts).unwrap();
+    let base_flow = serde_json::json!({
+        "Deliver": {
+            "account": base_state["service"].clone(),
+            "doc": v3.signed(),
+            "prev": v2.hash(),
+            "backup": null,
+            "step": "BackupWritten",
+        }
+    });
+
+    let normalize = |state: &serde_json::Value, flow: &serde_json::Value| {
+        let state_bytes = serde_json::to_vec(state).unwrap();
+        let flow_bytes = serde_json::to_vec(flow).unwrap();
+        normalize_durable_state(&state_bytes, Some(&flow_bytes), spent.as_deref(), &ctx)
+    };
+    let baseline = normalize(&base_state, &base_flow);
+    assert_eq!(baseline, normalize(&base_state, &base_flow));
+
+    // 1. Same-presence mutations to `newest.prev` (different known doc and unknown hash).
+    for (label, prev_hash) in [
+        ("newest.prev known different doc", v1.hash()),
+        ("newest.prev unknown hash", [0xaa; 32]),
+    ] {
+        let mut mutated = base_state.clone();
+        mutated["newest"]["prev"] = serde_json::to_value(prev_hash).unwrap();
+        assert_ne!(normalize(&mutated, &base_flow), baseline, "{label}");
+    }
+
+    // 2. Same-presence mutations to `signed_last` (different known doc and unknown hash).
+    for (label, last_hash) in [
+        ("signed_last known different doc", v2.hash()),
+        ("signed_last unknown hash", [0xbb; 32]),
+    ] {
+        let mut mutated = base_state.clone();
+        mutated["signed_last"] = serde_json::to_value(last_hash).unwrap();
+        assert_ne!(normalize(&mutated, &base_flow), baseline, "{label}");
+    }
+
+    // 3. Same-length mutations to `bundle_parts` (epoch, cert hash, and entry order).
+    {
+        let mut parts = base_parts.clone();
+        parts[0].last_epoch = 2;
+        let mut mutated = base_state.clone();
+        mutated["bundle_parts"] = serde_json::to_value(&parts).unwrap();
+        assert_ne!(
+            normalize(&mutated, &base_flow),
+            baseline,
+            "bundle_parts last_epoch"
+        );
+
+        let mut parts = base_parts.clone();
+        parts[0].cert[0] ^= 0xff;
+        let mut mutated = base_state.clone();
+        mutated["bundle_parts"] = serde_json::to_value(&parts).unwrap();
+        assert_ne!(
+            normalize(&mutated, &base_flow),
+            baseline,
+            "bundle_parts cert hash"
+        );
+
+        let mut parts = base_parts;
+        parts.swap(0, 1);
+        let mut mutated = base_state.clone();
+        mutated["bundle_parts"] = serde_json::to_value(&parts).unwrap();
+        assert_ne!(
+            normalize(&mutated, &base_flow),
+            baseline,
+            "bundle_parts order"
+        );
+    }
+
+    // 4. Same-length, same-app-ID mutations to `newest.doc` apps/epoch/settings, `removed`
+    // distrust time, `clients`, and `revoking`.
+    {
+        let mut body = v3.body().clone();
+        body.apps[0].cert[0] ^= 0xff;
+        let doc = IdentityDoc::sign(&cell.world.key, body).unwrap();
+        let mut mutated = base_state.clone();
+        mutated["newest"]["doc"] = serde_json::to_value(doc.signed()).unwrap();
+        assert_ne!(
+            normalize(&mutated, &base_flow),
+            baseline,
+            "newest.doc apps[0].cert"
+        );
+
+        let mut body = v3.body().clone();
+        body.data_epoch += 1;
+        let doc = IdentityDoc::sign(&cell.world.key, body).unwrap();
+        let mut mutated = base_state.clone();
+        mutated["newest"]["doc"] = serde_json::to_value(doc.signed()).unwrap();
+        assert_ne!(
+            normalize(&mutated, &base_flow),
+            baseline,
+            "newest.doc data_epoch"
+        );
+
+        let mut body_a = v3.body().clone();
+        body_a.removed.push(RemovedApp {
+            app_id: [0xcc; 16],
+            distrust_from: START_MS,
+        });
+        let mut body_b = body_a.clone();
+        body_b.removed[0].distrust_from = START_MS + 1_000;
+        let doc_a = IdentityDoc::sign(&cell.world.key, body_a).unwrap();
+        let doc_b = IdentityDoc::sign(&cell.world.key, body_b).unwrap();
+        let mut state_a = base_state.clone();
+        let mut state_b = base_state.clone();
+        state_a["newest"]["doc"] = serde_json::to_value(doc_a.signed()).unwrap();
+        state_b["newest"]["doc"] = serde_json::to_value(doc_b.signed()).unwrap();
+        assert_ne!(
+            normalize(&state_a, &base_flow),
+            normalize(&state_b, &base_flow),
+            "newest.doc removed distrust_from"
+        );
+
+        let mut body_r1 = v3.body().clone();
+        body_r1.renewed.push(RenewedCert {
+            app_id: cert0.app_id(),
+            cert: [0xdd; 32],
+            until: None,
+        });
+        let mut body_r2 = body_r1.clone();
+        body_r2.renewed[0].until = Some(START_MS + 1_000);
+        let doc_r1 = IdentityDoc::sign(&cell.world.key, body_r1).unwrap();
+        let doc_r2 = IdentityDoc::sign(&cell.world.key, body_r2).unwrap();
+        let mut state_r1 = base_state.clone();
+        let mut state_r2 = base_state.clone();
+        state_r1["newest"]["doc"] = serde_json::to_value(doc_r1.signed()).unwrap();
+        state_r2["newest"]["doc"] = serde_json::to_value(doc_r2.signed()).unwrap();
+        assert_ne!(
+            normalize(&state_r1, &base_flow),
+            normalize(&state_r2, &base_flow),
+            "newest.doc renewed until"
+        );
+
+        let mut mutated = base_state.clone();
+        assert_eq!(mutated["clients"].as_array().unwrap().len(), 2);
+        mutated["clients"][0]["client_id"] = "other.example".into();
+        assert_ne!(
+            normalize(&mutated, &base_flow),
+            baseline,
+            "clients[0].client_id"
+        );
+
+        let mut mutated = base_state.clone();
+        assert_eq!(mutated["revoking"].as_array().unwrap().len(), 1);
+        mutated["revoking"][0]["distrust_from"] = (START_MS - 1_000).into();
+        assert_ne!(
+            normalize(&mutated, &base_flow),
+            baseline,
+            "revoking[0].distrust_from"
+        );
+    }
+
+    // 5. Same-length, same-app-ID mutations to `certs` (permissions, scopes, expiry, issued_at).
+    type CertMutation = (&'static str, fn(&mut AppCertBody));
+    let cert_mutations: [CertMutation; 4] = [
+        ("certs[0] permissions", |body| {
+            body.permissions = vec!["lists.manage".into()];
+        }),
+        ("certs[0] scopes", |body| {
+            body.scopes = vec!["notes".into()];
+        }),
+        ("certs[0] expires_at", |body| {
+            body.expires_at -= 1_000;
+        }),
+        ("certs[0] issued_at", |body| {
+            body.issued_at += 1_000;
+        }),
+    ];
+    for (label, mutate_cert) in cert_mutations {
+        let mut body = cert0.body().clone();
+        mutate_cert(&mut body);
+        let reissued = AppCert::issue(&cell.world.key, body).unwrap();
+        let mut mutated_certs = certs.clone();
+        mutated_certs[0] = reissued.signed().clone();
+        let mut mutated = base_state.clone();
+        mutated["certs"] = serde_json::to_value(&mutated_certs).unwrap();
+        assert_ne!(normalize(&mutated, &base_flow), baseline, "{label}");
+    }
+
+    // 6. Same-presence/same-length mutations to `flow` and `alerts`.
+    {
+        let mut mutated_flow = base_flow.clone();
+        mutated_flow["Deliver"]["prev"] = serde_json::to_value(v1.hash()).unwrap();
+        assert_ne!(
+            normalize(&base_state, &mutated_flow),
+            baseline,
+            "flow Deliver.prev"
+        );
+
+        let mut mutated = base_state.clone();
+        assert_eq!(mutated["alerts"].as_array().unwrap().len(), 1);
+        mutated["alerts"][0] = serde_json::to_value(Alert::RevocationPending {
+            app_id: cell.a,
+            at_dispatch: true,
+        })
+        .unwrap();
+        assert_ne!(normalize(&mutated, &base_flow), baseline, "alerts[0]");
+    }
+}
+
+#[tokio::test]
 async fn test_restore_matrix_signed_matches_pending_across_base_kinds() {
     for kind in [Kind::Fresh, Kind::Own, Kind::OwnAhead, Kind::Other] {
         for (cond, call) in [
             (Cond::None, Call::Resume),
+            (Cond::ServiceDown, Call::Resume),
+            (Cond::HomeserverDown, Call::Resume),
             (Cond::None, Call::SetRecordMaxAge),
             (Cond::None, Call::DeclareProviderLoss),
             (Cond::Revocation, Call::Resume),
+            (Cond::Revocation, Call::CompleteRemovals),
         ] {
             let got = run(kind, Stop::Signed, cond, call).await;
             let entry = format!("{kind:?} Pending {cond:?} {call:?}");
@@ -1796,15 +2243,36 @@ async fn test_restore_matrix_signed_matches_pending_across_base_kinds() {
 #[tokio::test]
 async fn test_restore_matrix_unverified_keeps_signed_bytes_and_refuses_mutations() {
     for kind in [Kind::Fresh, Kind::Own, Kind::OwnAhead, Kind::Other] {
-        for (cond, call) in [
-            (Cond::None, Call::Resume),
-            (Cond::ServiceDown, Call::Resume),
-            (Cond::None, Call::SetRecordMaxAge),
-            (Cond::None, Call::CloseAccount),
+        for (cond, call, delta) in [
+            (Cond::None, Call::Resume, "+0/+0"),
+            (Cond::ServiceDown, Call::Resume, "+0/+0"),
+            (Cond::HomeserverDown, Call::Resume, "+0/+0"),
+            (Cond::None, Call::SetRecordMaxAge, "+0/+0"),
+            (Cond::None, Call::CloseAccount, "+0/+0"),
+            (Cond::Revocation, Call::RunDue, "+1/+0"),
+            (Cond::Revocation, Call::CompleteRemovals, "+0/+0"),
+            (
+                Cond::None,
+                Call::DeclareProviderLoss,
+                if matches!(kind, Kind::Own | Kind::OwnAhead) {
+                    "+1/+0"
+                } else {
+                    "+0/+0"
+                },
+            ),
+            (
+                Cond::Revocation,
+                Call::DeclareProviderLoss,
+                if matches!(kind, Kind::Own | Kind::OwnAhead) {
+                    "+2/+0"
+                } else {
+                    "+0/+0"
+                },
+            ),
         ] {
             let got = run(kind, Stop::Unverified, cond, call).await;
             let entry = format!("{kind:?} Pending {cond:?} {call:?}");
-            let want = format!("{} signed=+0/+0", expected_row(EXPECTED, &entry).unwrap());
+            let want = format!("{} signed={delta}", expected_row(EXPECTED, &entry).unwrap());
             assert_eq!(got, want, "{kind:?} Unverified {cond:?} {call:?}");
         }
     }
