@@ -408,6 +408,19 @@ fn real_move_request(old: &OldSigner, doc: &IdentityDoc) -> usize {
     enrollment.to_request_json().unwrap().len()
 }
 
+/// The enrollment measure for `body` built on `prev`.
+fn enrollment_measure(
+    old: &OldSigner,
+    body: &pubky_dispatch_core::records::IdentityBody,
+    prev: [u8; 32],
+) -> super::Measure {
+    super::measures(&old.signer.state, body, Some(prev))
+        .unwrap()
+        .into_iter()
+        .find(|m| m.body == SizedBody::Enrollment)
+        .unwrap()
+}
+
 /// alice at version 5, padded so that the signer's own version 6 (`record_max_age`) lands
 /// `lo..=hi` bytes under the enrollment cap, then version 6 signed by the signer. Returns
 /// version 6 and the cap.
@@ -1364,4 +1377,61 @@ async fn test_closing_and_restore_succeed_when_move_enrollment_over_cap() {
         .unwrap();
     assert_eq!(restored.version(), 6);
     assert!(near_limit(&old.signer));
+}
+
+/// The signer's move-enrollment measure matches the real `POST /enroll` body tightly at the
+/// cap edge (Dispatch wire 2.2, 3.7, 7.1).
+#[tokio::test]
+async fn test_vectors_old_signer_measures_a_real_move_at_the_edge() {
+    let mut old = old_signer().await;
+    let (six, limit) = at_the_edge(&mut old, 16, 20).await;
+    let prev = old.signer.state.newest.as_ref().unwrap().prev.unwrap();
+    let measured = enrollment_measure(&old, six.body(), prev);
+    let real = real_move_request(&old, &six);
+    // Each listed App ID, in `revoked_apps`: a 26-character text, quoted, and its comma, 29
+    // bytes of the enrollment's JSON, which travels base64url-encoded (wire 2.2).
+    let listed = six
+        .body()
+        .apps
+        .iter()
+        .filter(|app| !old.signer.state.tombstones.contains(&app.app_id))
+        .count();
+    assert!(measured.bytes >= real);
+    assert!((measured.bytes - real).abs_diff(listed * 29 * 4 / 3) <= 2);
+    assert!(real + 16 <= limit);
+}
+
+/// Provider-loss recovery refuses before enrolling when its own `POST /enroll` body exceeds
+/// the cap even without `identity_doc` (Dispatch spec 12.6 step 1, wire 3.7, 7.1).
+#[tokio::test]
+async fn test_provider_loss_refuses_when_own_loss_enrollment_exceeds_cap() {
+    let mut old = old_signer().await;
+    // Each tombstone adds 29 bytes to enrollment JSON (~38.7 bytes base64url): 7,000 exceeds
+    // 256 KiB even without `identity_doc`.
+    for n in 0..7_000u128 {
+        old.signer.state.tombstones.push((50_000 + n).to_be_bytes());
+    }
+    old.dispatch.lose_identity();
+    let sent = old.transport.requests().len();
+    let refused = old
+        .signer
+        .declare_provider_loss(
+            "https://replacement.example",
+            UserConfirmed::shown_and_confirmed(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            refused,
+            SignerError::Refused(Refusal::IdentityTooLarge {
+                body: SizedBody::Enrollment,
+                ..
+            })
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(old.transport.requests().len(), sent, "nothing sent");
+    assert!(old.signer.flow.is_none());
+    assert!(!old.signer.state.recovering);
 }
